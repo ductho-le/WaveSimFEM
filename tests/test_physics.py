@@ -109,7 +109,12 @@ def test_rayleigh_speed_and_sponge_reflection(tmp_path):
 
 @pytest.mark.slow
 def test_vtx_snapshots_are_written(tmp_path):
-    pytest.importorskip("adios2")
+    import dolfinx
+
+    if not getattr(dolfinx, "has_adios2", False):
+        pytest.skip("DOLFINx built without ADIOS2 support")
     _rayleigh_run(tmp_path, write_vtx=True, target_snapshots=5)
     bp = tmp_path / "guided_wave.bp"
-    assert bp.is_dir() and any(bp.iterdir())
+    assert bp.is_dir()
+    files = [p for p in bp.rglob("*") if p.is_file()]
+    assert files and any(p.stat().st_size > 0 for p in files)

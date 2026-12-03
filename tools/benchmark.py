@@ -171,9 +171,9 @@ def _run(args, MPI):
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
-    from wavesimfem.parallel import limit_threads_per_rank
+    from wavesimfem.parallel import apply_thread_policy
 
-    limit_threads_per_rank()
+    apply_thread_policy()
     from mpi4py import MPI
 
     from wavesimfem.solvers import mpi_fail_fast

@@ -78,9 +78,10 @@ models.
 | `geometry` | Horizontal observation length and lateral sponge widths |
 | `structure` | Physical regions, thicknesses, constitutive models, and material properties |
 | `absorbing_boundaries` | Mass- and stiffness-proportional damping in sponge regions |
-| `excitation` | Traction waveform, frequency, amplitude, footprint, position, and direction |
+| `acoustic_boundaries` | Exterior fluid boundary conditions (`rigid`, `pressure_release`, `radiation`) |
+| `excitation` | Solid traction or acoustic fluid waveform, frequency, amplitude, footprint, position, and direction |
 | `mesh` | Explicit element counts, polynomial degree, and sizing frequency band |
-| `sensors` | Receiver array position, spacing, count, and storage rate |
+| `sensors` | Receiver observable, material side, array position, spacing, count, and storage rate |
 | `postprocess` | Dispersion figures and display limits |
 | `output` | Output directory, history storage, field snapshots, and figure formats |
 
@@ -97,9 +98,13 @@ models.
 
 ## Physical model
 
-All examples use linear 2D plane-strain wave propagation. Layers are listed
-bottom-to-top, with displacement continuity at interfaces. An excitation is a
-distributed traction; transducer mechanics are not included.
+All examples use linear 2D plane-strain wave propagation (coupled with inviscid
+scalar-pressure acoustics in fluid regions). Layers are listed bottom-to-top,
+with displacement continuity at solid–solid interfaces and normal velocity /
+traction coupling with tangential slip at solid–fluid interfaces. Solid
+excitations apply a distributed traction and fluid excitations apply a
+prescribed pressure, normal acceleration, or volume source; transducer
+mechanics are not included.
 
 ### Geometry and absorbing regions
 
@@ -355,9 +360,9 @@ Postprocessing can still require substantial memory.
 All figures use 190 mm width and 10-point text, including tick numbers,
 legends and colourbars. `output.usetex: false` is the default and uses Matplotlib's
 bundled serif fonts and mathtext, so no LaTeX installation is needed. The template
-and examples 02–08 select this setting. Example 01 selects `output.usetex: true`
-for external LaTeX rendering; this requires `latex`,
-`dvipng` and Ghostscript. The legacy `auto` setting uses LaTeX when its toolchain
+and all bundled examples (01–08) select this setting; pass `--usetex` or set
+`output.usetex: true` when external LaTeX rendering (`latex`, `dvipng`, and
+Ghostscript) is desired. The legacy `auto` setting uses LaTeX when its toolchain
 is available, otherwise built-in rendering. Panel sizing and styling stay the
 same in either mode.
 Figure explanations and provenance are written to accompanying README files.
@@ -369,8 +374,6 @@ wavesim --postprocess results_03_halfspace_steel_rayleigh/sensor_data.npz \
     --f-min "0.5 MHz" --f-max "1.5 MHz"
 ```
 
-## Resource planning
-
 ### Wave-characterisation reports
 
 All eight examples also enable `postprocess.structure_analysis: true`. This adds
@@ -380,7 +383,7 @@ free-plate Lamb references, halfspace Rayleigh/polarization comparisons,
 layered-ground wavelength/thickness, viscoelastic spatial-decay fits, or
 solid–fluid sound-line comparisons. Qualified measurements, exclusion reasons
 and physical references accompany the figures in CSV, JSON and NPZ files.
-The [main output artifacts guide](../README.md#-output-artifacts)
+The [main output artifacts guide](../README.md#output-artifacts)
 describes the sampling checks and limits of each measurement.
 
 Examples 03–06 enable the receiver report in `postprocess`. Example 01 uses the
@@ -458,6 +461,8 @@ frequency bands must lie below stored-data Nyquist. Unavailable fits are JSON
 `null`; these reports do not perform material inversion or provide confidence
 intervals. Multi-archive comparison and field-derived stress/energy quantities
 are separate analyses.
+
+## Resource planning
 
 Run `--dry-run` after changing geometry, frequency, mesh, or receivers. Preflight
 reports element spacing, estimated degrees of freedom, duration, step count,

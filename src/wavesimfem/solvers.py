@@ -123,10 +123,14 @@ def mpi_fail_fast(function: Callable[..., Any]) -> Callable[..., Any]:
                 # terminates the ranks and their output-forwarding channels.
                 # Give the launcher's I/O forwarding loop a brief window to
                 # drain the pipe before PMI/PMIx processes MPI_Abort.
-                sys.stderr.write(traceback.format_exc())
+                if isinstance(exc, SystemExit) and isinstance(exc.code, int):
+                    abort_code = exc.code
+                else:
+                    abort_code = 1
+                    sys.stderr.write(traceback.format_exc())
                 sys.stderr.flush()
                 pytime.sleep(0.1)
-                comm.Abort(1)
+                comm.Abort(abort_code)
             raise
 
     return wrapped
@@ -475,15 +479,16 @@ def _rigid_body_near_nullspace(V: Any) -> tuple[Any, list[Any]]:
 def _vtx_writer(stack: contextlib.ExitStack, problem: WaveProblem, function: Any) -> Any | None:
     if not problem.cfg["write_vtx"]:
         return None
+    p_comm = problem.domain.comm
     out_dir = (
         problem.cfg.get("output_dir")
         or f"results_wavesim_{problem.cfg.get('solver_type', 'explicit')}"
     )
-    if rank == 0:
+    if p_comm.rank == 0:
         os.makedirs(out_dir, exist_ok=True)
-    comm.Barrier()
+    p_comm.Barrier()
     path = os.path.join(out_dir, "guided_wave.bp")
-    writer = io.VTXWriter(comm, path, [function], engine="BP4")
+    writer = io.VTXWriter(p_comm, path, [function], engine="BP4")
     stack.callback(writer.close)
     return writer
 
@@ -508,7 +513,7 @@ def _configure_ksp(solver: Any, ndofs_global: int, near_nullspace: Any | None = 
         return f"CG + GAMG (iterative, {ndofs_global} DOFs)"
     solver.setType(PETSc.KSP.Type.PREONLY)
     pc.setType(PETSc.PC.Type.LU)
-    if nprocs == 1:
+    if solver.getComm().getSize() == 1:
         return f"LU (serial direct, {ndofs_global} DOFs)"
     try:
         pc.setFactorSolverType("mumps")
@@ -520,14 +525,23 @@ def _configure_ksp(solver: Any, ndofs_global: int, near_nullspace: Any | None = 
 def _fallback_bjacobi(solver: Any, ndofs_global: int) -> str:
     # The Newmark effective matrix K + c1 M + c1 c5 C is SPD, so CG halves the
     # per-iteration work and memory of GMRES. ICC sub-blocks keep the
-    # preconditioner symmetric positive definite (shifted if needed).
+    # preconditioner symmetric positive definite (shifted if needed). Configure
+    # sub-PC via a temporary options prefix before setUp() so PETSc never
+    # constructs and discards default ILU factors first.
     solver.setType(PETSc.KSP.Type.CG)
     pc = solver.getPC()
     pc.setType(PETSc.PC.Type.BJACOBI)
     solver.setTolerances(rtol=1e-10, atol=0.0, max_it=2000)
-    pc.setUp()
-    for sub in pc.getBJacobiSubKSP():
-        sub.getPC().setType(PETSc.PC.Type.ICC)
+    prefix = f"wavesim_bj_{id(solver)}_"
+    solver.setOptionsPrefix(prefix)
+    opts = PETSc.Options(prefix)
+    opts["sub_pc_type"] = "icc"
+    try:
+        solver.setFromOptions()
+        solver.setUp()
+    finally:
+        if "sub_pc_type" in opts:
+            del opts["sub_pc_type"]
     return f"CG + BJacobi/ICC (parallel, {ndofs_global} DOFs; MUMPS unavailable)"
 
 
@@ -550,13 +564,27 @@ def solve_implicit(
 
         return solve_acoustic(problem, solver_type="implicit", history_store=history_store)
     cfg = problem.cfg
+    p_comm = problem.domain.comm
+    p_rank = p_comm.rank
+    p_size = p_comm.size
     V, u_, du = problem.V, problem.test_fn, problem.trial_fn
     beta_val, gamma_val = cfg["beta_val"], cfg["gamma_val"]
+    if (
+        isinstance(beta_val, (bool, np.bool_))
+        or isinstance(gamma_val, (bool, np.bool_))
+        or not (np.isfinite(beta_val) and np.isfinite(gamma_val))
+        or gamma_val < 0.5
+        or beta_val < 0.25 * (gamma_val + 0.5) ** 2 - 1e-12
+    ):
+        raise ValueError(
+            "Implicit Newmark requires gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
+            f"(got beta={beta_val!r}, gamma={gamma_val!r})"
+        )
     dt_req = cfg["dt"] or implicit_time_step(
         problem.layout.mesh_frequency, float(cfg["steps_per_period"])
     )
     dt_val, n_steps, stride = _sampled_time_grid(cfg, problem.layout, dt_req)
-    if rank == 0:
+    if p_rank == 0:
         periods = 1.0 / (dt_val * problem.layout.mesh_frequency)
         log(
             f"  Time step Δt   = {fmt_time(dt_val)} ({periods:.1f} steps per mesh-frequency period)"
@@ -630,7 +658,7 @@ def solve_implicit(
                 if hasattr(obj, "destroy"):
                     stack.callback(obj.destroy)
             stack.callback(near_nullspace.destroy)
-        solver = PETSc.KSP().create(comm)
+        solver = PETSc.KSP().create(p_comm)
         stack.callback(solver.destroy)
         solver.setOperators(A)
         solver_desc = _configure_ksp(solver, problem.ndofs_global, near_nullspace)
@@ -638,12 +666,11 @@ def solve_implicit(
         try:
             solver.setUp()
         except PETSc.Error:
-            if nprocs == 1 or problem.ndofs_global >= ITERATIVE_DOF_THRESHOLD:
+            if p_size == 1 or problem.ndofs_global >= ITERATIVE_DOF_THRESHOLD:
                 raise
             solver_desc = _fallback_bjacobi(solver, problem.ndofs_global)
-            solver.setUp()
         setup_seconds = pytime.perf_counter() - t_setup
-        if rank == 0:
+        if p_rank == 0:
             log(f"  Solver: {solver_desc}")
             log(f"  Matrix assembled & factorised in {setup_seconds:.2f} s")
             log(f"\n{'═' * 58}\n  Starting IMPLICIT time-stepping  ({n_steps} steps)\n{'═' * 58}")
@@ -657,12 +684,12 @@ def solve_implicit(
             t_now = step * dt_val
 
             t0 = pytime.perf_counter()
-            u_old.copy(p)  # p = c1 u + c2 v - c3 a
+            u_old.copy(p)  # p = c1 u_old + c2 v_old - c3 a_old
             p.scale(c1)
             p.axpy(c2, v_old)
             p.axpy(-c3, a_old)
-            v_old.copy(q)  # q = v + c4 a - c5 p
-            q.axpy(c4, a_old)
+            v_old.axpy(c4, a_old)  # v_old <- v_pred = v_old + c4 a_old
+            v_old.copy(q)  # q = v_pred - c5 p
             q.axpy(-c5, p)
             M.mult(p, b)
             C.mult(q, tmp)
@@ -672,19 +699,17 @@ def solve_implicit(
             solver.solve(b, x)
             t2 = pytime.perf_counter()
 
-            x.copy(tmp)  # a_new = c1 u_new - p
-            tmp.scale(c1)
-            tmp.axpy(-1.0, p)
-            v_old.axpy(c4, a_old)
-            v_old.axpy(c5, tmp)
-            tmp.copy(a_old)
-            x.copy(u_old)
+            x.copy(a_old)  # a_new = c1 u_new - p
+            a_old.scale(c1)
+            a_old.axpy(-1.0, p)
+            v_old.axpy(c5, a_old)  # v_new = v_pred + c5 a_new
+            u_old, x = x, u_old
             t3 = pytime.perf_counter()
 
             sample_now = step % stride == 0
             snapshot_now = vtx is not None and (step % save_every == 0 or step == n_steps)
             if sample_now or snapshot_now:
-                u.x.petsc_vec.array[:] = x.array_r
+                u.x.petsc_vec.array[:] = u_old.array_r
                 u.x.scatter_forward()
                 if sample_now and n_owned:
                     values = problem.probes.sample(u)
@@ -697,11 +722,17 @@ def solve_implicit(
             timers["solve"] += t2 - t1
             timers["update"] += t3 - t2
             timers["io"] += t4 - t3
-            if rank == 0 and step % report_every == 0:
-                _progress(step, n_steps, t_loop)
+            if step % report_every == 0 or step == n_steps:
+                local_bad = not (
+                    np.isfinite(u_old.array_r).all() and np.isfinite(v_old.array_r).all()
+                )
+                if p_comm.allreduce(local_bad, op=MPI.LOR):
+                    raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
+                if p_rank == 0 and step % report_every == 0:
+                    _progress(step, n_steps, t_loop)
         loop_seconds = pytime.perf_counter() - t_loop
 
-    if rank == 0:
+    if p_rank == 0:
         log("  Loop breakdown: " + ", ".join(f"{k} {v:.2f} s" for k, v in timers.items()))
     return SolveResult(
         times=times,
@@ -748,13 +779,23 @@ def solve_explicit(
             problem, solver_type="explicit", device=device, history_store=history_store
         )
     cfg = problem.cfg
+    p_comm = problem.domain.comm
+    p_rank = p_comm.rank
+    p_size = p_comm.size
     V, u_, du = problem.V, problem.test_fn, problem.trial_fn
     n_owned_dofs = problem.n_owned_dofs
 
     with contextlib.ExitStack() as stack:
         t_setup = pytime.perf_counter()
+        owned_mats: list[Any] = []
+
+        def _release_owned_mats() -> None:
+            while owned_mats:
+                owned_mats.pop().destroy()
+
+        stack.callback(_release_owned_mats)
         K_mat = fem.petsc.assemble_matrix(fem.form(problem.stiffness(du, u_)), bcs=[])
-        stack.callback(K_mat.destroy)
+        owned_mats.append(K_mat)
         K_mat.assemble()
 
         # Intermediates live in a scoped stack: released on success and on error.
@@ -769,23 +810,25 @@ def solve_explicit(
             temporary.callback(M_lumped.destroy)
             M_mat.mult(ones, M_lumped)
             mass_lumped = M_lumped.array_r[:n_owned_dofs].copy()
-        if comm.allreduce(bool(np.any(~np.isfinite(mass_lumped) | (mass_lumped <= 0))), op=MPI.LOR):
+        if p_comm.allreduce(
+            bool(np.any(~np.isfinite(mass_lumped) | (mass_lumped <= 0))), op=MPI.LOR
+        ):
             raise RuntimeError("Mass lumping produced non-positive entries")
         inv_mass = 1.0 / mass_lumped
 
         stiffness_bound = operator_bound(K_mat, mass_lumped)
         omega_max = float(np.sqrt(stiffness_bound))
         with contextlib.ExitStack() as temporary:
-            C_full = fem.petsc.assemble_matrix(fem.form(problem.damping(du, u_)), bcs=[])
+            damping_form = problem.damping(du, u_)
+            if problem.any_viscoelastic:
+                visco_form = problem.damping_visco(du, u_)
+                if visco_form is not None:
+                    damping_form = damping_form + visco_form
+            C_full = fem.petsc.assemble_matrix(fem.form(damping_form), bcs=[])
             temporary.callback(C_full.destroy)
             C_full.assemble()
-            if problem.any_viscoelastic:
-                Kv_mat = fem.petsc.assemble_matrix(fem.form(problem.damping_visco(du, u_)), bcs=[])
-                temporary.callback(Kv_mat.destroy)
-                Kv_mat.assemble()
-                C_full.axpy(1.0, Kv_mat, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
             C_mat = _drop_zero_entries(C_full)
-            stack.callback(C_mat.destroy)
+            owned_mats.append(C_mat)
         damping_bound = operator_bound(C_mat, mass_lumped)
 
         dt_crit = RK4_STABILITY_RADIUS / max(omega_max, damping_bound)
@@ -797,14 +840,15 @@ def solve_explicit(
         dt_val, n_steps, stride = _sampled_time_grid(cfg, problem.layout, requested_dt)
 
         problem.traction_amplitude.value = 1.0
-        f_spatial = fem.petsc.create_vector(V)
-        stack.callback(f_spatial.destroy)
-        fem.petsc.assemble_vector(f_spatial, fem.form(problem.load_form))
-        f_spatial.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
-        load_shape = f_spatial.array_r[:n_owned_dofs].copy()
+        with contextlib.ExitStack() as temporary:
+            f_spatial = fem.petsc.create_vector(V)
+            temporary.callback(f_spatial.destroy)
+            fem.petsc.assemble_vector(f_spatial, fem.form(problem.load_form))
+            f_spatial.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
+            load_shape = f_spatial.array_r[:n_owned_dofs].copy()
         setup_seconds = pytime.perf_counter() - t_setup
 
-        if rank == 0:
+        if p_rank == 0:
             log(f"  Frequency upper bound = {omega_max:.2e} rad/s")
             log(f"  Damping spectral bound = {damping_bound:.2e} 1/s")
             log(f"  RK4 stability limit   = {fmt_time(dt_crit)}")
@@ -833,12 +877,12 @@ def solve_explicit(
         }
 
         if device is not None:
-            if nprocs != 1:
+            if p_size != 1:
                 raise RuntimeError("The array engine is single-process only")
             sensor_mat = build_sensor_interpolation_matrix(
                 V, problem.probes.points, problem.probes.cells, n_owned_dofs
             )
-            backend = make_backend(device, cfg["precision"], log if rank == 0 else None)
+            backend = make_backend(device, cfg["precision"], log if p_rank == 0 else None)
             disk_history = history_store is not None and history_store.mode == "disk"
             if disk_history:
                 shape = (n_steps // stride + 1, len(problem.probes.indices))
@@ -858,14 +902,20 @@ def solve_explicit(
                 u.x.scatter_forward()
                 vtx.write(t_snap)
 
-            if rank == 0:
+            # Extract CSR views and release PETSc K/C before building array
+            # operators so redundant host copies are not retained during marching.
+            k_csr = tuple(arr.copy() for arr in K_mat.getValuesCSR())
+            c_csr = tuple(arr.copy() for arr in C_mat.getValuesCSR())
+            _release_owned_mats()
+
+            if p_rank == 0:
                 log(
                     f"\n{'═' * 58}\n  Starting EXPLICIT time-stepping on {device.summary()} "
                     f"({n_steps} steps)\n{'═' * 58}"
                 )
             result = integrate_explicit_rk4(
-                K_mat.getValuesCSR(),
-                C_mat.getValuesCSR(),
+                k_csr,
+                c_csr,
                 inv_mass,
                 load_shape,
                 sensor_mat,
@@ -877,7 +927,7 @@ def solve_explicit(
                 sample_every=stride,
                 snapshot_callback=snapshot if vtx is not None else None,
                 report_interval=report_every,
-                log_func=log if rank == 0 else None,
+                log_func=log if p_rank == 0 else None,
                 history_chunk_bytes=HISTORY_CHUNK_BYTES,
                 history_callback=record_history if disk_history else None,
                 retain_history=not disk_history,
@@ -904,9 +954,9 @@ def solve_explicit(
         sensor_x = allocate((n_samples, n_owned))
         sensor_y = allocate((n_samples, n_owned))
         times = np.arange(n_samples) * (stride * dt_val)
-        if rank == 0:
+        if p_rank == 0:
             log(
-                f"\n{'═' * 58}\n  Starting EXPLICIT time-stepping (PETSc, {nprocs} ranks) "
+                f"\n{'═' * 58}\n  Starting EXPLICIT time-stepping (PETSc, {p_size} ranks) "
                 f"({n_steps} steps)\n{'═' * 58}"
             )
         if vtx is not None:
@@ -930,9 +980,9 @@ def solve_explicit(
                 local_bad = not (
                     np.isfinite(stepper.u.array_r).all() and np.isfinite(stepper.v.array_r).all()
                 )
-                if comm.allreduce(local_bad, op=MPI.LOR):
+                if p_comm.allreduce(local_bad, op=MPI.LOR):
                     raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
-                if rank == 0 and step % report_every == 0:
+                if p_rank == 0 and step % report_every == 0:
                     _progress(step, n_steps, t_loop)
         loop_seconds = pytime.perf_counter() - t_loop
 
@@ -1099,7 +1149,7 @@ def _runtime_record(
         "h_x": problem.layout.h_x,
         "h_y_per_region": problem.layout.h_y_per_region,
         "ndofs": problem.ndofs_global,
-        "mpi_ranks": nprocs,
+        "mpi_ranks": problem.domain.comm.size,
         "history_storage": problem.cfg["history_storage"],
         "run_id": str(uuid.uuid4()),
         "mesh_frequency": problem.layout.mesh_frequency,
@@ -1245,6 +1295,10 @@ def run_simulation(
             raise FloatingPointError("Non-finite sensor data: simulation failed")
 
         def collect(local: np.ndarray) -> np.ndarray | None:
+            if problem.domain.comm.size == 1 and np.array_equal(
+                problem.probes.indices, np.arange(problem.probes.count)
+            ):
+                return local
             out = (
                 histories.zeros((len(result.times), problem.probes.count), dtype=local.dtype)
                 if rank == 0 and histories.mode == "disk"

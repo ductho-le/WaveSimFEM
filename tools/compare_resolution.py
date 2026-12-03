@@ -14,17 +14,11 @@ import math
 import time
 from pathlib import Path
 
-from wavesimfem.parallel import limit_threads_per_rank
+import numpy as np
+import yaml
 
-limit_threads_per_rank()
-
-import numpy as np  # noqa: E402
-import yaml  # noqa: E402
-from mpi4py import MPI  # noqa: E402
-
-from wavesimfem import run_simulation, set_verbosity  # noqa: E402
-from wavesimfem.config import parse_and_resolve_config  # noqa: E402
-from wavesimfem.storage import atomic_output  # noqa: E402
+from wavesimfem.config import parse_and_resolve_config
+from wavesimfem.storage import atomic_output
 
 
 def resolution_variants(cfg, refinement_factor, step_factor):
@@ -100,6 +94,16 @@ def relative_metrics(values: np.ndarray, interpolated: np.ndarray) -> dict[str, 
     )
 
 
+def apply_frequency_override(cfg: dict, frequency: float | None) -> dict:
+    """Apply an optional ``--frequency`` override, clearing an incompatible ``min_frequency``."""
+    updated = dict(cfg)
+    if frequency is not None:
+        updated["max_frequency"] = frequency
+        if updated.get("min_frequency") is not None and updated["min_frequency"] >= frequency:
+            updated["min_frequency"] = None
+    return updated
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", required=True)
@@ -120,9 +124,17 @@ def main():
     )
     parser.add_argument("--resume", action="store_true", help="Reuse completed variant archives")
     args = parser.parse_args()
+    from wavesimfem.parallel import apply_thread_policy
+
+    apply_thread_policy()
+    from mpi4py import MPI
+
+    from wavesimfem import run_simulation, set_verbosity
+
     comm = MPI.COMM_WORLD
+    output_dir = args.output.resolve()
     if comm.rank == 0:
-        args.output.mkdir(parents=True, exist_ok=args.resume)
+        output_dir.mkdir(parents=True, exist_ok=args.resume)
     comm.Barrier()
     cfg = parse_and_resolve_config(config_path=args.config)
     # Resolve coordinates before varying resolution; only the receiver count is
@@ -133,18 +145,18 @@ def main():
         run_postprocess=False,
         write_vtx=False,
     )
-    if args.frequency is not None:
-        cfg["max_frequency"] = args.frequency
+    cfg = apply_frequency_override(cfg, args.frequency)
     cfg = parse_and_resolve_config(custom_cfg=cfg)
     control, variants = resolution_variants(cfg, args.refinement_factor, args.step_factor)
     set_verbosity("WARNING")
     reports, histories = [], []
     for index, variant in enumerate(variants):
-        current = dict(variant, output_dir=str(args.output / str(index)))
+        current = dict(variant, output_dir=str(output_dir / str(index)))
         archive = Path(current["output_dir"]) / "sensor_data.npz"
         reuse = comm.bcast(args.resume and archive.exists() if comm.rank == 0 else None, root=0)
         wall = None
         if not reuse:
+            comm.Barrier()
             start = time.perf_counter()
             archive, _ = run_simulation(cfg=current)
             wall = comm.allreduce(time.perf_counter() - start, op=MPI.MAX)
@@ -190,13 +202,16 @@ def main():
         frequency=cfg["max_frequency"],
         runs=reports,
     )
-    with atomic_output(args.output / "comparison.json") as stream:
+    with atomic_output(output_dir / "comparison.json") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")
     print(json.dumps(report, indent=2), flush=True)
 
 
 if __name__ == "__main__":
+    from wavesimfem.parallel import apply_thread_policy
+
+    apply_thread_policy()
     from wavesimfem.solvers import mpi_fail_fast
 
     mpi_fail_fast(main)()

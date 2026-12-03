@@ -201,7 +201,10 @@ def test_invalid_inputs_fail_clearly(problem):
         options["direction"] = 0
     elif problem == "band":
         options["frequency_band"] = (1e8, 1e9)
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError,
+        match=r"32|finite|uniform|shape|strictly increasing|velocities|direction|frequency_band|Nyquist",
+    ):
         phase_velocity_spectrum(times, positions, values, velocities, **options)
 
 

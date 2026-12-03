@@ -214,6 +214,7 @@ def test_pre_elimination_gll_mass_lumping_and_lifting_at_dirichlet_faces():
         problem.destroy()
 
 
+@pytest.mark.slow
 def test_explicit_prescribed_pressure_and_release_spatial_convergence():
     """Explicit RK4 with nonzero prescribed pressure and pressure-release converges in L2/H1."""
     import ufl
@@ -338,5 +339,7 @@ def test_explicit_prescribed_pressure_and_release_spatial_convergence():
                         newmark.destroy()
             finally:
                 problem.destroy()
+        assert l2_errors[0] > l2_errors[1] > l2_errors[2], l2_errors
+        assert h1_errors[0] > h1_errors[1] > h1_errors[2], h1_errors
         assert np.log2(l2_errors[-2] / l2_errors[-1]) > min_l2_order, l2_errors
         assert np.log2(h1_errors[-2] / h1_errors[-1]) > min_h1_order, h1_errors

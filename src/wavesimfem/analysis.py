@@ -382,13 +382,19 @@ def plot_quick_overview(
         paths = _save(fig, os.path.splitext(output_path)[0], [extension], 300)
         notes = Path(output_path).with_suffix("").with_name(Path(output_path).stem + "_README.md")
         with atomic_output(notes) as stream:
+            field_desc = "pressure" if observable == "pressure" else "vertical"
+            band_note = (
+                f"Zero-phase{_band_text(band)}."
+                if band
+                else "Unfiltered (band-pass skipped for this sampling rate or record length)."
+            )
             stream.write(
                 "# Acquisition overview\n\n"
                 f"Source: {describe_source(source_type, n_cycles)}, {fmt_frequency(f_center)}; "
                 f"{len(offsets)} receivers.\n\n"
                 "(a) Normalized source waveform. (b) Selected receiver traces. "
-                "(c) Recorded vertical wavefield on one physical amplitude scale.\n\n"
-                f"Zero-phase{_band_text(band)}. Flat-ended colourbars saturate beyond "
+                f"(c) Recorded {field_desc} wavefield on one physical amplitude scale.\n\n"
+                f"{band_note} Flat-ended colourbars saturate beyond "
                 f"the robust display limits of +/-{limit:.6g} {uu.label}; "
                 "recorded amplitudes are unchanged. "
                 "Empty fields indicate no recorded dynamic signal.\n\n"
@@ -402,10 +408,15 @@ def _resolve_limits(
     data: Mapping[str, Any],
     overrides: Mapping[str, float | str | None],
     f_center: float,
-    c_ref: float,
-    pitch: float,
+    c_ref: float | None = None,
+    pitch: float = 1.0,
 ) -> dict[str, float]:
-    """Dispersion limits in SI: explicit override > archive (SI or legacy) > automatic."""
+    """Dispersion limits in SI: explicit override > archive (SI or legacy) > automatic.
+
+    ``c_ref`` is accepted for backward compatibility; automatic ``k_max`` uses
+    spatial Nyquist ``pi / pitch`` so slow guided modes are never cropped.
+    """
+    del c_ref
     limits: dict[str, float] = {}
     for name, (si_key, legacy_key, factor) in _LIMIT_KEYS.items():
         override = overrides.get(name)
@@ -475,10 +486,20 @@ def plot_full_analysis(
         output_dir = os.path.dirname(sensor_data_filepath) or "."
     os.makedirs(output_dir, exist_ok=True)
 
+    from wavesimfem.structure_analysis import _scalar, structure_profile
+
     with np.load(sensor_data_filepath, allow_pickle=False) as archive:
         data = {key: archive[key] for key in archive.files}
 
-    observable = str(data.get("sensor_observable", "displacement"))
+    raw_obs = _scalar(data, "sensor_observable", None)
+    if raw_obs is None:
+        observable = (
+            "pressure"
+            if "sensor_data_pressure" in data and "sensor_data_y" not in data
+            else "displacement"
+        )
+    else:
+        observable = str(raw_obs)
     keys = {
         "displacement": ("sensor_data_x", "sensor_data_y"),
         "pressure": (None, "sensor_data_pressure"),
@@ -499,7 +520,7 @@ def plot_full_analysis(
     f_center = float(data["f_center"])
     c_L = float(data["c_L"])
     c_T = float(data["c_T"]) if "c_T" in data else None
-    st_mode = str(data["structure_mode"]) if "structure_mode" in data else ""
+    st_mode = str(_scalar(data, "structure_mode", ""))
     c_R = (
         float(data["c_R"])
         if "c_R" in data and np.isfinite(data["c_R"]) and float(data["c_R"]) > 0
@@ -525,12 +546,20 @@ def plot_full_analysis(
         and "nu" in data
     ):
         c_R = compute_rayleigh_speed(c_T, c_L=c_L)
-    source_type = str(data["source_type"]) if "source_type" in data else "ricker"
+    source_type = str(_scalar(data, "source_type", "ricker"))
     n_cycles = (
         int(data["n_cycles"])
         if "n_cycles" in data and np.isfinite(data["n_cycles"]) and int(data["n_cycles"]) > 0
         else None
     )
+    top_region: dict[str, Any] | None = None
+    try:
+        profile = structure_profile(data)
+        regions = profile["regions"]
+        if regions:
+            top_region = next((r for r in reversed(regions) if not r["is_halfspace"]), regions[-1])
+    except (ValueError, TypeError, KeyError):
+        top_region = None
 
     # Validate before indexing/filtering. Coordinates carry physical units.
     if times.ndim != 1 or sensor_x.ndim != 1 or len(times) < 32 or len(sensor_x) < 3:
@@ -562,13 +591,11 @@ def plot_full_analysis(
         raise ValueError("Wave speeds must be finite and physical")
     if not is_fluid_top and (c_T is None or c_T <= 0):
         raise ValueError("A solid top layer requires a positive archived shear speed")
-    c_ref = (c_fluid or c_L) if is_fluid_top else c_T
     limits = _resolve_limits(
         data,
         {"f_min": f_min, "f_max": f_max, "k_min": k_min, "k_max": k_max},
         f_center,
-        c_ref,
-        s_pitch,
+        pitch=s_pitch,
     )
 
     fs = 1.0 / (times[1] - times[0])
@@ -580,8 +607,16 @@ def plot_full_analysis(
             raise ValueError("Requested dispersion range is outside the sampled Nyquist limits")
     if f_center / 5.0 >= min(f_center * 3.0, 0.45 * fs):
         raise ValueError("Sampling frequency is too low for the requested bandpass")
-    dy, filter_band = bandpass_filter(sensor_data_y, fs, f_center)
-    dx_filt = bandpass_filter(sensor_data_x, fs, f_center)[0] if sensor_data_x is not None else None
+    # Remove per-receiver DC baseline before both time-domain filtering and
+    # spectral estimation. Keep the 2D FFT unfiltered so user-selected bands
+    # outside [f_center/5, 3*f_center] are never silently attenuated.
+    raw_y = sensor_data_y - np.mean(sensor_data_y, axis=0, keepdims=True)
+    raw_x = (
+        sensor_data_x - np.mean(sensor_data_x, axis=0, keepdims=True)
+        if sensor_data_x is not None
+        else None
+    )
+    dy, filter_band = bandpass_filter(raw_y, fs, f_center)
 
     log(f"\n{'=' * 58}")
     log(">> Generating publication 2x2 analysis figure...")
@@ -594,7 +629,7 @@ def plot_full_analysis(
     def spectrum(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return dispersion_spectrum(values[:, ::-1] if leftward else values, times, fft_positions)
 
-    freqs, wavenumbers, power_u2 = spectrum(dy)
+    freqs, wavenumbers, power_u2 = spectrum(raw_y)
     # Keep every bin whose cell overlaps the plot range so the image fills the axes.
     half_df, half_dk = 0.5 * (freqs[1] - freqs[0]), 0.5 * (wavenumbers[1] - wavenumbers[0])
     f_mask = (freqs >= limits["f_min"] - half_df) & (freqs <= limits["f_max"] + half_df)
@@ -624,7 +659,7 @@ def plot_full_analysis(
         return 10 * np.log10(np.maximum(relative, 1e-30))
 
     fk_db_u2 = _db(power_u2)
-    fk_db_u1 = _db(spectrum(dx_filt)[2]) if dx_filt is not None else None
+    fk_db_u1 = _db(spectrum(raw_x)[2]) if raw_x is not None else None
 
     n_sensors = dy.shape[1]
     x_u = length_unit(float(np.max(np.abs(probe_x))))
@@ -703,8 +738,34 @@ def plot_full_analysis(
             "plate_in_halfspaces",
         )
         top_note = "top layer" if layered else ""
+        top_model = (
+            top_region["material_model"]
+            if top_region is not None
+            else str(_scalar(data, "material_model", ""))
+        )
+        is_aniso_top = top_model in ("anisotropic", "viscoelastic") or "C_ij" in data
         if is_fluid_top:
             speed_lines.append((c_L, "--", "#167D9A", _speed("c_f", c_L, "fluid")))
+        elif is_aniso_top:
+            # Never plot conservative Kelvin eigenvalue sizing bounds as
+            # physical P/S arrival guides; use axial Christoffel speeds instead.
+            qp = top_region.get("axial_qP_m_s") if top_region is not None else None
+            qsv = top_region.get("axial_qSV_m_s") if top_region is not None else None
+            if (qp is None or qsv is None) and "C_ij" in data and "rho" in data:
+                c_mat = np.asarray(data["C_ij"], dtype=float)
+                rho_val = float(data["rho"])
+                if c_mat.shape == (3, 3) and np.isfinite(rho_val) and rho_val > 0:
+                    vals, vecs = np.linalg.eigh(
+                        [[c_mat[0, 0], c_mat[0, 2]], [c_mat[0, 2], c_mat[2, 2]]]
+                    )
+                    if np.all(vals > 0):
+                        p_idx = int(np.argmax(np.abs(vecs[0])))
+                        s_idx = 1 - p_idx
+                        qp = float(np.sqrt(vals[p_idx] / rho_val))
+                        qsv = float(np.sqrt(vals[s_idx] / rho_val))
+            if qp is not None and qsv is not None:
+                speed_lines.append((qp, "--", "#167D9A", _speed("c_{qP}", qp, top_note)))
+                speed_lines.append((qsv, ":", "#D97732", _speed("c_{qSV}", qsv, top_note)))
         else:
             speed_lines.append((c_L, "--", "#167D9A", _speed("c_L", c_L, top_note)))
             speed_lines.append((c_T, ":", "#D97732", _speed("c_T", c_T, top_note)))
@@ -785,7 +846,7 @@ def plot_full_analysis(
 
         ax3 = fig.add_subplot(gs[1, 0])
         if observable == "pressure":
-            tapered = (dy - dy.mean(axis=0)) * np.hanning(len(times))[:, None]
+            tapered = raw_y * np.hanning(len(times))[:, None]
             temporal_power = np.mean(
                 np.abs(np.fft.rfft(tapered, n=2 * len(times), axis=0)) ** 2, axis=1
             )
@@ -815,13 +876,21 @@ def plot_full_analysis(
         ax4.set_ylabel(_label("Frequency", f_u))
 
         paths = _save(fig, os.path.join(output_dir, "full_analysis"), formats, dpi)
+        units_text = str(_scalar(data, "sensor_units", "Pa" if observable == "pressure" else "m"))
+        provenance_text = str(_scalar(data, "provenance", "Recorded simulation archive"))
+        filter_note = (
+            f"Time-domain panels use zero-phase{_band_text(filter_band)}; 2D FFT dispersion uses "
+            "unfiltered baseline-removed signals."
+            if filter_band
+            else "Unfiltered baseline-removed signals (band-pass skipped for this sampling rate or record length)."
+        )
         with atomic_output(Path(output_dir) / "full_analysis_README.md") as stream:
             stream.write(
                 "# Wave propagation and dispersion\n\n"
                 f"Archive: `{Path(sensor_data_filepath).resolve()}`.\n\n"
                 f"{n_sensors} receivers; {len(times)} samples; source {fmt_frequency(f_center)}. "
                 f"Propagation: {direction}.\n\n"
-                f"Observable: {observable}, units {data.get('sensor_units', 'm')}. "
+                f"Observable: {observable}, units {units_text}. "
                 "(a) Selected receiver signals. (b) B-scan with reference "
                 "arrival-time guides. "
                 + (
@@ -830,7 +899,7 @@ def plot_full_analysis(
                     if observable == "pressure"
                     else "(c,d) Available vector components and dispersion.\n\n"
                 )
-                + f"Zero-phase{_band_text(filter_band)}. Hann taper; 2x zero-padding interpolates "
+                + f"{filter_note} Hann taper; 2x zero-padding interpolates "
                 f"only. Unpadded DFT spacing: {fs / len(times):.6g} Hz and "
                 f"{2 * np.pi / (n_sensors * s_pitch):.6g} rad/m.\n\n"
                 "Bulk-speed guides refer to the archived top layer where layered; they are "
@@ -839,7 +908,7 @@ def plot_full_analysis(
                 f"the robust display limits of +/-{vmax:.6g} {u_u.label}; "
                 "recorded amplitudes are unchanged. "
                 "Absent components are blank; zero signals remain at the spectral floor.\n\n"
-                f"Archive provenance: {data.get('provenance', 'Recorded simulation archive')}.\n\n"
+                f"Archive provenance: {provenance_text}.\n\n"
                 f"Export: 190 mm width, {_typography_note(tex)} text, {dpi} dpi raster.\n"
             )
     return paths[0]

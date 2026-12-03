@@ -144,9 +144,18 @@ QuantityKind = Literal["frequency", "wavenumber"]
 
 _PARSE_UNITS: dict[str, dict[str, float]] = {
     "frequency": {"Hz": 1.0, "mHz": 1e-3, "kHz": 1e3, "MHz": 1e6, "GHz": 1e9},
-    "wavenumber": {"rad/m": 1.0, "rad/cm": 1e2, "rad/mm": 1e3, "rad/km": 1e-3},
+    "wavenumber": {
+        "rad/m": 1.0,
+        "rad/cm": 1e2,
+        "rad/mm": 1e3,
+        "rad/μm": 1e6,
+        "rad/um": 1e6,
+        "rad/km": 1e-3,
+    },
 }
-_QUANTITY = re.compile(r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z/]*)\s*$")
+_QUANTITY = re.compile(
+    r"^\s*([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)\s*([A-Za-z/\u03bc\u00b5]*)\s*$"
+)
 
 
 def parse_quantity(value: object, kind: QuantityKind) -> float:
@@ -167,6 +176,8 @@ def parse_quantity(value: object, kind: QuantityKind) -> float:
         if not match:
             raise ValueError(f"cannot parse {kind} {value!r}; e.g. '{_example(kind)}'")
         number, unit = match.groups()
+        # Normalize micro sign (U+00B5) to Greek mu (U+03BC) emitted by Unit.label.
+        unit = unit.replace("\u00b5", "\u03bc")
         # Accept case variants of the unit name, but never fold SI prefixes.
         unit_key = unit[:-2] + "Hz" if kind == "frequency" and unit[-2:].lower() == "hz" else unit
         if unit_key == "mHz" and unit != "mHz":

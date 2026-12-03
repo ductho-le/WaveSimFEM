@@ -237,29 +237,44 @@ def _direct_solver(matrix: Any, *, indefinite: bool = False) -> Any | None:
 def _linear_solver(matrix: Any, *, mass: bool = False) -> Any:
     """Solver for a constant SPD operator.
 
-    Serial: LU. Parallel effective operators: a once-factorised MUMPS LU when
-    affordable, else CG + block-Jacobi/ICC. Parallel mass matrices: CG + Jacobi.
+    Serial: LU (factored immediately so setup timing includes factorization).
+    Parallel effective operators: a once-factorised MUMPS LU when affordable,
+    else CG + block-Jacobi/ICC. Parallel mass matrices: CG + Jacobi.
     """
     if matrix.comm.getSize() == 1:
         solver = PETSc.KSP().create(matrix.comm)
-        solver.setOperators(matrix)
-        solver.setType(PETSc.KSP.Type.PREONLY)
-        solver.getPC().setType(PETSc.PC.Type.LU)
+        try:
+            solver.setOperators(matrix)
+            solver.setType(PETSc.KSP.Type.PREONLY)
+            solver.getPC().setType(PETSc.PC.Type.LU)
+            solver.setUp()
+        except BaseException:
+            solver.destroy()
+            raise
         return solver
     if not mass:
         direct = _direct_solver(matrix)
         if direct is not None:
             return direct
     solver = PETSc.KSP().create(matrix.comm)
-    solver.setOperators(matrix)
-    solver.setType(PETSc.KSP.Type.CG)
-    solver.getPC().setType(PETSc.PC.Type.JACOBI if mass else PETSc.PC.Type.BJACOBI)
-    solver.setTolerances(rtol=1e-12, atol=0.0, max_it=2000)
-    if not mass:
-        pc = solver.getPC()
-        pc.setUp()
-        for sub in pc.getBJacobiSubKSP():
-            sub.getPC().setType(PETSc.PC.Type.ICC)
+    prefix = f"wavesim_ls_{id(solver)}_"
+    opts = PETSc.Options(prefix) if not mass else None
+    try:
+        solver.setOperators(matrix)
+        solver.setType(PETSc.KSP.Type.CG)
+        solver.getPC().setType(PETSc.PC.Type.JACOBI if mass else PETSc.PC.Type.BJACOBI)
+        solver.setTolerances(rtol=1e-12, atol=0.0, max_it=2000)
+        if opts is not None:
+            solver.setOptionsPrefix(prefix)
+            opts["sub_pc_type"] = "icc"
+            solver.setFromOptions()
+        solver.setUp()
+    except BaseException:
+        solver.destroy()
+        raise
+    finally:
+        if opts is not None and "sub_pc_type" in opts:
+            del opts["sub_pc_type"]
     return solver
 
 
@@ -430,6 +445,12 @@ class _CoupledState:
         for obj in reversed(self._objects):
             obj.destroy()
         self._objects.clear()
+
+    def __enter__(self) -> _CoupledState:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()
 
 
 def _same_time(cached: float | None, t: float, dt: float) -> bool:
@@ -704,7 +725,11 @@ class CoupledArrayRK4(_CoupledState):
                 self._z_stage = self.backend.zeros(n_total)
                 self._z_total = self.backend.zeros(n_total)
                 self._z_deriv = self.backend.zeros(n_total)
-                self._z_scratch = self.backend.zeros(n_total)
+                self._z_scratch = (
+                    self.backend.zeros(n_total)
+                    if getattr(self.backend, "needs_scratch", True)
+                    else None
+                )
                 self._array_integral = self.backend.from_host(
                     self.pressure_integral.array_r * self._sqrt_mp
                 )
@@ -745,6 +770,8 @@ class CoupledArrayRK4(_CoupledState):
 
     def _upload_forcing(self, forcing: Forcing | None) -> tuple[tuple[Any, Any], ...] | None:
         """Mass-normalized device copies of separable source vectors."""
+        if forcing is None:
+            return ()
         if not isinstance(forcing, SeparableForcing):
             return None
 
@@ -774,7 +801,9 @@ class CoupledArrayRK4(_CoupledState):
         ns, np_ = self._ns, self._np
         has_fs = False
         has_fp = False
-        if self._device_forcing is None:
+        if self.forcing is None:
+            pass
+        elif self._device_forcing is None:
             self._forces(t)
             if ns:
                 au[:] = backend.from_host(self._fs.array_r * self._inv_sqrt_ms)
@@ -783,8 +812,10 @@ class CoupledArrayRK4(_CoupledState):
                 ap[:] = backend.from_host(self._fp.array_r * self._inv_sqrt_mp)
                 has_fp = True
         else:
-            scratch_s = self._z_scratch[:ns]
-            scratch_p = self._z_scratch[2 * ns : 2 * ns + np_]
+            scratch_s = self._z_scratch[:ns] if self._z_scratch is not None else None
+            scratch_p = (
+                self._z_scratch[2 * ns : 2 * ns + np_] if self._z_scratch is not None else None
+            )
             for coefficient, (solid, pressure) in zip(
                 self.forcing.coefficients(t), self._device_forcing, strict=True
             ):
@@ -839,7 +870,7 @@ class CoupledArrayRK4(_CoupledState):
         dv_d = self._z_deriv[ns : 2 * ns]
         dp_d = self._z_deriv[2 * ns : 2 * ns + np_]
         dpdot_d = self._z_deriv[2 * ns + np_ :]
-        scr_p = self._z_scratch[2 * ns : 2 * ns + np_]
+        scr_p = self._z_scratch[2 * ns : 2 * ns + np_] if self._z_scratch is not None else None
         with backend.context():
             stage = self._z
             for index, (fraction, weight) in enumerate(_RK4_STAGES):
@@ -927,8 +958,18 @@ class CoupledNewmark(_CoupledState):
         gamma: float = 0.5,
     ) -> None:
         self._check_dt(dt)
-        if not np.isfinite(beta) or beta <= 0 or not np.isfinite(gamma) or gamma < 0.5:
-            raise ValueError("Newmark requires finite beta > 0 and gamma >= 0.5")
+        if (
+            isinstance(beta, (bool, np.bool_))
+            or isinstance(gamma, (bool, np.bool_))
+            or not np.isfinite(beta)
+            or not np.isfinite(gamma)
+            or gamma < 0.5
+            or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12
+        ):
+            raise ValueError(
+                "Newmark requires finite gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
+                f"(got beta={beta!r}, gamma={gamma!r})"
+            )
         super().__init__(ops, forcing, initial, device)
         try:
             self.dt, self.beta, self.gamma = float(dt), float(beta), float(gamma)
@@ -938,12 +979,6 @@ class CoupledNewmark(_CoupledState):
             self._old_pressure = self._duplicate(self.p)
             self._solid_damping_input = self._duplicate(self.u)
             self._pressure_damping_input = self._duplicate(self.p)
-            self._mass_solvers: list[_ScaledMassSolver | None] = []
-            for mass in (ops.Ms, ops.Mp):
-                solver = _ScaledMassSolver(mass) if mass.getSize()[0] else None
-                if solver is not None:
-                    self._objects.append(solver)
-                self._mass_solvers.append(solver)
             self._initial_acceleration()
             self._setup_operator()
         except BaseException:
@@ -952,139 +987,221 @@ class CoupledNewmark(_CoupledState):
 
     def _initial_acceleration(self) -> None:
         self._residuals(self.u, self.v, self.p, self.pdot, 0.0)
-        if self._ns:
-            _solve_checked(self._mass_solvers[0], self._rs, self.a)
-        if self._ns and self._np:
-            self.ops.C.multTranspose(self.a, self._wp)
-            self._rp.axpy(1.0, self._wp)
-        if self._np:
-            _solve_checked(self._mass_solvers[1], self._rp, self.pddot)
+        if self._ns and self._rs.norm() > 0.0:
+            mass_solver = _ScaledMassSolver(self.ops.Ms)
+            try:
+                _solve_checked(mass_solver, self._rs, self.a)
+            finally:
+                mass_solver.destroy()
+            if self._np:
+                self.ops.C.multTranspose(self.a, self._wp)
+                self._rp.axpy(1.0, self._wp)
+        else:
+            self.a.set(0.0)
+        if self._np and self._rp.norm() > 0.0:
+            mass_solver = _ScaledMassSolver(self.ops.Mp)
+            try:
+                _solve_checked(mass_solver, self._rp, self.pddot)
+            finally:
+                mass_solver.destroy()
+        else:
+            self.pddot.set(0.0)
 
     def _setup_operator(self) -> None:
-        self._effective: list[Any] = []
+        effective: list[Any] = []
         self._scales: list[Any] = []
-        for mass, stiffness, damping, size in (
-            (self.ops.Ms, self.ops.Ks, self.ops.Ds, self._ns),
-            (self.ops.Mp, self.ops.Kp, self.ops.Dp, self._np),
-        ):
-            if not size:
-                self._effective.append(None)
-                self._scales.append(None)
-                continue
-            operator = stiffness.copy()
-            self._objects.append(operator)
-            operator.axpy(self._a0, mass, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN)
-            if damping is not None:
+        temp_mats: list[Any] = []
+        try:
+            for mass, stiffness, damping, size in (
+                (self.ops.Ms, self.ops.Ks, self.ops.Ds, self._ns),
+                (self.ops.Mp, self.ops.Kp, self.ops.Dp, self._np),
+            ):
+                if not size:
+                    effective.append(None)
+                    self._scales.append(None)
+                    continue
+                operator = stiffness.copy()
+                temp_mats.append(operator)
                 operator.axpy(
-                    self._a1, damping, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
+                    self._a0, mass, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
                 )
-            scale = _inverse_sqrt_diagonal(operator)
-            self._objects.append(scale)
-            self._effective.append(operator)
-            self._scales.append(scale)
-        # In a coupled system balance the symmetric indefinite block. For a
-        # single field retain its SPD effective operator and ordinary scaling.
-        if self._ns and self._np:
-            As, Ap = self._effective
-            ss, sp = self._scales
-            sp.scale(np.sqrt(self._a0))
-            As.diagonalScale(ss, ss)
-            Ap.scale(-1.0 / self._a0)
-            Ap.diagonalScale(sp, sp)
-            coupling = self.ops.C.copy()
-            self._objects.append(coupling)
-            coupling.diagonalScale(ss, sp)
-            # PETSc's transpose() defaults to an in-place operation. Preserve
-            # the rectangular upper block before creating its lower transpose.
-            transpose = coupling.copy()
-            self._objects.append(transpose)
-            transpose.transpose()
-            self._A = PETSc.Mat().createNest(
-                [[As, coupling], [transpose, Ap]], comm=self.ops.Ms.comm
-            )
-            self._objects.append(self._A)
-            self._A.assemble()
-            self._solution_fields = [self._duplicate(self.u), self._duplicate(self.p)]
-            self._rhs_fields = [self._duplicate(self.u), self._duplicate(self.p)]
-            self._solution = PETSc.Vec().createNest(self._solution_fields, comm=self._A.comm)
-            self._rhs = PETSc.Vec().createNest(self._rhs_fields, comm=self._A.comm)
-            self._objects.extend((self._solution, self._rhs))
-            # The operator is constant: factorise it once and back-substitute
-            # each step. The balanced system is symmetric quasi-definite, which
-            # MUMPS factorises stably. Each rank owns [solid rows, pressure
-            # rows] of the converted matrix, so fields map to contiguous slices.
-            parallel = self._A.comm.getSize() > 1
-            mumps = bool(PETSc.Sys.hasExternalPackage("mumps"))
-            self._solver = None
-            if not parallel or (mumps and self._A.getSize()[0] < ITERATIVE_DOF_THRESHOLD):
-                # PETSc's convert() defaults to an in-place operation; pass out=
-                # so the Nest operator stays intact if factorisation falls back.
-                monolithic = self._A.convert(PETSc.Mat.Type.AIJ, out=PETSc.Mat())
-                try:
-                    self._solver = _direct_solver(monolithic, indefinite=True)
-                except BaseException:
-                    monolithic.destroy()
-                    raise
-                if self._solver is not None:
-                    self._objects.extend((monolithic, self._solver))
-                    self._flat_solution, self._flat_rhs = monolithic.createVecs()
-                    self._objects.extend((self._flat_solution, self._flat_rhs))
-                    self._split = self._rhs_fields[0].getLocalSize()
-                    factor_pkg = self._solver.getPC().getFactorSolverType()
-                    pkg = f"{str(factor_pkg).upper()} " if factor_pkg else ""
-                    self.linear_solver_description = (
-                        f"{pkg}LU (coupled direct, {self._A.getSize()[0]} DOFs)"
+                if damping is not None:
+                    operator.axpy(
+                        self._a1, damping, structure=PETSc.Mat.Structure.DIFFERENT_NONZERO_PATTERN
                     )
-                else:
-                    monolithic.destroy()
-            if self._solver is None:
-                self._flat_solution = self._flat_rhs = None
-                self._solver = PETSc.KSP().create(self._A.comm)
+                scale = _inverse_sqrt_diagonal(operator)
+                self._objects.append(scale)
+                effective.append(operator)
+                self._scales.append(scale)
+
+            # In a coupled system balance the symmetric indefinite block. For a
+            # single field retain its SPD effective operator and ordinary scaling.
+            if self._ns and self._np:
+                As, Ap = effective
+                ss, sp = self._scales
+                sp.scale(np.sqrt(self._a0))
+                As.diagonalScale(ss, ss)
+                Ap.scale(-1.0 / self._a0)
+                Ap.diagonalScale(sp, sp)
+                coupling = self.ops.C.copy()
+                temp_mats.append(coupling)
+                coupling.diagonalScale(ss, sp)
+                # PETSc's transpose() defaults to an in-place operation. Preserve
+                # the rectangular upper block before creating its lower transpose.
+                transpose = coupling.copy()
+                temp_mats.append(transpose)
+                transpose.transpose()
+                nest_A = PETSc.Mat().createNest(
+                    [[As, coupling], [transpose, Ap]], comm=self.ops.Ms.comm
+                )
+                temp_mats.append(nest_A)
+                nest_A.assemble()
+                self._solution_fields = [self._duplicate(self.u), self._duplicate(self.p)]
+                self._rhs_fields = [self._duplicate(self.u), self._duplicate(self.p)]
+                ndofs = nest_A.getSize()[0]
+                parallel = nest_A.comm.getSize() > 1
+                mumps = bool(PETSc.Sys.hasExternalPackage("mumps"))
+                self._solver = None
+                if not parallel or (mumps and ndofs < ITERATIVE_DOF_THRESHOLD):
+                    # PETSc's convert() defaults to an in-place operation; pass out=
+                    # so the Nest operator stays intact if factorisation falls back.
+                    monolithic = nest_A.convert(PETSc.Mat.Type.AIJ, out=PETSc.Mat())
+                    try:
+                        self._solver = _direct_solver(monolithic, indefinite=True)
+                    except BaseException:
+                        monolithic.destroy()
+                        raise
+                    if self._solver is not None:
+                        # Direct monolithic LU only needs the factored AIJ matrix;
+                        # release the Nest operator and its four block matrices now.
+                        while temp_mats:
+                            temp_mats.pop().destroy()
+                        self._A = monolithic
+                        self._solution = self._rhs = None
+                        self._objects.extend((monolithic, self._solver))
+                        self._flat_solution, self._flat_rhs = monolithic.createVecs()
+                        self._objects.extend((self._flat_solution, self._flat_rhs))
+                        self._split = self._rhs_fields[0].getLocalSize()
+                        factor_pkg = self._solver.getPC().getFactorSolverType()
+                        pkg = f"{str(factor_pkg).upper()} " if factor_pkg else ""
+                        self.linear_solver_description = f"{pkg}LU (coupled direct, {ndofs} DOFs)"
+                    else:
+                        monolithic.destroy()
+                if self._solver is None:
+                    self._objects.extend(temp_mats)
+                    temp_mats.clear()
+                    self._A = nest_A
+                    self._solution = PETSc.Vec().createNest(
+                        self._solution_fields, comm=self._A.comm
+                    )
+                    self._rhs = PETSc.Vec().createNest(self._rhs_fields, comm=self._A.comm)
+                    self._objects.extend((self._solution, self._rhs))
+                    self._flat_solution = self._flat_rhs = None
+                    self._setup_fieldsplit_solver(As, Ap, ndofs)
+            else:
+                index = 0 if self._ns else 1
+                self._A = effective[index]
+                self._objects.extend(temp_mats)
+                temp_mats.clear()
+                scale = self._scales[index]
+                self._A.diagonalScale(scale, scale)
+                self._solution = self._duplicate(self.u if self._ns else self.p)
+                self._rhs = self._duplicate(self._solution)
+                self._solver = _linear_solver(self._A)
                 self._objects.append(self._solver)
-                self._solver.setOperators(self._A)
-                self._solver.setType(PETSc.KSP.Type.GMRES)
-                self._solver.setGMRESRestart(100)
+                ndofs = self._A.getSize()[0]
+                if self._solver.getType() == PETSc.KSP.Type.PREONLY:
+                    factor_pkg = self._solver.getPC().getFactorSolverType()
+                    pkg = (
+                        f"{str(factor_pkg).upper()} "
+                        if factor_pkg and self._A.comm.getSize() > 1
+                        else ""
+                    )
+                    mode = "parallel direct" if self._A.comm.getSize() > 1 else "serial direct"
+                    self.linear_solver_description = f"{pkg}LU ({mode}, {ndofs} DOFs)"
+                else:
+                    self.linear_solver_description = f"CG + BJacobi/ICC (parallel, {ndofs} DOFs)"
+        except BaseException:
+            while temp_mats:
+                temp_mats.pop().destroy()
+            raise
+
+    def _setup_fieldsplit_solver(self, As: Any, Ap: Any, ndofs: int) -> None:
+        """Configure GMRES + additive FieldSplit without redundant ILU setup."""
+        parallel = self._A.comm.getSize() > 1
+        use_gamg = parallel and ndofs >= ITERATIVE_DOF_THRESHOLD
+        p_mat: Any = self._A
+        neg_ap: Any = None
+        if use_gamg:
+            # Build an SPD block-diagonal preconditioner blkdiag(As, -Ap) so
+            # GAMG operates on positive-definite sub-blocks.
+            neg_ap = Ap.copy()
+            neg_ap.scale(-1.0)
+            p_mat = PETSc.Mat().createNest([[As, None], [None, neg_ap]], comm=self._A.comm)
+            p_mat.assemble()
+        sub_pc_name = "lu" if not parallel else ("gamg" if use_gamg else "bjacobi")
+        sub_label = "LU" if not parallel else ("GAMG" if use_gamg else "BJacobi")
+
+        def _build(precond_mat: Any, pc_name: str) -> Any:
+            ksp = PETSc.KSP().create(self._A.comm)
+            prefix = f"wavesim_fs_{id(ksp)}_"
+            opts = PETSc.Options(prefix)
+            keys = (
+                "fieldsplit_0_ksp_type",
+                "fieldsplit_0_pc_type",
+                "fieldsplit_1_ksp_type",
+                "fieldsplit_1_pc_type",
+            )
+            try:
+                ksp.setOperators(self._A, precond_mat)
+                ksp.setType(PETSc.KSP.Type.GMRES)
+                ksp.setGMRESRestart(100)
                 # Displacement errors are divided by dt**2 to recover acceleration.
                 # A loose effective-solve tolerance therefore accumulates visible
                 # MPI error even when the position residual appears converged.
                 # 1e-12 stays far below discretisation error without asking
                 # GMRES for machine precision, where it can stagnate.
-                self._solver.setNormType(PETSc.KSP.NormType.UNPRECONDITIONED)
-                self._solver.setTolerances(rtol=1e-12, atol=0.0, max_it=2000)
-                pc = self._solver.getPC()
+                ksp.setNormType(PETSc.KSP.NormType.UNPRECONDITIONED)
+                ksp.setTolerances(rtol=1e-12, atol=0.0, max_it=2000)
+                pc = ksp.getPC()
                 pc.setType(PETSc.PC.Type.FIELDSPLIT)
                 pc.setFieldSplitType(PETSc.PC.CompositeType.ADDITIVE)
+                ksp.setOptionsPrefix(prefix)
+                opts["fieldsplit_0_ksp_type"] = "preonly"
+                opts["fieldsplit_0_pc_type"] = pc_name
+                opts["fieldsplit_1_ksp_type"] = "preonly"
+                opts["fieldsplit_1_pc_type"] = pc_name
+                ksp.setFromOptions()
+                # Set up the FieldSplit preconditioner now (so setup timing
+                # captures sub-block factorizations) without calling ksp.setUp()
+                # prematurely on a MatNest before VecNest RHS/solution are bound.
                 pc.setUp()
-                sub_pc = PETSc.PC.Type.LU if self._A.comm.getSize() == 1 else PETSc.PC.Type.BJACOBI
-                for sub in pc.getFieldSplitSubKSP():
-                    sub.setType(PETSc.KSP.Type.PREONLY)
-                    sub.getPC().setType(sub_pc)
-                sub_label = "LU" if self._A.comm.getSize() == 1 else "BJacobi"
-                self.linear_solver_description = (
-                    f"GMRES + FieldSplit/{sub_label} "
-                    f"(coupled iterative, {self._A.getSize()[0]} DOFs)"
-                )
-        else:
-            index = 0 if self._ns else 1
-            self._A = self._effective[index]
-            scale = self._scales[index]
-            self._A.diagonalScale(scale, scale)
-            self._solution = self._duplicate(self.u if self._ns else self.p)
-            self._rhs = self._duplicate(self._solution)
-            self._solver = _linear_solver(self._A)
-            self._objects.append(self._solver)
-            ndofs = self._A.getSize()[0]
-            if self._solver.getType() == PETSc.KSP.Type.PREONLY:
-                factor_pkg = self._solver.getPC().getFactorSolverType()
-                pkg = (
-                    f"{str(factor_pkg).upper()} "
-                    if factor_pkg and self._A.comm.getSize() > 1
-                    else ""
-                )
-                mode = "parallel direct" if self._A.comm.getSize() > 1 else "serial direct"
-                self.linear_solver_description = f"{pkg}LU ({mode}, {ndofs} DOFs)"
-            else:
-                self.linear_solver_description = f"CG + BJacobi/ICC (parallel, {ndofs} DOFs)"
+            except BaseException:
+                ksp.destroy()
+                raise
+            finally:
+                for key in keys:
+                    if key in opts:
+                        del opts[key]
+            return ksp
+
+        try:
+            self._solver = _build(p_mat, sub_pc_name)
+        except PETSc.Error:
+            if not use_gamg:
+                raise
+            p_mat.destroy()
+            neg_ap.destroy()
+            p_mat = self._A
+            neg_ap = None
+            sub_label = "BJacobi"
+            self._solver = _build(self._A, "bjacobi")
+        if neg_ap is not None:
+            self._objects.extend((neg_ap, p_mat))
+        self._objects.append(self._solver)
+        self.linear_solver_description = (
+            f"GMRES + FieldSplit/{sub_label} (coupled iterative, {ndofs} DOFs)"
+        )
 
     def step(self, t: float, dt: float) -> None:
         self._check_dt(dt)

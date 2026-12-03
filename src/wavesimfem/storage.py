@@ -84,12 +84,15 @@ class HistoryStore:
             else None
         )
         self._maps: list[np.memmap] = []
+        self._closed = False
 
     def __enter__(self) -> HistoryStore:
         return self
 
     def close(self) -> None:
         """Close all memory maps and remove the temporary scratch directory."""
+        self._closed = True
+        first_error: BaseException | None = None
         try:
             for array in self._maps:
                 # Closing the mapping also releases its file descriptor. No durable
@@ -98,17 +101,30 @@ class HistoryStore:
                 # after exit; copy anything that has to outlive the store.
                 mapping = getattr(array, "_mmap", None)
                 if mapping is not None:
-                    mapping.close()
+                    try:
+                        mapping.close()
+                    except BaseException as exc:
+                        if first_error is None:
+                            first_error = exc
         finally:
             self._maps.clear()
             if self._scratch is not None:
-                self._scratch.cleanup()
-                self._scratch = None
+                try:
+                    self._scratch.cleanup()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+                finally:
+                    self._scratch = None
+        if first_error is not None:
+            raise first_error
 
     def __exit__(self, *_exc: Any) -> None:
         self.close()
 
     def zeros(self, shape: tuple[int, int], dtype: Any = np.float64) -> np.ndarray:
+        if self._closed:
+            raise RuntimeError("Cannot allocate history arrays on a closed HistoryStore")
         if self._scratch is None or 0 in shape:
             return np.zeros(shape, dtype=dtype)
         path = Path(self._scratch.name) / f"history-{len(self._maps)}.bin"
@@ -120,10 +136,11 @@ class HistoryStore:
 
 def all_finite_history(array: np.ndarray, chunk_bytes: int = HISTORY_CHUNK_BYTES) -> bool:
     """Check recorded values without allocating a full-history boolean array."""
-    if not array.size:
+    arr = np.asarray(array)
+    if not arr.size:
         return True
-    row_width = int(np.prod(array.shape[1:])) or 1
-    rows = max(1, chunk_bytes // (row_width * array.dtype.itemsize))
-    return all(
-        np.isfinite(array[first : first + rows]).all() for first in range(0, len(array), rows)
-    )
+    if arr.ndim == 0:
+        return bool(np.isfinite(arr))
+    row_width = int(np.prod(arr.shape[1:])) or 1
+    rows = max(1, chunk_bytes // (row_width * arr.dtype.itemsize))
+    return all(np.isfinite(arr[first : first + rows]).all() for first in range(0, len(arr), rows))

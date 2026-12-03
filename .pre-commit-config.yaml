@@ -1,6 +1,7 @@
 # Install once with `pre-commit install`; run everything with `pre-commit run --all-files`.
-# Hooks run in file order: the junk guard first (fail fast), the junk cleaner last (so it
-# also removes caches created by earlier hooks, e.g. .ruff_cache/).
+# Hooks run in file order: the junk guard fails fast on staged caches; `clean-junk` is a
+# manual-stage hook (`pre-commit run clean-junk --hook-stage manual`) so commits never delete
+# local build/dist artifacts or active editor swap files.
 repos:
   - repo: local
     hooks:
@@ -55,16 +56,16 @@ repos:
         args: ["--fix"]
       - id: ruff-format
 
-  # Keep this block LAST so it also removes junk produced by the hooks above.
+  # Keep this block LAST so manual runs also remove caches created by earlier hooks.
   - repo: local
     hooks:
       # Delete regenerable junk (caches, build artifacts, coverage, OS/editor files) from the
-      # working tree. Never touches results_*, *.npz, envs, .dev, or Git-tracked files.
-      # Manual use: `pre-commit run clean-junk` or `python tools/clean_junk.py [--dry-run]`.
+      # working tree. Never touches results_*, *.npz, envs, .dev, manuscript, or Git-tracked files.
+      # Manual use: `pre-commit run clean-junk --hook-stage manual` or `python tools/clean_junk.py [--dry-run]`.
       - id: clean-junk
         name: clean junk files and folders
         entry: python tools/clean_junk.py --quiet
         language: python
         pass_filenames: false
         always_run: true
-        stages: [pre-commit, manual]
+        stages: [manual]

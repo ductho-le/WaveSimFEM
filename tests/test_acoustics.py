@@ -10,15 +10,31 @@ import numpy as np
 import pytest
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-_spec = importlib.util.spec_from_file_location(
-    "acoustic_reference", TOOLS / "acoustic_reference.py"
-)
-reference = importlib.util.module_from_spec(_spec)
-sys.modules[_spec.name] = reference
-_spec.loader.exec_module(reference)
-_spec = importlib.util.spec_from_file_location("verify_acoustics", TOOLS / "verify_acoustics.py")
-verify = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(verify)
+
+
+def _load_verification_modules():
+    ref_spec = importlib.util.spec_from_file_location(
+        "acoustic_reference", TOOLS / "acoustic_reference.py"
+    )
+    ref_mod = importlib.util.module_from_spec(ref_spec)
+    prev_ref = sys.modules.get("acoustic_reference")
+    sys.modules["acoustic_reference"] = ref_mod
+    try:
+        ref_spec.loader.exec_module(ref_mod)
+        ver_spec = importlib.util.spec_from_file_location(
+            "verify_acoustics", TOOLS / "verify_acoustics.py"
+        )
+        ver_mod = importlib.util.module_from_spec(ver_spec)
+        ver_spec.loader.exec_module(ver_mod)
+    finally:
+        if prev_ref is None:
+            sys.modules.pop("acoustic_reference", None)
+        else:
+            sys.modules["acoustic_reference"] = prev_ref
+    return ref_mod, ver_mod
+
+
+reference, verify = _load_verification_modules()
 
 
 def test_normal_reference_reduces_to_impedance_theory():

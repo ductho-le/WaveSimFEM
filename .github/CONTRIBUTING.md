@@ -72,12 +72,16 @@ Once `pre-commit install` is run, commits automatically check:
 | **`forbid-junk`** | Blocks committing caches, build artifacts, `.DS_Store`, or coverage files |
 | **Ruff linter & formatter** | Enforces style, import order, bugbear/simplify rules, and 100-char formatting |
 | **File & syntax hygiene** | YAML/TOML/JSON/AST validation, LF line endings, private-key detection, file size cap |
-| **`clean-junk`** | Removes regenerable caches from the working tree without touching tracked files or `results_*` |
 
-Run all hooks manually before pushing:
+An optional manual **`clean-junk`** hook removes regenerable caches from the working tree
+without touching tracked files, `results_*`, or `manuscript/`:
 
 ```bash
+# Run all commit hooks before pushing
 pre-commit run --all-files
+
+# Optionally clean local caches / build artifacts manually
+pre-commit run clean-junk --hook-stage manual
 ```
 
 ### Code Style Guidelines
@@ -110,12 +114,20 @@ mpiexec -n 2 python -m pytest -q -p no:cacheprovider \
 python tools/verify_acoustics.py --case all
 ```
 
-Validate packaging and isolated wheel/sdist installation:
+Validate packaging and isolated wheel/sdist installation outside the source tree:
 
 ```bash
 python -m build
 python -m twine check --strict dist/*
-python tools/smoke_installed.py
+
+# Smoke-test the built wheel and sdist from an isolated directory & venv
+SMOKE_DIR=$(mktemp -d)
+python -m venv "$SMOKE_DIR/venv"
+"$SMOKE_DIR/venv/bin/pip" install dist/*.whl
+(cd "$SMOKE_DIR" && "$SMOKE_DIR/venv/bin/python" "$OLDPWD/tools/smoke_installed.py")
+"$SMOKE_DIR/venv/bin/pip" install --force-reinstall --no-deps dist/*.tar.gz
+(cd "$SMOKE_DIR" && "$SMOKE_DIR/venv/bin/python" "$OLDPWD/tools/smoke_installed.py")
+rm -rf "$SMOKE_DIR"
 ```
 
 ### Continuous Integration

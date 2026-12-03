@@ -26,6 +26,8 @@ def _scalar_or_array(value: np.ndarray) -> np.ndarray | float:
 
 
 def _check_f0(f0: float) -> float:
+    if isinstance(f0, (bool, np.bool_)):
+        raise ValueError(f"f0 must be finite and > 0, got {f0!r}")
     val = float(f0)
     if not np.isfinite(val) or val <= 0.0:
         raise ValueError(f"f0 must be finite and > 0, got {f0!r}")
@@ -52,7 +54,12 @@ def ricker(t: ArrayLike, f0: float, t0: float) -> np.ndarray | float:
     Accepts scalars or arrays; returns a ``float`` for scalar input.
     """
     f0_val = _check_f0(f0)
-    a = (np.pi * f0_val * (np.asarray(t, dtype=float) - t0)) ** 2
+    if isinstance(t0, (bool, np.bool_)):
+        raise ValueError(f"t0 must be finite, got {t0!r}")
+    t0_val = float(t0)
+    if not np.isfinite(t0_val):
+        raise ValueError(f"t0 must be finite, got {t0!r}")
+    a = (np.pi * f0_val * (np.asarray(t, dtype=float) - t0_val)) ** 2
     return _scalar_or_array((1.0 - 2.0 * a) * np.exp(-a))
 
 

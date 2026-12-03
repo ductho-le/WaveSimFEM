@@ -14,17 +14,22 @@ from packaging.version import InvalidVersion, Version
 
 
 def release_metadata(version: str) -> dict[str, str | bool]:
-    """Parse a PEP 440 version string and return release metadata."""
+    """Parse a canonical PEP 440 version string and return release metadata."""
     try:
         parsed = Version(version)
     except InvalidVersion as exc:
         raise ValueError(f"Invalid version {version!r}: {exc}") from exc
+    if str(parsed) != version:
+        raise ValueError(f"Version {version!r} is not canonical PEP 440 (expected {str(parsed)!r})")
     return {"version": version, "prerelease": parsed.is_prerelease}
 
 
 def _read_pyproject_version(root: Path) -> str:
     pyproject_path = root / "pyproject.toml"
-    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    try:
+        data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Unable to read {pyproject_path}: {exc}") from exc
     version = data.get("project", {}).get("version")
     if not isinstance(version, str) or not version.strip():
         raise ValueError(f"Missing [project].version in {pyproject_path}")
@@ -35,10 +40,20 @@ def _check_citation_version(root: Path, expected_version: str) -> None:
     citation_path = root / "CITATION.cff"
     if not citation_path.is_file():
         return
-    data = yaml.safe_load(citation_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or "version" not in data or data["version"] is None:
+    try:
+        data = yaml.safe_load(citation_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Unable to parse {citation_path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError("CITATION.cff must be a YAML mapping")
+    raw_version = data.get("version")
+    if raw_version is None:
         return
-    citation_version = str(data["version"]).strip()
+    if isinstance(raw_version, bool) or not isinstance(raw_version, (str, int, float)):
+        raise ValueError("CITATION.cff 'version' must be a non-empty string")
+    citation_version = str(raw_version).strip()
+    if not citation_version:
+        raise ValueError("CITATION.cff 'version' must be a non-empty string")
     if citation_version != expected_version:
         raise ValueError(
             f"CITATION.cff version {citation_version!r} does not match "
@@ -59,7 +74,10 @@ def check_release(root: Path | str, tag: str) -> str:
     _check_citation_version(root, version)
 
     changelog_path = root / "CHANGELOG.md"
-    changelog = changelog_path.read_text(encoding="utf-8")
+    try:
+        changelog = changelog_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read {changelog_path}: {exc}") from exc
     match = re.search(
         rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)",
         changelog,

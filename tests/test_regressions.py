@@ -157,13 +157,13 @@ def test_malformed_yaml_is_configuration_error(tmp_path):
 def test_prefix_case():
     assert parse_quantity("1 mHz", "frequency") == 0.001
     assert parse_quantity("1 MHz", "frequency") == 1e6
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"unknown wavenumber unit|Mm"):
         parse_quantity("1 rad/Mm", "wavenumber")
 
 
 @pytest.mark.parametrize("extra", [dict(K=-1), dict(c_sound=1600), dict(E=-1, nu=2)])
 def test_fluid_conflicts(extra):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"Fluid 'Layer 1'"):
         normalize_structure(
             mode="1_layer",
             single_layer_input=dict(
@@ -201,7 +201,10 @@ def test_rk4_rejects_malformed_inputs(updates):
         backend=_NumpyLikeBackend(np.dtype("float64")),
     )
     kwargs.update(updates)
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError,
+        match=r"Inconsistent|positive|finite|even|integer|boolean|CSR|indices must be|paired x/y rows",
+    ):
         integrate_explicit_rk4(**kwargs)
 
 

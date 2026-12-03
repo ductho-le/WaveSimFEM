@@ -13,7 +13,7 @@
 #   Fluids use inviscid pressure acoustics with normal coupling and tangential slip.
 #   Skin measurements are particle velocity [m/s], replacing legacy displacement.
 #   The sizing band is 0.1-1 MHz and the skin-surface receiver aperture is 200 mm.
-#   Q2 spacing gives approximately eight elements per band-edge acoustic wavelength;
+#   Q2 spacing gives approximately 4.6 horizontal and 5.9 vertical elements per 1 MHz acoustic wavelength;
 #   shorter guided modes require a dispersion-based resolution check. Establish
 #   mesh, time-step, and arrival-window convergence using the same material tensors
 #   in an independent stratified-plate dispersion solution.

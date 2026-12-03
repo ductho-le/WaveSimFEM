@@ -77,10 +77,17 @@ def test_prescribed_pressure_and_release(tmp_path, solver):
     )
     path, _ = run_simulation(cfg=cfg)
     with np.load(path) as data:
-        # FE interpolation on the driven face reproduces its nodal interpolant.
-        assert np.isfinite(data["sensor_data_pressure"]).all()
-        assert np.max(np.abs(data["sensor_data_pressure"])) > 0
+        # FE interpolation on the driven face reproduces its nodal interpolant (bounded by source_amplitude).
+        p = data["sensor_data_pressure"]
+        assert np.isfinite(p).all()
+        peak = float(np.max(np.abs(p)))
+        assert 0.5 < peak <= 100.0 * (1.0 + 1e-6)
         assert "c_T" not in data
+        # Pressure-release bottom boundary must stay identically zero when sampled there.
+    cfg_bot = dict(cfg, output_dir=str(tmp_path / "bottom"), sensor_y=0.0)
+    path_bot, _ = run_simulation(cfg=cfg_bot)
+    with np.load(path_bot) as data:
+        np.testing.assert_allclose(data["sensor_data_pressure"], 0.0, atol=1e-12)
 
 
 def test_acoustic_waveform_rest_compatibility_and_derivatives():
@@ -103,30 +110,28 @@ def test_physical_pressure_velocity_energy_is_conserved(tmp_path):
     from wavesimfem.config import parse_and_resolve_config
 
     cfg = parse_and_resolve_config(custom_cfg=small_config(tmp_path))
-    problem = build_acoustic_problem(cfg)
-    mass, stiffness = problem.operators.Mp, problem.operators.Kp
-    m = csr_matrix(mass.getValuesCSR()[::-1], shape=mass.getSize()).toarray()
-    k = csr_matrix(stiffness.getValuesCSR()[::-1], shape=stiffness.getSize()).toarray()
-    eigenvalues, modes = eigh(k, m)
-    mode = modes[:, np.flatnonzero(eigenvalues > 1)[0]]
-    omega = np.sqrt(eigenvalues[np.flatnonzero(eigenvalues > 1)[0]])
-    dt = 0.02 / omega
-    stepper = CoupledNewmark(problem.operators, dt, initial={"p": mode})
-    sampler = AcousticSampler(problem)
-    try:
-        sampler.update(stepper, 0.0, 0.0)
-        pressure, kinetic = sampler.fluid_energy()
-        assert pressure == pytest.approx(0.5 * mode @ m @ mode, rel=1e-12)
-        assert kinetic == 0
-        for i in range(100):
-            stepper.step(i * dt, dt)
-        sampler.update(stepper, 100 * dt, 0.0)
-        final_p, final_k = sampler.fluid_energy()
-        assert final_k > 0
-        assert final_p + final_k == pytest.approx(pressure, rel=1e-9)
-    finally:
-        stepper.destroy()
-        problem.destroy()
+    with build_acoustic_problem(cfg) as problem:
+        mass, stiffness = problem.operators.Mp, problem.operators.Kp
+        m = csr_matrix(mass.getValuesCSR()[::-1], shape=mass.getSize()).toarray()
+        k = csr_matrix(stiffness.getValuesCSR()[::-1], shape=stiffness.getSize()).toarray()
+        eigenvalues, modes = eigh(k, m)
+        mode = modes[:, np.flatnonzero(eigenvalues > 1)[0]]
+        omega = np.sqrt(eigenvalues[np.flatnonzero(eigenvalues > 1)[0]])
+        dt = 0.02 / omega
+        with (
+            CoupledNewmark(problem.operators, dt, initial={"p": mode}) as stepper,
+            AcousticSampler(problem) as sampler,
+        ):
+            sampler.update(stepper, 0.0, 0.0)
+            pressure, kinetic = sampler.fluid_energy()
+            assert pressure == pytest.approx(0.5 * mode @ m @ mode, rel=1e-12)
+            assert kinetic == 0
+            for i in range(100):
+                stepper.step(i * dt, dt)
+            sampler.update(stepper, 100 * dt, 0.0)
+            final_p, final_k = sampler.fluid_energy()
+            assert final_k > 0
+            assert final_p + final_k == pytest.approx(pressure, rel=1e-9)
 
 
 @pytest.mark.parametrize("observable", ["pressure", "particle_velocity"])
@@ -221,10 +226,19 @@ def test_boundary_source_rejects_a_source_y_it_would_ignore(tmp_path):
 
 @pytest.mark.parametrize("precision", ["single", "double"])
 def test_acoustic_array_precision_and_disk_history(tmp_path, precision):
+    from wavesimfem import load_config
+
     cfg = small_config(tmp_path)
     cfg.update(precision=precision, history_storage="disk")
     path, _ = run_simulation(cfg=cfg)
+    expected_precision = "float32" if precision == "single" else "float64"
+    expected_dtype = np.float32 if precision == "single" else np.float64
+    saved = load_config(str(tmp_path / "simulation_config.yaml"))
+    assert saved["runtime"]["engine"] == "scipy"
+    assert saved["runtime"]["precision"] == expected_precision
+    assert "backend" not in saved["runtime"]
     with np.load(path) as data:
+        assert data["sensor_data_pressure"].dtype == expected_dtype
         assert np.isfinite(data["sensor_data_pressure"]).all()
         assert np.max(np.abs(data["sensor_data_pressure"])) > 0
     assert not list(tmp_path.glob(".wavesim-history-*"))
@@ -249,27 +263,55 @@ def test_public_build_and_solve_acoustic_api(tmp_path, solver):
         problem.destroy()
 
 
-@pytest.mark.parametrize("model", ["anisotropic", "viscoelastic"])
-def test_acoustic_coupling_preserves_general_solid_constitutive_models(tmp_path, model):
-    cfg = small_config(tmp_path, mixed=True)
+def test_acoustic_coupling_preserves_general_solid_constitutive_models(tmp_path):
+    """Isotropic-equivalent anisotropic tensor matches isotropic; viscoelastic attenuates."""
+    iso_cfg = small_config(tmp_path / "iso", mixed=True)
+    iso_cfg.update(sensor_observable="pressure", sensor_y=0.0005)
+    iso_path, _ = run_simulation(cfg=iso_cfg)
+    with np.load(iso_path) as data:
+        p_iso = data["sensor_data_pressure"].copy()
+    assert np.isfinite(p_iso).all() and np.max(np.abs(p_iso)) > 0
+
     young, nu = 70e9, 0.33
     mu = young / (2 * (1 + nu))
     lam = young * nu / ((1 + nu) * (1 - 2 * nu))
     tensor = [lam + 2 * mu, lam, 0.0, lam + 2 * mu, 0.0, mu]
-    cfg["layers"][1] = {
+
+    aniso_cfg = small_config(tmp_path / "aniso", mixed=True)
+    aniso_cfg["layers"][1] = {
         "name": "solid",
         "thickness": 0.001,
         "rho": 2700.0,
-        "material_model": model,
+        "material_model": "anisotropic",
         "C": tensor,
     }
-    if model == "viscoelastic":
-        cfg["layers"][1]["Cv"] = [value * 1e-8 for value in tensor]
-    cfg.update(sensor_observable="pressure", sensor_y=0.0005)
-    path, _ = run_simulation(cfg=cfg)
-    with np.load(path) as data:
-        assert np.isfinite(data["sensor_data_pressure"]).all()
-        assert np.max(np.abs(data["sensor_data_pressure"])) > 0
+    aniso_cfg.update(sensor_observable="pressure", sensor_y=0.0005)
+    aniso_path, _ = run_simulation(cfg=aniso_cfg)
+    with np.load(aniso_path) as data:
+        t_aniso = data["times"].copy()
+        p_aniso = data["sensor_data_pressure"].copy()
+    np.testing.assert_allclose(p_aniso, p_iso, rtol=1e-11, atol=1e-12 * np.max(np.abs(p_iso)))
+
+    visco_cfg = small_config(tmp_path / "visco", mixed=True)
+    visco_cfg["layers"][1] = {
+        "name": "solid",
+        "thickness": 0.001,
+        "rho": 2700.0,
+        "material_model": "viscoelastic",
+        "C": tensor,
+        "Cv": [value * 1e-8 for value in tensor],
+    }
+    visco_cfg.update(sensor_observable="pressure", sensor_y=0.0005)
+    visco_path, _ = run_simulation(cfg=visco_cfg)
+    with np.load(visco_path) as data:
+        t_visco = data["times"].copy()
+        p_visco = data["sensor_data_pressure"].copy()
+    assert np.isfinite(p_visco).all() and np.max(np.abs(p_visco)) > 0
+    # Kelvin-Voigt damping alters the coupled fluid response relative to the undamped solid.
+    p_visco_on_aniso = np.column_stack(
+        [np.interp(t_aniso, t_visco, p_visco[:, j]) for j in range(p_visco.shape[1])]
+    )
+    assert np.linalg.norm(p_visco_on_aniso - p_aniso) / np.linalg.norm(p_aniso) > 1e-3
 
 
 def test_acoustic_device_policy_matches_elastic_solver(tmp_path):
@@ -285,8 +327,9 @@ def test_acoustic_device_policy_matches_elastic_solver(tmp_path):
             solve_acoustic(problem, device=CPU_DEVICE)
         # As in the elastic solver, the PETSc path ignores single precision.
         result = solve_acoustic(problem)
-        assert result.runtime["backend"] == "petsc"
-        assert result.runtime["precision"] == "double"
+        assert result.runtime["engine"] == "petsc"
+        assert "backend" not in result.runtime
+        assert result.runtime["precision"] == "float64"
     finally:
         problem.destroy()
 
@@ -358,11 +401,13 @@ def test_acoustic_pure_solid_device_ring_buffer_matches_petsc(tmp_path, monkeypa
     problem = build_acoustic_problem(parse_and_resolve_config(custom_cfg=cfg))
     try:
         arr_res = solve_acoustic(problem, device=CPU_DEVICE)
-        monkeypatch.setattr("wavesimfem.solvers._resolve_device", lambda *a, **kw: None)
+        # Explicit device=None selects the PETSc CoupledRK4 engine directly.
         petsc_res = solve_acoustic(problem, device=None)
         assert arr_res.runtime["engine"] == "scipy"
-        assert arr_res.runtime["backend"] == "scipy"
+        assert "backend" not in arr_res.runtime
+        assert arr_res.runtime["precision"] == "float64"
         assert petsc_res.runtime["engine"] == "petsc"
+        assert petsc_res.runtime["precision"] == "float64"
         key_y = "sensor_data_y" if observable == "displacement" else "sensor_data_vy"
         peak = float(np.max(np.abs(petsc_res.histories[key_y])))
         assert peak > 0
@@ -495,7 +540,6 @@ def test_coupled_acoustic_device_recorder_matches_petsc_without_host_sync(
         assert update_calls == [0.0]
 
         monkeypatch.setattr(AcousticSampler, "update", orig_update)
-        monkeypatch.setattr("wavesimfem.solvers._resolve_device", lambda *a, **kw: None)
         petsc_res = solve_acoustic(problem, device=None)
         for key in arr_res.histories:
             assert np.max(np.abs(petsc_res.histories[key])) > 0
@@ -570,7 +614,6 @@ def test_prescribed_pressure_device_recorder_multi_flush_matches_petsc(
             arr_res = solve_acoustic(problem, device=CPU_DEVICE, history_store=store)
             arr_p = np.array(arr_res.histories["sensor_data_pressure"], copy=True)
             arr_e = arr_res.fluid_energy.copy()
-        monkeypatch.setattr("wavesimfem.solvers._resolve_device", lambda *a, **kw: None)
         petsc_res = solve_acoustic(problem, device=None)
         petsc_p = petsc_res.histories["sensor_data_pressure"]
         assert np.max(np.abs(petsc_p[:, 0])) > 1e4  # driven boundary sensor is active
@@ -586,3 +629,55 @@ def test_prescribed_pressure_device_recorder_multi_flush_matches_petsc(
         )
     finally:
         problem.destroy()
+
+
+def test_device_recorder_stays_active_with_vtx_snapshots(tmp_path, monkeypatch):
+    """write_vtx=True keeps on-device sensor recording active and only syncs on snapshot steps."""
+    import dolfinx
+
+    if not getattr(dolfinx, "has_adios2", False):
+        pytest.skip("DOLFINx built without ADIOS2 support")
+    from wavesimfem.acoustics import AcousticSampler, build_acoustic_problem, solve_acoustic
+    from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.device import CPU_DEVICE
+
+    cfg = small_config(tmp_path, mixed=True)
+    cfg.update(
+        sensor_observable="pressure",
+        sensor_y=0.0005,
+        duration=1.2e-5,
+        write_vtx=True,
+        target_snapshots=3,
+    )
+    with build_acoustic_problem(parse_and_resolve_config(custom_cfg=cfg)) as problem:
+        sampler_calls = []
+        orig_update = AcousticSampler.update
+
+        def tracked_update(self, *args, **kwargs):
+            sampler_calls.append(kwargs)
+            return orig_update(self, *args, **kwargs)
+
+        monkeypatch.setattr(AcousticSampler, "update", tracked_update)
+        arr_res = solve_acoustic(problem, device=CPU_DEVICE)
+        # Fewer sampler calls than recorded samples: sensor steps stayed on-device.
+        assert 1 <= len(sampler_calls) < len(arr_res.times)
+        # Snapshot calls after t=0 must disable sensor and energy sampling on host.
+        assert all(
+            call.get("need_sensors") is False
+            and call.get("need_energy") is False
+            and call.get("need_vtx") is True
+            for call in sampler_calls[1:]
+        )
+        assert (tmp_path / "acoustic_pressure.bp").is_dir()
+        assert (tmp_path / "solid_displacement.bp").is_dir()
+
+
+def test_acoustic_damping_limited_step_logs_warning_and_bounds(tmp_path, capsys):
+    cfg = small_config(tmp_path)
+    cfg.update(absorb_length=0.003, absorb_alpha=5e6, absorb_beta=1e-5, duration=2e-6)
+    run_simulation(cfg=cfg)
+    from wavesimfem import load_config
+
+    runtime = load_config(str(tmp_path / "simulation_config.yaml"))["runtime"]
+    assert "stiffness_bound" in runtime and "damping_bound" in runtime
+    assert "Damping limits the explicit step" in capsys.readouterr().out

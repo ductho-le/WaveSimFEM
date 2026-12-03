@@ -353,15 +353,20 @@ def write_characterisation(
 
     from wavesimfem.analysis import _PLOT_LOCK, _rc, _typography_note, resolve_usetex
     from wavesimfem.characterisation_plots import render_characterisation
+    from wavesimfem.structure_analysis import _scalar
 
     validated_options = validate_options({} if options is None else options)
     assert validated_options is not None
     with np.load(archive_path, allow_pickle=False) as archive:
-        observable = (
-            str(np.asarray(archive["sensor_observable"]).item())
-            if "sensor_observable" in archive
-            else "displacement"
-        )
+        raw_obs = _scalar(archive, "sensor_observable", None)
+        if raw_obs is None:
+            observable = (
+                "pressure"
+                if "sensor_data_pressure" in archive and "sensor_data_y" not in archive
+                else "displacement"
+            )
+        else:
+            observable = str(raw_obs)
         if observable not in ("displacement", "pressure", "velocity", "particle_velocity"):
             raise ValueError(f"Unsupported sensor observable {observable!r}")
         vector_keys = (
@@ -402,11 +407,8 @@ def write_characterisation(
             report, arrays = measure_packets(
                 *(archive[k] for k in required), options=resolved_options
             )
-        provenance = (
-            str(archive["provenance"].item())
-            if "provenance" in archive and archive["provenance"].ndim == 0
-            else None
-        )
+        raw_prov = _scalar(archive, "provenance", None)
+        provenance = str(raw_prov) if raw_prov is not None else None
     report.update(
         schema_version=2,
         provenance=provenance,

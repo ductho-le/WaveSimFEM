@@ -92,8 +92,8 @@ Start with Example 01 (a 1 MHz Lamb wave in a 3 mm aluminum plate):
 # 1. Check mesh size and estimated RAM before running (takes ~1 second)
 wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run
 
-# 2. Run the simulation and generate plots (--no-usetex avoids needing LaTeX installed)
-wavesim -c configs/01_plate_aluminum_lamb.yaml --no-usetex
+# 2. Run the simulation and generate plots (Matplotlib math fonts by default; pass --usetex if LaTeX is installed)
+wavesim -c configs/01_plate_aluminum_lamb.yaml
 ```
 
 When it finishes, open `results_01_plate_aluminum_lamb/full_analysis.png` to inspect the recorded waveforms, B-scan, and $f$–$k$ dispersion plot.
@@ -250,11 +250,13 @@ mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit
 | `--generate-config PATH` | Create a commented starter YAML file (`--force` to overwrite) |
 | `--dry-run` | Print mesh, DOF, $\Delta t$, and memory estimates without running |
 | `--solver {explicit,implicit}` | Explicit RK4 (default) or implicit Newmark-β |
+| `--structure-mode MODE` | Override structure layout (`1_layer`, `N_layers`, `halfspace`, `plate_on_halfspace`, `plate_in_halfspaces`) |
 | `--device DEV` | `auto`, `cpu`, `cuda`, or `cuda:N` |
 | `--precision {double,single}` | Precision for the single-process explicit solver |
 | `--output DIR` | Custom output directory |
 | `--postprocess NPZ` | Re-run analysis on an existing `sensor_data.npz` |
 | `--no-postprocess` | Skip figure generation |
+| `--min-frequency`, `--max-frequency Q` | Override mesh resolution frequency bounds (SI or unit string, e.g., `"2 MHz"`) |
 | `--f-min`, `--f-max`, `--k-min`, `--k-max Q` | Dispersion plot limits (SI or unit string, e.g., `"2 MHz"`, `"3 rad/mm"`) |
 | `--duration S`, `--dt S`, `--cfl F` | Override duration, max time step, or CFL factor |
 | `--usetex` / `--no-usetex` | Enable or disable external LaTeX rendering (default: disabled) |
@@ -270,7 +272,8 @@ mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit
 #SBATCH --mem=16G
 #SBATCH --time=01:00:00
 
-source activate wavesim
+eval "$(conda shell.bash hook)"
+conda activate wavesim
 wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --no-usetex
 ```
 

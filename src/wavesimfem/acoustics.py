@@ -40,7 +40,8 @@ def acoustic_waveform(t: float, cfg: dict[str, Any]) -> tuple[float, float, floa
     f = cfg["f_center"]
     if t < 0:
         return 0.0, 0.0, 0.0
-    if cfg["source_type"] == "tone_burst":
+    source_type = cfg["source_type"]
+    if source_type == "tone_burst":
         n = _resolve_n_cycles(cfg.get("n_cycles"))
         if t > n / f:
             return 0.0, 0.0, 0.0
@@ -49,6 +50,10 @@ def acoustic_waveform(t: float, cfg: dict[str, Any]) -> tuple[float, float, floa
         de, dde = 0.5 * a * np.sin(a * t), 0.5 * a * a * np.cos(a * t)
         s, c = np.sin(w * t), np.cos(w * t)
         return env * s, de * s + env * w * c, dde * s + 2 * de * w * c - env * w * w * s
+    if source_type != "ricker":
+        raise ValueError(
+            f"Unknown source_type {source_type!r}. Choose from: ('ricker', 'tone_burst')"
+        )
     a = np.pi * f
     x = a * (t - 1.5 / f)
     e = np.exp(-x * x)
@@ -70,11 +75,18 @@ class RegionSensors(PointSensors):
 
     def __init__(self, domain: Any, points: np.ndarray, cells: np.ndarray) -> None:
         self.comm = domain.comm
-        tree = geometry.bb_tree(domain, domain.topology.dim, entities=cells, padding=1e-12)
-        candidates = geometry.compute_collisions_points(tree, points)
-        hits = geometry.compute_colliding_cells(domain, candidates, points)
+        points_arr = np.asarray(points, dtype=domain.geometry.x.dtype).reshape(-1, 3)
+        coords = domain.geometry.x
+        scale = max(
+            float(np.ptp(coords)) if len(coords) else 0.0,
+            float(np.max(np.abs(points_arr))) if len(points_arr) else 0.0,
+        )
+        padding = max(1e-12, 1e-9 * scale)
+        tree = geometry.bb_tree(domain, domain.topology.dim, entities=cells, padding=padding)
+        candidates = geometry.compute_collisions_points(tree, points_arr)
+        hits = geometry.compute_colliding_cells(domain, candidates, points_arr)
         local = np.array(
-            [hits.links(i)[0] if len(hits.links(i)) else -1 for i in range(len(points))],
+            [hits.links(i)[0] if len(hits.links(i)) else -1 for i in range(len(points_arr))],
             dtype=np.int32,
         )
         owners = np.where(local >= 0, self.comm.rank, self.comm.size)
@@ -82,9 +94,9 @@ class RegionSensors(PointSensors):
         if np.any(owners == self.comm.size):
             raise ValueError("Sensor points are outside the selected material region")
         self.indices = np.flatnonzero(owners == self.comm.rank)
-        self.points = points[self.indices]
+        self.points = points_arr[self.indices]
         self.cells = local[self.indices]
-        self.count = len(points)
+        self.count = len(points_arr)
 
 
 def _assemble(form: Any) -> Any:
@@ -191,6 +203,12 @@ class AcousticProblem:
                 obj.destroy()
                 seen.add(id(obj))
         self._objects.clear()
+
+    def __enter__(self) -> AcousticProblem:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()
 
 
 @dataclass
@@ -820,7 +838,6 @@ class AcousticSampler:
         if p.observable == "particle_velocity":
             if len(self._probe_cells):
                 self.fluid_velocity.interpolate(self.velocity_expression, cells0=self._probe_cells)
-            self.fluid_velocity.x.scatter_forward()
             selected = self.fluid_velocity
         else:
             selected = {
@@ -854,6 +871,13 @@ class AcousticSampler:
     def destroy(self) -> None:
         for vector in self._energy_vectors:
             vector.destroy()
+        self._energy_vectors = ()
+
+    def __enter__(self) -> AcousticSampler:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()
 
 
 class _DeviceAcousticRecorder:
@@ -935,7 +959,11 @@ class _DeviceAcousticRecorder:
                             "Acoustic sensor operator exceeds the requested floating-point precision"
                         )
                     self._s_prescribed = s_pres_dev
-                    self._sensor_scratch = backend.zeros(self._n_sensor_rows)
+                    self._sensor_scratch = (
+                        backend.zeros(self._n_sensor_rows)
+                        if getattr(backend, "needs_scratch", True)
+                        else None
+                    )
 
             self._mp_op: Any = None
             self._kp_op: Any = None
@@ -1081,11 +1109,14 @@ class AcousticSolveResult:
     fluid_energy: np.ndarray
 
 
+_UNSET: Any = object()
+
+
 def solve_acoustic(
     problem: AcousticProblem,
     *,
     solver_type: str | None = None,
-    device: Any = None,
+    device: Any = _UNSET,
     history_store: Any = None,
 ) -> AcousticSolveResult:
     """Integrate an assembled problem without publishing files or owning its mesh.
@@ -1095,9 +1126,11 @@ def solve_acoustic(
     dispatch here for field-aware problems.
 
     ``device`` follows the elastic solver policy: a resolved ``DeviceInfo``
-    selects the single-process explicit array engine; ``None`` or a device
-    name is resolved from the configuration. Implicit and distributed runs use
-    PETSc on the CPU in double precision, and reject an explicit accelerator.
+    selects the single-process explicit array engine; ``None`` explicitly
+    selects the PETSc CPU engine (matching :func:`wavesimfem.solvers.solve_explicit`);
+    omitting ``device`` resolves it from ``problem.cfg['device']``. Implicit and
+    distributed runs use PETSc on the CPU in double precision, and reject an
+    explicit accelerator.
     """
     import contextlib
     import os
@@ -1106,21 +1139,25 @@ def solve_acoustic(
     from wavesimfem.acoustic_time import CoupledArrayRK4, CoupledNewmark, CoupledRK4
     from wavesimfem.device import DeviceInfo
     from wavesimfem.materials import implicit_time_step, sampled_time_grid
-    from wavesimfem.reporting import log
-    from wavesimfem.solvers import _progress, _resolve_device
+    from wavesimfem.reporting import log, warn
+    from wavesimfem.solvers import DAMPING_LIMITED_RATIO, _progress, _resolve_device
     from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore, all_finite_history
+    from wavesimfem.units import fmt_time
 
     cfg, summary, comm = problem.cfg, problem.summary, problem.domain.comm
     solver_type = solver_type or cfg["solver_type"]
-    if isinstance(device, DeviceInfo):
+    if device is None:
+        pass
+    elif isinstance(device, DeviceInfo):
         if solver_type != "explicit" or comm.size > 1:
             raise ValueError(
                 "A device selects the single-process explicit array engine; implicit and "
                 "distributed acoustic runs use PETSc on the CPU (pass device=None)"
             )
     else:
+        requested = cfg["device"] if device is _UNSET else device
         device = _resolve_device(
-            {**cfg, "device": device or cfg["device"]}, solver_type, size=comm.size, quiet=True
+            {**cfg, "device": requested}, solver_type, size=comm.size, quiet=True
         )
     array_path = device is not None
     started = time.perf_counter()
@@ -1138,18 +1175,18 @@ def solve_acoustic(
             )
             stack.callback(stepper.destroy)
             dt_limit = stepper.stable_dt()
-            requested = cfg["dt"] or cfg["CFL"] * dt_limit
-            if requested > dt_limit * (1 + 1e-12):
+            requested_dt = cfg["dt"] or cfg["CFL"] * dt_limit
+            if requested_dt > dt_limit * (1 + 1e-12):
                 raise ValueError(
-                    f"Requested dt={requested:g} exceeds the coupled RK4 stability limit {dt_limit:g}"
+                    f"Requested dt={requested_dt:g} exceeds the coupled RK4 stability limit {dt_limit:g}"
                 )
-            dt, steps, stride = sampled_time_grid(cfg, problem.layout, requested)
+            dt, steps, stride = sampled_time_grid(cfg, problem.layout, requested_dt)
         else:
             dt_limit = None
-            requested = cfg["dt"] or implicit_time_step(
+            requested_dt = cfg["dt"] or implicit_time_step(
                 problem.layout.mesh_frequency, cfg["steps_per_period"]
             )
-            dt, steps, stride = sampled_time_grid(cfg, problem.layout, requested)
+            dt, steps, stride = sampled_time_grid(cfg, problem.layout, requested_dt)
             stepper = CoupledNewmark(
                 problem.operators,
                 dt,
@@ -1163,7 +1200,11 @@ def solve_acoustic(
         ncomp = 1 if problem.observable == "pressure" else 2
         times = np.arange(steps // stride + 1) * (stride * dt)
         histories = history_store or stack.enter_context(HistoryStore())
-        local = [histories.zeros((len(times), len(problem.probes.indices))) for _ in range(ncomp)]
+        history_dtype = stepper.backend.dtype if array_path else np.float64
+        local = [
+            histories.zeros((len(times), len(problem.probes.indices)), dtype=history_dtype)
+            for _ in range(ncomp)
+        ]
         initial = sampler.update(stepper, 0.0, 0.0, need_vtx=bool(cfg["write_vtx"]))
         fluid_energy = np.zeros((len(times), 2))
         fluid_energy[0] = sampler.fluid_energy()
@@ -1193,7 +1234,6 @@ def solve_acoustic(
         recorder: _DeviceAcousticRecorder | None = None
         if (
             array_path
-            and not writers
             and problem.observable in ("pressure", "displacement", "velocity")
             and len(problem.probes.indices) > 0
         ):
@@ -1219,6 +1259,21 @@ def solve_acoustic(
             log(
                 f"  Source: {cfg['source_kind']} at y={problem.load_y:g} m; sensors at y={problem.sensor_y:g} m"
             )
+            if solver_type == "explicit":
+                omega_max = float(np.sqrt(stepper.bounds["stiffness"]))
+                damping_bound = float(stepper.bounds["damping"])
+                coupling_bound = float(stepper.bounds["coupling"])
+                log(
+                    f"  Coupled bounds: ω_max={omega_max:.2e} rad/s, "
+                    f"damping={damping_bound:.2e} 1/s, coupling={coupling_bound:.2e} 1/s, "
+                    f"dt_limit={fmt_time(dt_limit)}"
+                )
+                if omega_max > 0 and damping_bound > DAMPING_LIMITED_RATIO * omega_max:
+                    warn(
+                        f"Damping limits the explicit step {damping_bound / omega_max:.0f}x below "
+                        "the wave-speed limit. Reduce absorbing_boundaries.beta (stiffness-"
+                        "proportional sponge damping) or viscous Cv, or use the implicit solver."
+                    )
             log(f"  Time step: {dt:.6g} s; steps: {steps}; record stride: {stride}")
         setup = time.perf_counter() - started
         loop_start = time.perf_counter()
@@ -1250,8 +1305,19 @@ def solve_acoustic(
                     )
             record = (i + 1) % stride == 0
             snapshot = bool(writers and ((i + 1) % save_stride == 0 or i + 1 == steps))
-            if recorder is not None and record and not snapshot:
+            if recorder is not None and record:
                 recorder.record((i + 1) * dt, boundary_integral)
+                if snapshot:
+                    sampler.update(
+                        stepper,
+                        (i + 1) * dt,
+                        boundary_integral,
+                        need_sensors=False,
+                        need_energy=False,
+                        need_vtx=True,
+                    )
+                    for writer in writers:
+                        writer.write((i + 1) * dt)
             elif record or snapshot:
                 values = sampler.update(
                     stepper,
@@ -1293,9 +1359,8 @@ def solve_acoustic(
             "sample_stride": stride,
             "integrator": "RK4" if solver_type == "explicit" else "Newmark",
             "engine": engine,
-            "backend": engine,
             "device": stepper.device_info.device if array_path else "cpu",
-            "precision": cfg["precision"] if array_path else "double",
+            "precision": stepper.backend.dtype.name if array_path else "float64",
             "dt_limit": dt_limit,
             "fluid_formulation": "acoustic"
             if summary.get("has_acoustic")
@@ -1303,6 +1368,12 @@ def solve_acoustic(
             "solid_dofs": problem.operators.Ms.getSize()[0],
             "pressure_dofs": problem.operators.Mp.getSize()[0],
         }
+        if solver_type == "explicit":
+            runtime.update(
+                stiffness_bound=float(stepper.bounds["stiffness"]),
+                damping_bound=float(stepper.bounds["damping"]),
+                coupling_bound=float(stepper.bounds["coupling"]),
+            )
         if solver_type == "implicit":
             runtime["linear_solver"] = stepper.linear_solver_description
         return AcousticSolveResult(
@@ -1319,6 +1390,12 @@ def solve_acoustic(
 
 def run_acoustic_simulation(cfg: dict[str, Any], summary: dict[str, Any]) -> tuple[str, str]:
     """Assemble, integrate, and publish explicitly named physical observables."""
+    from wavesimfem.solvers import mpi_fail_fast
+
+    return mpi_fail_fast(_run_acoustic_simulation_impl)(cfg, summary)
+
+
+def _run_acoustic_simulation_impl(cfg: dict[str, Any], summary: dict[str, Any]) -> tuple[str, str]:
     import contextlib
     import os
     import time
@@ -1361,13 +1438,21 @@ def run_acoustic_simulation(cfg: dict[str, Any], summary: dict[str, Any]) -> tup
         result = solve_acoustic(problem, device=device, history_store=histories)
         result.setup_seconds += assembly_seconds
         collected = {}
+        serial_identity = comm.size == 1 and np.array_equal(
+            problem.probes.indices, np.arange(problem.probes.count)
+        )
         for name, local in result.histories.items():
-            out = (
-                histories.zeros((len(result.times), problem.probes.count), dtype=local.dtype)
-                if comm.rank == 0 and histories.mode == "disk"
-                else None
-            )
-            collected[name] = problem.probes.gather(local, out=out, chunk_bytes=HISTORY_CHUNK_BYTES)
+            if serial_identity:
+                collected[name] = local
+            else:
+                out = (
+                    histories.zeros((len(result.times), problem.probes.count), dtype=local.dtype)
+                    if comm.rank == 0 and histories.mode == "disk"
+                    else None
+                )
+                collected[name] = problem.probes.gather(
+                    local, out=out, chunk_bytes=HISTORY_CHUNK_BYTES
+                )
         path = os.path.join(cfg["output_dir"], "sensor_data.npz")
         if comm.rank == 0:
             wall = time.perf_counter() - wall_started

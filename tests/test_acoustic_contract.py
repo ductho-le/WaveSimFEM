@@ -318,11 +318,38 @@ def test_fail_fast_acoustic_source_and_boundary_validation(updates, match):
     raw = _config()
     for section, values in updates.items():
         if isinstance(values, dict) and isinstance(raw.get(section), dict):
+            if section == "structure" and "layers" in values:
+                raw[section].pop("single_layer", None)
             raw[section].update(values)
         else:
             raw[section] = values
     with pytest.raises(ValueError, match=match):
         parse_and_resolve_config(custom_cfg=raw)
+
+
+def test_conflicting_structure_keys_and_duplicate_acoustic_region_names_rejected():
+    raw = _config()
+    raw["structure"]["layers"] = [dict(WATER)]
+    with pytest.raises(ValueError, match="Specify only one of 'single_layer' and 'layers'"):
+        parse_and_resolve_config(custom_cfg=raw)
+
+    raw_hs = _config()
+    raw_hs["structure"] = {
+        "mode": "halfspace",
+        "halfspace": dict(SOLID, absorb_depth=0.002),
+        "bottom_halfspace": dict(SOLID, absorb_depth=0.002),
+    }
+    with pytest.raises(ValueError, match="Specify only one of 'halfspace'"):
+        parse_and_resolve_config(custom_cfg=raw_hs)
+
+    raw_dup = _config()
+    raw_dup["structure"] = {
+        "mode": "N_layers",
+        "layers": [dict(WATER, name="Water"), dict(SOLID), dict(WATER, name="Water")],
+    }
+    raw_dup["mesh"]["ny_per_region"] = [2, 2, 2]
+    with pytest.raises(ValueError, match="region names must be unique"):
+        parse_and_resolve_config(custom_cfg=raw_dup)
 
 
 def test_non_intersecting_lateral_pressure_drive_and_release_face_is_accepted():

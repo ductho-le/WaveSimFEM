@@ -23,31 +23,114 @@ from wavesimfem.storage import atomic_output
 
 @lru_cache(maxsize=256)
 def _cached_s0_wavenumber(frequency: float, thickness: float, c_l: float, c_t: float) -> float:
+    half = thickness / 2.0
     s = np.pi * frequency * thickness / c_t
+    ratio = c_t / c_l
     if s < 1e-4:
-        return float(2 * np.pi * frequency / (2 * c_t * np.sqrt(1 - (c_t / c_l) ** 2)))
-    if s > 30:
-        return float(2 * np.pi * frequency / compute_rayleigh_speed(c_t, c_L=c_l))
+        return float(2.0 * np.pi * frequency / (2.0 * c_t * np.sqrt(1.0 - ratio**2)))
+    c_r = compute_rayleigh_speed(c_t, c_L=c_l)
+    x_r = s * c_t / c_r
+    beta_r = s * np.sqrt((c_t / c_r) ** 2 - 1.0)
+    # Beyond beta_r > 18, exp(-2 * beta_r) < 2.3e-16 so S0 equals the Rayleigh
+    # asymptote to full IEEE-754 double precision.
+    if beta_r > 18.0:
+        return float(2.0 * np.pi * frequency / c_r)
 
-    def determinant(x: float | np.ndarray) -> np.ndarray:
-        p = np.sqrt((s * c_t / c_l) ** 2 - np.asarray(x) ** 2 + 0j)
-        q = np.sqrt(s * s - np.asarray(x) ** 2 + 0j)
-        return np.real(
-            (q * q - x * x) ** 2 * np.sinc(q / np.pi) * np.cos(p)
-            + 4 * x * x * p * np.sin(p) * np.cos(q)
-        )
+    def determinant(x: float | np.ndarray) -> float | np.ndarray:
+        """Overflow-free, pole-free scaled symmetric Rayleigh–Lamb determinant.
 
-    grid = np.linspace(0, 1.05 * s * c_t / compute_rayleigh_speed(c_t, c_L=c_l), 2049)
-    values = determinant(grid)
+        Dividing by strictly positive ``cosh(alpha)`` / ``cosh(beta)`` factors in
+        the evanescent regimes preserves every root and sign while eliminating
+        hyperbolic overflow at arbitrary frequency–thickness products.
+        """
+        x_arr = np.asarray(x, dtype=float)
+        scalar = x_arr.ndim == 0
+        x_1d = np.atleast_1d(x_arr)
+        out = np.empty_like(x_1d)
+        m_real = x_1d <= ratio * s
+        m_mixed = (x_1d > ratio * s) & (x_1d <= s)
+        m_evan = x_1d > s
+        if np.any(m_real):
+            xm = x_1d[m_real]
+            p = np.sqrt(np.maximum(0.0, (ratio * s) ** 2 - xm**2))
+            q = np.sqrt(np.maximum(0.0, s * s - xm**2))
+            out[m_real] = (q * q - xm * xm) ** 2 * np.sinc(q / np.pi) * np.cos(
+                p
+            ) + 4.0 * xm * xm * p * np.sin(p) * np.cos(q)
+        if np.any(m_mixed):
+            xm = x_1d[m_mixed]
+            alpha = np.sqrt(np.maximum(0.0, xm**2 - (ratio * s) ** 2))
+            q = np.sqrt(np.maximum(0.0, s * s - xm**2))
+            out[m_mixed] = (q * q - xm * xm) ** 2 * np.sinc(
+                q / np.pi
+            ) - 4.0 * xm * xm * alpha * np.tanh(alpha) * np.cos(q)
+        if np.any(m_evan):
+            xm = x_1d[m_evan]
+            alpha = np.sqrt(np.maximum(0.0, xm**2 - (ratio * s) ** 2))
+            beta = np.sqrt(np.maximum(0.0, xm**2 - s * s))
+            tanh_over_beta = np.where(
+                beta > 1e-8,
+                np.tanh(beta) / beta,
+                1.0 - beta**2 / 3.0 + 2.0 * beta**4 / 15.0,
+            )
+            out[m_evan] = (
+                2.0 * xm * xm - s * s
+            ) ** 2 * tanh_over_beta - 4.0 * xm * xm * alpha * np.tanh(alpha)
+        return float(out[0]) if scalar else out
+
+    det_s = float(determinant(s))
+    if det_s == 0.0:
+        return float(s / half)
+    if det_s > 0.0:
+        # Sub-shear regime: S0 is the unique real symmetric root in (s, x_r).
+        if float(determinant(x_r)) >= 0.0:
+            return float(x_r / half)
+        return float(brentq(determinant, s, x_r, xtol=1e-13, rtol=1e-13) / half)
+
+    # Super-shear regime (0 < x_S0 < s): enrich the uniform grid around exact
+    # critical points (p=0, Lamé x=s/sqrt(2), cos(q)=0, sin(q)=0) so tight
+    # S0/S1 pinches near nu = 0 are never skipped.
+    parts = [np.linspace(0.0, s, 2049)]
+    special = [ratio * s, s / np.sqrt(2.0)]
+    if s > 0.5 * np.pi:
+        special.append(float(np.sqrt(s * s - (0.5 * np.pi) ** 2)))
+    if s > np.pi:
+        special.append(float(np.sqrt(s * s - np.pi**2)))
+    valid_special = sorted(sp for sp in special if 0.0 < sp < s)
+    for sp_x in valid_special:
+        hi = min(1e-2 * s, 0.5 * min(sp_x, s - sp_x))
+        if hi > 1e-15:
+            offsets = np.geomspace(1e-15, hi, 32)
+            parts.extend([np.array([sp_x]), sp_x - offsets, sp_x + offsets])
+    if len(valid_special) >= 2:
+        parts.append(0.5 * (np.asarray(valid_special[:-1]) + np.asarray(valid_special[1:])))
+    grid = np.unique(np.clip(np.concatenate(parts), 0.0, s))
+    values = np.asarray(determinant(grid), dtype=float)
     zeros = np.flatnonzero(values == 0.0)
     zeros = zeros[zeros > 0]
-    crossings = np.flatnonzero(values[:-1] * values[1:] < 0)
-    if len(zeros) and (not len(crossings) or zeros[-1] > crossings[-1]):
-        return float(grid[zeros[-1]] / (thickness / 2))
-    if not len(crossings):
+    crossings = np.flatnonzero(
+        (values[:-1] != 0.0)
+        & (values[1:] != 0.0)
+        & (np.signbit(values[:-1]) != np.signbit(values[1:]))
+    )
+    cand_x: float | None = None
+    if len(crossings):
+        i = crossings[-1]
+        cand_x = float(brentq(determinant, grid[i], grid[i + 1], xtol=1e-13, rtol=1e-13))
+    if len(zeros) and (cand_x is None or grid[zeros[-1]] > cand_x):
+        cand_x = float(grid[zeros[-1]])
+    # At nu == 0 (ratio == 1/sqrt(2)), the pure longitudinal mode x = s/sqrt(2)
+    # is an exact symmetric solution for every s, forming a tangent double root
+    # with S1 at the Lamé crossing s = pi/sqrt(2) where det does not change sign.
+    x_lame = s / np.sqrt(2.0)
+    if (
+        (abs(ratio - 1.0 / np.sqrt(2.0)) < 1e-12 and abs(s - np.pi / np.sqrt(2.0)) < 1e-12)
+        or abs(ratio - 1.0 / np.sqrt(2.0)) < 1e-14
+    ) and (cand_x is None or x_lame > cand_x):
+        cand_x = float(x_lame)
+    if cand_x is None:
         raise ValueError(f"Unable to bracket S0 at {frequency:g} Hz")
-    i = crossings[-1]
-    return float(brentq(determinant, grid[i], grid[i + 1], xtol=1e-12) / (thickness / 2))
+    return float(cand_x / half)
 
 
 def s0_wavenumber(frequency: float, thickness: float, c_l: float, c_t: float) -> float:
@@ -56,8 +139,14 @@ def s0_wavenumber(frequency: float, thickness: float, c_l: float, c_t: float) ->
     The pole-free symmetric determinant is divided by q to remove its spurious
     q=0 zero. Half-thickness-scaled variables reduce dimensional conditioning.
     """
-    if not all(np.isfinite(v) and v > 0 for v in (frequency, thickness, c_l, c_t)) or c_l <= c_t:
-        raise ValueError("S0 requires positive inputs and c_L > c_T")
+    if (
+        any(isinstance(v, (bool, np.bool_)) for v in (frequency, thickness, c_l, c_t))
+        or not all(np.isfinite(v) and v > 0 for v in (frequency, thickness, c_l, c_t))
+        or 3.0 * float(c_l) ** 2 <= 4.0 * float(c_t) ** 2
+    ):
+        raise ValueError(
+            "S0 requires positive finite inputs and c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5)"
+        )
     return _cached_s0_wavenumber(float(frequency), float(thickness), float(c_l), float(c_t))
 
 
@@ -100,7 +189,10 @@ def separate_fundamentals(
     f = np.fft.fftfreq(len(t), t[1] - t[0])
     k = 2 * np.pi * np.fft.fftfreq(len(x), x[1] - x[0])
     half_width = width_bins * 2 * np.pi / (len(x) * (x[1] - x[0]))
-    tapered = u * tukey(len(t), 0.1)[:, None] * tukey(len(x), 0.1)[None, :]
+    # Remove per-receiver DC baseline before windowing so constant offsets do
+    # not leak through Tukey sidelobes into the modal passband.
+    u_centered = u - np.mean(u, axis=0, keepdims=True)
+    tapered = u_centered * tukey(len(t), 0.1)[:, None] * tukey(len(x), 0.1)[None, :]
     spectrum = np.fft.fft2(tapered)
     masks = {name: np.zeros_like(tapered) for name in ("A0", "S0")}
     positive = np.unique(np.abs(f[(np.abs(f) >= band[0]) & (np.abs(f) <= band[1])]))
@@ -108,8 +200,10 @@ def separate_fundamentals(
     for frequency in positive:
         ka = a0_wavenumber(frequency, thickness, c_l, c_t)
         ks = s0_wavenumber(frequency, thickness, c_l, c_t)
-        resolved = abs(ka - ks) > 2 * half_width and max(ka, ks) + half_width < np.pi / (
-            x[1] - x[0]
+        resolved = (
+            abs(ka - ks) > 2 * half_width
+            and min(ka, ks) > half_width
+            and max(ka, ks) + half_width < np.pi / (x[1] - x[0])
         )
         curves.append((frequency, ka, ks, resolved))
         if not resolved:
@@ -188,6 +282,7 @@ def _lamb_diagnostics(
     dt, dx = float(t[1] - t[0]), float(x[1] - x[0])
     half_width = result["half_width_rad_m"]
     overlap = np.abs(curves[:, 1] - curves[:, 2]) <= 2 * half_width
+    near_dc = np.min(curves[:, 1:3], axis=1) <= half_width
     aliased = np.max(curves[:, 1:3], axis=1) + half_width >= np.pi / dx
     usable = np.any(result["masks"]["A0"] + result["masks"]["S0"] > 0, axis=1)
     usable_curves = np.asarray(
@@ -215,6 +310,10 @@ def _lamb_diagnostics(
     if overlap.any():
         warnings.append(
             "A0/S0 mask supports overlap at some frequencies; increase array aperture to improve wavenumber resolution."
+        )
+    if near_dc.any():
+        warnings.append(
+            "Forward/backward mask supports overlap across k = 0 at some frequencies; increase array aperture to resolve low wavenumbers."
         )
     if aliased.any():
         warnings.append(
@@ -248,6 +347,7 @@ def _lamb_diagnostics(
         interval_convention="Inclusive FFT-bin centres; band-edge taper can suppress a geometrically resolved bin.",
         rejected_bins={
             "overlapping_supports": int(overlap.sum()),
+            "zero_wavenumber_overlap": int(near_dc.sum()),
             "spatial_nyquist": int(aliased.sum()),
         },
         components={
@@ -380,7 +480,11 @@ def write_lamb_report(
         ux = np.asarray(data["sensor_data_x"], dtype=float)
         if ux.shape != result["tapered"].shape or not np.isfinite(ux).all():
             raise ValueError("Invalid Lamb horizontal displacement history")
-        ux = ux * tukey(len(t), 0.1)[:, None] * tukey(len(x), 0.1)[None, :]
+        ux = (
+            (ux - np.mean(ux, axis=0, keepdims=True))
+            * tukey(len(t), 0.1)[:, None]
+            * tukey(len(x), 0.1)[None, :]
+        )
         sx = np.fft.fft2(ux)
         horizontal = {name: np.fft.ifft2(sx * mask).real for name, mask in result["masks"].items()}
         horizontal.update(tapered=ux, residual=ux - horizontal["A0"] - horizontal["S0"])
@@ -395,7 +499,7 @@ def write_lamb_report(
         length_unit(np.max(np.abs(offset))),
         frequency_unit(band[1]),
     )
-    ku = wavenumber_unit(length_unit(1 / np.max(curves[:, 1:3])))
+    ku = wavenumber_unit(length_unit(2.0 * np.pi / np.max(curves[:, 1:3])))
     uu = displacement_unit(np.max(np.abs(result["tapered"])))
     ink, muted, blue, orange = "#233044", "#667085", "#167D9A", "#D97732"
     paths = []

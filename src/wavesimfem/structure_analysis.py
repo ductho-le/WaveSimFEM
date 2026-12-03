@@ -120,8 +120,13 @@ def _region(region: Mapping[str, Any]) -> dict[str, Any]:
         result["sizing_c_L_m_s"] = float(region["c_L"])
         result["sizing_c_T_m_s"] = float(region["c_T"])
         c11, _, c16, _, _, c66 = region["C"]
-        speeds = np.sqrt(np.linalg.eigvalsh([[c11, c16], [c16, c66]]) / region["rho"])
-        result["axial_qSV_m_s"], result["axial_qP_m_s"] = map(float, speeds)
+        vals, vecs = np.linalg.eigh([[c11, c16], [c16, c66]])
+        # Assign qP/qSV by polarization along propagation axis x, not eigenvalue
+        # order, so materials with C66 > C11 do not swap longitudinal and shear.
+        p_idx = int(np.argmax(np.abs(vecs[0])))
+        s_idx = 1 - p_idx
+        result["axial_qP_m_s"] = float(np.sqrt(vals[p_idx] / region["rho"]))
+        result["axial_qSV_m_s"] = float(np.sqrt(vals[s_idx] / region["rho"]))
     return result
 
 
@@ -156,6 +161,7 @@ def _legacy_regions(data: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
         halfspace = mode == "halfspace" or role in ("Halfspace", "Substrate", "Superstrate")
         h = _number({"h": thicknesses[i]}, "h", positive=True)
         top = y + h if y is not None and h is not None else None
+        raw_form = str(formulations[i]).strip() if i < len(formulations) else ""
         regions.append(
             {
                 "name": str(name),
@@ -173,11 +179,7 @@ def _legacy_regions(data: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
                 else None,
                 "is_fluid": model == "fluid",
                 "fluid_formulation": (
-                    formulations[i]
-                    if i < len(formulations)
-                    else "regularized_elastic"
-                    if model == "fluid"
-                    else None
+                    raw_form if raw_form else ("regularized_elastic" if model == "fluid" else None)
                 ),
                 "absorb_depth_m": None,
                 "c_L_m_s": None,
@@ -202,7 +204,7 @@ def _legacy_regions(data: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
     )
     if is_legacy_fluid:
         target.update(is_fluid=True, material_model="fluid")
-        if target.get("fluid_formulation") is None:
+        if not target.get("fluid_formulation"):
             target["fluid_formulation"] = "regularized_elastic"
         target["c_fluid_m_s"] = _number(data, "c_fluid", positive=True) or c_l_val
     elif target["material_model"] == "isotropic":
@@ -292,6 +294,12 @@ def _identity(mode: str, regions: list[dict[str, Any]], exact: bool) -> tuple[st
             "anisotropic_plate",
             "Anisotropic plate · guided P-SV waves",
             ["Anisotropic guided waves"],
+        )
+    if len(regions) == 1:
+        return (
+            "single_plate",
+            "Single plate · guided P-SV waves",
+            ["Guided / quasi-Lamb waves"],
         )
     return "layered_plate", "Layered plate · guided P-SV waves", ["Guided / quasi-Lamb waves"]
 

@@ -21,6 +21,8 @@ EXAMPLES = [
     ("04_plate_on_halfspace_soil_bedrock.yaml", "layered_halfspace"),
     ("05_layers_bone_qus.yaml", "solid_fluid_waveguide"),
     ("06_plate_in_halfspaces_immersed_water.yaml", "fluid_loaded_plate"),
+    ("07_fluid_acoustic.yaml", "acoustic_waveguide"),
+    ("08_fluid_solid_acoustic.yaml", "fluid_loaded_plate"),
 ]
 
 
@@ -199,7 +201,9 @@ def test_legacy_multiple_layers_do_not_inherit_top_material_properties():
     "raw", ["[not, a, mapping]", "structure: []", "structure: {mode: 1_layer}"]
 )
 def test_invalid_present_provenance_is_not_silently_replaced_with_legacy_guesses(raw):
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError, match=r"simulation_config_yaml|structure|single_layer|layers|mapping"
+    ):
         structure_profile(
             dict(simulation_config_yaml=raw, material_model="isotropic", c_L=6000, c_T=3000)
         )
@@ -208,7 +212,7 @@ def test_invalid_present_provenance_is_not_silently_replaced_with_legacy_guesses
 @pytest.mark.parametrize("frequencies", [[-1, 2], [0, np.nan], [[1, 2]]])
 def test_invalid_reference_frequencies_fail_clearly(frequencies):
     profile = _profile(dict(structure_mode="1_layer", single_layer=_isotropic()))
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="frequencies"):
         reference_dispersion(profile, frequencies)
 
 
@@ -236,3 +240,46 @@ def test_sensor_regions_include_floating_point_interface_tolerance():
         }
     )
     assert set(profile["sensor_regions"]) == {"Water", "Solid"}
+
+
+def test_axial_christoffel_polarization_order_when_c66_exceeds_c11():
+    """qP and qSV are assigned by polarization eigenvector, even when C66 > C11."""
+    cfg = {
+        "structure_mode": "1_layer",
+        "single_layer": {
+            "name": "Exotic",
+            "thickness": 0.002,
+            "material_model": "anisotropic",
+            "rho": 1000.0,
+            "C": [10e9, 2e9, 0.0, 20e9, 0.0, 40e9],
+        },
+    }
+    profile = _profile(cfg)
+    reg = profile["regions"][0]
+    assert reg["axial_qP_m_s"] == pytest.approx(np.sqrt(10e9 / 1000.0))
+    assert reg["axial_qSV_m_s"] == pytest.approx(np.sqrt(40e9 / 1000.0))
+
+
+def test_legacy_empty_fluid_formulation_and_single_layer_plate_classification():
+    """Empty fluid_formulations does not suppress legacy fluid detection; 1-layer plate -> single_plate."""
+    prof_fluid = structure_profile(
+        {
+            "structure_mode": "1_layer",
+            "c_L": 1500.0,
+            "c_T": 0.5,
+            "plate_thickness": 0.002,
+            "fluid_formulations": np.array([""]),
+        }
+    )
+    assert prof_fluid["regions"][0]["material_model"] == "fluid"
+    assert prof_fluid["regions"][0]["fluid_formulation"] == "regularized_elastic"
+
+    prof_plate = structure_profile(
+        {
+            "structure_mode": "1_layer",
+            "c_L": 8000.0,
+            "c_T": 2000.0,
+            "plate_thickness": 0.002,
+        }
+    )
+    assert prof_plate["family"] == "single_plate"

@@ -29,6 +29,7 @@ THREAD_ENV_VARS: tuple[str, ...] = (
     "MKL_NUM_THREADS",
     "VECLIB_MAXIMUM_THREADS",
     "NUMEXPR_NUM_THREADS",
+    "BLIS_NUM_THREADS",
 )
 
 # Ranks on *this* node, as exported by the common launchers (first match wins).
@@ -139,7 +140,15 @@ def limit_threads_per_rank(
         return ThreadPolicy(ranks, None, False, f"thread count left to user ({user_set[0]} set)")
     if ranks <= 1:
         return ThreadPolicy(ranks, None, False, "single rank; library thread defaults kept")
-    threads = max(1, (cpus if cpus is not None else available_cpus()) // ranks)
+    # When SLURM explicitly allocates CPUs per task, each rank already has a
+    # per-rank CPU budget (and may be affinity-pinned to that slice); dividing
+    # again by ranks_per_node would under-allocate threads.
+    slurm_cpus_per_task = _leading_int(env.get("SLURM_CPUS_PER_TASK"))
+    if slurm_cpus_per_task is not None and slurm_cpus_per_task > 0:
+        budget = cpus if cpus is not None else available_cpus()
+        threads = max(1, min(slurm_cpus_per_task, budget))
+    else:
+        threads = max(1, (cpus if cpus is not None else available_cpus()) // ranks)
     for name in THREAD_ENV_VARS:
         env[name] = str(threads)
     return ThreadPolicy(ranks, threads, True, "applied")
@@ -163,7 +172,11 @@ def current_thread_policy() -> ThreadPolicy | None:
 
 def describe_thread_state(n_ranks: int, environ: Mapping[str, str] | None = None) -> str:
     """Banner text for the BLAS/OpenMP thread configuration of this run."""
-    if _policy is not None and (_policy.applied or n_ranks <= 1 or _policy.ranks_per_node > 1):
+    if (
+        environ is None
+        and _policy is not None
+        and (_policy.applied or n_ranks <= 1 or _policy.ranks_per_node > 1)
+    ):
         return _policy.describe()
     env = os.environ if environ is None else environ
     user_set = [f"{name}={env[name]}" for name in THREAD_ENV_VARS if env.get(name)]

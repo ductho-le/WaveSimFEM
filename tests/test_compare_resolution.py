@@ -54,6 +54,7 @@ def test_resume_rejects_changed_mesh_or_time_inputs(changed):
         comparison.check_resumed_configuration(saved, requested)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("solver", ["explicit", "implicit"])
 def test_resolution_tool_runs_and_resumes_exact_meshes(tmp_path, solver):
     cfg = dict(
@@ -101,6 +102,35 @@ def test_resolution_tool_runs_and_resumes_exact_meshes(tmp_path, solver):
     ]
     assert all(r["wall_seconds"] is None for r in report["runs"])
     assert report["receivers"] == 4
+    for index, reference in ((1, 0), (2, 1), (2, 0)):
+        entry = report["runs"][index][f"versus_{reference}"]
+        assert entry["relative_l2"] >= 0 and entry["relative_peak_error"] >= 0
+        assert entry["relative_l2"] < 1.0
+
+
+def test_compare_resolution_frequency_override_below_min_frequency(tmp_path):
+    """Overriding --frequency below YAML min_frequency clears min_frequency cleanly."""
+    from wavesimfem.config import parse_and_resolve_config
+
+    raw = {
+        "solver": {"type": "explicit", "device": "cpu", "CFL": 0.6, "duration": 2e-6},
+        "geometry": {"sensing_length": 0.01, "absorb_length": 0.003},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {"thickness": 0.001, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+        },
+        "excitation": {"f_center": 5e5, "source_x": 0.004},
+        "mesh": {"nx": 10, "ny_per_region": [2], "min_frequency": 3e5, "max_frequency": 1e6},
+        "sensors": {"n_sensors": 4, "sensor_offset": 0.001, "sensor_pitch": 0.001},
+        "postprocess": {"run_postprocess": False},
+    }
+    resolved = parse_and_resolve_config(custom_cfg=raw)
+    updated = comparison.apply_frequency_override(resolved, 2e5)
+    assert updated["max_frequency"] == pytest.approx(2e5)
+    assert updated["min_frequency"] is None
+    re_resolved = parse_and_resolve_config(custom_cfg=updated)
+    assert re_resolved["max_frequency"] == pytest.approx(2e5)
+    assert re_resolved["min_frequency"] is None
 
 
 def test_relative_metrics_rejects_zero_reference():

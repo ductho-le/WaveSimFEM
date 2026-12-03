@@ -17,6 +17,7 @@ import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.ticker import MaxNLocator
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 
 from wavesimfem.analysis import (
     _PLOT_LOCK,
@@ -361,6 +362,8 @@ def _physics_diagnostic(
                 cr
                 and ct
                 and y is not None
+                and region.get("y_top_m") is not None
+                and region.get("thickness_m") is not None
                 and abs(y - region["y_top_m"]) <= 1e-9 * max(region["thickness_m"], 1e-9)
             ):
                 q = np.sqrt(1 - (cr / ct) ** 2)
@@ -558,8 +561,10 @@ def write_structure_report(
     side, direction, direction_note, known_side = _one_side(data, x)
     xs, usx, usy = x[side], ux[:, side], uy[:, side]
     component = 1
-    if profile["preferred_component"] == "auto" or not np.any(usy):
-        component = int(np.sum(usy**2) >= np.sum(usx**2))
+    energy_x = float(np.sum(usx**2))
+    energy_y = float(np.sum(usy**2))
+    if profile["preferred_component"] == "auto" or energy_y <= 1e-20 * energy_x:
+        component = int(energy_y >= energy_x)
     chosen = usy if component else usx
     spectra = _array_spectra(t, xs, usx, usy, band)
     # A fixed temporal taper changes amplitudes as a packet moves across the
@@ -618,13 +623,19 @@ def write_structure_report(
     xu = length_unit(np.max(np.abs(offsets)))
     pitch = x[1] - x[0]
     klim = np.pi / pitch
-    for value, key, factor in ((k_max, "disp_k_max", 1.0),):
-        if value is not None:
-            klim = min(klim, parse_quantity(value, "wavenumber"))
-        elif key in data:
-            klim = min(klim, float(data[key]) * factor)
-        elif "k_max_disp" in data:
-            klim = min(klim, float(data["k_max_disp"]) * 1000)
+    if k_max is not None:
+        klim_req = parse_quantity(k_max, "wavenumber")
+        klim = min(klim, klim_req)
+    elif "disp_k_max" in data:
+        klim_req = float(data["disp_k_max"])
+        if not np.isfinite(klim_req):
+            raise ValueError("Wave report wavenumber limits require finite 0 <= min < max")
+        klim = min(klim, klim_req)
+    elif "k_max_disp" in data:
+        klim_req = float(data["k_max_disp"]) * 1000.0
+        if not np.isfinite(klim_req):
+            raise ValueError("Wave report wavenumber limits require finite 0 <= min < max")
+        klim = min(klim, klim_req)
     if k_min is not None:
         kfloor = parse_quantity(k_min, "wavenumber")
     elif "disp_k_min" in data:
@@ -773,19 +784,33 @@ def write_structure_report(
         paths.extend(_save(fig, str(destination / "dispersion_and_modes"), formats, 300))
 
         fig = _figure(145)
-        outer = fig.add_gridspec(
-            1,
-            2,
-            left=0.095,
-            right=0.89,
-            top=0.955,
-            bottom=0.085,
-            width_ratios=(1, 0.022),
-            wspace=0.025,
-        )
-        gs = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
-        axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
-        colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.32)[0])
+        if scalar:
+            gs = fig.add_gridspec(
+                2,
+                2,
+                left=0.095,
+                right=0.96,
+                top=0.955,
+                bottom=0.085,
+                hspace=0.32,
+                wspace=0.36,
+            )
+            axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
+            colour_ax = make_axes_locatable(axes[0]).append_axes("right", size="4.5%", pad=0.06)
+        else:
+            outer = fig.add_gridspec(
+                1,
+                2,
+                left=0.095,
+                right=0.89,
+                top=0.955,
+                bottom=0.085,
+                width_ratios=(1, 0.022),
+                wspace=0.025,
+            )
+            gs = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
+            axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
+            colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.32)[0])
         uu = observable_unit(max(np.max(np.abs(ux)), np.max(np.abs(uy))), observable)
         limit = _robust_limit(uu(uy) if scalar else np.stack((uu(ux), uu(uy))))
         norm = matplotlib.colors.Normalize(vmin=-limit, vmax=limit)

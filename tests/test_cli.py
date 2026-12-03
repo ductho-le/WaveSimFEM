@@ -9,18 +9,10 @@ import pytest
 
 from wavesimfem import __version__
 from wavesimfem.cli import main
-from wavesimfem.reporting import logger
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
 CONFIG_01 = CONFIG_DIR / "01_plate_aluminum_lamb.yaml"
 EXAMPLES = sorted(CONFIG_DIR.glob("*.yaml"))
-
-
-@pytest.fixture(autouse=True)
-def _restore_log_level():
-    level = logger.level
-    yield
-    logger.setLevel(level)
 
 
 def _write_archive(path: Path) -> Path:
@@ -115,9 +107,20 @@ def test_cli_quiet_suppresses_info(capsys):
     assert capsys.readouterr().out == ""
 
 
-def test_cli_device_and_precision_args(capsys):
+def test_cli_device_and_precision_args(capsys, monkeypatch):
+    from wavesimfem import cli
+
+    seen_cfg: dict = {}
+    orig_preflight = cli.preflight_estimate
+
+    def capture_preflight(cfg, *args, **kwargs):
+        seen_cfg.update(cfg)
+        return orig_preflight(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "preflight_estimate", capture_preflight)
     main(["-c", str(CONFIG_01), "--dry-run", "--device", "cpu", "--precision", "single"])
     assert "Dry run complete" in capsys.readouterr().out
+    assert seen_cfg["device"] == "cpu" and seen_cfg["precision"] == "single"
 
 
 def test_cli_invalid_device_rejected(capsys):
@@ -154,7 +157,17 @@ def test_cli_postprocess(tmp_path):
     assert (out_dir / "wave_physics/dispersion_and_modes.png").exists()
 
 
-def test_cli_postprocess_unit_string_limits(tmp_path):
+def test_cli_postprocess_unit_string_limits(tmp_path, monkeypatch):
+    from wavesimfem import analysis
+
+    captured_kwargs: dict = {}
+    orig_plot = analysis.plot_full_analysis
+
+    def wrapped_plot(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        return orig_plot(*args, **kwargs)
+
+    monkeypatch.setattr(analysis, "plot_full_analysis", wrapped_plot)
     archive = _write_archive(tmp_path / "sensor_data.npz")
     out_dir = tmp_path / "limits"
     main(
@@ -170,6 +183,21 @@ def test_cli_postprocess_unit_string_limits(tmp_path):
         ]
     )
     assert (out_dir / "full_analysis.png").exists()
+    assert captured_kwargs["f_max"] == pytest.approx(1e6)
+    assert captured_kwargs["k_max"] == pytest.approx(3000.0)
+
+
+def test_cli_postprocess_honors_config_output_dir(tmp_path):
+    archive = _write_archive(tmp_path / "sensor_data.npz")
+    configured_out = tmp_path / "configured_dir"
+    cfg_path = tmp_path / "post_dir.yaml"
+    cfg_path.write_text(
+        f"output:\n  output_dir: {configured_out}\n  figure_formats: [png]\n  usetex: false\n",
+        encoding="utf-8",
+    )
+    main(["-c", str(cfg_path), "--postprocess", str(archive)])
+    assert (configured_out / "full_analysis.png").exists()
+    assert not (tmp_path / "full_analysis.png").exists()
 
 
 def test_cli_bad_limit_unit_is_clean_error(tmp_path, capsys):
@@ -217,12 +245,13 @@ def test_cli_frequency_overrides_dry_run(capsys):
     main(["-c", str(CONFIG_01), "--max-frequency", "500000", "--dry-run"])
     out = capsys.readouterr().out
     assert "Dry run complete" in out
+    assert "500 kHz" in out or "0.5 MHz" in out or "500.0" in out
 
-    # Verify explicit --min-frequency override
+    # Verify explicit --min-frequency override using absolute CONFIG_DIR path
     main(
         [
             "-c",
-            "configs/03_halfspace_steel_rayleigh.yaml",
+            str(CONFIG_DIR / "03_halfspace_steel_rayleigh.yaml"),
             "--min-frequency",
             "100000",
             "--max-frequency",
@@ -232,6 +261,7 @@ def test_cli_frequency_overrides_dry_run(capsys):
     )
     out = capsys.readouterr().out
     assert "Dry run complete" in out
+    assert "500" in out
 
 
 def test_cli_no_usetex_overrides_config(tmp_path):
@@ -251,6 +281,8 @@ def test_cli_no_usetex_overrides_config(tmp_path):
         ]
     )
     assert (destination / "full_analysis.png").exists()
+    readme = (destination / "full_analysis_README.md").read_text(encoding="utf-8")
+    assert "built-in serif/mathtext" in readme
 
 
 def test_cli_pressure_postprocess_with_omitted_component(tmp_path):
@@ -299,3 +331,42 @@ def test_cli_rejects_postprocess_with_config_and_dry_run(tmp_path, capsys):
         main(["-c", str(config), "--postprocess", str(archive), "--dry-run"])
     assert exc_info.value.code == 2
     assert "--postprocess and --dry-run cannot be used together" in capsys.readouterr().err
+
+
+def test_cli_device_unavailable_exits_with_code_3(monkeypatch, capsys):
+    from wavesimfem import cli, device
+
+    def _fail_run(*_args, **_kwargs):
+        raise device.DeviceUnavailableError("CUDA device not available")
+
+    monkeypatch.setattr(cli, "run_simulation", _fail_run, raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["-c", str(CONFIG_01), "--device", "cuda"])
+    assert exc_info.value.code == cli.EXIT_DEVICE_UNAVAILABLE
+    err = capsys.readouterr().err
+    assert "CUDA device not available" in err and "Traceback" not in err
+
+
+def test_cli_restores_verbosity_across_programmatic_calls():
+    from wavesimfem.reporting import logger
+
+    before = logger.level
+    main(["-c", str(CONFIG_01), "--dry-run", "--quiet"])
+    assert logger.level == before
+    main(["-c", str(CONFIG_01), "--dry-run", "--verbose"])
+    assert logger.level == before
+
+
+def test_launcher_prints_guidance_for_missing_fem_module(monkeypatch, capsys):
+    from wavesimfem import _launcher
+
+    def _raise_missing(_argv=None):
+        err = ModuleNotFoundError("No module named 'basix'")
+        err.name = "basix"
+        raise err
+
+    monkeypatch.setattr("wavesimfem.cli.main", _raise_missing)
+    with pytest.raises(SystemExit) as exc_info:
+        _launcher.main()
+    assert exc_info.value.code == 1
+    assert "conda-forge" in capsys.readouterr().err

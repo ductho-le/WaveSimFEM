@@ -114,28 +114,43 @@ def test_concurrent_plotting_restores_rc(tmp_path, monkeypatch):
 
     path = _archive(tmp_path / "threaded.npz")
     before = dict(matplotlib.rcParams)
-    entered, release, second_started = Event(), Event(), Event()
+    entered, release, second_waiting = Event(), Event(), Event()
     flags = []
+    real_lock = analysis._PLOT_LOCK
+
+    class _TrackedLock:
+        def __enter__(self):
+            if entered.is_set():
+                second_waiting.set()
+            real_lock.acquire()
+            return self
+
+        def __exit__(self, *exc):
+            real_lock.release()
+
+    monkeypatch.setattr(analysis, "_PLOT_LOCK", _TrackedLock())
     monkeypatch.setattr(analysis, "latex_available", lambda: True)
 
     def capture(fig, *args, **kwargs):
-        flags.append(matplotlib.rcParams["text.usetex"])
+        flags.append(bool(matplotlib.rcParams["text.usetex"]))
         if len(flags) == 1:
             entered.set()
             assert release.wait(10)
+            # rcParams must still belong exclusively to thread 1 while holding _PLOT_LOCK.
+            assert bool(matplotlib.rcParams["text.usetex"]) is True
 
     monkeypatch.setattr("matplotlib.figure.Figure.savefig", capture)
 
     def plot(tex):
-        if not tex:
-            second_started.set()
         return analysis.plot_full_analysis(path, str(tmp_path), usetex=tex, formats=["png"])
 
     with ThreadPoolExecutor(2) as pool:
         first = pool.submit(plot, True)
         assert entered.wait(10)
         second = pool.submit(plot, False)
-        assert second_started.wait(10)
+        assert second_waiting.wait(10)
+        # Thread 2 is now waiting to acquire _PLOT_LOCK; it must not have entered savefig yet.
+        assert flags == [True]
         release.set()
         first.result()
         second.result()
@@ -398,3 +413,111 @@ def test_plot_full_analysis_missing_keys_and_readme_metadata(tmp_path, monkeypat
     readme_tex = (tmp_path / "tex" / "full_analysis_README.md").read_text()
     assert "10 pt external LaTeX" in readme_tex
     assert "600 dpi" in readme_tex
+
+
+def test_dispersion_fft_is_unfiltered_and_baseline_removed(tmp_path, monkeypatch):
+    """Dispersion panels preserve energy outside the time-domain bandpass and remove DC."""
+    t = np.arange(512) * 5e-8  # fs = 20 MHz, Nyquist = 10 MHz
+    x = np.arange(32) * 0.0005  # k_nyq = 6283 rad/m
+    f_center = 5e5
+    f_high = 2.0e6  # 4 * f_center, outside [f0/5, 3*f0] time-domain bandpass
+    k_high = 1500.0
+    sig = 10.0 + np.sin(2 * np.pi * f_high * t[:, None] - k_high * x[None, :])
+    path = tmp_path / "highband.npz"
+    np.savez(
+        path,
+        times=t,
+        sensor_x=x,
+        sensor_data_x=sig,
+        sensor_data_y=sig,
+        f_center=f_center,
+        c_L=6000.0,
+        c_T=3000.0,
+    )
+    peak_freqs: list[float] = []
+
+    def capture(fig, *args, **kwargs):
+        for ax in fig.axes:
+            if "Dispersion" in ax.get_title():
+                img = np.asarray(ax.images[0].get_array())
+                extent = ax.images[0].get_extent()
+                f_idx, _ = np.unravel_index(img.argmax(), img.shape)
+                f_axis = np.linspace(extent[2], extent[3], img.shape[0])
+                peak_freqs.append(float(f_axis[f_idx]))
+
+    monkeypatch.setattr("matplotlib.figure.Figure.savefig", capture)
+    analysis.plot_full_analysis(
+        str(path), str(tmp_path), f_max="3 MHz", usetex=False, formats=["png"]
+    )
+    assert len(peak_freqs) == 2
+    # In MHz units, peak must sit at ~2.0 MHz (not DC and not attenuated by the 3*f0 bandpass).
+    assert all(f == pytest.approx(2.0, abs=0.1) for f in peak_freqs)
+
+
+def test_anisotropic_archive_uses_christoffel_arrival_guides_not_kelvin_bounds(
+    tmp_path, monkeypatch
+):
+    """Anisotropic top layers label axial qP/qSV guides instead of Kelvin sizing bounds."""
+    import yaml
+
+    t = np.arange(256) * 1e-7
+    x = np.arange(16) * 0.001
+    sig = np.sin(2 * np.pi * 5e5 * t[:, None] - 1000 * x[None, :])
+    cfg = {
+        "structure_mode": "1_layer",
+        "single_layer": {
+            "name": "CFRP",
+            "thickness": 0.002,
+            "material_model": "anisotropic",
+            "rho": 1600.0,
+            "C": [150e9, 8e9, 0.0, 20e9, 0.0, 5e9],
+        },
+    }
+    path = tmp_path / "aniso.npz"
+    np.savez(
+        path,
+        times=t,
+        sensor_x=x,
+        sensor_data_x=sig,
+        sensor_data_y=sig,
+        f_center=5e5,
+        c_L=12000.0,  # inflated Kelvin sizing bound
+        c_T=1700.0,
+        material_model=np.bytes_(b"anisotropic"),
+        simulation_config_yaml=yaml.safe_dump(cfg),
+    )
+    texts = _legend_texts(monkeypatch)
+    analysis.plot_full_analysis(str(path), str(tmp_path), usetex=False, formats=["png"])
+    joined = " ".join(texts)
+    assert "qP" in joined and "qSV" in joined
+    assert "c_L" not in joined and "c_T" not in joined
+
+
+def test_pressure_archive_infers_observable_and_readme_wording(tmp_path, monkeypatch):
+    """Pressure archives without explicit sensor_observable infer pressure and clean README."""
+    t = np.arange(64) * 1e-7
+    x = np.arange(8) * 0.001
+    sig = np.sin(2 * np.pi * 5e5 * t[:, None] - 1000 * x[None, :])
+    path = tmp_path / "pressure_only.npz"
+    np.savez(
+        path,
+        times=t,
+        sensor_x=x,
+        sensor_data_pressure=sig,
+        f_center=5e5,
+        c_L=1500.0,
+        sensor_units=np.bytes_(b"Pa"),
+    )
+    monkeypatch.setattr("matplotlib.figure.Figure.savefig", lambda *a, **k: None)
+    analysis.plot_full_analysis(str(path), str(tmp_path), usetex=False, formats=["png"])
+    readme = (tmp_path / "full_analysis_README.md").read_text(encoding="utf-8")
+    assert "vertical wavefield" not in readme
+    assert "Pressure" in readme or "pressure" in readme
+
+    # Quick overview README writes pressure wording and unfiltered wording on short records.
+    analysis.plot_quick_overview(
+        t[:10], x, sig[:10], 5e5, 0.0, str(tmp_path / "quick_p.png"), observable="pressure"
+    )
+    quick_readme = (tmp_path / "quick_p_README.md").read_text(encoding="utf-8")
+    assert "Recorded pressure wavefield" in quick_readme
+    assert "Unfiltered" in quick_readme

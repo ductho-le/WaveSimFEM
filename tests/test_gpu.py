@@ -43,7 +43,7 @@ def test_device_detection_and_selection():
 
 @pytest.mark.parametrize("bad", ["non_existent_device_xyz", "gpu", "cuda:x", "", 3])
 def test_invalid_device_request_raises(bad):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="Invalid device"):
         select_device(bad)
 
 
@@ -212,7 +212,7 @@ def test_engine_detects_instability():
 def test_engine_rejects_invalid_step_parameters(bad):
     K, C, inv_mass, load, S = _random_damped_system()
     kwargs = dict(dt=1e-3, n_steps=5) | bad
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="must be"):
         integrate_explicit_rk4(
             K,
             C,
@@ -243,18 +243,22 @@ def test_engine_rejects_inconsistent_shapes():
 
 def test_legacy_device_wrapper_and_tuple_csr():
     K, C, inv_mass, load, S = _random_damped_system()
+    dt, n_steps = 2e-3, 10
+    ref = _reference_rk4(K, C, inv_mass, load, S, dt, n_steps)
     times, sx, sy = solve_explicit_rk4_device(
         K_csr=(K.indptr, K.indices, K.data),
         C_csr=(C.indptr, C.indices, C.data),
         M_inv_np=inv_mass,
         f_spatial_np=load,
-        sensor_mat_csr=S,
-        dt=2e-3,
-        Nsteps=10,
+        sensor_mat_csr=(S.indptr, S.indices, S.data),
+        dt=dt,
+        Nsteps=n_steps,
         source_func=_source,
         device_info=CPU_DEVICE,
     )
     assert times.shape == (11,) and sx.shape == (11, 3) and sy.shape == (11, 3)
+    np.testing.assert_allclose(sx, ref[:, 0::2], rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(sy, ref[:, 1::2], rtol=1e-12, atol=1e-14)
 
 
 @pytest.mark.gpu
@@ -294,6 +298,7 @@ def test_engine_rejects_single_precision_overflow_and_underflow(case):
         inv_mass = inv_mass * 1e-46
     elif case == "load_overflow":
         load = load * 1e40
+    callbacks_seen: list[int] = []
     with pytest.raises(ValueError, match="precision"):
         integrate_explicit_rk4(
             K,
@@ -305,7 +310,9 @@ def test_engine_rejects_single_precision_overflow_and_underflow(case):
             n_steps=2,
             source=_source,
             backend=make_backend(CPU_DEVICE, "single"),
+            history_callback=lambda idx, _sx, _sy: callbacks_seen.append(idx),
         )
+    assert callbacks_seen == []
 
 
 @pytest.mark.parametrize("precision,expected_c", [("single", "float32"), ("double", "float64")])
@@ -384,3 +391,14 @@ def test_cupy_backend_fused_kernels_and_precision_preservation(monkeypatch, prec
     backend.force_balance(out, 3.0, x, y, backend.from_host(np.array([0.5, 0.5, 0.5])))
     assert calls[-1] == f"wavesim_force_balance_{expected_c}"
     np.testing.assert_allclose(out, [-0.5, 0.5, 1.5], rtol=1e-6)
+    assert backend.needs_scratch is False
+
+
+def test_build_sensor_interpolation_matrix_rejects_multi_rank_space():
+    import types
+
+    from wavesimfem.solvers_gpu import build_sensor_interpolation_matrix
+
+    fake_v = types.SimpleNamespace(mesh=types.SimpleNamespace(comm=types.SimpleNamespace(size=2)))
+    with pytest.raises(RuntimeError, match="single-process only"):
+        build_sensor_interpolation_matrix(fake_v, np.zeros((2, 3)), np.zeros(2, dtype=np.int32), 4)

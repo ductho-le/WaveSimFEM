@@ -105,7 +105,7 @@ def test_a0_transient_mesh_convergence(tmp_path, solver):
     Spatial phase fitting resolves errors far below a space/time FFT bin.
     """
     reference = _rayleigh_lamb_a0()
-    errors = []
+    errors, residuals = [], []
     for nx, rows in ((48, 1), (95, 1), (189, 2)):
         k, _, residual, dt = _a0_run(
             tmp_path / str(nx),
@@ -115,12 +115,14 @@ def test_a0_transient_mesh_convergence(tmp_path, solver):
             0.125e-6 if solver == "implicit" else None,
         )
         errors.append(abs(k / reference - 1))
+        residuals.append(residual)
         if solver == "explicit":
             assert dt * FREQUENCY < 0.005
     assert errors[1] < 0.3 * errors[0], errors
     assert errors[2] < 0.35 * errors[1], errors
     assert errors[2] < 0.003, errors
-    assert residual < 0.025, residual
+    assert residuals[0] < 0.15, residuals
+    assert residuals[1] < 0.025 and residuals[2] < 0.025, residuals
 
 
 @pytest.mark.slow

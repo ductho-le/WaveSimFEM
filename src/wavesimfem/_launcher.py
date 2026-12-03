@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import sys
 
-_FEM_RUNTIME_MODULES = frozenset({"dolfinx", "mpi4py", "petsc4py", "ufl"})
+_FEM_RUNTIME_MODULES = frozenset({"basix", "dolfinx", "mpi4py", "petsc4py", "ufl"})
 
 
 def main() -> None:
@@ -20,6 +20,8 @@ def main() -> None:
 
     try:
         from wavesimfem.cli import main as cli_main
+
+        cli_main()
     except ModuleNotFoundError as exc:
         missing = (exc.name or "").split(".", 1)[0]
         if missing in _FEM_RUNTIME_MODULES:
@@ -32,5 +34,3 @@ def main() -> None:
             )
             sys.exit(1)
         raise
-
-    cli_main()

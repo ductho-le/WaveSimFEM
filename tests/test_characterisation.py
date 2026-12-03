@@ -63,7 +63,10 @@ def test_zero_lower_edge_uses_lowpass():
     ],
 )
 def test_invalid_options(options):
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError,
+        match=r"boolean|component|frequency_band|time_window|min_relative_amplitude|Unknown",
+    ):
         validate_options(options)
 
 

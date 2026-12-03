@@ -139,8 +139,18 @@ def test_csr_row_abs_sums_handles_empty_rows():
 def test_time_grid_rejects_invalid(duration, dt):
     from wavesimfem.numerics import time_grid
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="finite and positive"):
         time_grid(duration, dt)
+
+
+def test_time_grid_exact_divisible_and_bool_guard():
+    from wavesimfem.numerics import time_grid
+
+    dt, steps = time_grid(3e-5, 1e-6)
+    assert steps == 30 and dt == pytest.approx(1e-6)
+    assert dt <= 1e-6
+    with pytest.raises(ValueError, match="finite and positive"):
+        time_grid(True, 1e-6)
 
 
 def test_time_grid_fits_duration_exactly():
@@ -297,10 +307,13 @@ def test_drop_zero_entries_handles_empty_rows():
         assert list(out_indptr) == [0, 0, 1, 1, 1, 1]
         assert list(out_indices) == [1]
         np.testing.assert_allclose(out_values, [-2.0])
-        np.testing.assert_allclose(
-            filtered.convert("dense", out=PETSc.Mat()).getDenseArray(),
-            mat.convert("dense", out=PETSc.Mat()).getDenseArray(),
-        )
+        dense_filtered = filtered.convert("dense", out=PETSc.Mat())
+        dense_mat = mat.convert("dense", out=PETSc.Mat())
+        try:
+            np.testing.assert_allclose(dense_filtered.getDenseArray(), dense_mat.getDenseArray())
+        finally:
+            dense_filtered.destroy()
+            dense_mat.destroy()
     finally:
         filtered.destroy()
         mat.destroy()
@@ -333,9 +346,11 @@ def test_petsc_ksp_is_scale_invariant_for_tiny_rhs():
         sol.set(0.0)
         ksp.solve(rhs, sol)
         assert ksp.getConvergedReason() > 0
-        expected = np.linalg.solve(
-            mat.convert("dense", out=PETSc.Mat()).getDenseArray(), np.full(n, 1e-18)
-        )
+        dense_mat = mat.convert("dense", out=PETSc.Mat())
+        try:
+            expected = np.linalg.solve(dense_mat.getDenseArray(), np.full(n, 1e-18))
+        finally:
+            dense_mat.destroy()
         np.testing.assert_allclose(sol.array_r, expected, rtol=1e-8, atol=0.0)
         # Zero RHS converges cleanly to zero.
         rhs.set(0.0)
@@ -389,3 +404,24 @@ def test_describe_thread_state_does_not_report_single_rank_on_multi_rank(monkeyp
     )
     assert "single rank" not in parallel.describe_thread_state(4)
     assert "single rank" in parallel.describe_thread_state(1)
+
+
+def test_dispersion_spectrum_rejects_non_1d_axes():
+    from wavesimfem.numerics import dispersion_spectrum
+
+    vals = np.ones((4, 4))
+    with pytest.raises(ValueError, match=r"1D|2D array"):
+        dispersion_spectrum(vals, np.zeros((4, 1)), np.arange(4.0))
+    with pytest.raises(ValueError, match=r"1D|2D array"):
+        dispersion_spectrum(vals, np.arange(4.0), np.zeros((4, 1)))
+
+
+def test_validate_tensor_rejects_tiny_negative_eigenvalues():
+    from wavesimfem.numerics import validate_tensor
+
+    # Purely negative small viscosity tensor must never pass PSD validation.
+    with pytest.raises(ValueError, match="positive semidefinite"):
+        validate_tensor([-1e-13, 0.0, 0.0, 0.0, 0.0, 0.0], "Cv", positive=False)
+    # Zero tensor is still valid PSD.
+    mat = validate_tensor([0.0] * 6, "Cv", positive=False)
+    assert mat.shape == (3, 3)

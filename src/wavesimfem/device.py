@@ -15,6 +15,7 @@ Explicit accelerator requests that cannot be honored raise
 
 from __future__ import annotations
 
+import importlib.util
 import logging
 import re
 from collections.abc import Callable
@@ -107,13 +108,15 @@ def detect_available_devices() -> list[DeviceInfo]:
             try:
                 props = cp.cuda.runtime.getDeviceProperties(i)
                 name = props["name"]
+                major, minor = props.get("major"), props.get("minor")
+                cc = (int(major), int(minor)) if major is not None and minor is not None else None
                 devices.append(
                     DeviceInfo(
                         backend="cupy",
                         device=f"cuda:{i}",
                         name=name.decode("utf-8") if isinstance(name, bytes) else str(name),
                         total_memory_bytes=props.get("totalGlobalMem"),
-                        compute_capability=(props.get("major", 0), props.get("minor", 0)),
+                        compute_capability=cc,
                     )
                 )
             except Exception as exc:
@@ -157,11 +160,12 @@ def select_device(
         return matches[0]
 
     available = ", ".join(d.device for d in avail)
-    hint = (
-        ""
-        if any(d.is_gpu for d in avail)
-        else " Install CuPy (pip install cupy-cuda12x) with a compatible CUDA driver."
-    )
+    if any(d.is_gpu for d in avail):
+        hint = ""
+    elif importlib.util.find_spec("cupy") is not None:
+        hint = " CuPy is installed, but no compatible CUDA GPU/driver was detected."
+    else:
+        hint = " Install CuPy (pip install cupy-cuda12x) with a compatible CUDA driver."
     raise DeviceUnavailableError(
         f"Requested device '{req}' is not available (available: {available}).{hint}"
     )

@@ -5,6 +5,22 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+### Changed
+
+- **Runtime & precision schema**: unified explicit acoustic `runtime` metadata with the elastic solver (`engine`, `precision: "float32"|"float64"`, and coupled operator/damping bounds); single-precision acoustic runs now allocate `float32` sensor histories.
+- **Examples & documentation**: set `output.usetex: false` in `configs/01_plate_aluminum_lamb.yaml` to match the other examples and quickstart instructions; aligned `wavesim --generate-config` with `configs/template.yaml`, updated `configs/` headers and README, aligned `environment.yml` lower bounds with `pyproject.toml`, and moved the `clean-junk` pre-commit hook to `stages: [manual]`.
+
+### Performance
+
+- **Memory & device execution**: release redundant PETSc/SciPy `K`, `C`, and `stacked` copies before explicit RK4 integration; skip unused GPU scratch vectors when the backend provides fused kernels; keep `_DeviceAcousticRecorder` active when `write_vtx: true`; skip host-to-device forcing uploads when `CoupledArrayRK4` is unforced (`forcing=None`); eliminate redundant `DG` `scatter_forward()` calls and serial self-`Gatherv` / duplicate disk memmaps.
+- **Implicit solvers**: skip unused `t=0` mass LU factorizations and free block/nest matrices after monolithic LU in `CoupledNewmark`; eagerly configure PETSc preconditioners via options prefixes and upgrade the parallel coupled iterative fallback to SPD block-diagonal `GAMG`; eliminate redundant vector copies and combine UFL damping assembly in `solvers.py`.
+
+### Fixed
+
+- **Physics & numerics**: stabilized `lamb.s0_wavenumber` near the $\nu \approx 0$ Lamé crossing and high-frequency overflow regime while enforcing $c_L > \frac{2}{\sqrt{3}} c_T$ across Lamb/Rayleigh helpers; fixed `lamb.py` $2\pi$ wavenumber unit, DC removal, and $k=0$ overlap diagnostics; fixed `plot_full_analysis` so 2D FFT dispersion uses unfiltered baseline-removed signals and anisotropic/viscoelastic top layers use axial Christoffel speeds (`c_qP`/`c_qSV`) instead of Kelvin sizing bounds; fixed `validate_tensor` PSD tolerance scaling and exact-divisible `time_grid` rounding.
+- **MPI, CLI & validation**: switched `solvers.py` from global `MPI.COMM_WORLD` to `problem.domain.comm`; guarded `build_sensor_interpolation_matrix` to single-rank meshes and hardened `PointSensors.gather` against collective error deadlocks and `int32` count overflow; deferred heavy FEM imports in `cli.py` for `--help`/`--version`/`--generate-config`/`--postprocess` and suppressed duplicate rank > 0 argparse output; honored `output.output_dir` in `--postprocess -c`; fixed `HistoryStore` post-close checks, `parallel.py` `SLURM_CPUS_PER_TASK` thread budgeting, `element_operator_bounds` zero-sponge handling, Nyquist dispersion preflight checks, and legacy halfspace/scalar-archive edge cases.
+- **Tooling & verification**: hardened `tools/clean_junk.py` against non-Git/Git-error deletion and protected `manuscript/` and nested `results_*`; synced `tools/verify_acoustics.py` with equilibrated coupled linear solves, lateral-harmonic filtering, and expanded boundary checks; strengthened `tools/check_release.py` and expanded pure-elastic/acoustic MPI and regression tests.
+
 ## [0.5.1] — 2026-11-22
 
 ### Changed

@@ -48,6 +48,8 @@ venv.bak/
 .Trashes
 ehthumbs.db
 Thumbs.db
+Desktop.ini
+desktop.ini
 
 # Simulation outputs & temporary runs
 /results_*/
@@ -56,6 +58,8 @@ Thumbs.db
 /.cache/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
 .coverage
 .coverage.*
 coverage.xml

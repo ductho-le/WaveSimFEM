@@ -40,7 +40,9 @@ def _check_pure_python_api() -> str:
         raise RuntimeError("Packaged wavesimfem/py.typed marker is missing")
 
     # Exercise lazy pure-Python public exports without importing DOLFINx/MPI.
-    assert wavesimfem.parse_quantity("2 MHz", "frequency") == 2.0e6
+    parsed_freq = wavesimfem.parse_quantity("2 MHz", "frequency")
+    if parsed_freq != 2.0e6:
+        raise RuntimeError(f"parse_quantity('2 MHz', 'frequency') returned {parsed_freq!r}")
     wavelet = wavesimfem.ricker(np.linspace(0.0, 2e-6, 32), 1.0e6, 1.0e-6)
     if wavelet.shape != (32,) or not np.all(np.isfinite(wavelet)):
         raise RuntimeError("ricker() returned unexpected waveform")
@@ -69,37 +71,41 @@ def _check_cli(version: str, *, require_fem: bool) -> None:
     if require_fem and not has_fem:
         raise RuntimeError("--require-fem specified, but dolfinx/mpi4py are not installed")
 
-    if has_fem:
-        for cmd in (["wavesim", "--version"], [sys.executable, "-m", "wavesimfem", "--version"]):
-            result = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
-            if version not in result.stdout:
-                raise RuntimeError(f"{cmd} did not report version {version}: {result.stdout!r}")
-        subprocess.run(["wavesim", "--help"], check=True, capture_output=True, text=True, env=env)
-        with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
-            out_yaml = Path(tmp) / "generated.yaml"
-            subprocess.run(
-                ["wavesim", "--generate-config", str(out_yaml)],
-                check=True,
+    # Lightweight CLI paths (--version, --help, --generate-config) work in both
+    # full FEM environments and pure-Python wheel installs.
+    for cmd in (["wavesim", "--version"], [sys.executable, "-m", "wavesimfem", "--version"]):
+        result = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
+        if version not in result.stdout:
+            raise RuntimeError(f"{cmd} did not report version {version}: {result.stdout!r}")
+    subprocess.run(["wavesim", "--help"], check=True, capture_output=True, text=True, env=env)
+    with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
+        out_yaml = Path(tmp) / "generated.yaml"
+        subprocess.run(
+            ["wavesim", "--generate-config", str(out_yaml)],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if not out_yaml.is_file() or out_yaml.stat().st_size == 0:
+            raise RuntimeError("wavesim --generate-config failed to create template file")
+        if not has_fem:
+            # Running an actual simulation without conda-forge DOLFINx/MPI must
+            # fail with clear installation guidance (not an unhandled traceback).
+            result = subprocess.run(
+                ["wavesim", "-c", str(out_yaml)],
+                check=False,
                 capture_output=True,
                 text=True,
                 env=env,
             )
-            if not out_yaml.is_file() or out_yaml.stat().st_size == 0:
-                raise RuntimeError("wavesim --generate-config failed to create template file")
-    else:
-        # In pure-Python environments without conda-forge DOLFINx/MPI, verify the
-        # entry point exists and fails with a clear guidance message (not a traceback).
-        result = subprocess.run(
-            ["wavesim", "--version"], check=False, capture_output=True, text=True, env=env
-        )
-        if result.returncode == 0:
-            if version not in result.stdout:
-                raise RuntimeError(f"wavesim --version mismatch: {result.stdout!r}")
-        elif "conda-forge" not in result.stderr and "environment.yml" not in result.stderr:
-            raise RuntimeError(
-                "wavesim CLI failed without helpful FEM installation guidance:\n"
-                f"stdout={result.stdout!r}\nstderr={result.stderr!r}"
-            )
+            if result.returncode == 0 or (
+                "conda-forge" not in result.stderr and "environment.yml" not in result.stderr
+            ):
+                raise RuntimeError(
+                    "wavesim CLI without FEM stack failed to emit helpful installation guidance:\n"
+                    f"returncode={result.returncode}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
+                )
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -148,3 +148,23 @@ def test_repository_current_version_passes_release_gate() -> None:
     ]
     notes = check_release(REPO, f"v{version}")
     assert notes.strip()
+
+
+def test_release_rejects_malformed_citation_and_non_canonical_version(release_tree: Path) -> None:
+    (release_tree / "CITATION.cff").write_text("- not-a-mapping\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="mapping"):
+        check_release(release_tree, "v1.2.3")
+
+    (release_tree / "CITATION.cff").write_text("title: [broken\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"Unable to parse.*CITATION\.cff"):
+        check_release(release_tree, "v1.2.3")
+
+    (release_tree / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "WaveSimFEM"\nversion: 1.2.03\n', encoding="utf-8"
+    )
+    (release_tree / "pyproject.toml").write_text(
+        '[project]\nname = "wavesimfem"\nversion = "1.2.03"\n', encoding="utf-8"
+    )
+    (release_tree / "CHANGELOG.md").write_text("## [1.2.03]\nNotes.\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="canonical PEP 440"):
+        check_release(release_tree, "v1.2.03")

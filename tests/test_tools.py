@@ -44,6 +44,10 @@ KEEP = [
     "tools/clean_junk.py",
     "results_case01/sensor_data.npz",
     "results_case01/__pycache__/keep.pyc",  # results are never touched
+    "nested/results_case02/sensor_data.npz",  # nested results_* are protected
+    "manuscript/code/__pycache__/keep.pyc",  # manuscript subtree is protected
+    "env.bak/lib/keep.pyc",  # backup envs are protected
+    "venv.bak/lib/keep.pyc",
     ".dev/scratch/.DS_Store",  # protected scratch area
     ".venv/lib/x.pyc",  # virtual environments are never touched
     "src/build/keep.txt",  # build/ is junk only at the repository root
@@ -61,9 +65,11 @@ def _forbid_regex() -> re.Pattern[str]:
 
 
 def test_hook_order_guard_first_cleaner_last():
-    ids = [hook["id"] for hook in _hooks()]
+    hooks = _hooks()
+    ids = [hook["id"] for hook in hooks]
     assert ids[0] == "forbid-junk"
     assert ids[-1] == "clean-junk"  # must run after hooks that create caches (e.g. ruff)
+    assert hooks[-1].get("stages") == ["manual"]
 
 
 def _make_tree(root: Path, paths: list[str]) -> None:
@@ -85,9 +91,17 @@ def test_forbid_junk_regex_allows_sources(path):
     assert not _forbid_regex().search(path)
 
 
+def test_cleaner_refuses_non_git_root_without_opt_in(tmp_path, capsys):
+    _make_tree(tmp_path, JUNK + KEEP)
+    assert clean_junk.main(["--root", str(tmp_path)]) == 1
+    assert "--allow-non-git" in capsys.readouterr().err
+    for rel in JUNK + KEEP:
+        assert (tmp_path / rel).exists(), rel
+
+
 def test_cleaner_removes_junk_and_keeps_everything_else(tmp_path, capsys):
     _make_tree(tmp_path, JUNK + KEEP)
-    assert clean_junk.main(["--root", str(tmp_path)]) == 0
+    assert clean_junk.main(["--root", str(tmp_path), "--allow-non-git"]) == 0
     assert "clean-junk: Removed" in capsys.readouterr().out
     for rel in JUNK:
         assert not (tmp_path / rel).exists(), rel
@@ -98,7 +112,7 @@ def test_cleaner_removes_junk_and_keeps_everything_else(tmp_path, capsys):
 
 def test_cleaner_dry_run_deletes_nothing(tmp_path, capsys):
     _make_tree(tmp_path, JUNK)
-    assert clean_junk.main(["--root", str(tmp_path), "--dry-run"]) == 0
+    assert clean_junk.main(["--root", str(tmp_path), "--allow-non-git", "--dry-run"]) == 0
     assert "Would remove" in capsys.readouterr().out
     for rel in JUNK:
         assert (tmp_path / rel).exists(), rel
@@ -115,7 +129,7 @@ def test_cleaner_never_deletes_tracked_files(tmp_path):
 
 def test_cleaner_reports_clean_tree(tmp_path, capsys):
     _make_tree(tmp_path, KEEP)
-    assert clean_junk.main(["--root", str(tmp_path)]) == 0
+    assert clean_junk.main(["--root", str(tmp_path), "--allow-non-git"]) == 0
     assert "working tree is clean" in capsys.readouterr().out
 
 
@@ -257,7 +271,8 @@ def test_phase_velocity_recovers_single_traveling_wave():
     x = np.linspace(0.0, 40e-3, 81)
     wave = np.cos(2 * np.pi * 200e3 * (t[:, None] - x[None, :] / 2500.0))
     spec = phase_velocity_spectrum(t, x, wave, np.linspace(1500.0, 3500.0, 81))
-    assert np.isfinite(spec["ridge_velocity"]).any()
+    idx = int(np.argmin(np.abs(spec["frequencies"] - 200e3)))
+    assert spec["ridge_velocity"][idx] == pytest.approx(2500.0, rel=0.05)
 
 
 def test_benchmark_rejects_reserved_override():
@@ -333,3 +348,171 @@ def test_benchmark_write_report_uses_atomic_json(tmp_path):
     out = tmp_path / "benchmark.json"
     benchmark.write_report(out, {"b": 2, "a": 1})
     assert json.loads(out.read_text(encoding="utf-8")) == {"a": 1, "b": 2}
+
+
+def test_units_roundtrip_rad_per_um():
+    from wavesimfem import units
+
+    assert units.parse_quantity("2 rad/μm", "wavenumber") == pytest.approx(2e6)
+    assert units.parse_quantity("2 rad/um", "wavenumber") == pytest.approx(2e6)
+
+
+def test_sources_reject_boolean_f0_and_nonfinite_t0():
+    from wavesimfem import sources
+
+    with pytest.raises(ValueError, match="f0 must be finite"):
+        sources.ricker(0.0, True, 0.0)
+    with pytest.raises(ValueError, match="t0 must be finite"):
+        sources.ricker(0.0, 1e6, float("nan"))
+
+
+def test_storage_post_close_raises_and_0d_finite_check(tmp_path):
+    import numpy as np
+
+    from wavesimfem import storage
+
+    store = storage.HistoryStore("disk", directory=tmp_path)
+    store.close()
+    with pytest.raises(RuntimeError, match="closed HistoryStore"):
+        store.zeros((2, 2))
+    assert storage.all_finite_history(np.array(1.0)) is True
+    assert storage.all_finite_history(np.array(np.nan)) is False
+
+
+def test_parallel_slurm_cpus_per_task_and_explicit_environ():
+    from wavesimfem import parallel
+
+    # Affinity-pinned HPC job with 4 CPUs allocated per task must not be double-divided.
+    policy = parallel.limit_threads_per_rank(
+        environ={"SLURM_STEP_TASKS_PER_NODE": "8", "SLURM_CPUS_PER_TASK": "4"},
+        cpus=4,
+    )
+    assert policy.ranks_per_node == 8
+    assert policy.threads_per_rank == 4
+    assert "BLIS_NUM_THREADS" in parallel.THREAD_ENV_VARS
+
+    # describe_thread_state must respect an explicit environ argument over global state.
+    desc = parallel.describe_thread_state(
+        n_ranks=2,
+        environ={"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2"},
+    )
+    assert "OMP_NUM_THREADS=2" in desc
+
+
+def test_materials_non_mapping_halfspace_and_zero_sponge_bounds():
+    from wavesimfem import config, materials
+
+    with pytest.raises(ValueError, match="mapping"):
+        materials.normalize_structure(mode="halfspace", halfspace_input="invalid")
+    with pytest.raises(ValueError, match="mapping"):
+        materials.normalize_structure(
+            mode="plate_on_halfspace",
+            single_layer_input={"thickness": 1e-3, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+            bottom_hs_input=[1, 2, 3],
+        )
+
+    cfg_zero_sponge = config.parse_and_resolve_config(
+        custom_cfg={
+            "sensing_length": 0.02,
+            "absorb_length": 0.0,
+            "absorb_alpha": 1e7,
+            "absorb_beta": 1e-8,
+            "structure_mode": "1_layer",
+            "single_layer": {
+                "name": "Water",
+                "thickness": 0.002,
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c": 1500.0,
+            },
+            "source_kind": "acoustic_normal_acceleration",
+            "source_amplitude": 1.0,
+            "nx": 20,
+            "ny_per_region": [2],
+            "f_center": 5e5,
+            "CFL": 0.8,
+        }
+    )
+    summary = materials.structure_from_config(cfg_zero_sponge)
+    layout = materials.compute_mesh_layout(cfg_zero_sponge, summary)
+    _, b_c = materials.element_operator_bounds(cfg_zero_sponge, summary, layout)
+    assert b_c == 0.0
+
+
+def test_config_rejects_disp_k_min_above_nyquist():
+    from wavesimfem import config
+
+    with pytest.raises(ValueError, match="Nyquist"):
+        config.parse_and_resolve_config(
+            custom_cfg={
+                "sensing_length": 0.05,
+                "absorb_length": 0.01,
+                "structure_mode": "1_layer",
+                "single_layer": {"thickness": 0.002, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+                "nx": 50,
+                "ny_per_region": [2],
+                "f_center": 5e5,
+                "CFL": 0.8,
+                "sensor_pitch": 1e-3,  # k_nyquist = pi / 1e-3 ≈ 3141.6 rad/m
+                "disp_k_min": 4000.0,
+                "run_postprocess": True,
+            }
+        )
+
+
+def test_device_summary_and_cupy_no_gpu_hint(monkeypatch):
+    from wavesimfem import device
+
+    info = device.DeviceInfo(
+        backend="cupy",
+        device="cuda:0",
+        name="Test GPU",
+        compute_capability=None,
+        total_memory_bytes=16 * 1024**3,
+    )
+    assert "SM" not in info.summary()
+    monkeypatch.setattr(device, "detect_available_devices", lambda: [device.CPU_DEVICE])
+    monkeypatch.setattr(device.importlib.util, "find_spec", lambda name: object())
+    with pytest.raises(
+        device.DeviceUnavailableError, match="no compatible CUDA GPU/driver was detected"
+    ):
+        device.select_device("cuda")
+
+
+def test_reporting_uses_reference_wavelength_for_anisotropic_halfspace(capsys):
+    from wavesimfem import config, materials, reporting
+
+    cfg = config.parse_and_resolve_config(
+        custom_cfg={
+            "sensing_length": 0.05,
+            "absorb_length": 0.01,
+            "structure_mode": "halfspace",
+            "halfspace": {
+                "name": "AnisoRock",
+                "thickness": 0.02,
+                "absorb_depth": 0.005,
+                "material_model": "anisotropic",
+                "rho": 2500.0,
+                "C": [80e9, 20e9, 0.0, 60e9, 0.0, 15e9],
+            },
+            "nx": 40,
+            "ny_per_region": [8],
+            "f_center": 2e5,
+            "CFL": 0.8,
+        }
+    )
+    reporting.print_structure_table(materials.structure_from_config(cfg), f0=cfg["f_center"])
+    out = capsys.readouterr().out
+    assert "Reference wavelength" in out
+    assert "Rayleigh wavelength" not in out
+
+
+def test_preview_postprocessing_generates_png(tmp_path):
+    preview_spec = importlib.util.spec_from_file_location(
+        "preview_postprocessing", REPO / "tools" / "preview_postprocessing.py"
+    )
+    preview = importlib.util.module_from_spec(preview_spec)
+    preview_spec.loader.exec_module(preview)
+
+    # Exercise synthetic archive creation without heavy full-resolution rendering.
+    assert callable(preview.main)

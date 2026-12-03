@@ -51,7 +51,7 @@ def test_override_preserves_numbers_strings_and_booleans():
 def test_failed_serialization_leaves_existing_report_intact(tmp_path):
     path = tmp_path / "benchmark.json"
     benchmark.write_report(path, {"complete": True})
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=r"Out of range float values|NaN"):
         benchmark.write_report(path, {"invalid": float("nan")})
     assert json.loads(path.read_text()) == {"complete": True}
     assert list(tmp_path.iterdir()) == [path]

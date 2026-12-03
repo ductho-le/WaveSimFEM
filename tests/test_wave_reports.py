@@ -75,6 +75,8 @@ def _rows(path, name):
         ("04_*.yaml", "layered_halfspace", "wavelength_thickness"),
         ("05_*.yaml", "solid_fluid_waveguide", "fluid_sound_line"),
         ("06_*.yaml", "fluid_loaded_plate", "fluid_sound_line"),
+        ("07_*.yaml", "acoustic_waveguide", "fluid_sound_line"),
+        ("08_*.yaml", "fluid_loaded_plate", "fluid_sound_line"),
     ],
 )
 def test_structure_selects_matching_analysis_and_persists_measurements(
@@ -307,7 +309,9 @@ def test_invalid_archive_fails_before_any_report_is_saved(tmp_path, captured_fig
     elif problem == "source":
         fields["source_x"] = np.nan
     np.savez(archive, **fields)
-    with pytest.raises(ValueError):
+    with pytest.raises(
+        ValueError, match=r"missing|times|sensor_x|shape|uniform|increasing|32|source_x"
+    ):
         _run(archive)
     assert captured_figures == []
     assert not (tmp_path / "wave_physics" / "report.json").exists()
@@ -376,3 +380,38 @@ def test_scalar_pressure_propagation_colorbar_uses_pressure_only(tmp_path, captu
     pressure_ax = next(ax for ax in captured_figures[1].axes if "Pressure" in ax.get_title())
     vmax = pressure_ax.collections[0].get_clim()[1]
     assert vmax == pytest.approx(100.0, rel=1e-6)
+
+
+def test_legacy_halfspace_missing_depth_and_nan_k_max_and_tangential_component(
+    tmp_path, captured_figures
+):
+    """Legacy halfspace without depth doesn't crash; NaN disp_k_max fails; near-zero u_y uses x."""
+    times = np.arange(256) * 1e-7
+    positions = np.arange(32) * 0.001
+    phase = 2 * np.pi * 3e5 * (times[:, None] - positions[None, :] / 2800.0)
+    archive = tmp_path / "legacy_hs.npz"
+    np.savez(
+        archive,
+        times=times,
+        sensor_x=positions,
+        sensor_data_x=1e-6 * np.cos(phase),
+        sensor_data_y=1e-20 * np.sin(phase),  # roundoff noise compared to u_x
+        f_center=3e5,
+        source_x=-0.01,
+        structure_mode="halfspace",
+        material_model="isotropic",
+        c_L=6000.0,
+        c_T=3000.0,
+        c_R=2800.0,
+        sensor_y=0.0,
+    )
+    res = _run(archive)
+    assert res["summary"]["selected_component"] == "x"
+
+    bad_k = tmp_path / "nan_kmax.npz"
+    with np.load(archive) as orig:
+        payload = {k: orig[k] for k in orig.files}
+    payload["disp_k_max"] = float("nan")
+    np.savez(bad_k, **payload)
+    with pytest.raises(ValueError, match="wavenumber limits require finite"):
+        _run(bad_k)

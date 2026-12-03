@@ -110,7 +110,7 @@ def test_sample_stride_rate_and_limits():
 
 @pytest.mark.parametrize("dt,rate", [(0.0, 1e6), (1e-8, 0.0), (np.nan, 1e6), (1e-8, -1.0)])
 def test_sample_stride_rejects_invalid(dt, rate):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="finite and positive"):
         sample_stride(dt, 100, rate)
 
 

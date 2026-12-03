@@ -166,17 +166,33 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
     ``ξ = (c_R/c_T)²`` and ``η = (c_T/c_L)² = (1 - 2ν)/(2(1 - ν))``, returning the
     unique physical root in ``(0, 1)``. Falls back to Viktorov's approximation.
     """
+    if isinstance(c_T, (bool, np.bool_)) or not np.isfinite(float(c_T)) or float(c_T) <= 0.0:
+        raise ValueError(f"c_T must be finite and positive, got {c_T!r}")
+    c_t_val = float(c_T)
     if nu is not None:
-        eta = (1.0 - 2.0 * nu) / (2.0 * (1.0 - nu))
+        if isinstance(nu, (bool, np.bool_)) or not np.isfinite(float(nu)):
+            raise ValueError(f"nu must be finite and in (-1, 0.5), got {nu!r}")
+        nu_val = float(nu)
+        if not -1.0 < nu_val < 0.5:
+            raise ValueError(f"nu must satisfy -1 < nu < 0.5, got {nu!r}")
+        eta = (1.0 - 2.0 * nu_val) / (2.0 * (1.0 - nu_val))
     elif c_L is not None:
-        eta = (c_T / c_L) ** 2
+        if isinstance(c_L, (bool, np.bool_)) or not np.isfinite(float(c_L)) or float(c_L) <= 0.0:
+            raise ValueError(f"c_L must be finite and positive, got {c_L!r}")
+        c_l_val = float(c_L)
+        if 3.0 * c_l_val**2 <= 4.0 * c_t_val**2:
+            raise ValueError(
+                f"Isotropic Rayleigh speed requires c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5), "
+                f"got c_L={c_L!r}, c_T={c_T!r}"
+            )
+        eta = (c_t_val / c_l_val) ** 2
     else:
-        return 0.92 * c_T
+        return 0.92 * c_t_val
     roots = np.roots([1.0, -8.0, 8.0 * (3.0 - 2.0 * eta), -16.0 * (1.0 - eta)])
     valid = [r.real for r in roots if abs(r.imag) < 1e-10 and 0.0 < r.real < 1.0]
     if valid:
-        return float(c_T * np.sqrt(valid[0]))
-    return float(c_T * (0.862 + 1.14 * nu) / (1.0 + nu)) if nu is not None else 0.92 * c_T
+        return float(c_t_val * np.sqrt(valid[0]))
+    return float(c_t_val * (0.862 + 1.14 * nu) / (1.0 + nu)) if nu is not None else 0.92 * c_t_val
 
 
 def _infer_model(item: Mapping[str, Any]) -> str:
@@ -417,11 +433,15 @@ def normalize_structure(
     mode = canonicalize_mode(mode or "N_layers")
 
     if mode == "halfspace":
-        hs_cfg = halfspace_input or bottom_hs_input
+        if halfspace_input is not None and bottom_hs_input is not None:
+            raise ValueError("Specify only one of 'halfspace' and 'substrate'/'bottom_halfspace'")
+        hs_cfg = halfspace_input if halfspace_input is not None else bottom_hs_input
         if hs_cfg is None:
             raise ValueError(
                 "structure.mode is 'halfspace', but 'halfspace' (or 'substrate') is not defined."
             )
+        if not isinstance(hs_cfg, Mapping):
+            raise ValueError(f"Halfspace definition must be a mapping, got {type(hs_cfg).__name__}")
         h_hs = _region_float(hs_cfg, "thickness", str(hs_cfg.get("name", "Halfspace")))
         norm_hs = _normalize_region(hs_cfg, "Halfspace", "Halfspace", True, "bottom", -h_hs)
         norm_hs["absorb_depth"] = _halfspace_absorb_depth(hs_cfg, h_hs, 0.6, "Halfspace")
@@ -464,6 +484,8 @@ def normalize_structure(
 
     if layers_input is not None and not isinstance(layers_input, list):
         raise ValueError("'layers' must be a list of region definitions")
+    if single_layer_input is not None and layers_input is not None:
+        raise ValueError("Specify only one of 'single_layer' and 'layers'")
     if mode == "1_layer":
         if single_layer_input is not None:
             plate_cfg = [single_layer_input]
@@ -485,7 +507,9 @@ def normalize_structure(
 
     bot_hs_dict = top_hs_dict = None
     if mode in ("plate_on_halfspace", "plate_in_halfspaces"):
-        bot_hs_dict = bottom_hs_input or halfspace_input
+        if bottom_hs_input is not None and halfspace_input is not None:
+            raise ValueError("Specify only one of 'halfspace' and 'substrate'/'bottom_halfspace'")
+        bot_hs_dict = bottom_hs_input if bottom_hs_input is not None else halfspace_input
         if bot_hs_dict is None:
             raise ValueError(
                 f"structure.mode is '{mode}', but 'substrate' (or 'bottom_halfspace') is not defined."
@@ -509,6 +533,10 @@ def normalize_structure(
 
     norm_bot_hs = norm_top_hs = None
     if bot_hs_dict is not None:
+        if not isinstance(bot_hs_dict, Mapping):
+            raise ValueError(
+                f"Substrate definition must be a mapping, got {type(bot_hs_dict).__name__}"
+            )
         h_sub = _region_float(
             bot_hs_dict, "thickness", str(bot_hs_dict.get("name", "Bottom Substrate"))
         )
@@ -519,6 +547,10 @@ def normalize_structure(
             bot_hs_dict, h_sub, 0.75, "Bottom halfspace"
         )
     if top_hs_dict is not None:
+        if not isinstance(top_hs_dict, Mapping):
+            raise ValueError(
+                f"Superstrate definition must be a mapping, got {type(top_hs_dict).__name__}"
+            )
         h_sup = _region_float(
             top_hs_dict, "thickness", str(top_hs_dict.get("name", "Top Superstrate"))
         )
@@ -586,8 +618,14 @@ def a0_wavenumber(frequency: float, thickness: float, c_L: float, c_T: float) ->
     """
     from scipy.optimize import brentq
 
-    if not all(np.isfinite(v) and v > 0 for v in (frequency, thickness, c_L, c_T)) or c_L <= c_T:
-        raise ValueError("A0 requires positive frequency/thickness and c_L > c_T > 0")
+    if (
+        any(isinstance(v, (bool, np.bool_)) for v in (frequency, thickness, c_L, c_T))
+        or not all(np.isfinite(v) and v > 0 for v in (frequency, thickness, c_L, c_T))
+        or 3.0 * float(c_L) ** 2 <= 4.0 * float(c_T) ** 2
+    ):
+        raise ValueError(
+            "A0 requires positive finite frequency/thickness and c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5)"
+        )
     half = thickness / 2
     omega = 2 * np.pi * frequency
     s = omega * half / c_T
@@ -930,9 +968,9 @@ def element_operator_bounds(
 
     For row-sum lumping, ``Σ_j |Σ_e Aᵉ_ij| / Σ_e mᵉ_i ≤ max_e Σ_j |Aᵉ_ij| / mᵉ_i``,
     so element-level bounds of each region's (uniform) cell bound the solver's
-    assembled values from above. The sponge indicator is bounded by 1, or by 2
-    in halfspace regions where lateral and vertical sponges overlap; integrands
-    are bounded entry-wise by their absolute values.
+    assembled values from above. The sponge indicator is bounded by the number of
+    active sponge axes (lateral when ``absorb_length > 0``, plus vertical in
+    halfspace regions); integrands are bounded entry-wise by their absolute values.
 
     Returns
     -------
@@ -965,7 +1003,8 @@ def element_operator_bounds(
             k_rows = _tensor_row_sums(weights, strain, stiffness, absolute_integrand=False)
             abs_k_rows = _tensor_row_sums(weights, strain, stiffness, absolute_integrand=True)
         bound_k = max(bound_k, float(np.max(k_rows / mass_rows)))
-        indicator = 2.0 if region.get("is_halfspace") else 1.0
+        has_lateral = float(float(cfg.get("absorb_length") or 0.0) > 0.0)
+        indicator = has_lateral + float(bool(region.get("is_halfspace")))
         damping_rows = indicator * (alpha * abs_mass_rows + beta * abs_k_rows)
         if region["material_model"] == "viscoelastic":  # exact: Cv is not indicator-weighted
             damping_rows = damping_rows + _tensor_row_sums(

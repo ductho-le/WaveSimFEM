@@ -472,10 +472,15 @@ def test_array_rk4_cuda_request_never_silently_falls_back(monkeypatch):
         _destroy(ops)
 
 
+@pytest.mark.gpu
 def test_array_rk4_cuda_matches_cpu_when_available():
+    import os
+
     from wavesimfem.device import is_cupy_available
 
     if not is_cupy_available():
+        if os.environ.get("WAVESIM_REQUIRE_CUDA_BACKENDS"):
+            pytest.fail("WAVESIM_REQUIRE_CUDA_BACKENDS is set but CuPy/CUDA is unavailable")
         pytest.skip("A CuPy CUDA device is required for the accelerator comparison")
     ops = _operators(scale=1e9)
     initial, _, _ = _mode_initial(ops, 1e9)
@@ -697,4 +702,58 @@ def test_array_rk4_single_field_matches_petsc_and_expm(active_field):
     finally:
         arr.destroy()
         ref.destroy()
+        _destroy(ops)
+
+
+def test_unforced_array_rk4_performs_zero_host_uploads():
+    """CoupledArrayRK4(forcing=None) must not upload zero forcing arrays during stepping."""
+    ops = _operators(damping=0.2)
+    initial, _, _ = _mode_initial(ops)
+    stepper = CoupledArrayRK4(ops, initial=initial, forcing=None, device="cpu")
+    try:
+        uploads: list[tuple[int, ...]] = []
+        orig_from_host = stepper.backend.from_host
+
+        def tracked_from_host(arr):
+            uploads.append(np.asarray(arr).shape)
+            return orig_from_host(arr)
+
+        stepper.backend.from_host = tracked_from_host
+        for i in range(5):
+            stepper.step(i * 0.005, 0.005)
+        assert uploads == []
+        assert stepper.all_finite()
+    finally:
+        stepper.destroy()
+        _destroy(ops)
+
+
+def test_coupled_newmark_validates_stability_and_frees_unused_matrices(monkeypatch):
+    """CoupledNewmark validates unconditional stability and avoids retaining dead LU/block mats."""
+    import wavesimfem.acoustic_time as at
+
+    ops = _operators(damping=0.1)
+    try:
+        with pytest.raises(ValueError, match="beta"):
+            CoupledNewmark(ops, dt=0.01, gamma=0.5, beta=0.1)
+
+        mass_solver_calls = 0
+        orig_mass_solver = at._ScaledMassSolver
+
+        def tracked_mass_solver(*args, **kwargs):
+            nonlocal mass_solver_calls
+            mass_solver_calls += 1
+            return orig_mass_solver(*args, **kwargs)
+
+        monkeypatch.setattr(at, "_ScaledMassSolver", tracked_mass_solver)
+        with CoupledNewmark(ops, dt=0.01) as nm:
+            # Zero initial state + zero forcing skips mass LU factorization entirely.
+            assert mass_solver_calls == 0
+            # Monolithic LU destroys the temporary block matrices and MatNest after factorization.
+            if nm._flat_solution is not None:
+                assert nm._solution is None and nm._rhs is None
+                assert nm._A.getType() != "nest"
+            nm.step(0.0, 0.01)
+            assert nm.all_finite()
+    finally:
         _destroy(ops)

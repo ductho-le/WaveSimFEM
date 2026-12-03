@@ -634,10 +634,12 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
         raise ValueError("source_boundary: interface requires excitation.source_y")
     names = {r["name"]: r for r in summary["all_regions"]}
     if len(names) != len(summary["all_regions"]) and (
-        cfg.get("source_region") is not None or cfg.get("sensor_region") is not None
+        summary["has_acoustic"]
+        or cfg.get("source_region") is not None
+        or cfg.get("sensor_region") is not None
     ):
         raise ValueError(
-            "Material region names must be unique when selecting a source or sensor region"
+            "Material region names must be unique for acoustic runs or when selecting a source or sensor region"
         )
     for key in ("source_region", "sensor_region"):
         name = cfg.get(key)
@@ -784,10 +786,20 @@ def _resolve_automatic_values(cfg: dict[str, Any], summary: Mapping[str, Any]) -
         cfg["disp_f_max"] = max(2.0 * f0, 1.5 * cfg["disp_f_min"])
     if cfg["disp_k_min"] is None:
         cfg["disp_k_min"] = 0.0
+    k_nyquist = np.pi / cfg["sensor_pitch"]
+    if cfg.get("run_postprocess", True) and cfg["disp_k_min"] >= k_nyquist:
+        raise ValueError(
+            f"'postprocess.k_min' ({cfg['disp_k_min']:g} rad/m) must be below spatial "
+            f"Nyquist ({k_nyquist:g} rad/m for sensor_pitch={cfg['sensor_pitch']:g} m)"
+        )
     if cfg["disp_k_max"] is None:
-        k_nyquist = np.pi / cfg["sensor_pitch"]
         k_wave = 2.0 * np.pi / sizing_wavelength(cfg, summary, cfg["disp_f_max"])
-        cfg["disp_k_max"] = float(max(min(k_wave, k_nyquist), 1.5 * cfg["disp_k_min"]))
+        if cfg["disp_k_min"] < k_nyquist:
+            cfg["disp_k_max"] = float(min(k_nyquist, max(k_wave, 1.5 * cfg["disp_k_min"])))
+            if cfg["disp_k_max"] <= cfg["disp_k_min"]:
+                cfg["disp_k_max"] = float(k_nyquist)
+        else:
+            cfg["disp_k_max"] = float(max(k_wave, 1.5 * cfg["disp_k_min"]))
     _resolve_dispersion_limits(cfg)  # re-check ordering with the automatic values
 
 
@@ -1123,8 +1135,8 @@ solver:
   precision: "double"           # Explicit device engine: "double" or "single"
 
 geometry:
-  sensing_length: 0.30          # [m] Pristine observation region length
-  absorb_length: 0.15           # [m] Lateral sponge width; zero allowed for acoustic configurations
+  sensing_length: 0.08          # [m] Pristine observation region length
+  absorb_length: 0.03           # [m] Lateral sponge width; zero allowed for acoustic configurations
 
 structure:
   # Modes: "1_layer", "N_layers", "halfspace", "plate_on_halfspace", "plate_in_halfspaces"
@@ -1158,7 +1170,7 @@ excitation:
   source_y: null                # [m] Required with source_boundary: interface
   source_region: null           # Region name: required for acoustic_volume; selects an interface side
   source_type: "ricker"         # "ricker" (broadband) or "tone_burst" (Hann-windowed, narrowband)
-  f_center: 1.0e6               # [Hz] Centre frequency
+  f_center: 5.0e5               # [Hz] Centre frequency
   n_cycles: null                # tone_burst only: number of cycles (null = 5)
   traction_max: 1.0e6           # [Pa] Peak traction amplitude
   # lambda_ref is the sizing wavelength at f_center: bulk/Rayleigh reference,
@@ -1170,8 +1182,8 @@ excitation:
   # Auto source_x = absorb_length + max(min(max(lambda_ref, width), L_sensing/8), width/2).
 
 mesh:
-  nx: 4000                     # Required exact longitudinal element count; verify mesh convergence
-  ny_per_region: [8]           # Required exact counts, bottom-to-top (including any halfspaces)
+  nx: 640                      # Required exact longitudinal element count; verify mesh convergence
+  ny_per_region: [6]           # Required exact counts, bottom-to-top (including any halfspaces)
   degree: 2                     # Lagrange polynomial order (Q2 quadrilaterals)
   # Frequency and wavelength controls below support time stepping, arrival
   # estimates, source/sensor defaults, and plots; they never change mesh counts.

@@ -73,8 +73,8 @@ def _branches(case, cfg, structure):
         ]
     if case == "02":
         return [
-            _power_branch("Slow sandwich packet", f0, 2100, 0.18, 1.0, -0.55j, 14.0),
-            _power_branch("Fast sandwich packet", f0, 4800, -0.08, 0.45, 1.8j, 4.0),
+            _power_branch("Slow CFRP laminate packet", f0, 2100, 0.18, 1.0, -0.55j, 14.0),
+            _power_branch("Fast CFRP laminate packet", f0, 4800, -0.08, 0.45, 1.8j, 4.0),
         ]
     if case == "03":
         region = structure["bottom_halfspace"]

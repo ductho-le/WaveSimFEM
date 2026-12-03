@@ -174,7 +174,49 @@ def test_explicit_simulation_device_and_precision(tmp_path, precision):
         },
     }
     path, _ = run_simulation(cfg=config)
+    expected_precision = "float32" if precision == "single" else "float64"
+    expected_dtype = np.float32 if precision == "single" else np.float64
+    saved = load_config(str(out_dir / "simulation_config.yaml"))
+    assert saved["runtime"]["engine"] == "scipy"
+    assert saved["runtime"]["precision"] == expected_precision
     with np.load(path) as data:
+        assert data["sensor_data_x"].dtype == expected_dtype
+        assert data["sensor_data_y"].dtype == expected_dtype
         assert np.isfinite(data["sensor_data_y"]).all()
         assert np.max(abs(data["sensor_data_y"])) > 0
         assert data["times"][-1] == pytest.approx(5e-6)
+
+
+def test_simulation_quick_plot_writes_png(tmp_path):
+    config = {
+        "solver_type": "explicit",
+        "device": "cpu",
+        "sensing_length": 0.01,
+        "absorb_length": 0.003,
+        "f_center": 5e5,
+        "source_x": 0.004,
+        "sensor_offset": 0.001,
+        "sensor_pitch": 0.001,
+        "n_sensors": 4,
+        "duration": 5e-6,
+        "max_frequency": 5e5,
+        "nx": 10,
+        "ny_per_region": [2],
+        "CFL": 0.8,
+        "degree": 1,
+        "run_postprocess": True,
+        "quick_plot": True,
+        "usetex": False,
+        "output_dir": str(tmp_path),
+        "structure_mode": "1_layer",
+        "single_layer": {
+            "thickness": 0.001,
+            "rho": 2700.0,
+            "E": 70e9,
+            "nu": 0.33,
+            "material_model": "isotropic",
+        },
+    }
+    run_simulation(cfg=config)
+    quick = tmp_path / "quick_results.png"
+    assert quick.is_file() and quick.stat().st_size > 0

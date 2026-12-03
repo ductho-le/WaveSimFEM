@@ -260,3 +260,99 @@ def test_lamb_report_handles_low_max_frequency_and_omitted_archive_metadata(tmp_
     with np.load(tmp_path / "low_out" / "lamb_modes" / "modal_signals.npz") as signals:
         assert np.isfinite(signals["curves"]).all()
         assert (signals["curves"][:, 1:3] > 0).all()
+
+
+def test_s0_wavenumber_lame_crossing_zero_poisson_and_high_frequency():
+    """S0 remains accurate through the nu=0 Lame crossing and at high frequency without overflow."""
+    import warnings
+
+    ct = 3600.0
+    h = 0.003
+    # nu = 0 -> c_L = sqrt(2) * c_T; Lame frequency is s = pi / sqrt(2)
+    cl_zero_nu = ct * np.sqrt(2.0)
+    f_lame = ct / (h * np.sqrt(2.0))
+    for delta in (-1e-4, -1e-6, 0.0, 1e-6, 1e-4):
+        f = f_lame * (1.0 + delta)
+        k = s0_wavenumber(f, h, cl_zero_nu, ct)
+        c_phase = 2.0 * np.pi * f / k
+        if delta == 0.0:
+            assert c_phase == pytest.approx(cl_zero_nu, rel=1e-6)
+        else:
+            assert c_phase == pytest.approx(cl_zero_nu, rel=2e-3)
+        w = 2.0 * np.pi * f
+        p = np.sqrt((w / cl_zero_nu) ** 2 - k * k + 0j)
+        q = np.sqrt((w / ct) ** 2 - k * k + 0j)
+        lhs = (q * q - k * k) ** 2 * np.cos(p * h / 2.0) * np.sin(q * h / 2.0)
+        rhs = -4.0 * k * k * p * q * np.sin(p * h / 2.0) * np.cos(q * h / 2.0)
+        scale = max(abs(lhs), abs(rhs), k**4, 1.0)
+        assert abs(lhs - rhs) / scale < 1e-8
+
+    # Very small positive and negative Poisson's ratios near Lame crossing
+    for nu in (-1e-6, 1e-6):
+        cl = ct * np.sqrt(2.0 * (1.0 - nu) / (1.0 - 2.0 * nu))
+        k = s0_wavenumber(f_lame, h, cl, ct)
+        c_phase = 2.0 * np.pi * f_lame / k
+        assert ct < c_phase < 1.6 * ct
+
+    # High-frequency near-lower-bound c_L/c_T = 1.2 (nu ≈ -0.69): no overflow or RuntimeWarning
+    cl_low = 1.2 * ct
+    f_high = 25.0 * ct / (np.pi * h)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        k_hi = s0_wavenumber(f_high, h, cl_low, ct)
+    c_r = compute_rayleigh_speed(ct, c_L=cl_low)
+    assert 2.0 * np.pi * f_high / k_hi == pytest.approx(c_r, rel=1e-3)
+
+
+def test_lamb_and_rayleigh_reject_unphysical_poisson_ratio():
+    """3D isotropic stability requires c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5)."""
+    with pytest.raises(ValueError, match=r"c_L >"):
+        s0_wavenumber(1e5, 0.003, c_l=1.1 * 3000.0, c_t=3000.0)
+    with pytest.raises(ValueError, match=r"c_L >|isotropic"):
+        a0_wavenumber(1e5, 0.003, c_L=1.1 * 3000.0, c_T=3000.0)
+    with pytest.raises(ValueError, match=r"c_L >|isotropic"):
+        compute_rayleigh_speed(3000.0, c_L=1.1 * 3000.0)
+    with pytest.raises(ValueError, match=r"-1 < nu < 0\.5"):
+        compute_rayleigh_speed(3000.0, nu=1.0)
+    with pytest.raises(ValueError, match=r"-1 < nu < 0\.5"):
+        compute_rayleigh_speed(3000.0, nu=-1.0)
+
+
+def test_lamb_dc_removal_k0_overlap_and_wavenumber_unit(tmp_path, monkeypatch):
+    """separate_fundamentals removes DC, flags k=0 lobe overlap, and report uses 2*pi/k unit."""
+    t = np.arange(512) * 1e-7
+    x = np.arange(401) * 0.0005
+    f = 195312.5
+    ka = a0_wavenumber(f, 0.003, 6200.0, 3120.0)
+    a = np.cos(2 * np.pi * f * t[:, None] - ka * x)
+    # Huge DC bias must not leak into separated modes.
+    r = separate_fundamentals(t, x, a + 100.0, 0.003, 6200.0, 3120.0, [1e5, 3e5])
+    assert abs(float(np.mean(r["A0"]))) < 1e-2
+    assert np.corrcoef(r["A0"].ravel(), a.ravel())[0, 1] > 0.9
+
+    # Short aperture at low frequency puts S0 within the k=0 lobe half-width.
+    x_short = np.arange(16) * 0.001
+    r_short = separate_fundamentals(
+        t, x_short, np.zeros((512, 16)), 0.003, 6200.0, 3120.0, [1e4, 5e4]
+    )
+    assert not r_short["curves"][:, 3].any()
+
+    # Check report figure wavenumber axis uses rad/mm (not rad/um) and reports k=0 overlap.
+    xlabels: list[str] = []
+
+    def capture(fig, *args, **kwargs):
+        xlabels.extend(ax.get_xlabel() for ax in fig.axes)
+        return []
+
+    monkeypatch.setattr("wavesimfem.analysis._save", capture)
+    archive, _, _ = _report_archive(tmp_path)
+    write_lamb_report(archive, output_dir=tmp_path / "unit_out", formats=("png",))
+    assert any("rad/mm" in lbl for lbl in xlabels)
+    assert not any("rad/μm" in lbl for lbl in xlabels)
+
+    short_dir = tmp_path / "short"
+    short_dir.mkdir()
+    short_archive, _, _ = _report_archive(short_dir, unresolved=True)
+    short_report = write_lamb_report(short_archive, output_dir=tmp_path / "short_out", formats=())
+    assert "zero_wavenumber_overlap" in short_report["rejected_bins"]
+    assert short_report["rejected_bins"]["zero_wavenumber_overlap"] > 0

@@ -63,13 +63,19 @@ def build_sensor_interpolation_matrix(
 
     from wavesimfem.numerics import point_evaluation_matrix
 
+    if V.mesh.comm.size != 1:
+        raise RuntimeError("build_sensor_interpolation_matrix is single-process only")
     points = np.asarray(points, dtype=V.mesh.geometry.x.dtype).reshape(-1, 3)
     cells = np.asarray(active_cells, dtype=np.int32)
     n_pts = len(points)
     if n_pts == 0:
         return sp.csr_matrix((0, n_owned_dofs), dtype=np.float64)
-    matrix = point_evaluation_matrix(dolfinx.fem.Function(V), points, cells)[:, :n_owned_dofs]
-    matrix = matrix.tocsr().astype(np.float64, copy=False)
+    full_matrix = point_evaluation_matrix(dolfinx.fem.Function(V), points, cells)
+    if full_matrix.shape[1] != n_owned_dofs:
+        raise ValueError(
+            f"Expected {n_owned_dofs} owned DOFs on a single-rank space, got {full_matrix.shape[1]}"
+        )
+    matrix = full_matrix.tocsr().astype(np.float64, copy=False)
     matrix.data[np.abs(matrix.data) <= 1e-14] = 0.0
     matrix.eliminate_zeros()
     return matrix
@@ -82,6 +88,7 @@ class _NumpyLikeBackend:
     """Backend for array libraries following the NumPy ufunc API (NumPy, CuPy)."""
 
     name = "scipy"
+    needs_scratch = True
 
     def __init__(self, dtype: np.dtype) -> None:
         self.dtype = np.dtype(dtype)
@@ -141,6 +148,7 @@ class _NumpyLikeBackend:
 
 class _CupyBackend(_NumpyLikeBackend):
     name = "cupy"
+    needs_scratch = False
 
     def __init__(self, dtype: np.dtype, device_id: int = 0) -> None:
         super().__init__(dtype)
@@ -191,7 +199,7 @@ class _CupyBackend(_NumpyLikeBackend):
     def axpy(self, out: Any, x: Any, a: float, y: Any) -> None:
         self._axpy_kernel(x, self.dtype.type(a), y, out)
 
-    def add_scaled(self, acc: Any, a: float, y: Any, scratch: Any) -> None:
+    def add_scaled(self, acc: Any, a: float, y: Any, scratch: Any = None) -> None:
         self._add_scaled_kernel(self.dtype.type(a), y, acc)
 
     def force_balance(self, out: Any, f: float, load: Any, r: Any, inv_mass: Any) -> None:
@@ -227,14 +235,17 @@ def make_backend(
 # ---------------------------------------------------------------------------
 # Integrator
 # ---------------------------------------------------------------------------
-def _as_csr(matrix: CsrLike, n: int) -> sp.csr_matrix:
+def _as_csr(matrix: CsrLike, n_cols: int, *, n_rows: int | None = None) -> sp.csr_matrix:
     if isinstance(matrix, tuple):
         indptr, indices, data = matrix
         for name, values in (("indptr", indptr), ("indices", indices)):
             values = np.asarray(values)
             if values.ndim != 1 or values.dtype.kind not in "iu":
                 raise ValueError(f"CSR {name} must be a one-dimensional integer array")
-        matrix = sp.csr_matrix((data, indices, indptr), shape=(n, n))
+        inferred_rows = len(indptr) - 1 if n_rows is None else n_rows
+        if inferred_rows < 0:
+            raise ValueError("CSR indptr must contain at least one element")
+        matrix = sp.csr_matrix((data, indices, indptr), shape=(inferred_rows, n_cols))
     else:
         matrix = sp.csr_matrix(matrix, copy=True)
     matrix.check_format(full_check=True)
@@ -339,8 +350,8 @@ def integrate_explicit_rk4(
         raise ValueError("inv_mass must be strictly positive")
     log = log_func or (lambda _msg: None)
     n = len(inv_mass)
-    K = _as_csr(stiffness, n)
-    C = _as_csr(damping, n)
+    K = _as_csr(stiffness, n, n_rows=n)
+    C = _as_csr(damping, n, n_rows=n)
     S = _as_csr(sensor_matrix, n)
     if K.shape != (n, n) or C.shape != (n, n) or len(load_shape) != n or S.shape[1] != n:
         raise ValueError("Inconsistent operator dimensions")
@@ -350,12 +361,11 @@ def integrate_explicit_rk4(
     n_sensors = n_rows // 2
     stacked = sp.hstack([K, C], format="csr")
     stacked.eliminate_zeros()  # sponge damping vanishes outside the absorbing layers
+    stacked_nnz = stacked.nnz
 
     n_samples = n_steps // sample_every + 1
     times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt)
     host_hist = np.zeros((n_samples if retain_history else 0, n_rows), dtype=backend.dtype)
-    if history_callback is not None:
-        history_callback(times[:1].copy(), np.zeros((1, n_rows), dtype=backend.dtype))
     check_every = report_interval if report_interval > 0 else max(n_steps // 20, 1)
     h2 = 0.5 * dt
 
@@ -363,6 +373,7 @@ def integrate_explicit_rk4(
         t_setup = pytime.perf_counter()
         A = backend.csr(stacked)
         S_dev = backend.csr(S) if n_rows else None
+        del K, C, S, stacked
         inv_m = backend.from_host(inv_mass)
         load = backend.from_host(load_shape)
         if not (
@@ -379,12 +390,13 @@ def integrate_explicit_rk4(
         z = backend.zeros(2 * n)  # state [u; v]
         zt = backend.zeros(2 * n)  # stage state
         acc = backend.zeros(2 * n)  # RK accumulator
-        scratch = backend.zeros(2 * n)
+        scratch = backend.zeros(2 * n) if getattr(backend, "needs_scratch", True) else None
         a = backend.zeros(n)  # acceleration
         u, v = z[:n], z[n:]
         ut, vt = zt[:n], zt[n:]
         du, dv = acc[:n], acc[n:]
-        a_scr = scratch[n:]
+        u_scr = scratch[:n] if scratch is not None else None
+        a_scr = scratch[n:] if scratch is not None else None
 
         sample_bytes = n_rows * backend.dtype.itemsize if n_rows else times.dtype.itemsize
         chunk_rows = int(min(n_samples - 1 or 1, max(1, history_chunk_bytes // sample_bytes)))
@@ -392,7 +404,7 @@ def integrate_explicit_rk4(
         backend.synchronize()
         log(
             f"  [{backend.name}] {backend.dtype.name} | DOFs: {n:,} | operator nnz: "
-            f"{stacked.nnz:,} | sensors: {n_sensors} | setup "
+            f"{stacked_nnz:,} | sensors: {n_sensors} | setup "
             f"{(pytime.perf_counter() - t_setup) * 1e3:.1f} ms"
         )
 
@@ -413,6 +425,8 @@ def integrate_explicit_rk4(
                 if history_callback is not None:
                     history_callback(times[first : last_row + 1].copy(), values)
 
+        if history_callback is not None:
+            history_callback(times[:1].copy(), np.zeros((1, n_rows), dtype=backend.dtype))
         if snapshot_callback is not None:
             snapshot_callback(0, 0.0, backend.to_host(u))
         t_loop = pytime.perf_counter()
@@ -428,13 +442,13 @@ def integrate_explicit_rk4(
             backend.axpy(ut, u, h2, v)
             backend.axpy(vt, v, h2, a)
             acceleration(zt, t + h2)
-            backend.add_scaled(du, 2.0, vt, scratch[:n])
+            backend.add_scaled(du, 2.0, vt, u_scr)
             backend.add_scaled(dv, 2.0, a, a_scr)
             # Stage 3: ut uses k2u (= vt) before vt is overwritten with k3u
             backend.axpy(ut, u, h2, vt)
             backend.axpy(vt, v, h2, a)
             acceleration(zt, t + h2)
-            backend.add_scaled(du, 2.0, vt, scratch[:n])
+            backend.add_scaled(du, 2.0, vt, u_scr)
             backend.add_scaled(dv, 2.0, a, a_scr)
             # Stage 4
             backend.axpy(ut, u, dt, vt)

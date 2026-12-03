@@ -54,7 +54,20 @@ JUNK_FILES: tuple[str, ...] = (
 )
 #: Directory names that are never descended into or deleted.
 PROTECTED_DIRS: frozenset[str] = frozenset(
-    {".git", ".hg", ".svn", ".venv", "venv", "env", "ENV", ".dev", "node_modules"}
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "env",
+        "ENV",
+        "venv.bak",
+        "env.bak",
+        ".dev",
+        "node_modules",
+        "manuscript",
+    }
 )
 
 
@@ -63,7 +76,7 @@ def _matches(name: str, patterns: tuple[str, ...]) -> bool:
 
 
 def repository_root(start: Path) -> Path:
-    """Return the Git top-level directory containing ``start`` (or ``start`` itself)."""
+    """Return the Git top-level directory containing ``start``; raise outside Git."""
     try:
         out = subprocess.run(
             ["git", "rev-parse", "--show-toplevel"],
@@ -72,19 +85,19 @@ def repository_root(start: Path) -> Path:
             capture_output=True,
             text=True,
         )
-    except (OSError, subprocess.CalledProcessError):
-        return start.resolve()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Unable to determine Git repository root from {start}: {exc}") from exc
     return Path(out.stdout.strip()).resolve()
 
 
 def tracked_paths(root: Path) -> frozenset[str]:
-    """Return repository-relative POSIX paths of every Git-tracked file (empty outside Git)."""
+    """Return repository-relative POSIX paths of every Git-tracked file."""
     try:
         out = subprocess.run(
             ["git", "ls-files", "-z"], cwd=root, check=True, capture_output=True, text=True
         )
-    except (OSError, subprocess.CalledProcessError):
-        return frozenset()
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise RuntimeError(f"Unable to list Git-tracked files in {root}: {exc}") from exc
     return frozenset(path for path in out.stdout.split("\0") if path)
 
 
@@ -108,7 +121,7 @@ def find_junk(root: Path, tracked: frozenset[str] = frozenset()) -> Iterator[Pat
         keep: list[str] = []
         for name in sorted(dirnames):
             rel = name if at_root else f"{rel_dir}/{name}"
-            if name in PROTECTED_DIRS or (at_root and fnmatch.fnmatchcase(name, "results_*")):
+            if name in PROTECTED_DIRS or fnmatch.fnmatchcase(name, "results_*"):
                 continue
             is_junk = _matches(name, JUNK_DIRS) or (at_root and name in ROOT_JUNK_DIRS)
             if is_junk and rel not in tracked_dirs:
@@ -149,10 +162,30 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--root", type=Path, default=None, help="directory to clean (default: Git top level)"
     )
+    parser.add_argument(
+        "--allow-non-git",
+        action="store_true",
+        help="allow cleaning a directory outside Git without tracked-file protection",
+    )
     args = parser.parse_args(argv)
 
-    root = (args.root or repository_root(Path.cwd())).resolve()
-    tracked = tracked_paths(root)
+    try:
+        if args.root is not None:
+            root = args.root.resolve()
+            try:
+                tracked = tracked_paths(root)
+            except RuntimeError as exc:
+                if not args.allow_non_git:
+                    raise RuntimeError(
+                        f"{exc} (pass --allow-non-git to clean outside a Git worktree)"
+                    ) from exc
+                tracked = frozenset()
+        else:
+            root = repository_root(Path(__file__).resolve().parents[1])
+            tracked = tracked_paths(root)
+    except RuntimeError as exc:
+        print(f"clean-junk: error: {exc}", file=sys.stderr)
+        return 1
     verb = "Would remove" if args.dry_run else "Removed"
 
     count = freed = 0

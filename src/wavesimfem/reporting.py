@@ -147,7 +147,7 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
         f0 = f0 or 1.0e6
         lambda_ref = (c_R or summary["c_wave_min"]) / f0
         is_fluid_hs = hs.get("is_fluid", False)
-        wav_lbl = "λ_f" if is_fluid_hs else "λ_R"
+        wav_lbl = "λ_f" if is_fluid_hs else ("λ_R" if c_R is not None else "λ_ref")
         log(
             f"  Halfspace exterior surface: y = 0 (total depth {fmt_length(summary['H_domain'])}, "
             f"y ∈ {_span(summary['y_min'], 0.0)})"
@@ -163,9 +163,14 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
                 f"  Wave speeds: c_L = {summary['c_L_min']:.1f} m/s, "
                 f"c_T = {summary['c_T_min']:.1f} m/s{c_r_msg}"
             )
-            log(
-                f"  Rayleigh wavelength:    λ_R ≈ {fmt_length(lambda_ref)} (at f₀ = {fmt_frequency(f0)})"
-            )
+            if c_R is not None:
+                log(
+                    f"  Rayleigh wavelength:    λ_R ≈ {fmt_length(lambda_ref)} (at f₀ = {fmt_frequency(f0)})"
+                )
+            else:
+                log(
+                    f"  Reference wavelength:   λ_ref ≈ {fmt_length(lambda_ref)} (at f₀ = {fmt_frequency(f0)})"
+                )
         log(
             f"  Clean halfspace depth:  {fmt_length(h_clean)} ({h_clean / lambda_ref:.1f} {wav_lbl})"
         )

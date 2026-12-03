@@ -1,5 +1,5 @@
 # Soft soil layer over bedrock: seismic surface waves (MASW site characterisation)
-# A vertical impact generates dispersive Rayleigh waves, approaching bedrock
+# An oblique surface load (45 deg) generates dispersive Rayleigh waves, approaching bedrock
 # speed (~1.1 km/s) at low frequency and soil speed (~187 m/s) at high frequency.
 # Bedrock P-waves (wavelength ≈ 160 m at f0) exceed the bottom sponge depth,
 # so late bedrock arrivals are only partially absorbed.

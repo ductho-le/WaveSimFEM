@@ -129,16 +129,22 @@ class PetscRK4:
         source: Callable[[float], float],
     ) -> None:
         self.K, self.C, self.source = stiffness, damping, source
-        self._inv_mass = stiffness.createVecLeft()
-        self._inv_mass.array[:] = inv_mass
-        self._load = stiffness.createVecLeft()
-        self._load.array[:] = load
-        names = ("u", "v", "_ut", "_vt", "_du", "_dv", "_a")
-        for name in names:
-            vec = stiffness.createVecLeft()
-            vec.set(0.0)
-            setattr(self, name, vec)
-        self._vectors = [self._inv_mass, self._load, *(getattr(self, n) for n in names)]
+        self._vectors: list[Any] = []
+        try:
+            self._inv_mass = stiffness.createVecLeft()
+            self._vectors.append(self._inv_mass)
+            self._inv_mass.array[:] = inv_mass
+            self._load = stiffness.createVecLeft()
+            self._vectors.append(self._load)
+            self._load.array[:] = load
+            for name in ("u", "v", "_ut", "_vt", "_du", "_dv", "_a"):
+                vec = stiffness.createVecLeft()
+                self._vectors.append(vec)
+                vec.set(0.0)
+                setattr(self, name, vec)
+        except Exception:
+            self.destroy()
+            raise
 
     def _acceleration(self, u: Any, v: Any, t: float) -> Any:
         a = self._a
@@ -178,8 +184,14 @@ class PetscRK4:
 
     def destroy(self) -> None:
         """Release the PETSc work vectors."""
-        for vec in self._vectors:
-            vec.destroy()
+        while self._vectors:
+            self._vectors.pop().destroy()
+
+    def __enter__(self) -> PetscRK4:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.destroy()
 
 
 def sample_stride(
@@ -236,12 +248,28 @@ def operator_bound(matrix: Any, mass: np.ndarray) -> float:
 
 def time_grid(duration: float, requested_dt: float) -> tuple[float, int]:
     """Fit an integer number of steps to the exact requested duration."""
-    if not (
-        np.isfinite(duration) and duration > 0 and np.isfinite(requested_dt) and requested_dt > 0
+    if (
+        isinstance(duration, (bool, np.bool_))
+        or isinstance(requested_dt, (bool, np.bool_))
+        or not (
+            np.isfinite(duration)
+            and duration > 0
+            and np.isfinite(requested_dt)
+            and requested_dt > 0
+        )
     ):
         raise ValueError("duration and time step must be finite and positive")
-    steps = max(1, int(np.ceil(duration / requested_dt)))
-    return duration / steps, steps
+    ratio = float(duration) / float(requested_dt)
+    nearest = round(ratio)
+    if (
+        nearest >= 1
+        and abs(ratio - nearest) <= 1e-12 * max(1.0, ratio)
+        and float(duration) / nearest <= float(requested_dt)
+    ):
+        steps = int(nearest)
+    else:
+        steps = max(1, int(np.ceil(ratio)))
+    return float(duration) / steps, steps
 
 
 def point_evaluation_matrix(function: Any, points: np.ndarray, cells: np.ndarray) -> Any:
@@ -324,7 +352,13 @@ class PointSensors:
         self.comm = domain.comm
         points_arr = np.asarray(points, dtype=domain.geometry.x.dtype)
         cells = np.arange(domain.topology.index_map(domain.topology.dim).size_local, dtype=np.int32)
-        tree = geometry.bb_tree(domain, domain.topology.dim, entities=cells, padding=1e-12)
+        coords = domain.geometry.x
+        scale = max(
+            float(np.ptp(coords)) if len(coords) else 0.0,
+            float(np.max(np.abs(points_arr))) if len(points_arr) else 0.0,
+        )
+        padding = max(1e-12, 1e-9 * scale)
+        tree = geometry.bb_tree(domain, domain.topology.dim, entities=cells, padding=padding)
         candidates = geometry.compute_collisions_points(tree, points_arr)
         collisions = geometry.compute_colliding_cells(domain, candidates, points_arr)
         local_cells = np.array(
@@ -400,23 +434,47 @@ class PointSensors:
         ):
             raise ValueError("History times, dtype and chunk budget must agree across ranks")
         n_times = local.shape[0]
+        max_mpi_count = int(np.iinfo(np.int32).max)
+        if self.count > max_mpi_count:
+            raise ValueError(f"Sensor count {self.count} exceeds MPI 32-bit count limit")
         owners = np.asarray(self.comm.gather(len(self.indices), root=0) or [], dtype=np.int64)
         all_indices = self.comm.gather(self.indices, root=0)
-        rows = max(1, chunk_bytes // max(1, self.count * local.dtype.itemsize))
+        max_rows_mpi = max(1, max_mpi_count // max(1, self.count))
+        rows = min(max_rows_mpi, max(1, chunk_bytes // max(1, self.count * local.dtype.itemsize)))
         mpi_dtype = from_numpy_dtype(local.dtype)
         if (
             self.comm.rank == 0
             and out is not None
             and (
-                out.shape != (n_times, self.count)
+                not isinstance(out, np.ndarray)
+                or out.shape != (n_times, self.count)
                 or out.dtype != local.dtype
                 or not out.flags.writeable
             )
         ):
-            error = "Gather output must be writable with the global history shape and dtype"
+            error = (
+                "Gather output must be a writable ndarray with the global history shape and dtype"
+            )
         error = self.comm.bcast(error, root=0)
         if error is not None:
             raise ValueError(error)
+        if self.comm.size == 1:
+            identity = np.array_equal(self.indices, np.arange(self.count))
+            if out is None:
+                if identity:
+                    return local.copy()
+                result = np.empty((n_times, self.count), dtype=local.dtype)
+                result[:, self.indices] = local
+                return result
+            if out is local and identity:
+                return out
+            for first in range(0, n_times, rows):
+                last = min(first + rows, n_times)
+                if identity:
+                    out[first:last] = local[first:last]
+                else:
+                    out[first:last, self.indices] = local[first:last]
+            return out
         if self.comm.rank == 0:
             result = np.empty((n_times, self.count), dtype=local.dtype) if out is None else out
             indices = np.concatenate(all_indices).astype(np.intp)
@@ -446,8 +504,14 @@ def validate_tensor(
     a, b, c, d, e, f = values_arr
     matrix = np.array([[a, b, c], [b, d, e], [c, e, f]])
     eig = np.linalg.eigvalsh(matrix)
-    if (positive and eig[0] <= 0) or (not positive and eig[0] < -1e-12 * max(1.0, abs(eig[-1]))):
-        raise ValueError(f"{name} must be positive {'definite' if positive else 'semidefinite'}")
+    if positive:
+        if eig[0] <= 0:
+            raise ValueError(f"{name} must be positive definite")
+    elif eig[-1] <= 0:
+        if eig[0] < 0:
+            raise ValueError(f"{name} must be positive semidefinite")
+    elif eig[0] < -1e-12 * abs(eig[-1]):
+        raise ValueError(f"{name} must be positive semidefinite")
     return matrix
 
 
@@ -467,8 +531,16 @@ def dispersion_spectrum(
     """
     values_arr = np.asarray(values)
     times_arr, positions_arr = np.asarray(times), np.asarray(positions)
-    if values_arr.shape != (len(times_arr), len(positions_arr)) or min(values_arr.shape) < 3:
-        raise ValueError("Dispersion requires at least three times and three sensors")
+    if (
+        values_arr.ndim != 2
+        or times_arr.ndim != 1
+        or positions_arr.ndim != 1
+        or values_arr.shape != (len(times_arr), len(positions_arr))
+        or min(values_arr.shape) < 3
+    ):
+        raise ValueError(
+            "Dispersion requires a 2D array with at least three times and three sensors"
+        )
     if not np.isfinite(values_arr).all():
         raise ValueError("Dispersion input must be finite")
     for coordinates in (times_arr, positions_arr):

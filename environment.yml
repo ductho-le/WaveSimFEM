@@ -9,13 +9,15 @@ dependencies:
   - petsc4py=3.24.*
   - mpi4py
   - mpich
-  - numpy
-  - scipy
-  - matplotlib
+  - numpy>=1.26
+  - scipy>=1.12
+  - matplotlib>=3.8
   - pyyaml>=6
   # Development / CI
   - pytest>=8
   - pytest-cov
   - ruff=0.16.9  # keep in sync with .pre-commit-config.yaml and CI
+  - setuptools>=77
+  - packaging>=24
   - python-build
   - pip

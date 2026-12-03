@@ -137,10 +137,12 @@ jobs:
       - name: Pure-Python and array backend tests
         run: >-
           python -m pytest -q -m "not gpu and not slow"
+          tests/test_acoustic_contract.py
           tests/test_analysis.py
           tests/test_backend_validation.py
           tests/test_benchmark.py
           tests/test_characterisation.py
+          tests/test_config.py
           tests/test_empty_streaming.py
           tests/test_figure_style.py
           tests/test_lamb.py
@@ -148,6 +150,7 @@ jobs:
           tests/test_postprocessing_quality.py
           tests/test_reference_template.py
           tests/test_release_checks.py
+          tests/test_sizing_contract.py
           tests/test_structure_analysis.py
           tests/test_units_sources.py
           tests/test_wave_reports.py
