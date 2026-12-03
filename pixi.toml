@@ -1,0 +1,65 @@
+# Native Linux/macOS environment managed by Pixi (https://pixi.sh) — no manual
+# Conda installation required.
+#
+# Quick start:
+#   pixi run wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run
+#   pixi run wavesim -c configs/01_plate_aluminum_lamb.yaml
+#   pixi run -e cuda wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda  # Linux NVIDIA GPU
+#   pixi run -e dev test-fast
+
+[workspace]
+name = "wavesimfem"
+channels = ["conda-forge"]
+platforms = ["linux-64", "linux-aarch64", "osx-64", "osx-arm64"]
+
+[dependencies]
+# Keep version pins in sync with environment.yml.
+python = ">=3.11,<3.13"
+fenics-dolfinx = "==0.10.0"
+petsc = "3.24.*"
+petsc4py = "3.24.*"
+mpi4py = "*"
+mpich = "*"
+numpy = ">=1.26"
+scipy = ">=1.12"
+matplotlib = ">=3.8"
+pyyaml = ">=6"
+setuptools = ">=77"
+pip = "*"
+
+[pypi-dependencies]
+wavesimfem = { path = ".", editable = true }
+
+[tasks]
+wavesim = "wavesim"
+dry-run = "wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run"
+example = "wavesim -c configs/01_plate_aluminum_lamb.yaml"
+
+# Optional development & CI tooling
+[feature.dev.dependencies]
+pytest = ">=8"
+pytest-cov = ">=5"
+ruff = "==0.16.9"  # keep in sync with pyproject.toml, environment.yml, .pre-commit-config.yaml, and CI
+packaging = ">=24"
+python-build = "*"
+twine = ">=6"
+pre-commit = ">=3.7"
+
+[feature.dev.tasks]
+test = "python -m pytest"
+test-fast = "python -m pytest -m 'not slow'"
+lint = "ruff check src tests tools"
+format-check = "ruff format --check src tests tools"
+
+# Optional NVIDIA CUDA 12 GPU environment (Linux only; bundles CUDA 12 runtime wheels)
+[feature.cuda]
+platforms = ["linux-64", "linux-aarch64"]
+system-requirements = { cuda = "12" }
+
+[feature.cuda.pypi-dependencies]
+cupy-cuda12x = { version = ">=13", extras = ["ctk"] }
+
+[environments]
+default = { solve-group = "default" }
+dev = { features = ["dev"], solve-group = "default" }
+cuda = { features = ["cuda"], solve-group = "cuda" }

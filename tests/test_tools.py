@@ -50,6 +50,7 @@ KEEP = [
     "venv.bak/lib/keep.pyc",
     ".dev/scratch/.DS_Store",  # protected scratch area
     ".venv/lib/x.pyc",  # virtual environments are never touched
+    ".pixi/envs/default/lib/x.pyc",  # Pixi environments are never touched
     "src/build/keep.txt",  # build/ is junk only at the repository root
 ]
 

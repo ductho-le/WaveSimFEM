@@ -143,6 +143,7 @@ jobs:
           tests/test_benchmark.py
           tests/test_characterisation.py
           tests/test_config.py
+          tests/test_containers.py
           tests/test_empty_streaming.py
           tests/test_figure_style.py
           tests/test_lamb.py

@@ -1,0 +1,69 @@
+Bootstrap: docker
+From: ghcr.io/fenics/dolfinx/dolfinx:v0.10.0
+
+%labels
+    Author Ductho Le
+    Source https://github.com/ductho-le/WaveSimFEM
+    License MIT
+    DOLFINx 0.10.0
+    Variant cuda12
+
+%help
+    WaveSimFEM (NVIDIA CUDA 12 + CPU/MPI) Apptainer / Singularity container.
+
+    Bundles CuPy and the CUDA 12 component toolkit wheels (runtime, NVRTC,
+    cuSPARSE, cuBLAS) so only an NVIDIA driver on the host is required.
+
+    Build from the WaveSimFEM repository root:
+        apptainer build wavesimfem-cuda.sif containers/Apptainer.cuda.def
+
+    Or pull the pre-built image directly from GitHub Container Registry:
+        apptainer pull wavesimfem-cuda.sif docker://ghcr.io/ductho-le/wavesimfem:cuda
+
+    Run on an NVIDIA GPU node (`--nv` exposes the host GPU driver):
+        apptainer run --nv wavesimfem-cuda.sif -c configs/01_plate_aluminum_lamb.yaml --device cuda
+        apptainer exec --nv wavesimfem-cuda.sif \
+            wavesim -c /opt/wavesimfem/configs/08_fluid_solid_acoustic.yaml --device cuda
+
+%files
+    pyproject.toml /tmp/wavesimfem-src/pyproject.toml
+    README.md /tmp/wavesimfem-src/README.md
+    LICENSE /tmp/wavesimfem-src/LICENSE
+    src /tmp/wavesimfem-src/src
+    configs /opt/wavesimfem/configs
+
+%post
+    set -eu
+    export PATH="/dolfinx-env/bin:${PATH}"
+    export VIRTUAL_ENV="/dolfinx-env"
+
+    python -c "import numpy; print(f'numpy=={numpy.__version__}')" > /tmp/constraints.txt
+    pip install --no-cache-dir -c /tmp/constraints.txt /tmp/wavesimfem-src "cupy-cuda12x[ctk]>=13"
+    rm -rf /tmp/wavesimfem-src /tmp/constraints.txt
+
+%environment
+    export MPLBACKEND=Agg
+    export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}"
+    export OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}"
+    export MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
+    export NUMEXPR_NUM_THREADS="${NUMEXPR_NUM_THREADS:-1}"
+    export BLIS_NUM_THREADS="${BLIS_NUM_THREADS:-1}"
+    export PYTHONDONTWRITEBYTECODE=1
+    export PYTHONUNBUFFERED=1
+    if [ -z "${HOME:-}" ] || [ ! -d "${HOME}" ] || [ ! -w "${HOME}" ]; then
+        _uid="$(id -u)"
+        _cache_root="${TMPDIR:-/tmp}/wavesimfem-${_uid}"
+        mkdir -p "${_cache_root}/cache" "${_cache_root}/matplotlib" "${_cache_root}/cupy"
+        export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${_cache_root}/cache}"
+        export MPLCONFIGDIR="${MPLCONFIGDIR:-${_cache_root}/matplotlib}"
+        export CUPY_CACHE_DIR="${CUPY_CACHE_DIR:-${_cache_root}/cupy}"
+    fi
+
+%runscript
+    exec wavesim "$@"
+
+%test
+    set -eu
+    wavesim --version
+    python -c "import cupy, cupyx.scipy.sparse, dolfinx, mpi4py, petsc4py, wavesimfem; print('DOLFINx', dolfinx.__version__, '| CuPy', cupy.__version__, '| WaveSimFEM', wavesimfem.__version__)"
+    wavesim -c /opt/wavesimfem/configs/01_plate_aluminum_lamb.yaml --dry-run -q

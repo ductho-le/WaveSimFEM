@@ -5,6 +5,10 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- **Containers & no-Conda packaging**: added multi-target `Dockerfile` (`cpu` default, `cuda` with self-contained `cupy-cuda12x[ctk]`), `.dockerignore`, non-root HPC-safe `containers/entrypoint.sh`, Apptainer / Singularity definitions (`containers/Apptainer.def`, `containers/Apptainer.cuda.def`), native zero-Conda `pixi.toml` manifest, and SHA-pinned `.github/workflows/containers.yml` for automated verification and multi-arch GHCR publishing.
+
 ### Changed
 
 - **Runtime & precision schema**: unified explicit acoustic `runtime` metadata with the elastic solver (`engine`, `precision: "float32"|"float64"`, and coupled operator/damping bounds); single-precision acoustic runs now allocate `float32` sensor histories.

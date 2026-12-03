@@ -29,7 +29,9 @@ def main() -> None:
                 f"wavesim: error: missing FEM runtime dependency '{missing}'.\n"
                 "DOLFINx, PETSc, petsc4py, and mpi4py must be installed from conda-forge:\n"
                 "    conda env create -f environment.yml && conda activate wavesim\n"
-                "    pip install -e .",
+                "    pip install -e .\n"
+                "Or run without Conda via Pixi (`pixi run wavesim ...`) or the Docker / Apptainer\n"
+                "containers (`ghcr.io/ductho-le/wavesimfem:latest`); see README.md.",
                 file=sys.stderr,
             )
             sys.exit(1)

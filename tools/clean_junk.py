@@ -59,6 +59,7 @@ PROTECTED_DIRS: frozenset[str] = frozenset(
         ".hg",
         ".svn",
         ".venv",
+        ".pixi",
         "venv",
         "env",
         "ENV",

@@ -16,8 +16,10 @@ release workflow.
 
 ## Development Setup
 
-DOLFINx, PETSc, `petsc4py`, and `mpi4py` are installed from `conda-forge` via
-[`environment.yml`](../environment.yml):
+DOLFINx, PETSc, `petsc4py`, and `mpi4py` can be installed either with **Conda**
+via [`environment.yml`](../environment.yml) or without managing Conda manually
+using **[Pixi](https://pixi.sh)** via [`pixi.toml`](../pixi.toml)
+(`pixi run -e dev test-fast`, `pixi run -e dev lint`):
 
 ```bash
 # Clone the repository
@@ -92,7 +94,9 @@ pre-commit run clean-junk --hook-stage manual
   modules (`config`, `units`, `sources`, `analysis`, `lamb`, `characterisation`)
   never require DOLFINx, PETSc, or MPI at import time.
 - Keep `ruff==0.16.9` aligned across `pyproject.toml`, `environment.yml`,
-  `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
+  `pixi.toml`, `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
+- Keep `fenics-dolfinx=0.10.0` aligned across `environment.yml`, `pixi.toml`,
+  `Dockerfile`, and `containers/Apptainer*.def`.
 
 ## Running Tests & Verification
 
@@ -193,8 +197,10 @@ extracted from `CHANGELOG.md`.
    ```
 
 5. **GitHub Actions** runs the full release gate before publishing to PyPI
-   (requires PyPI Trusted Publishing configured for the `pypi` environment) and
-   creating the GitHub Release.
+   (requires PyPI Trusted Publishing configured for the `pypi` environment),
+   creating the GitHub Release, and publishing multi-arch CPU + CUDA container
+   images to `ghcr.io/ductho-le/wavesimfem` via
+   [`.github/workflows/containers.yml`](workflows/containers.yml).
 
 ### Versioning
 

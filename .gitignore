@@ -33,6 +33,7 @@ ENV/
 env.bak/
 venv.bak/
 .venv/
+.pixi/
 
 # IDE and Editor files
 .vscode/
@@ -55,6 +56,7 @@ desktop.ini
 /results_*/
 *.bp/
 *.npz
+*.sif
 /.cache/
 .pytest_cache/
 .ruff_cache/

@@ -50,7 +50,76 @@ Describe your layers, material properties, wave source, and virtual sensors in a
 
 ### Step 1 — Install
 
-WaveSimFEM uses Conda (`conda-forge`) to install the DOLFINx / PETSc / MPI finite element stack cleanly on **Linux** and **macOS**:
+Choose whichever workflow fits your machine — **no Conda installation is required** if you use Docker, Apptainer, or Pixi:
+
+#### Option A — Containers (Docker / Apptainer — no Conda or `pip` required)
+
+Pre-built images bundle DOLFINx 0.10.0, PETSc, MPICH, WaveSimFEM, and the 8 flagship configs under `/opt/wavesimfem/configs/` (multi-arch `linux/amd64` + `linux/arm64` for CPU/MPI; `linux/amd64` with self-contained CuPy + CUDA 12 runtime wheels for GPU).
+
+**Docker (Linux, macOS, Windows):**
+
+```bash
+# Run Example 01 directly using bundled configs (no git clone needed; omit --user on Windows)
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+  ghcr.io/ductho-le/wavesimfem:latest \
+  wavesim -c /opt/wavesimfem/configs/01_plate_aluminum_lamb.yaml
+
+# Multi-core CPU (4 MPI ranks)
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+  ghcr.io/ductho-le/wavesimfem:latest \
+  mpiexec -n 4 wavesim -c /opt/wavesimfem/configs/01_plate_aluminum_lamb.yaml
+
+# NVIDIA GPU (CUDA 12; requires host NVIDIA driver + NVIDIA Container Toolkit)
+docker run --rm --gpus all --user "$(id -u):$(id -g)" -v "$PWD:/work" \
+  ghcr.io/ductho-le/wavesimfem:cuda \
+  wavesim -c /opt/wavesimfem/configs/01_plate_aluminum_lamb.yaml --device cuda
+```
+
+**Apptainer / Singularity (HPC clusters & Linux):**
+
+```bash
+# Pull pre-built CPU/MPI image (no root required)
+apptainer pull wavesimfem.sif docker://ghcr.io/ductho-le/wavesimfem:latest
+apptainer exec wavesimfem.sif wavesim -c /opt/wavesimfem/configs/01_plate_aluminum_lamb.yaml
+
+# Pull pre-built NVIDIA CUDA 12 image (`--nv` exposes the host GPU driver)
+apptainer pull wavesimfem-cuda.sif docker://ghcr.io/ductho-le/wavesimfem:cuda
+apptainer exec --nv wavesimfem-cuda.sif \
+  wavesim -c /opt/wavesimfem/configs/08_fluid_solid_acoustic.yaml --device cuda
+```
+
+<details>
+<summary><b>Build Docker or Apptainer images locally from source</b></summary>
+
+From the repository root:
+
+```bash
+# Docker
+docker build -t wavesimfem:cpu .
+docker build --target cuda -t wavesimfem:cuda .
+
+# Apptainer / Singularity
+apptainer build wavesimfem.sif containers/Apptainer.def
+apptainer build wavesimfem-cuda.sif containers/Apptainer.cuda.def
+apptainer test wavesimfem.sif
+```
+
+</details>
+
+#### Option B — Native install without Conda ([Pixi](https://pixi.sh))
+
+On **Linux** and **macOS**, install the single [Pixi](https://pixi.sh) binary and run WaveSimFEM directly — Pixi resolves the `conda-forge` DOLFINx stack automatically into a project-local `.pixi/` folder:
+
+```bash
+git clone https://github.com/ductho-le/WaveSimFEM.git
+cd WaveSimFEM
+pixi run wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run
+
+# Optional: Linux NVIDIA GPU environment (bundles CuPy + CUDA 12 runtime wheels)
+pixi run -e cuda wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda
+```
+
+#### Option C — Conda (`conda-forge`) or existing DOLFINx environment
 
 ```bash
 git clone https://github.com/ductho-le/WaveSimFEM.git
@@ -60,7 +129,7 @@ conda activate wavesim
 pip install -e .
 ```
 
-Already inside a DOLFINx 0.10.0 Conda or Docker environment? Install directly from PyPI:
+Already inside a DOLFINx 0.10.0 Conda or container environment? Install directly from PyPI:
 
 ```bash
 pip install wavesimfem
@@ -262,7 +331,21 @@ mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit
 | `--usetex` / `--no-usetex` | Enable or disable external LaTeX rendering (default: disabled) |
 | `-q` / `-v` / `--version` | Quiet output, verbose debug logs, or print version |
 
-**Minimal SLURM GPU script:**
+**Minimal SLURM GPU script (Apptainer — no Conda required):**
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=wavesim_gpu
+#SBATCH --gres=gpu:1
+#SBATCH --cpus-per-task=4
+#SBATCH --mem=16G
+#SBATCH --time=01:00:00
+
+apptainer exec --nv wavesimfem-cuda.sif \
+  wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --no-usetex
+```
+
+**Minimal SLURM GPU script (Conda):**
 
 ```bash
 #!/bin/bash
@@ -343,9 +426,12 @@ Pushes and PRs run lightweight CI ([`tests.yml`](https://github.com/ductho-le/Wa
 WaveSimFEM/
 ├── src/wavesimfem/    # Core package (CLI, configs, elastic/acoustic solvers, GPU/MPI, analysis)
 ├── configs/           # Annotated template.yaml and 8 flagship example configurations
+├── containers/        # Apptainer / Singularity definitions (CPU & CUDA) and container entrypoint
 ├── notebooks/         # Interactive quickstart notebook
 ├── tools/             # Benchmarks, acoustic verification, and release/packaging utilities
-├── tests/             # Serial, MPI, acoustic, GPU, and release test suites
+├── tests/             # Serial, MPI, acoustic, GPU, container, and release test suites
+├── Dockerfile         # Multi-target Docker image (cpu default, cuda target)
+├── pixi.toml          # Native zero-Conda workspace manifest (Pixi)
 ├── environment.yml    # Conda-forge environment specification
 ├── pyproject.toml     # Packaging, pytest, coverage, and Ruff configuration
 ├── CHANGELOG.md       # Semantic version history
