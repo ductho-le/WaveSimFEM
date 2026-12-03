@@ -921,32 +921,61 @@ def _voigt_stiffness(region: Mapping[str, Any]) -> np.ndarray:
     return np.asarray(region["C_mat"], dtype=float)
 
 
+@lru_cache(maxsize=16)
+def _gll_reference_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """1D Gauss-Legendre weights and GLL Lagrange basis/derivatives on ``[0, 1]``."""
+    from numpy.polynomial.legendre import Legendre, leggauss
+
+    if degree < 1:
+        raise ValueError(f"Element degree must be >= 1, got {degree}")
+    if degree == 1:
+        nodes = np.array([0.0, 1.0], dtype=float)
+    else:
+        interior = np.sort(Legendre.basis(degree).deriv().roots().real)
+        nodes = np.concatenate(([0.0], 0.5 * (1.0 + interior), [1.0]))
+    xi_q, w_q = leggauss(degree + 1)
+    tq = 0.5 * (1.0 + xi_q)
+    wq = 0.5 * w_q
+    n1 = len(nodes)
+    nq1 = len(tq)
+    basis = np.ones((nq1, n1), dtype=float)
+    dbasis = np.zeros((nq1, n1), dtype=float)
+    for i in range(n1):
+        for j in range(n1):
+            if j != i:
+                basis[:, i] *= (tq - nodes[j]) / (nodes[i] - nodes[j])
+        for k in range(n1):
+            if k == i:
+                continue
+            prod = np.full(nq1, 1.0 / (nodes[i] - nodes[k]), dtype=float)
+            for j in range(n1):
+                if j != i and j != k:
+                    prod *= (tq - nodes[j]) / (nodes[i] - nodes[j])
+            dbasis[:, i] += prod
+    return wq, basis, dbasis
+
+
 def _element_integrands(
     hx: float, hy: float, degree: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Quadrature weights, scalar shape values and strain operators on an ``hx × hy`` cell.
 
-    Uses the same Lagrange variant (GLL-warped) as the DOLFINx ``("Q", p)`` space.
+    Uses tensor-product Gauss-Lobatto-Legendre (GLL) Lagrange nodes and
+    ``2 * degree + 1`` Gauss-Legendre quadrature, matching DOLFINx ``("Q", p)``
+    with ``LagrangeVariant.gll_warped`` without requiring ``basix`` at preflight.
     """
-    import basix
-
-    element = basix.create_element(
-        basix.ElementFamily.P,
-        basix.CellType.quadrilateral,
-        degree,
-        basix.LagrangeVariant.gll_warped,
-    )
-    points, weights = basix.make_quadrature(basix.CellType.quadrilateral, 2 * degree + 1)
-    table = element.tabulate(1, points)
-    shape = table[0, :, :, 0]
-    d_dx, d_dy = table[1, :, :, 0] / hx, table[2, :, :, 0] / hy
-    n_q, n_nodes = shape.shape
-    strain = np.zeros((n_q, 3, 2 * n_nodes))  # [e_xx, e_yy, 2 e_xy], interleaved (u_x, u_y)
+    wq, basis, dbasis = _gll_reference_1d(int(degree))
+    nq1, n1 = basis.shape
+    weights = np.outer(wq, wq).ravel() * (hx * hy)
+    shape = np.einsum("ai,bj->abij", basis, basis).reshape(nq1 * nq1, n1 * n1)
+    d_dx = np.einsum("ai,bj->abij", dbasis, basis).reshape(nq1 * nq1, n1 * n1) / hx
+    d_dy = np.einsum("ai,bj->abij", basis, dbasis).reshape(nq1 * nq1, n1 * n1) / hy
+    strain = np.zeros((nq1 * nq1, 3, 2 * n1 * n1))  # [e_xx, e_yy, 2 e_xy], interleaved (u_x, u_y)
     strain[:, 0, 0::2] = d_dx
     strain[:, 1, 1::2] = d_dy
     strain[:, 2, 0::2] = d_dy
     strain[:, 2, 1::2] = d_dx
-    return weights * hx * hy, shape, strain
+    return weights, shape, strain
 
 
 def _tensor_row_sums(
