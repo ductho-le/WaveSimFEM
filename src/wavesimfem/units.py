@@ -119,7 +119,10 @@ def wavenumber_unit(length: Unit) -> Unit:
 
 
 def _format(value: float, unit: Unit, digits: int) -> str:
-    return f"{unit(value):.{digits}g} {unit.label}"
+    scaled = float(unit(value))
+    if scaled == 0.0:
+        scaled = 0.0
+    return f"{scaled:.{digits}g} {unit.label}"
 
 
 def fmt_time(seconds: float, digits: int = 4) -> str:
@@ -166,7 +169,9 @@ def parse_quantity(value: object, kind: QuantityKind) -> float:
     ValueError
         For booleans, non-finite values, malformed strings, or unknown units.
     """
-    units = _PARSE_UNITS[kind]
+    units = _PARSE_UNITS.get(kind)
+    if units is None:
+        raise ValueError(f"Unknown quantity kind {kind!r}; choose from {tuple(_PARSE_UNITS)}")
     if isinstance(value, (bool, np.bool_)):
         raise ValueError(f"expected a {kind}, got a boolean")
     if isinstance(value, (int, float, np.integer, np.floating)):

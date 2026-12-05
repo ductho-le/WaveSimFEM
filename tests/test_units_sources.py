@@ -154,3 +154,45 @@ def test_unknown_source_type(func):
         args = ("chirp", F0)
     with pytest.raises(ValueError, match="Unknown source_type"):
         func(*args)
+
+
+def test_parse_quantity_unknown_kind_raises_value_error():
+    with pytest.raises(ValueError, match="Unknown quantity kind"):
+        units.parse_quantity(1.0, "length")
+
+
+def test_formatters_normalize_negative_zero():
+    assert units.fmt_time(-0.0) == "0 s"
+    assert units.fmt_length(-0.0) == "0 m"
+    assert units.fmt_frequency(-0.0) == "0 Hz"
+
+
+def test_tone_burst_infinite_input_warns_nothing():
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        out = sources.tone_burst(np.array([-np.inf, -1e-6, 0.0, np.inf]), F0, 5)
+    np.testing.assert_array_equal(out, np.zeros(4))
+    assert sources.tone_burst(float("inf"), F0, 5) == 0.0
+
+
+@pytest.mark.parametrize(
+    ("source_type", "amplitude", "n_cycles"),
+    [
+        ("ricker", 2.5, None),
+        ("tone_burst", -1.5, 5),
+        ("tone_burst", 1.0, None),
+    ],
+)
+def test_compile_source_matches_source_signal(source_type, amplitude, n_cycles):
+    compiled = sources.compile_source(source_type, F0, amplitude=amplitude, n_cycles=n_cycles)
+    times = np.linspace(-2e-6, 30e-6, 41)
+    expected = [
+        amplitude * float(sources.source_signal(float(t), source_type, F0, n_cycles)) for t in times
+    ]
+    actual = [compiled(float(t)) for t in times]
+    np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
+
+    with pytest.raises(ValueError, match="Unknown source_type"):
+        sources.compile_source("chirp", F0)

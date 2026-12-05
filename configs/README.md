@@ -87,7 +87,8 @@ models.
 
 - **Units:** numeric quantities use m, s, Hz, Pa, and kg/m³. Viscous stiffness
   `Cv` uses Pa·s. Counts, Poisson ratios, and control factors are dimensionless.
-  Unit strings are accepted for `sensors.sample_rate` and postprocessing limits.
+  Unit strings are accepted for `mesh.min_frequency`, `mesh.max_frequency`,
+  `sensors.sample_rate`, and postprocessing limits.
 - **Automatic values:** `null` selects the parameter's documented default or
   automatic rule; it does not mean zero or disabled.
 - **Precedence:** command-line overrides take precedence over file values.

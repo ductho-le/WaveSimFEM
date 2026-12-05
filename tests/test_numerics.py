@@ -425,3 +425,91 @@ def test_validate_tensor_rejects_tiny_negative_eigenvalues():
     # Zero tensor is still valid PSD.
     mat = validate_tensor([0.0] * 6, "Cv", positive=False)
     assert mat.shape == (3, 3)
+
+
+def test_point_sensors_handles_empty_points():
+    from dolfinx import fem, mesh
+    from mpi4py import MPI
+
+    from wavesimfem.numerics import PointSensors
+
+    domain = mesh.create_rectangle(
+        MPI.COMM_SELF, [[0.0, 0.0], [1.0, 1.0]], [2, 2], mesh.CellType.quadrilateral
+    )
+    V = fem.functionspace(domain, ("Lagrange", 1, (2,)))
+    u = fem.Function(V)
+    probes = PointSensors(domain, [])
+    assert probes.count == 0
+    assert len(probes.indices) == 0
+    sample = probes.sample(u)
+    assert sample.shape == (0, 2)
+
+
+@pytest.mark.parametrize(("nt", "nx"), [(32, 16), (33, 15)])
+def test_dispersion_spectrum_rfft_matches_full_fft2_oracle(nt, nx):
+    from wavesimfem.numerics import dispersion_spectrum
+
+    rng = np.random.default_rng(1234 + nt * 100 + nx)
+    times = np.arange(nt) * 1e-7
+    positions = np.arange(nx) * 1e-3
+    data = rng.standard_normal((nt, nx))
+
+    freqs, k_vals, power = dispersion_spectrum(data, times, positions)
+    # Complex input exercises the general fft2/fftshift fallback on identical values.
+    ref_freqs, ref_k, ref_power = dispersion_spectrum(data.astype(np.complex128), times, positions)
+
+    np.testing.assert_allclose(freqs, ref_freqs, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(k_vals, ref_k, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(power, ref_power, rtol=1e-13, atol=1e-13)
+
+
+def test_petsc_rk4_empty_damping_fast_path_matches_explicit_zero_matrix():
+    from petsc4py import PETSc
+
+    from wavesimfem.numerics import PetscRK4
+
+    n = 4
+    K = PETSc.Mat().createAIJ(size=(n, n), comm=PETSc.COMM_SELF)
+    K.setUp()
+    for i in range(n):
+        K.setValue(i, i, 2.0 + i)
+    K.assemble()
+
+    C_empty = PETSc.Mat().createAIJ(size=(n, n), comm=PETSc.COMM_SELF)
+    C_empty.setUp()
+    C_empty.assemble()
+
+    C_zeros = PETSc.Mat().createAIJ(size=(n, n), comm=PETSc.COMM_SELF)
+    C_zeros.setUp()
+    for i in range(n):
+        C_zeros.setValue(i, i, 0.0)
+    C_zeros.assemble()
+
+    inv_m = K.createVecRight()
+    inv_m.set(0.5)
+    f_vec = K.createVecRight()
+    f_vec.setValues(range(n), [1.0, -0.5, 0.25, 2.0])
+    f_vec.assemble()
+
+    def src(t: float) -> float:
+        return float(np.sin(3.0 * t + 0.2))
+
+    rk_fast = PetscRK4(K, C_empty, inv_m, f_vec, src)
+    rk_ref = PetscRK4(K, C_zeros, inv_m, f_vec, src)
+    try:
+        assert not rk_fast._has_damping
+        assert rk_ref._has_damping
+        dt = 0.05
+        for step in range(25):
+            rk_fast.step(step * dt, dt)
+            rk_ref.step(step * dt, dt)
+        np.testing.assert_allclose(rk_fast.u.array_r, rk_ref.u.array_r, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(rk_fast.v.array_r, rk_ref.v.array_r, rtol=1e-14, atol=1e-14)
+    finally:
+        rk_fast.destroy()
+        rk_ref.destroy()
+        f_vec.destroy()
+        inv_m.destroy()
+        C_zeros.destroy()
+        C_empty.destroy()
+        K.destroy()

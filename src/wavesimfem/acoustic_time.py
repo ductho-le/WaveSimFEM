@@ -347,6 +347,16 @@ class _CoupledState:
         self.ops, self.forcing = ops, forcing
         self._objects: list[Any] = []
         self._ns, self._np = ops.Ms.getSize()[0], ops.Mp.getSize()[0]
+        self._has_ds = bool(
+            ops.Ds is not None
+            and self._ns > 0
+            and ops.Ds.getInfo(PETSc.Mat.InfoType.GLOBAL_SUM)["nz_used"] > 0
+        )
+        self._has_dp = bool(
+            ops.Dp is not None
+            and self._np > 0
+            and ops.Dp.getInfo(PETSc.Mat.InfoType.GLOBAL_SUM)["nz_used"] > 0
+        )
         for matrix, names in (
             (ops.Ms, ("u", "v", "a", "_fs", "_rs", "_ws")),
             (ops.Mp, ("p", "pdot", "pddot", "pressure_integral", "_fp", "_rp", "_wp")),
@@ -414,7 +424,7 @@ class _CoupledState:
         if self._ns:
             self.ops.Ks.mult(u, self._ws)
             self._rs.axpy(-1.0, self._ws)
-            if self.ops.Ds is not None:
+            if self._has_ds:
                 self.ops.Ds.mult(v, self._ws)
                 self._rs.axpy(-1.0, self._ws)
             if self._np:
@@ -424,7 +434,7 @@ class _CoupledState:
         if self._np:
             self.ops.Kp.mult(p, self._wp)
             self._rp.axpy(-1.0, self._wp)
-            if self.ops.Dp is not None:
+            if self._has_dp:
                 self.ops.Dp.mult(pdot, self._wp)
                 self._rp.axpy(-1.0, self._wp)
 
@@ -1046,18 +1056,18 @@ class CoupledNewmark(_CoupledState):
                 coupling = self.ops.C.copy()
                 temp_mats.append(coupling)
                 coupling.diagonalScale(ss, sp)
-                # PETSc's transpose() defaults to an in-place operation. Preserve
-                # the rectangular upper block before creating its lower transpose.
-                transpose = coupling.copy()
+                # Build the lower transpose directly into a fresh Mat without
+                # cloning coupling first.
+                transpose = coupling.transpose(out=PETSc.Mat())
                 temp_mats.append(transpose)
-                transpose.transpose()
                 nest_A = PETSc.Mat().createNest(
                     [[As, coupling], [transpose, Ap]], comm=self.ops.Ms.comm
                 )
                 temp_mats.append(nest_A)
                 nest_A.assemble()
-                self._solution_fields = [self._duplicate(self.u), self._duplicate(self.p)]
-                self._rhs_fields = [self._duplicate(self.u), self._duplicate(self.p)]
+                self._neg_inv_a0_scale_p = self._duplicate(sp)
+                sp.copy(self._neg_inv_a0_scale_p)
+                self._neg_inv_a0_scale_p.scale(-1.0 / self._a0)
                 ndofs = nest_A.getSize()[0]
                 parallel = nest_A.comm.getSize() > 1
                 mumps = bool(PETSc.Sys.hasExternalPackage("mumps"))
@@ -1078,10 +1088,11 @@ class CoupledNewmark(_CoupledState):
                             temp_mats.pop().destroy()
                         self._A = monolithic
                         self._solution = self._rhs = None
+                        self._solution_fields = self._rhs_fields = None
                         self._objects.extend((monolithic, self._solver))
                         self._flat_solution, self._flat_rhs = monolithic.createVecs()
                         self._objects.extend((self._flat_solution, self._flat_rhs))
-                        self._split = self._rhs_fields[0].getLocalSize()
+                        self._split = self.u.getLocalSize()
                         factor_pkg = self._solver.getPC().getFactorSolverType()
                         pkg = f"{str(factor_pkg).upper()} " if factor_pkg else ""
                         self.linear_solver_description = f"{pkg}LU (coupled direct, {ndofs} DOFs)"
@@ -1091,6 +1102,8 @@ class CoupledNewmark(_CoupledState):
                     self._objects.extend(temp_mats)
                     temp_mats.clear()
                     self._A = nest_A
+                    self._solution_fields = [self._duplicate(self.u), self._duplicate(self.p)]
+                    self._rhs_fields = [self._duplicate(self.u), self._duplicate(self.p)]
                     self._solution = PETSc.Vec().createNest(
                         self._solution_fields, comm=self._A.comm
                     )
@@ -1220,10 +1233,21 @@ class CoupledNewmark(_CoupledState):
         self._forces(t + dt)
         self._fs.copy(self._rs)
         self._fp.copy(self._rp)
-        for mass, damping, predictor, velocity_predictor, residual, work, damping_input, size in (
+        for (
+            mass,
+            damping,
+            has_damping,
+            predictor,
+            velocity_predictor,
+            residual,
+            work,
+            damping_input,
+            size,
+        ) in (
             (
                 self.ops.Ms,
                 self.ops.Ds,
+                self._has_ds,
                 self._up,
                 self._vp,
                 self._rs,
@@ -1234,6 +1258,7 @@ class CoupledNewmark(_CoupledState):
             (
                 self.ops.Mp,
                 self.ops.Dp,
+                self._has_dp,
                 self._pp,
                 self._pvp,
                 self._rp,
@@ -1245,28 +1270,27 @@ class CoupledNewmark(_CoupledState):
             if size:
                 mass.mult(predictor, work)
                 residual.axpy(self._a0, work)
-                if damping is not None:
+                if has_damping:
                     damping_input.waxpy(-1.0 / self._a1, velocity_predictor, predictor)
                     damping.mult(damping_input, work)
                     residual.axpy(self._a1, work)
         if self._ns and self._np:
             self.ops.C.multTranspose(self._up, self._wp)
             self._rp.axpy(-self._a0, self._wp)
-            self._rhs_fields[0].pointwiseMult(self._rs, self._scales[0])
-            self._rhs_fields[1].pointwiseMult(self._rp, self._scales[1])
-            self._rhs_fields[1].scale(-1.0 / self._a0)
             if self._flat_rhs is not None:
                 split = self._split
-                self._flat_rhs.array[:split] = self._rhs_fields[0].array_r
-                self._flat_rhs.array[split:] = self._rhs_fields[1].array_r
+                self._flat_rhs.array[:split] = self._rs.array_r * self._scales[0].array_r
+                self._flat_rhs.array[split:] = self._rp.array_r * self._neg_inv_a0_scale_p.array_r
                 _solve_checked(self._solver, self._flat_rhs, self._flat_solution)
                 solution = self._flat_solution.array_r
-                self._solution_fields[0].array[:] = solution[:split]
-                self._solution_fields[1].array[:] = solution[split:]
+                self.u.array[:] = solution[:split] * self._scales[0].array_r
+                self.p.array[:] = solution[split:] * self._scales[1].array_r
             else:
+                self._rhs_fields[0].pointwiseMult(self._rs, self._scales[0])
+                self._rhs_fields[1].pointwiseMult(self._rp, self._neg_inv_a0_scale_p)
                 _solve_checked(self._solver, self._rhs, self._solution)
-            self.u.pointwiseMult(self._solution_fields[0], self._scales[0])
-            self.p.pointwiseMult(self._solution_fields[1], self._scales[1])
+                self.u.pointwiseMult(self._solution_fields[0], self._scales[0])
+                self.p.pointwiseMult(self._solution_fields[1], self._scales[1])
         else:
             index = 0 if self._ns else 1
             residual, state = (self._rs, self.u) if self._ns else (self._rp, self.p)

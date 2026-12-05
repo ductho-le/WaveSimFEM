@@ -14,7 +14,7 @@ from wavesimfem import __version__
 from wavesimfem.config import generate_template_config, parse_and_resolve_config
 from wavesimfem.device import DEVICE_CHOICES_HELP, DeviceUnavailableError
 from wavesimfem.materials import STRUCTURE_MODES, preflight_estimate
-from wavesimfem.parallel import ranks_per_node
+from wavesimfem.parallel import ranks_per_node, world_size
 from wavesimfem.reporting import log, logger, set_verbosity, warn
 from wavesimfem.units import parse_quantity
 
@@ -40,7 +40,7 @@ _SERIAL_COMM = _SerialComm()
 
 def _get_comm() -> Any:
     """Return MPI.COMM_WORLD when MPI is active or already loaded, else a serial stub."""
-    if "mpi4py" in sys.modules or ranks_per_node() > 1:
+    if "mpi4py" in sys.modules or world_size() > 1 or ranks_per_node() > 1:
         from mpi4py import MPI
 
         return MPI.COMM_WORLD
@@ -393,6 +393,10 @@ def main(argv: Sequence[str] | None = None) -> None:
                 _exit_with_error(str(exc), EXIT_DEVICE_UNAVAILABLE, exc=exc, verbose=args.verbose)
             except (OSError, ValueError, TypeError) as exc:
                 _exit_with_error(str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose)
+            # Refresh communicator after FEM execution so even launchers with
+            # non-standard env vars never run rank-0 postprocessing on peers.
+            active_comm = _get_comm()
+            active_rank = active_comm.rank
 
         # Step 2: Signal Processing (Rank 0 only)
         if active_rank == 0:

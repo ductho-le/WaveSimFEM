@@ -351,42 +351,45 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def load_config(config_path: str) -> dict[str, Any]:
+def load_config(config_path: str | os.PathLike[str]) -> dict[str, Any]:
     """Load a configuration mapping from a YAML, TOML, or JSON file."""
-    if not os.path.exists(config_path):
-        raise FileNotFoundError(f"Configuration file not found: {config_path}")
+    path_str = os.fspath(config_path)
+    if not os.path.exists(path_str):
+        raise FileNotFoundError(f"Configuration file not found: {path_str}")
 
-    ext = os.path.splitext(config_path)[1].lower()
+    ext = os.path.splitext(path_str)[1].lower()
     if ext in (".yaml", ".yml"):
-        with open(config_path, encoding="utf-8") as f:
+        with open(path_str, encoding="utf-8") as f:
             try:
                 data = yaml.load(f, Loader=_UniqueSafeLoader)
             except yaml.YAMLError as exc:
-                raise ValueError(f"Invalid YAML in {config_path}: {exc}") from exc
+                raise ValueError(f"Invalid YAML in {path_str}: {exc}") from exc
     elif ext == ".toml":
-        with open(config_path, "rb") as f:
+        with open(path_str, "rb") as f:
             try:
                 data = tomllib.load(f)
             except tomllib.TOMLDecodeError as exc:
-                raise ValueError(f"Invalid TOML in {config_path}: {exc}") from exc
+                raise ValueError(f"Invalid TOML in {path_str}: {exc}") from exc
     elif ext == ".json":
-        with open(config_path, encoding="utf-8") as f:
+        with open(path_str, encoding="utf-8") as f:
             try:
                 data = json.load(f, object_pairs_hook=_unique_json_pairs)
             except ValueError as exc:
-                raise ValueError(f"Invalid JSON in {config_path}: {exc}") from exc
+                raise ValueError(f"Invalid JSON in {path_str}: {exc}") from exc
     else:
         raise ValueError(
             f"Unsupported configuration format '{ext}'. Supported: .yaml, .yml, .toml, .json"
         )
     if not isinstance(data, dict):
-        raise TypeError(f"Configuration root in {config_path} must be a key-value mapping.")
+        raise TypeError(f"Configuration root in {path_str} must be a key-value mapping.")
     return data
 
 
 def _sanitize(item: Any) -> Any:
     if isinstance(item, np.ndarray):
         return item.tolist()
+    if isinstance(item, os.PathLike):
+        return os.fspath(item)
     if isinstance(item, (bool, np.bool_)):
         return bool(item)
     if isinstance(item, (np.floating, float)):
@@ -400,15 +403,15 @@ def _sanitize(item: Any) -> Any:
     return item
 
 
-def dump_config(cfg_dict: dict[str, Any], out_path: str) -> None:
+def dump_config(cfg_dict: dict[str, Any], out_path: str | os.PathLike[str]) -> None:
     """Serialize a configuration to YAML (``.yaml``/``.yml``) or JSON (otherwise).
 
     Keys starting with ``_`` are internal and are not written.
     """
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    path_str = os.fspath(out_path)
     cleaned = _sanitize(cfg_dict)
-    with atomic_output(out_path) as f:
-        if os.path.splitext(out_path)[1].lower() in (".yaml", ".yml"):
+    with atomic_output(path_str) as f:
+        if os.path.splitext(path_str)[1].lower() in (".yaml", ".yml"):
             yaml.safe_dump(cleaned, f, default_flow_style=False, sort_keys=False)
         else:
             json.dump(cleaned, f, indent=2)
@@ -548,8 +551,11 @@ def _validate_output_options(cfg: dict[str, Any]) -> None:
         cfg["usetex"] = bool(usetex)
     else:
         raise ValueError(f"'usetex' must be 'auto', true or false, got {usetex!r}")
-    if cfg["output_dir"] is not None and not isinstance(cfg["output_dir"], str):
-        raise ValueError("'output_dir' must be a string or null")
+    if cfg["output_dir"] is not None:
+        if isinstance(cfg["output_dir"], os.PathLike):
+            cfg["output_dir"] = os.fspath(cfg["output_dir"])
+        if not isinstance(cfg["output_dir"], str):
+            raise ValueError("'output_dir' must be a string or null")
     _resolve_dispersion_limits(cfg)
 
 
@@ -852,7 +858,10 @@ def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) ->
                 raise ValueError("The automatic sensor array does not fit in the sensing region")
             cfg["n_sensors"] = count
         count = _int(cfg, "n_sensors", 2)
-        cfg["sensor_offset"] = last - (count - 1) * cfg["sensor_pitch"] - cfg["source_x"]
+        first_pos = last - (count - 1) * cfg["sensor_pitch"]
+        if -1e-12 * length <= first_pos < 0.0:
+            first_pos = 0.0
+        cfg["sensor_offset"] = first_pos - cfg["source_x"]
     elif cfg["sensor_offset"] is None:
         cfg["sensor_offset"] = sensor_gap
     _float(cfg, "sensor_offset")
@@ -871,7 +880,7 @@ def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) ->
         cfg["n_sensors"] = count
 
 
-def _validate_simulation(cfg: dict[str, Any], source: str) -> None:
+def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     for key in ("sensing_length", "absorb_length", "f_center"):
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify '{key}'.")
@@ -944,7 +953,8 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> None:
     length = 2 * cfg["absorb_length"] + cfg["sensing_length"]
     sensor_start = cfg["source_x"] + cfg["sensor_offset"]
     sensor_end = sensor_start + (cfg["n_sensors"] - 1) * cfg["sensor_pitch"]
-    if sensor_start < 0 or sensor_end > length:
+    bound_tol = 1e-12 * length
+    if sensor_start < -bound_tol or sensor_end > length + bound_tol:
         raise ValueError(
             f"Sensor array [{sensor_start:.4g}, {sensor_end:.4g}] m must lie inside [0, {length:.4g}] m"
         )
@@ -959,6 +969,7 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> None:
             )
     resolve_sensor_region(cfg, summary)
     _resolve_automatic_values(cfg, summary)
+    return summary
 
 
 def _effective_sensor_observable(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> str:
@@ -1013,7 +1024,7 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
 
 
 def parse_and_resolve_config(
-    config_path: str | None = None,
+    config_path: str | os.PathLike[str] | None = None,
     args: argparse.Namespace | None = None,
     custom_cfg: dict[str, Any] | None = None,
     validate_simulation: bool = True,
@@ -1028,12 +1039,11 @@ def parse_and_resolve_config(
         raw_cfg = custom_cfg
         config_source = str(custom_cfg.get("_config_source", "Supplied Dictionary"))
     elif config_path is not None:
-        raw_cfg = load_config(config_path)
-        config_source = config_path
+        config_source = os.fspath(config_path)
+        raw_cfg = load_config(config_source)
     elif args is not None and getattr(args, "config", None):
-        config_path = args.config
-        raw_cfg = load_config(config_path)
-        config_source = config_path
+        config_source = os.fspath(args.config)
+        raw_cfg = load_config(config_source)
     else:
         raise ValueError("A configuration file path or configuration dictionary must be provided.")
 
@@ -1082,18 +1092,18 @@ def parse_and_resolve_config(
         raise ValueError("postprocess.lamb_modes must be boolean")
     resolved["lamb_modes"] = bool(resolved["lamb_modes"])
     if validate_simulation:
-        _validate_simulation(resolved, config_source)
+        summary = _validate_simulation(resolved, config_source)
         if resolved["run_postprocess"]:
             if resolved["lamb_modes"]:
                 # Fail before the solve rather than after hours of compute.
                 from wavesimfem.lamb import lamb_eligibility_error
 
-                reason = lamb_eligibility_error(resolved)
+                reason = lamb_eligibility_error(resolved, summary)
                 if reason is not None:
                     raise ValueError(f"postprocess.lamb_modes: {reason}")
             wc = resolved["wave_characterisation"]
             if wc and wc["enabled"]:
-                observable = _effective_sensor_observable(resolved, structure_from_config(resolved))
+                observable = _effective_sensor_observable(resolved, summary)
                 if observable == "pressure":
                     if wc["component"] in ("x", "y"):
                         raise ValueError(
@@ -1116,7 +1126,7 @@ resolve_and_apply_config = parse_and_resolve_config
 
 
 TEMPLATE_CONFIG = """# ==============================================================================
-# WaveSimFEM: A GPU-accelerated multi-scale finite element framework for acoustic and elastic wave simulation in heterogeneous layered media
+# WaveSimFEM: A GPU-accelerated finite element framework for acoustic and elastic wave propagation in layered media
 # ==============================================================================
 
 solver:
@@ -1225,7 +1235,9 @@ output:
 """
 
 
-def generate_template_config(output_path: str, *, overwrite: bool = False) -> None:
+def generate_template_config(
+    output_path: str | os.PathLike[str], *, overwrite: bool = False
+) -> None:
     """Write the annotated YAML template configuration.
 
     Raises
@@ -1234,7 +1246,8 @@ def generate_template_config(output_path: str, *, overwrite: bool = False) -> No
         If ``output_path`` exists and ``overwrite`` is false, so an edited
         configuration is never replaced by accident.
     """
-    if not overwrite and os.path.lexists(output_path):
-        raise FileExistsError(f"{output_path} already exists (use --force to overwrite)")
-    with atomic_output(output_path) as f:
+    path_str = os.fspath(output_path)
+    if not overwrite and os.path.lexists(path_str):
+        raise FileExistsError(f"{path_str} already exists (use --force to overwrite)")
+    with atomic_output(path_str) as f:
         f.write(TEMPLATE_CONFIG)

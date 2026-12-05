@@ -125,6 +125,7 @@ def test_entrypoint_syntax_and_unwritable_home_fallback(tmp_path: Path) -> None:
     assert Path(out["XDG_CACHE_HOME"]) == expected_root / "cache"
     assert Path(out["MPLCONFIGDIR"]) == expected_root / "matplotlib"
     assert Path(out["CUPY_CACHE_DIR"]) == expected_root / "cupy"
+    assert stat.S_IMODE(expected_root.stat().st_mode) == 0o700
     for key in ("HOME", "XDG_CACHE_HOME", "MPLCONFIGDIR", "CUPY_CACHE_DIR"):
         assert Path(out[key]).is_dir()
 

@@ -128,15 +128,20 @@ class PetscRK4:
         load: np.ndarray,
         source: Callable[[float], float],
     ) -> None:
+        from petsc4py import PETSc
+
         self.K, self.C, self.source = stiffness, damping, source
+        self._has_damping = bool(damping.getInfo(PETSc.Mat.InfoType.GLOBAL_SUM)["nz_used"] > 0)
         self._vectors: list[Any] = []
         try:
-            self._inv_mass = stiffness.createVecLeft()
-            self._vectors.append(self._inv_mass)
-            self._inv_mass.array[:] = inv_mass
-            self._load = stiffness.createVecLeft()
-            self._vectors.append(self._load)
-            self._load.array[:] = load
+            self._neg_inv_mass = stiffness.createVecLeft()
+            self._vectors.append(self._neg_inv_mass)
+            self._neg_inv_mass.array[:] = -inv_mass
+            scaled_load = inv_mass * load
+            self._has_load = bool(np.any(scaled_load != 0.0))
+            self._scaled_load = stiffness.createVecLeft()
+            self._vectors.append(self._scaled_load)
+            self._scaled_load.array[:] = scaled_load
             for name in ("u", "v", "_ut", "_vt", "_du", "_dv", "_a"):
                 vec = stiffness.createVecLeft()
                 self._vectors.append(vec)
@@ -146,37 +151,39 @@ class PetscRK4:
             self.destroy()
             raise
 
-    def _acceleration(self, u: Any, v: Any, t: float) -> Any:
+    def _acceleration(self, u: Any, v: Any, scale: float) -> Any:
         a = self._a
         self.K.mult(u, a)
-        self.C.multAdd(v, a, a)  # a = K u + C v
-        a.scale(-1.0)
-        scale = float(self.source(t))
-        if scale != 0.0:
-            a.axpy(scale, self._load)
-        a.pointwiseMult(a, self._inv_mass)
+        if self._has_damping:
+            self.C.multAdd(v, a, a)  # a = K u + C v
+        a.pointwiseMult(a, self._neg_inv_mass)
+        if scale != 0.0 and self._has_load:
+            a.axpy(scale, self._scaled_load)
         return a
 
     def step(self, t: float, dt: float) -> None:
         """Advance the state ``(u, v)`` from ``t`` to ``t + dt`` in place."""
         u, v, ut, vt, du, dv = self.u, self.v, self._ut, self._vt, self._du, self._dv
         h2 = 0.5 * dt
-        a = self._acceleration(u, v, t)
+        s0 = float(self.source(t))
+        s_mid = float(self.source(t + h2))
+        s1 = float(self.source(t + dt))
+        a = self._acceleration(u, v, s0)
         v.copy(du)
         a.copy(dv)
         ut.waxpy(h2, v, u)
         vt.waxpy(h2, a, v)  # k2u
-        a = self._acceleration(ut, vt, t + h2)
+        a = self._acceleration(ut, vt, s_mid)
         du.axpy(2.0, vt)
         dv.axpy(2.0, a)
         ut.waxpy(h2, vt, u)  # uses k2u before vt becomes k3u
         vt.waxpy(h2, a, v)
-        a = self._acceleration(ut, vt, t + h2)
+        a = self._acceleration(ut, vt, s_mid)
         du.axpy(2.0, vt)
         dv.axpy(2.0, a)
         ut.waxpy(dt, vt, u)
         vt.waxpy(dt, a, v)
-        a = self._acceleration(ut, vt, t + dt)
+        a = self._acceleration(ut, vt, s1)
         du.axpy(1.0, vt)
         dv.axpy(1.0, a)
         u.axpy(dt / 6.0, du)
@@ -350,7 +357,13 @@ class PointSensors:
         from mpi4py import MPI
 
         self.comm = domain.comm
-        points_arr = np.asarray(points, dtype=domain.geometry.x.dtype)
+        points_arr = np.asarray(points, dtype=domain.geometry.x.dtype).reshape(-1, 3)
+        if len(points_arr) == 0:
+            self.indices = np.empty(0, dtype=np.intp)
+            self.points = points_arr
+            self.cells = np.empty(0, dtype=np.int32)
+            self.count = 0
+            return
         cells = np.arange(domain.topology.index_map(domain.topology.dim).size_local, dtype=np.int32)
         coords = domain.geometry.x
         scale = max(
@@ -552,10 +565,28 @@ def dispersion_spectrum(
         ):
             raise ValueError("FFT coordinates must be finite, increasing and uniform")
     nt, nx = values_arr.shape
-    window = np.hanning(nt)[:, None] * np.hanning(nx)[None, :]
-    transform = np.fft.fftshift(np.fft.fft2(values_arr * window, s=(2 * nt, 2 * nx)))
-    frequencies = np.fft.fftshift(np.fft.fftfreq(2 * nt, times_arr[1] - times_arr[0]))
-    wavenumbers = np.fft.fftshift(np.fft.fftfreq(2 * nx, positions_arr[1] - positions_arr[0]))
+    dt = float(times_arr[-1] - times_arr[0]) / (nt - 1)
+    dx = float(positions_arr[-1] - positions_arr[0]) / (nx - 1)
+    windowed = values_arr * (np.hanning(nt)[:, None] * np.hanning(nx)[None, :])
+    if np.isrealobj(windowed):
+        # Exploit conjugate symmetry in time: rfft halves the frequency axis and
+        # avoids allocating the negative-frequency half or fftshift copies.
+        time_fft = np.fft.rfft(windowed, n=2 * nt, axis=0)[:-1]
+        del windowed
+        transform = np.fft.fft(time_fft, n=2 * nx, axis=1)
+        del time_fft
+        # Forward (+x) waves correspond to k_fft <= 0: bins [0, 2*nx-1, ..., nx].
+        k_cols = np.empty(nx + 1, dtype=np.intp)
+        k_cols[0] = 0
+        k_cols[1:] = np.arange(2 * nx - 1, nx - 1, -1, dtype=np.intp)
+        selected = transform[:, k_cols]
+        power = selected.real * selected.real + selected.imag * selected.imag
+        freqs = np.arange(nt, dtype=np.float64) / (2.0 * nt * dt)
+        wavenums = np.arange(nx + 1, dtype=np.float64) * (np.pi / (nx * dx))
+        return freqs, wavenums, power
+    transform = np.fft.fftshift(np.fft.fft2(windowed, s=(2 * nt, 2 * nx)))
+    frequencies = np.fft.fftshift(np.fft.fftfreq(2 * nt, dt))
+    wavenumbers = np.fft.fftshift(np.fft.fftfreq(2 * nx, dx))
     fi = np.flatnonzero(frequencies >= 0)
     ki = np.flatnonzero(wavenumbers <= 0)[::-1]
     power = np.abs(transform[np.ix_(fi, ki)]) ** 2

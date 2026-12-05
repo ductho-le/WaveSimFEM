@@ -521,3 +521,11 @@ def test_pressure_archive_infers_observable_and_readme_wording(tmp_path, monkeyp
     quick_readme = (tmp_path / "quick_p_README.md").read_text(encoding="utf-8")
     assert "Recorded pressure wavefield" in quick_readme
     assert "Unfiltered" in quick_readme
+
+
+def test_latex_text_escapes_typographic_punctuation_and_subscripts():
+    escaped = analysis._latex_text("A₀ – S₀ — 10 Pa·s (50%)")
+    assert r"\ensuremath{_{0}}" in escaped
+    assert "--" in escaped and "---" in escaped
+    assert r"\ensuremath{\cdot}" in escaped
+    assert r"\%" in escaped

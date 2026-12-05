@@ -12,6 +12,7 @@ from wavesimfem.parallel import (
     describe_thread_state,
     limit_threads_per_rank,
     ranks_per_node,
+    world_size,
 )
 
 
@@ -72,3 +73,20 @@ def test_describe_thread_state_without_policy():
     assert describe_thread_state(1, {}) == "library defaults"
     assert "oversubscribe" in describe_thread_state(4, {})
     assert "OMP_NUM_THREADS=2" in describe_thread_state(4, {"OMP_NUM_THREADS": "2"})
+
+
+@pytest.mark.parametrize(
+    "env,expected_local,expected_world",
+    [
+        ({}, 1, 1),
+        ({"OMPI_COMM_WORLD_LOCAL_SIZE": "1", "OMPI_COMM_WORLD_SIZE": "4"}, 1, 4),
+        ({"MPI_LOCALNRANKS": "1", "PMI_SIZE": "8"}, 1, 8),
+        ({"SLURM_STEP_TASKS_PER_NODE": "1(x3)", "SLURM_STEP_NUM_TASKS": "3"}, 1, 3),
+        ({"SLURM_STEP_TASKS_PER_NODE": "4(x2)"}, 4, 4),
+        ({"OMPI_COMM_WORLD_SIZE": "bad", "PMI_SIZE": "2"}, 2, 2),
+        ({"SLURM_NTASKS": "64"}, 1, 1),
+    ],
+)
+def test_world_size(env, expected_local, expected_world):
+    assert ranks_per_node(env) == expected_local
+    assert world_size(env) == expected_world

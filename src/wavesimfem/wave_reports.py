@@ -515,8 +515,9 @@ def _write_readme(destination: Path, report: Mapping[str, Any], *, usetex: bool 
             "",
         ]
     )
-    for curve in report["references"]:
-        lines.append(f"- **{curve['label']}**: {curve['applicability']}")
+    lines.extend(
+        f"- **{curve['label']}**: {curve['applicability']}" for curve in report["references"]
+    )
     lines.extend(["", "Physical references:", ""])
     lines.extend(f"- [{source['title']}]({source['url']})" for source in profile["sources"])
     lines.extend(
@@ -970,7 +971,7 @@ def write_structure_report(
     report = dict(
         schema_version=2,
         archive=str(Path(archive_path).resolve()),
-        data_provenance=str(data.get("provenance", "Recorded simulation archive")),
+        data_provenance=str(_scalar(data, "provenance", "Recorded simulation archive")),
         profile=profile,
         summary=summary,
         phase_velocity_method=scan["diagnostics"],

@@ -370,3 +370,46 @@ def test_launcher_prints_guidance_for_missing_fem_module(monkeypatch, capsys):
         _launcher.main()
     assert exc_info.value.code == 1
     assert "conda-forge" in capsys.readouterr().err
+
+
+def test_cli_get_comm_detects_multinode_one_rank_per_node(monkeypatch):
+    import sys
+    import types
+
+    from wavesimfem import cli
+
+    fake_comm = types.SimpleNamespace(rank=1, size=2)
+    fake_mpi = types.SimpleNamespace(MPI=types.SimpleNamespace(COMM_WORLD=fake_comm))
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_mpi)
+    monkeypatch.setenv("OMPI_COMM_WORLD_LOCAL_SIZE", "1")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "2")
+    assert cli._get_comm() is fake_comm
+
+
+def test_cli_refreshes_rank_after_runner_suppresses_postprocess_on_nonzero_rank(
+    tmp_path, monkeypatch
+):
+    import types
+
+    from wavesimfem import analysis, cli
+
+    called = {"post": False}
+    state = {"comm": cli._SERIAL_COMM}
+
+    def fake_get_comm():
+        return state["comm"]
+
+    def fake_run_simulation(_args=None, *, cfg):
+        # Simulate an unrecognized MPI launcher whose mpi4py is imported inside the runner.
+        state["comm"] = types.SimpleNamespace(rank=1, size=2, Barrier=lambda: None)
+        return str(tmp_path / "sensor_data.npz"), str(tmp_path)
+
+    monkeypatch.setattr(cli, "_get_comm", fake_get_comm)
+    monkeypatch.setattr(cli, "run_simulation", fake_run_simulation, raising=False)
+    monkeypatch.setattr(
+        analysis,
+        "plot_full_analysis",
+        lambda *_a, **_k: called.__setitem__("post", True),
+    )
+    main(["-c", str(CONFIG_01), "--output", str(tmp_path)])
+    assert not called["post"]

@@ -188,15 +188,17 @@ def phase_velocity_spectrum(
         aperture, np.sqrt(12 * np.sum(weights * (offsets - centroid[:, None]) ** 2, axis=1))
     )
     coherence = np.zeros((len(selected), len(velocities)))
-    for row, frequency in enumerate(frequencies):
-        if amplitude_sum[row] <= 0:
-            continue
+    active = np.flatnonzero(amplitude_sum > 0)
+    if active.size:
+        base_phase = (2.0 * np.pi * direction) * offsets[None, :]
         for first in range(0, len(velocities), 128):
             last = min(first + 128, len(velocities))
-            steering = np.exp(
-                2j * np.pi * direction * frequency * offsets[None, :] / velocities[first:last, None]
-            )
-            coherence[row, first:last] = np.abs(steering @ transform[row] / amplitude_sum[row]) ** 2
+            phase_block = base_phase / velocities[first:last, None]
+            for row in active:
+                steering = np.exp((1j * float(frequencies[row])) * phase_block)
+                coherence[row, first:last] = (
+                    np.abs(steering @ transform[row] / amplitude_sum[row]) ** 2
+                )
     np.clip(coherence, 0, 1, out=coherence)
     alias_min = 2 * frequencies * maximum_gap
     aperture_max = frequencies * aperture

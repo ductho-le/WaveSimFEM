@@ -72,7 +72,7 @@ from wavesimfem.solvers_gpu import (
     integrate_explicit_rk4,
     make_backend,
 )
-from wavesimfem.sources import describe_source, ricker, source_signal
+from wavesimfem.sources import compile_source, describe_source, ricker, source_signal
 from wavesimfem.storage import (
     HISTORY_CHUNK_BYTES,
     HistoryStore,
@@ -179,6 +179,15 @@ class WaveProblem:
         waveform = source_signal(t, cfg["source_type"], cfg["f_center"], cfg.get("n_cycles"))
         return float(cfg["traction_max"]) * float(waveform)
 
+    def _fast_source(self) -> Callable[[float], float]:
+        """Compiled scalar source evaluator unless ``source`` was overridden."""
+        if "source" in self.__dict__ or type(self).source is not WaveProblem.source:
+            return self.source
+        cfg = self.cfg
+        return compile_source(
+            cfg["source_type"], cfg["f_center"], cfg["traction_max"], cfg.get("n_cycles")
+        )
+
 
 @dataclass
 class SolveResult:
@@ -226,7 +235,13 @@ def _create_layered_mesh(summary: dict[str, Any], layout: MeshLayout) -> tuple[A
         values.append(np.full(len(cells), tag, dtype=np.int32))
     indices_arr = np.concatenate(indices).astype(np.int32)
     order = np.argsort(indices_arr)
-    cell_tags = meshtags(domain, tdim, indices_arr[order], np.concatenate(values)[order])
+    sorted_indices = indices_arr[order]
+    if len(sorted_indices) != n_local or (n_local > 1 and np.any(np.diff(sorted_indices) == 0)):
+        raise RuntimeError(
+            f"Layered mesh cell tagging mismatch on rank {domain.comm.rank}: "
+            f"expected {n_local} unique cells, tagged {len(sorted_indices)}"
+        )
+    cell_tags = meshtags(domain, tdim, sorted_indices, np.concatenate(values)[order])
     return domain, cell_tags
 
 
@@ -648,7 +663,9 @@ def solve_implicit(
         f_ghosted.ghostUpdate(addv=PETSc.InsertMode.ADD, mode=PETSc.ScatterMode.REVERSE)
         load = work_vector()
         load.array[:] = f_ghosted.array_r
-        u_old, v_old, a_old, p, q, b, x, tmp = (work_vector() for _ in range(8))
+        u_old, v_old, a_old, p, q, b, x = (work_vector() for _ in range(7))
+        has_damping = bool(C.getInfo(PETSc.Mat.InfoType.GLOBAL_SUM)["nz_used"] > 0)
+        source_fn = problem._fast_source()
 
         # ``_nullspace_storage`` owns the mode memory and must outlive the solve.
         near_nullspace, _nullspace_storage = None, []
@@ -685,23 +702,23 @@ def solve_implicit(
 
             t0 = pytime.perf_counter()
             u_old.copy(p)  # p = c1 u_old + c2 v_old - c3 a_old
-            p.scale(c1)
-            p.axpy(c2, v_old)
+            p.axpby(c2, c1, v_old)
             p.axpy(-c3, a_old)
             v_old.axpy(c4, a_old)  # v_old <- v_pred = v_old + c4 a_old
-            v_old.copy(q)  # q = v_pred - c5 p
-            q.axpy(-c5, p)
             M.mult(p, b)
-            C.mult(q, tmp)
-            b.axpy(-1.0, tmp)
-            b.axpy(problem.source(t_now), load)
+            if has_damping:
+                v_old.copy(q)  # q = c5 p - v_pred = -(v_pred - c5 p)
+                q.axpby(c5, -1.0, p)
+                C.multAdd(q, b, b)
+            s_now = source_fn(t_now)
+            if s_now != 0.0:
+                b.axpy(s_now, load)
             t1 = pytime.perf_counter()
             solver.solve(b, x)
             t2 = pytime.perf_counter()
 
-            x.copy(a_old)  # a_new = c1 u_new - p
-            a_old.scale(c1)
-            a_old.axpy(-1.0, p)
+            p.axpby(c1, -1.0, x)  # a_new = c1 u_new - p (in-place in dead p)
+            a_old, p = p, a_old
             v_old.axpy(c5, a_old)  # v_new = v_pred + c5 a_new
             u_old, x = x, u_old
             t3 = pytime.perf_counter()
@@ -866,6 +883,7 @@ def solve_explicit(
 
         save_every = max(n_steps // int(cfg["target_snapshots"]), 1)
         report_every = max(n_steps // 20, 1)
+        source_fn = problem._fast_source()
         u = fem.Function(V, name="Displacement")
         vtx = _vtx_writer(stack, problem, u)
         runtime = {
@@ -921,7 +939,7 @@ def solve_explicit(
                 sensor_mat,
                 dt=dt_val,
                 n_steps=n_steps,
-                source=problem.source,
+                source=source_fn,
                 backend=backend,
                 save_every=save_every,
                 sample_every=stride,
@@ -945,7 +963,7 @@ def solve_explicit(
             )
 
         # Distributed PETSc engine: allocation-free RK4, identical to numerics.rk4_step.
-        stepper = PetscRK4(K_mat, C_mat, inv_mass, load_shape, problem.source)
+        stepper = PetscRK4(K_mat, C_mat, inv_mass, load_shape, source_fn)
         stack.callback(stepper.destroy)
         u_arr = u.x.array
         n_owned = len(problem.probes.indices)
@@ -1014,6 +1032,7 @@ def _publish_results(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str)
     commit point. The YAML sidecar is a convenience copy: an interrupted update
     cannot invalidate the configuration embedded in the committed archive.
     """
+    os.makedirs(out_dir, exist_ok=True)
     saved_npz = os.path.join(out_dir, "sensor_data.npz")
     saved_cfg = os.path.join(out_dir, "simulation_config.yaml")
     with tempfile.TemporaryDirectory(prefix=".wavesim-output-", dir=out_dir) as staging:
@@ -1311,6 +1330,7 @@ def run_simulation(
 
         saved_npz = os.path.join(out_dir, "sensor_data.npz")
         if rank == 0:
+            os.makedirs(out_dir, exist_ok=True)
             wall = pytime.perf_counter() - wall_t0
             loop = max(result.loop_seconds, 1e-12)
             log(f"\n{'═' * 58}\n  Performance Summary ({stype.upper()})\n{'═' * 58}")

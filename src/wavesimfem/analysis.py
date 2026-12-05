@@ -183,6 +183,13 @@ def _title(text: str, usetex: bool) -> str:
 
 def _latex_text(text: str) -> str:
     """Escape literal labels while preserving intentional math and TeX commands."""
+    pieces = re.split(r"(?<!\\)\$", text)
+    for i, piece in enumerate(pieces):
+        piece = re.sub(r"(?<!\\)([%&#])", r"\\\1", piece)
+        if i % 2 == 0:
+            piece = re.sub(r"(?<!\\)_", r"\_", piece)
+        pieces[i] = piece
+    text = "$".join(pieces)
     substitutions = {
         "μ": r"\ensuremath{\mu}",
         "µ": r"\ensuremath{\mu}",
@@ -200,17 +207,15 @@ def _latex_text(text: str) -> str:
         "×": r"\ensuremath{\times}",
         "°": r"\ensuremath{^{\circ}}",
         "≈": r"\ensuremath{\approx}",
+        "–": "--",
+        "—": "---",
+        "·": r"\ensuremath{\cdot}",
+        "₀": r"\ensuremath{_{0}}",
         "→": r"\ensuremath{\rightarrow}",
     }
     for char, replacement in substitutions.items():
         text = text.replace(char, replacement)
-    pieces = re.split(r"(?<!\\)\$", text)
-    for i, piece in enumerate(pieces):
-        piece = re.sub(r"(?<!\\)([%&#])", r"\\\1", piece)
-        if i % 2 == 0:
-            piece = re.sub(r"(?<!\\)_", r"\_", piece)
-        pieces[i] = piece
-    return "$".join(pieces)
+    return text
 
 
 def bandpass_filter(
@@ -342,7 +347,7 @@ def plot_quick_overview(
             ylabel="Source amplitude",
             title="(a) Excitation",
         )
-        selected = sorted(set([0, len(offsets) // 2, len(offsets) - 1]))
+        selected = sorted({0, len(offsets) // 2, len(offsets) - 1})
         for color, j in zip(TRACE_COLORS, selected, strict=False):
             trace_ax.plot(td, ud[:, j], color=color, label=f"{xd[j]:.3g} {xu.tex}")
         trace_ax.set(

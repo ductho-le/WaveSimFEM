@@ -107,7 +107,7 @@ class _NumpyLikeBackend:
         return self.xp.asarray(np.ascontiguousarray(array, dtype=self.dtype))
 
     def csr(self, matrix: sp.csr_matrix) -> Any:
-        return sp.csr_matrix(matrix, dtype=self.dtype)
+        return matrix.astype(self.dtype, copy=False)
 
     def zeros(self, shape: int | tuple[int, ...]) -> Any:
         return self.xp.zeros(shape, dtype=self.dtype)
@@ -191,7 +191,7 @@ class _CupyBackend(_NumpyLikeBackend):
         self.xp.cuda.get_current_stream().synchronize()
 
     def csr(self, matrix: sp.csr_matrix) -> Any:
-        return self._cpsp.csr_matrix(sp.csr_matrix(matrix, dtype=self.dtype))
+        return self._cpsp.csr_matrix(matrix.astype(self.dtype, copy=False))
 
     def to_host(self, array: Any) -> np.ndarray:
         return self.xp.asnumpy(array)
@@ -408,9 +408,9 @@ def integrate_explicit_rk4(
             f"{(pytime.perf_counter() - t_setup) * 1e3:.1f} ms"
         )
 
-        def acceleration(state: Any, t: float) -> None:
+        def acceleration(state: Any, force_scale: float) -> None:
             r = backend.spmv(A, state)
-            backend.force_balance(a, float(source(t)), load, r, inv_m)
+            backend.force_balance(a, force_scale, load, r, inv_m)
 
         def flush(last_row: int, count: int) -> None:
             if count:
@@ -434,26 +434,29 @@ def integrate_explicit_rk4(
         row = 0  # last recorded sample row (row 0 is the initial state)
         for step in range(n_steps):
             t = step * dt
+            s0 = float(source(t))
+            s_mid = float(source(t + h2))
+            s1 = float(source(t + dt))
             # Stage 1: k1 = (v, a(u, v, t))
-            acceleration(z, t)
+            acceleration(z, s0)
             du[...] = v
             dv[...] = a
             # Stage 2: k2u = v + h/2 k1v ; k2v = a(u + h/2 k1u, k2u)
             backend.axpy(ut, u, h2, v)
             backend.axpy(vt, v, h2, a)
-            acceleration(zt, t + h2)
+            acceleration(zt, s_mid)
             backend.add_scaled(du, 2.0, vt, u_scr)
             backend.add_scaled(dv, 2.0, a, a_scr)
             # Stage 3: ut uses k2u (= vt) before vt is overwritten with k3u
             backend.axpy(ut, u, h2, vt)
             backend.axpy(vt, v, h2, a)
-            acceleration(zt, t + h2)
+            acceleration(zt, s_mid)
             backend.add_scaled(du, 2.0, vt, u_scr)
             backend.add_scaled(dv, 2.0, a, a_scr)
             # Stage 4
             backend.axpy(ut, u, dt, vt)
             backend.axpy(vt, v, dt, a)
-            acceleration(zt, t + dt)
+            acceleration(zt, s1)
             backend.add_inplace(du, vt)
             backend.add_inplace(dv, a)
             # z += dt/6 * acc

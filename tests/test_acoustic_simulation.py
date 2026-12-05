@@ -681,3 +681,21 @@ def test_acoustic_damping_limited_step_logs_warning_and_bounds(tmp_path, capsys)
     runtime = load_config(str(tmp_path / "simulation_config.yaml"))["runtime"]
     assert "stiffness_bound" in runtime and "damping_bound" in runtime
     assert "Damping limits the explicit step" in capsys.readouterr().out
+
+
+def test_run_acoustic_simulation_accepts_raw_config_without_summary_or_output_dir(
+    tmp_path, monkeypatch
+):
+    import copy
+
+    import wavesimfem
+
+    monkeypatch.chdir(tmp_path)
+    raw = small_config(tmp_path)
+    raw.pop("output_dir", None)
+    snapshot = copy.deepcopy(raw)
+    path, out_dir = wavesimfem.run_acoustic_simulation(raw)
+    assert raw == snapshot
+    assert out_dir == "results_wavesim_explicit"
+    assert (tmp_path / out_dir / "sensor_data.npz").is_file()
+    assert str(path).endswith("sensor_data.npz")

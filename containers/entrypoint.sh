@@ -10,6 +10,8 @@ set -eu
 if [ -z "${HOME:-}" ] || [ ! -d "${HOME}" ] || [ ! -w "${HOME}" ]; then
     _uid="$(id -u)"
     _cache_root="${TMPDIR:-/tmp}/wavesimfem-${_uid}"
+    mkdir -p -m 0700 "${_cache_root}"
+    chmod 0700 "${_cache_root}"
     mkdir -p "${_cache_root}/cache" "${_cache_root}/matplotlib" "${_cache_root}/cupy"
     export HOME="${_cache_root}"
     export XDG_CACHE_HOME="${XDG_CACHE_HOME:-${_cache_root}/cache}"

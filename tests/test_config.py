@@ -717,3 +717,56 @@ def test_materials_reject_booleans_strings_and_allow_null_absorb_depth():
     hs["structure"]["halfspace"]["absorb_depth"] = True
     with pytest.raises(ValueError, match="absorb_depth"):
         structure_from_config(flatten_config(hs))
+
+
+def test_pathlike_inputs_supported_across_config_api(tmp_path):
+    from wavesimfem.config import generate_template_config
+
+    tpl_path = tmp_path / "tpl.yaml"
+    generate_template_config(tpl_path)
+    loaded = load_config(tpl_path)
+    assert loaded["solver"]["type"] == "explicit"
+
+    cfg_path = tmp_path / "custom.yaml"
+    raw = _base()
+    raw["output"] = {"output_dir": tmp_path / "out_dir"}
+    dump_config(raw, cfg_path)
+    resolved = parse_and_resolve_config(cfg_path)
+    assert resolved["output_dir"] == str(tmp_path / "out_dir")
+
+
+def test_right_boundary_auto_sensor_offset_tolerates_roundoff():
+    # For a right-boundary acoustic source with absorb_length=0.05 and sensing_length=0.25,
+    # last = 0.3 and 0.3 - 3 * 0.1 == -5.55e-17 in IEEE-754 float64, which clamps to 0.0.
+    def _right_fluid(n_sensors: int) -> dict:
+        cfg = _base()
+        cfg["geometry"] = {"sensing_length": 0.25, "absorb_length": 0.05}
+        cfg["structure"] = {
+            "mode": "1_layer",
+            "single_layer": {
+                "thickness": 0.002,
+                "rho": 1000.0,
+                "c": 1500.0,
+                "material_model": "fluid",
+            },
+        }
+        cfg["excitation"] = {
+            "f_center": 1e6,
+            "source_kind": "acoustic_pressure",
+            "source_amplitude": 1.0,
+            "source_boundary": "right",
+        }
+        cfg["sensors"] = {
+            "observable": "pressure",
+            "n_sensors": n_sensors,
+            "sensor_pitch": 0.1,
+            "sensor_offset": None,
+        }
+        return cfg
+
+    resolved = parse_and_resolve_config(custom_cfg=_right_fluid(4))
+    assert resolved["source_x"] + resolved["sensor_offset"] == pytest.approx(0.0, abs=1e-15)
+
+    # A genuinely oversized array must still be rejected.
+    with pytest.raises(ValueError, match="must lie inside"):
+        parse_and_resolve_config(custom_cfg=_right_fluid(5))

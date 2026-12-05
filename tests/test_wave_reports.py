@@ -415,3 +415,12 @@ def test_legacy_halfspace_missing_depth_and_nan_k_max_and_tangential_component(
     np.savez(bad_k, **payload)
     with pytest.raises(ValueError, match="wavenumber limits require finite"):
         _run(bad_k)
+
+
+def test_write_structure_report_decodes_bytes_provenance(tmp_path, captured_figures):
+    archive = tmp_path / "bytes_prov.npz"
+    fields = _archive(archive)
+    fields["provenance"] = np.bytes_(b"Verified synthetic archive")
+    np.savez(archive, **fields)
+    report = _run(archive)
+    assert report["data_provenance"] == "Verified synthetic archive"

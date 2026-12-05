@@ -757,3 +757,59 @@ def test_coupled_newmark_validates_stability_and_frees_unused_matrices(monkeypat
             assert nm.all_finite()
     finally:
         _destroy(ops)
+
+
+def test_coupled_solvers_empty_damping_fast_path_and_nonmutating_transpose():
+    empty_ds = PETSc.Mat().createAIJ(size=(1, 1), comm=PETSc.COMM_SELF)
+    empty_ds.setUp()
+    empty_ds.assemble()
+    empty_dp = PETSc.Mat().createAIJ(size=(1, 1), comm=PETSc.COMM_SELF)
+    empty_dp.setUp()
+    empty_dp.assemble()
+
+    ops_empty = AcousticOperators(
+        _matrix([[1.0]]),
+        _matrix([[4.0]]),
+        empty_ds,
+        _matrix([[1.0]]),
+        _matrix([[9.0]]),
+        empty_dp,
+        _matrix([[2.0]]),
+    )
+    ops_zero = _operators(damping=0.0)
+    initial, _, _ = _mode_initial(ops_zero)
+    c_before = ops_empty.C.convert("dense", out=PETSc.Mat())
+    try:
+        c_expected = c_before.getDenseArray().copy()
+        rk_fast = CoupledRK4(ops_empty, initial=initial)
+        rk_ref = CoupledRK4(ops_zero, initial=initial)
+        nm_fast = CoupledNewmark(ops_empty, dt=0.02, initial=initial)
+        nm_ref = CoupledNewmark(ops_zero, dt=0.02, initial=initial)
+        try:
+            assert not rk_fast._has_ds and not rk_fast._has_dp
+            assert rk_ref._has_ds and rk_ref._has_dp
+            assert not nm_fast._has_ds and not nm_fast._has_dp
+            for step in range(20):
+                t = step * 0.02
+                rk_fast.step(t, 0.02)
+                rk_ref.step(t, 0.02)
+                nm_fast.step(t, 0.02)
+                nm_ref.step(t, 0.02)
+            np.testing.assert_allclose(rk_fast.u.array_r, rk_ref.u.array_r, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(rk_fast.p.array_r, rk_ref.p.array_r, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(nm_fast.u.array_r, nm_ref.u.array_r, rtol=1e-13, atol=1e-13)
+            np.testing.assert_allclose(nm_fast.p.array_r, nm_ref.p.array_r, rtol=1e-13, atol=1e-13)
+            c_after = ops_empty.C.convert("dense", out=PETSc.Mat())
+            try:
+                np.testing.assert_array_equal(c_after.getDenseArray(), c_expected)
+            finally:
+                c_after.destroy()
+        finally:
+            rk_fast.destroy()
+            rk_ref.destroy()
+            nm_fast.destroy()
+            nm_ref.destroy()
+    finally:
+        c_before.destroy()
+        _destroy(ops_empty)
+        _destroy(ops_zero)

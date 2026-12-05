@@ -12,6 +12,9 @@ Two waveforms are provided:
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
+
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -77,9 +80,11 @@ def tone_burst(t: ArrayLike, f0: float, n_cycles: int = DEFAULT_N_CYCLES) -> np.
     f0_val = _check_f0(f0)
     n = _resolve_n_cycles(n_cycles)
     t_arr = np.asarray(t, dtype=float)
-    phase = 2.0 * np.pi * f0_val * t_arr
-    window = 0.5 * (1.0 - np.cos(phase / n))
     inside = (t_arr >= 0.0) & (t_arr <= n / f0_val)
+    # Mask before trigonometric calls so non-finite out-of-window values never warn.
+    t_safe = np.where(inside, t_arr, 0.0)
+    phase = 2.0 * np.pi * f0_val * t_safe
+    window = 0.5 * (1.0 - np.cos(phase / n))
     return _scalar_or_array(np.where(inside, window * np.sin(phase), 0.0))
 
 
@@ -110,6 +115,51 @@ def source_delay(source_type: str, f0: float, n_cycles: int | None = None) -> fl
 def source_duration(source_type: str, f0: float, n_cycles: int | None = None) -> float:
     """Effective pulse length: ``N/f0`` (tone burst) or ``2 · 1.5/f0`` (Ricker)."""
     return 2.0 * source_delay(source_type, f0, n_cycles)
+
+
+def compile_source(
+    source_type: str,
+    f0: float,
+    amplitude: float = 1.0,
+    n_cycles: int | None = None,
+) -> Callable[[float], float]:
+    """Return a pre-validated, low-overhead scalar evaluator ``t -> amplitude * s(t)``.
+
+    Uses Python :mod:`math` on precomputed constants to avoid per-step array
+    allocation and validation inside tight time-stepping loops.
+    """
+    _check_type(source_type)
+    f0_val = _check_f0(f0)
+    if isinstance(amplitude, (bool, np.bool_)):
+        raise ValueError(f"amplitude must be finite, got {amplitude!r}")
+    amp = float(amplitude)
+    if not math.isfinite(amp):
+        raise ValueError(f"amplitude must be finite, got {amplitude!r}")
+    if amp == 0.0:
+        return lambda _t: 0.0
+    if source_type == "tone_burst":
+        n = _resolve_n_cycles(n_cycles)
+        t_end = n / f0_val
+        omega = 2.0 * math.pi * f0_val
+        omega_env = omega / n
+        half_amp = 0.5 * amp
+
+        def _eval_tone_burst(t: float) -> float:
+            if t < 0.0 or t > t_end:
+                return 0.0
+            return half_amp * (1.0 - math.cos(omega_env * t)) * math.sin(omega * t)
+
+        return _eval_tone_burst
+
+    t0 = 1.5 / f0_val
+    pi_f0 = math.pi * f0_val
+
+    def _eval_ricker(t: float) -> float:
+        x = pi_f0 * (t - t0)
+        a = x * x
+        return amp * (1.0 - 2.0 * a) * math.exp(-a)
+
+    return _eval_ricker
 
 
 def describe_source(source_type: str, n_cycles: int | None = None) -> str:

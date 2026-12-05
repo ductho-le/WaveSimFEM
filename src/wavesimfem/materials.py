@@ -646,6 +646,8 @@ def a0_wavenumber(frequency: float, thickness: float, c_L: float, c_T: float) ->
 
     lower = s * (1 + 1e-9)
     upper = max(2 * thin * half, 2 * s * c_T / rayleigh)
+    while residual(upper) <= 0.0:
+        upper *= 2.0
     return brentq(residual, lower, upper, xtol=1e-13, rtol=1e-12) / half
 
 

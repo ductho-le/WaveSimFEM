@@ -1,4 +1,4 @@
-# WaveSimFEM: A GPU-accelerated multi-scale finite element framework for acoustic and elastic wave simulation in heterogeneous layered media
+# WaveSimFEM: A GPU-accelerated finite element framework for acoustic and elastic wave propagation in layered media
 # Parameter reference and runnable starting configuration
 #
 # Application
@@ -15,7 +15,8 @@
 #   Commented material/structure examples replace the corresponding active blocks.
 # Conventions
 #   Numeric inputs use SI units (m, s, Hz, Pa, kg/m^3), except counts and factors.
-#   Unit strings are supported by sensors.sample_rate and postprocess limits.
+#   Unit strings are supported by mesh.min_frequency, mesh.max_frequency,
+#   sensors.sample_rate, and postprocess limits.
 #   null selects the documented default or automatic rule, not zero or disabled.
 #   Required inputs include geometry, material properties, source frequency,
 #   mesh counts, and explicit-solver CFL. CLI overrides take precedence.

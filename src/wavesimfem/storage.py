@@ -51,7 +51,11 @@ def atomic_output(path: str | os.PathLike[str], *, binary: bool = False) -> Iter
     fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     stream: BinaryIO | TextIO | None = None
     try:
-        os.chmod(name, _output_mode(target))
+        mode = _output_mode(target)
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, mode)
+        else:  # pragma: no cover - non-POSIX fallback
+            os.chmod(name, mode)
         stream = os.fdopen(fd, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
         with stream:
             yield stream
@@ -142,5 +146,5 @@ def all_finite_history(array: np.ndarray, chunk_bytes: int = HISTORY_CHUNK_BYTES
     if arr.ndim == 0:
         return bool(np.isfinite(arr))
     row_width = int(np.prod(arr.shape[1:])) or 1
-    rows = max(1, chunk_bytes // (row_width * arr.dtype.itemsize))
+    rows = max(1, chunk_bytes // max(1, row_width * arr.dtype.itemsize))
     return all(np.isfinite(arr[first : first + rows]).all() for first in range(0, len(arr), rows))

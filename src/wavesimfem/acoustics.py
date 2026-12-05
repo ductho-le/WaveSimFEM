@@ -7,8 +7,9 @@ All matrices and field restrictions retain distributed PETSc ownership.
 
 from __future__ import annotations
 
+import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import partial
 from itertools import pairwise
 from typing import Any
 
@@ -27,7 +28,7 @@ from wavesimfem.materials import (
     structure_from_config,
 )
 from wavesimfem.numerics import PointSensors
-from wavesimfem.sources import _resolve_n_cycles
+from wavesimfem.sources import _resolve_n_cycles, compile_source
 
 
 def acoustic_waveform(t: float, cfg: dict[str, Any]) -> tuple[float, float, float]:
@@ -37,36 +38,44 @@ def acoustic_waveform(t: float, cfg: dict[str, Any]) -> tuple[float, float, floa
     prescribed pressure compatible with initially resting fluid. Tone bursts
     already have zero value and first two derivatives at their endpoints.
     """
-    f = cfg["f_center"]
-    if t < 0:
+    f = float(cfg["f_center"])
+    t_val = float(t)
+    if t_val < 0.0:
         return 0.0, 0.0, 0.0
     source_type = cfg["source_type"]
     if source_type == "tone_burst":
         n = _resolve_n_cycles(cfg.get("n_cycles"))
-        if t > n / f:
+        if t_val > n / f:
             return 0.0, 0.0, 0.0
-        w, a = 2 * np.pi * f, 2 * np.pi * f / n
-        env = 0.5 * (1 - np.cos(a * t))
-        de, dde = 0.5 * a * np.sin(a * t), 0.5 * a * a * np.cos(a * t)
-        s, c = np.sin(w * t), np.cos(w * t)
-        return env * s, de * s + env * w * c, dde * s + 2 * de * w * c - env * w * w * s
+        w = 2.0 * math.pi * f
+        a = w / n
+        cos_at = math.cos(a * t_val)
+        sin_at = math.sin(a * t_val)
+        env = 0.5 * (1.0 - cos_at)
+        de = 0.5 * a * sin_at
+        dde = 0.5 * a * a * cos_at
+        s = math.sin(w * t_val)
+        c = math.cos(w * t_val)
+        return env * s, de * s + env * w * c, dde * s + 2.0 * de * w * c - env * w * w * s
     if source_type != "ricker":
         raise ValueError(
             f"Unknown source_type {source_type!r}. Choose from: ('ricker', 'tone_burst')"
         )
-    a = np.pi * f
-    x = a * (t - 1.5 / f)
-    e = np.exp(-x * x)
-    g = (1 - 2 * x * x) * e
-    dg = a * (4 * x**3 - 6 * x) * e
-    ddg = a * a * (-8 * x**4 + 24 * x * x - 6) * e
+    a = math.pi * f
+    x = a * (t_val - 1.5 / f)
+    x2 = x * x
+    e = math.exp(-x2)
+    g = (1.0 - 2.0 * x2) * e
+    dg = a * (4.0 * x2 - 6.0) * x * e
+    ddg = a * a * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
     ramp = 0.25 / f
-    if t < ramp:
-        z = t / ramp
-        r = 10 * z**3 - 15 * z**4 + 6 * z**5
-        dr = (30 * z**2 - 60 * z**3 + 30 * z**4) / ramp
-        ddr = (60 * z - 180 * z**2 + 120 * z**3) / ramp**2
-        return r * g, dr * g + r * dg, ddr * g + 2 * dr * dg + r * ddg
+    if t_val < ramp:
+        z = t_val / ramp
+        z2 = z * z
+        r = z2 * z * (10.0 - 15.0 * z + 6.0 * z2)
+        dr = z2 * (30.0 - 60.0 * z + 30.0 * z2) / ramp
+        ddr = z * (60.0 - 180.0 * z + 120.0 * z2) / (ramp * ramp)
+        return r * g, dr * g + r * dg, ddr * g + 2.0 * dr * dg + r * ddg
     return g, dg, ddg
 
 
@@ -149,8 +158,81 @@ def _source_coefficients(cfg: dict[str, Any], t: float) -> tuple[float, float, f
             source_signal(t, cfg["source_type"], cfg["f_center"], cfg.get("n_cycles"))
         )
         return g, 0.0, 0.0
-    g, dg, ddg = (float(cfg["source_amplitude"]) * a for a in acoustic_waveform(t, cfg))
-    return g, -ddg, -dg
+    amp = float(cfg["source_amplitude"])
+    g, dg, ddg = acoustic_waveform(t, cfg)
+    return amp * g, -amp * ddg, -amp * dg
+
+
+def _make_source_coefficients(cfg: dict[str, Any]) -> Callable[[float], tuple[float, float, float]]:
+    """Build a pre-validated, low-overhead source-coefficient closure for hot loops."""
+    if cfg.get("source_kind", "traction") == "traction":
+        eval_traction = compile_source(
+            cfg["source_type"], cfg["f_center"], cfg["traction_max"], cfg.get("n_cycles")
+        )
+        return lambda t: (eval_traction(t), 0.0, 0.0)
+    amp = float(cfg["source_amplitude"])
+    if amp == 0.0:
+        return lambda _t: (0.0, 0.0, 0.0)
+    f = float(cfg["f_center"])
+    source_type = cfg["source_type"]
+    if source_type == "tone_burst":
+        n = _resolve_n_cycles(cfg.get("n_cycles"))
+        t_end = n / f
+        w = 2.0 * math.pi * f
+        a = w / n
+
+        def _tone_coeffs(t: float) -> tuple[float, float, float]:
+            t_val = float(t)
+            if t_val < 0.0 or t_val > t_end:
+                return 0.0, 0.0, 0.0
+            cos_at = math.cos(a * t_val)
+            sin_at = math.sin(a * t_val)
+            env = 0.5 * (1.0 - cos_at)
+            de = 0.5 * a * sin_at
+            dde = 0.5 * a * a * cos_at
+            s = math.sin(w * t_val)
+            c = math.cos(w * t_val)
+            g = env * s
+            dg = de * s + env * w * c
+            ddg = dde * s + 2.0 * de * w * c - env * w * w * s
+            return amp * g, -amp * ddg, -amp * dg
+
+        return _tone_coeffs
+
+    if source_type != "ricker":
+        raise ValueError(
+            f"Unknown source_type {source_type!r}. Choose from: ('ricker', 'tone_burst')"
+        )
+    a = math.pi * f
+    a2 = a * a
+    t0 = 1.5 / f
+    ramp = 0.25 / f
+    inv_ramp = 1.0 / ramp
+    inv_ramp2 = inv_ramp * inv_ramp
+
+    def _ricker_coeffs(t: float) -> tuple[float, float, float]:
+        t_val = float(t)
+        if t_val < 0.0:
+            return 0.0, 0.0, 0.0
+        x = a * (t_val - t0)
+        x2 = x * x
+        e = math.exp(-x2)
+        g = (1.0 - 2.0 * x2) * e
+        dg = a * (4.0 * x2 - 6.0) * x * e
+        ddg = a2 * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
+        if t_val < ramp:
+            z = t_val * inv_ramp
+            z2 = z * z
+            r = z2 * z * (10.0 - 15.0 * z + 6.0 * z2)
+            dr = z2 * (30.0 - 60.0 * z + 30.0 * z2) * inv_ramp
+            ddr = z * (60.0 - 180.0 * z + 120.0 * z2) * inv_ramp2
+            g_r = r * g
+            dg_r = dr * g + r * dg
+            ddg_r = ddr * g + 2.0 * dr * dg + r * ddg
+            return amp * g_r, -amp * ddg_r, -amp * dg_r
+        return amp * g, -amp * ddg, -amp * dg
+
+    return _ricker_coeffs
 
 
 @dataclass
@@ -397,14 +479,17 @@ def _field_forms(ctx: _MeshContext, V: Any, Q: Any) -> list[Any]:
 
     # Exterior pressure faces: rigid (natural), radiation (impedance damping),
     # or pressure release (eliminated in _pressure_constraints).
-    for face, (tag, _, _) in ctx.faces.items():
+    for face, (tag, axis, coordinate) in ctx.faces.items():
         if ctx.cfg.get("acoustic_boundaries", {}).get(face, "rigid") == "radiation":
-            for reg in ctx.fluids:
-                impedance = ufl.conditional(
-                    _region_band(ctx, reg),
-                    _constant(ctx, 1.0 / (reg["rho"] * reg["c_fluid"])),
-                    0.0,
-                )
+            touching_fluids = [
+                reg
+                for reg in ctx.fluids
+                if axis == 0 or reg["y_bot"] - ctx.tol <= coordinate <= reg["y_top"] + ctx.tol
+            ]
+            for reg in touching_fluids:
+                impedance = _constant(ctx, 1.0 / (reg["rho"] * reg["c_fluid"]))
+                if axis == 0 and len(ctx.regions) > 1:
+                    impedance = ufl.conditional(_region_band(ctx, reg), impedance, 0.0)
                 dp += impedance * p * w * ctx.ds(tag)
     return [ms, ks, ds_form, mp, kp, dp]
 
@@ -721,7 +806,7 @@ def build_acoustic_problem(
                 forcing = SeparableForcing(
                     solid=(kept[0], None, None),
                     pressure=(kept[1], kept[2], kept[3]),
-                    coefficients=partial(_source_coefficients, cfg),
+                    coefficients=_make_source_coefficients(cfg),
                     lumped_pressure=(kept[1], None, kept[3]),
                 )
             except BaseException:
@@ -1278,31 +1363,22 @@ def solve_acoustic(
         setup = time.perf_counter() - started
         loop_start = time.perf_counter()
         boundary_integral = 0.0
+        is_prescribed = cfg["source_kind"] == "acoustic_pressure"
+        amplitude = float(cfg["source_amplitude"]) if is_prescribed else 0.0
+        g_prev = acoustic_waveform(0.0, cfg)[0] if is_prescribed else 0.0
         save_stride = max(1, steps // cfg["target_snapshots"])
         report_every = max(1, steps // 10)
         for i in range(steps):
             t = i * dt
             stepper.step(t, dt)
-            if cfg["source_kind"] == "acoustic_pressure":
-                amplitude = cfg["source_amplitude"]
+            if is_prescribed:
+                g_next = acoustic_waveform(t + dt, cfg)[0]
                 if solver_type == "explicit":
-                    boundary_integral += (
-                        amplitude
-                        * dt
-                        / 6
-                        * (
-                            acoustic_waveform(t, cfg)[0]
-                            + 4 * acoustic_waveform(t + dt / 2, cfg)[0]
-                            + acoustic_waveform(t + dt, cfg)[0]
-                        )
-                    )
+                    g_mid = acoustic_waveform(t + 0.5 * dt, cfg)[0]
+                    boundary_integral += amplitude * dt / 6.0 * (g_prev + 4.0 * g_mid + g_next)
                 else:
-                    boundary_integral += (
-                        amplitude
-                        * dt
-                        / 2
-                        * (acoustic_waveform(t, cfg)[0] + acoustic_waveform(t + dt, cfg)[0])
-                    )
+                    boundary_integral += amplitude * dt / 2.0 * (g_prev + g_next)
+                g_prev = g_next
             record = (i + 1) % stride == 0
             snapshot = bool(writers and ((i + 1) % save_stride == 0 or i + 1 == steps))
             if recorder is not None and record:
@@ -1388,19 +1464,24 @@ def solve_acoustic(
         )
 
 
-def run_acoustic_simulation(cfg: dict[str, Any], summary: dict[str, Any]) -> tuple[str, str]:
+def run_acoustic_simulation(
+    cfg: dict[str, Any], summary: dict[str, Any] | None = None
+) -> tuple[str, str]:
     """Assemble, integrate, and publish explicitly named physical observables."""
     from wavesimfem.solvers import mpi_fail_fast
 
     return mpi_fail_fast(_run_acoustic_simulation_impl)(cfg, summary)
 
 
-def _run_acoustic_simulation_impl(cfg: dict[str, Any], summary: dict[str, Any]) -> tuple[str, str]:
+def _run_acoustic_simulation_impl(
+    cfg: dict[str, Any], summary: dict[str, Any] | None = None
+) -> tuple[str, str]:
     import contextlib
     import os
     import time
 
     from wavesimfem.analysis import plot_quick_overview
+    from wavesimfem.config import parse_and_resolve_config
     from wavesimfem.materials import preflight_estimate
     from wavesimfem.reporting import log, print_structure_table, warn
     from wavesimfem.solvers import (
@@ -1410,6 +1491,10 @@ def _run_acoustic_simulation_impl(cfg: dict[str, Any], summary: dict[str, Any]) 
         _runtime_record,
     )
     from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore
+
+    cfg = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    cfg["output_dir"] = cfg.get("output_dir") or f"results_wavesim_{cfg['solver_type']}"
+    summary = summary or structure_from_config(cfg)
 
     comm = MPI.COMM_WORLD
     wall_started = time.perf_counter()

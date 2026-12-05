@@ -50,6 +50,7 @@ _WORLD_SIZE_VARS: tuple[str, ...] = (
 )
 
 _LEADING_INT = re.compile(r"\s*(\d+)\s*")
+_SLURM_TASK_ENTRY = re.compile(r"\s*(\d+)(?:\(x(\d+)\))?\s*")
 
 
 @dataclass(frozen=True)
@@ -94,6 +95,21 @@ def ranks_per_node(environ: Mapping[str, str] | None = None) -> int:
     return 1
 
 
+def world_size(environ: Mapping[str, str] | None = None) -> int:
+    """Total MPI world size inferred from launcher variables (multi-node safe).
+
+    Checks global communicator-size variables before local per-node counts so
+    multi-node runs with one rank per node (e.g. ``srun --nodes=2 --ntasks-per-node=1``)
+    still report ``> 1``. Returns ``1`` outside a recognised MPI launch.
+    """
+    env = os.environ if environ is None else environ
+    for name in _WORLD_SIZE_VARS:
+        count = _leading_int(env.get(name))
+        if count is not None and count > 0:
+            return count
+    return ranks_per_node(env)
+
+
 def _slurm_local_tasks(value: str | None, node_id: str) -> int | None:
     """Select a node without materializing potentially large repetition lists."""
     if not value or not node_id.isdecimal():
@@ -101,7 +117,7 @@ def _slurm_local_tasks(value: str | None, node_id: str) -> int | None:
     node = int(node_id)
     selected = None
     for entry in value.split(","):
-        match = re.fullmatch(r"\s*(\d+)(?:\(x(\d+)\))?\s*", entry)
+        match = _SLURM_TASK_ENTRY.fullmatch(entry)
         if match is None:
             return None
         count, repeat = int(match[1]), int(match[2] or 1)

@@ -9,5 +9,6 @@ export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export VECLIB_MAXIMUM_THREADS=1
 export NUMEXPR_NUM_THREADS=1
+export BLIS_NUM_THREADS=1
 
 exec mpiexec -n 4 python -m wavesimfem "$@" --device cpu --precision double
