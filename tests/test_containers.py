@@ -172,8 +172,15 @@ def test_pixi_manifest_stays_synced_with_environment_and_pyproject() -> None:
     assert "ctk" in pixi["feature"]["cuda"]["pypi-dependencies"]["cupy-cuda12x"]["extras"]
 
 
+def _containers_workflow() -> dict:
+    path = REPO / ".github" / "workflows" / "containers.yml"
+    if not path.is_file() and not (REPO / ".git").exists():
+        pytest.skip("GitHub workflows are not shipped in source distributions")
+    return yaml.safe_load(path.read_text("utf-8"))
+
+
 def test_containers_workflow_yaml_and_sha_pinning() -> None:
-    wf = yaml.safe_load((REPO / ".github" / "workflows" / "containers.yml").read_text("utf-8"))
+    wf = _containers_workflow()
     jobs = wf["jobs"]
     assert {"smoke-test", "publish"} <= set(jobs)
     assert "smoke-test" in jobs["publish"]["needs"]
@@ -225,7 +232,7 @@ def test_containers_workflow_tag_computation(
     manual: str,
     expected: list[str],
 ) -> None:
-    wf = yaml.safe_load((REPO / ".github" / "workflows" / "containers.yml").read_text("utf-8"))
+    wf = _containers_workflow()
     step = next(s for s in wf["jobs"]["publish"]["steps"] if s.get("id") == "meta")
     py_code = "\n".join(step["run"].splitlines()[1:-1])
     out_file = tmp_path / "github_output.txt"
