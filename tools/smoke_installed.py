@@ -3,8 +3,6 @@
 
 from __future__ import annotations
 
-import argparse
-import importlib.util
 import os
 import subprocess
 import sys
@@ -26,7 +24,69 @@ def _check_not_from_checkout(package_file: Path) -> None:
             )
 
 
-def _check_pure_python_api() -> str:
+def _mini_plate_cfg(
+    out_dir: Path,
+    *,
+    solver_type: str = "explicit",
+    device: str = "cpu",
+    engine: str = "auto",
+    write_vtk: bool = False,
+    f_center: float = 500.0e3,
+) -> dict:
+    return {
+        "solver": {
+            "type": solver_type,
+            "CFL": 0.6,
+            "device": device,
+            "engine": engine,
+            "precision": "double",
+            "duration": 2.0e-6,
+            "steps_per_period": 20,
+        },
+        "geometry": {"sensing_length": 0.02, "absorb_length": 0.005},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "Aluminium",
+                "thickness": 1.0e-3,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70.0e9,
+                "nu": 0.33,
+            },
+        },
+        "excitation": {
+            "source_type": "ricker",
+            "f_center": f_center,
+            "traction_max": 1.0e6,
+            "excitation_width": 2.0e-3,
+            "source_fx": 0.0,
+            "source_fy": 1.0,
+        },
+        "mesh": {"nx": 12, "ny_per_region": [2], "degree": 2, "max_frequency": 1.0e6},
+        "sensors": {
+            "n_sensors": 5,
+            "sensor_offset": 0.004,
+            "sensor_pitch": 0.002,
+            "sample_rate": "10 MHz",
+        },
+        "postprocess": {
+            "run_postprocess": False,
+            "structure_analysis": False,
+            "lamb_modes": False,
+            "wave_characterisation": {"enabled": False},
+        },
+        "output": {
+            "output_dir": str(out_dir),
+            "write_vtk": write_vtk,
+            "target_snapshots": 3,
+            "quick_plot": False,
+            "usetex": False,
+        },
+    }
+
+
+def _check_python_api() -> str:
     import wavesimfem
 
     if not wavesimfem.__file__:
@@ -39,7 +99,6 @@ def _check_pure_python_api() -> str:
     if not files("wavesimfem").joinpath("py.typed").is_file():
         raise RuntimeError("Packaged wavesimfem/py.typed marker is missing")
 
-    # Exercise lazy pure-Python public exports without importing DOLFINx/MPI.
     parsed_freq = wavesimfem.parse_quantity("2 MHz", "frequency")
     if parsed_freq != 2.0e6:
         raise RuntimeError(f"parse_quantity('2 MHz', 'frequency') returned {parsed_freq!r}")
@@ -47,39 +106,92 @@ def _check_pure_python_api() -> str:
     if wavelet.shape != (32,) or not np.all(np.isfinite(wavelet)):
         raise RuntimeError("ricker() returned unexpected waveform")
 
+    devices = {d.name for d in wavesimfem.detect_available_devices()}
+    has_cuda = any(name.startswith("cuda") for name in devices)
+    exec_device = "cuda" if has_cuda else "cpu"
+
     with tempfile.TemporaryDirectory(prefix="wavesim-smoke-") as tmp:
-        template_path = Path(tmp) / "template.yaml"
+        tmp_path = Path(tmp)
+
+        # 1. Template generation & resolution
+        template_path = tmp_path / "template.yaml"
         wavesimfem.generate_template_config(str(template_path))
-        cfg = wavesimfem.parse_and_resolve_config(str(template_path))
-        if cfg["structure_mode"] != "1_layer":
-            raise RuntimeError(f"Unexpected template structure_mode: {cfg['structure_mode']!r}")
+        cfg_tpl = wavesimfem.parse_and_resolve_config(str(template_path))
+        if cfg_tpl["structure_mode"] != "1_layer":
+            raise RuntimeError(f"Unexpected template structure_mode: {cfg_tpl['structure_mode']!r}")
+
+        # 2. Explicit matrix-free simulation + VTK export (GPU if available, else CPU)
+        exp_dir = tmp_path / "explicit_mf"
+        cfg_exp = wavesimfem.parse_and_resolve_config(
+            custom_cfg=_mini_plate_cfg(
+                exp_dir,
+                solver_type="explicit",
+                device=exec_device,
+                engine="matrix_free",
+                write_vtk=True,
+            )
+        )
+        archive_exp, _ = wavesimfem.run_simulation(cfg=cfg_exp)
+        with np.load(archive_exp, allow_pickle=False) as d:
+            if d["sensor_data_y"].size == 0 or not np.all(np.isfinite(d["sensor_data_y"])):
+                raise RuntimeError("Explicit matrix-free smoke run produced invalid sensor data")
+        pvd_files = list(exp_dir.glob("*.pvd"))
+        vtr_files = list(exp_dir.rglob("*.vtr"))
+        if not pvd_files or not vtr_files:
+            raise RuntimeError(
+                f"Expected .pvd and .vtr snapshots in {exp_dir}, found {pvd_files} / {vtr_files}"
+            )
+
+        # 3. Implicit pure-SciPy Newmark-beta simulation
+        imp_dir = tmp_path / "implicit_newmark"
+        cfg_imp = wavesimfem.parse_and_resolve_config(
+            custom_cfg=_mini_plate_cfg(imp_dir, solver_type="implicit", device="cpu")
+        )
+        archive_imp, _ = wavesimfem.run_simulation(cfg=cfg_imp)
+        with np.load(archive_imp, allow_pickle=False) as d:
+            if d["sensor_data_y"].size == 0 or not np.all(np.isfinite(d["sensor_data_y"])):
+                raise RuntimeError("Implicit Newmark smoke run produced invalid sensor data")
+
+        # 4. Batched sweep (GPU 3D-grid if CUDA available, else CPU)
+        sweep_cfgs = [
+            wavesimfem.parse_and_resolve_config(
+                custom_cfg=_mini_plate_cfg(
+                    tmp_path / f"sweep_{i}",
+                    solver_type="explicit",
+                    device=exec_device,
+                    engine="matrix_free",
+                    f_center=f,
+                )
+            )
+            for i, f in enumerate((400.0e3, 600.0e3))
+        ]
+        sweep_results = wavesimfem.run_batched_sweep(
+            sweep_cfgs, device=exec_device, precision="double"
+        )
+        if len(sweep_results) != 2:
+            raise RuntimeError(f"Expected 2 batched sweep results, got {len(sweep_results)}")
+        for res in sweep_results:
+            if res.sensor_data_y is None or not np.all(np.isfinite(res.sensor_data_y)):
+                raise RuntimeError("Batched sweep produced invalid sensor output")
 
     return wavesimfem.__version__
 
 
-def _has_fem_stack() -> bool:
-    return all(importlib.util.find_spec(mod) is not None for mod in ("mpi4py", "dolfinx"))
-
-
-def _check_cli(version: str, *, require_fem: bool) -> None:
+def _check_cli(version: str) -> None:
     env = os.environ.copy()
     scripts_dir = sysconfig.get_path("scripts")
     if scripts_dir:
         env["PATH"] = f"{scripts_dir}{os.pathsep}{env.get('PATH', '')}"
 
-    has_fem = _has_fem_stack()
-    if require_fem and not has_fem:
-        raise RuntimeError("--require-fem specified, but dolfinx/mpi4py are not installed")
-
-    # Lightweight CLI paths (--version, --help, --generate-config) work in both
-    # full FEM environments and pure-Python wheel installs.
     for cmd in (["wavesim", "--version"], [sys.executable, "-m", "wavesimfem", "--version"]):
         result = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
         if version not in result.stdout:
             raise RuntimeError(f"{cmd} did not report version {version}: {result.stdout!r}")
     subprocess.run(["wavesim", "--help"], check=True, capture_output=True, text=True, env=env)
+
     with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
-        out_yaml = Path(tmp) / "generated.yaml"
+        tmp_path = Path(tmp)
+        out_yaml = tmp_path / "generated.yaml"
         subprocess.run(
             ["wavesim", "--generate-config", str(out_yaml)],
             check=True,
@@ -89,35 +201,45 @@ def _check_cli(version: str, *, require_fem: bool) -> None:
         )
         if not out_yaml.is_file() or out_yaml.stat().st_size == 0:
             raise RuntimeError("wavesim --generate-config failed to create template file")
-        if not has_fem:
-            # Running an actual simulation without conda-forge DOLFINx/MPI must
-            # fail with clear installation guidance (not an unhandled traceback).
-            result = subprocess.run(
-                ["wavesim", "-c", str(out_yaml), "--engine", "csr"],
-                check=False,
-                capture_output=True,
-                text=True,
-                env=env,
-            )
-            if result.returncode == 0 or (
-                "conda-forge" not in result.stderr and "environment.yml" not in result.stderr
-            ):
-                raise RuntimeError(
-                    "wavesim CLI without FEM stack failed to emit helpful installation guidance:\n"
-                    f"returncode={result.returncode}\nstdout={result.stdout!r}\nstderr={result.stderr!r}"
-                )
+
+        # Dry-run must work out-of-the-box with pure pip install
+        subprocess.run(
+            ["wavesim", "-c", str(out_yaml), "--dry-run", "-q"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        # Short real CLI run with --write-vtk
+        import yaml
+
+        cli_cfg = _mini_plate_cfg(tmp_path / "cli_run", solver_type="explicit", device="cpu")
+        cli_yaml = tmp_path / "mini.yaml"
+        cli_yaml.write_text(yaml.safe_dump(cli_cfg), encoding="utf-8")
+        subprocess.run(
+            [
+                "wavesim",
+                "-c",
+                str(cli_yaml),
+                "--write-vtk",
+                "--no-postprocess",
+                "-q",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if not (tmp_path / "cli_run" / "sensor_data.npz").is_file():
+            raise RuntimeError("wavesim CLI run failed to produce sensor_data.npz")
+        if not list((tmp_path / "cli_run").glob("*.pvd")):
+            raise RuntimeError("wavesim CLI --write-vtk failed to produce .pvd file")
 
 
-def main(argv: list[str] | None = None) -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--require-fem",
-        action="store_true",
-        help="Require DOLFINx and mpi4py and exercise full CLI entry points",
-    )
-    args = parser.parse_args(argv)
-    version = _check_pure_python_api()
-    _check_cli(version, require_fem=args.require_fem)
+def main() -> None:
+    version = _check_python_api()
+    _check_cli(version)
     print(f"Smoke test passed for installed wavesimfem {version}")
 
 

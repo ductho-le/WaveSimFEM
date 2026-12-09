@@ -406,14 +406,22 @@ def write_lamb_report(
     """
     import matplotlib
 
-    from wavesimfem.analysis import (
-        _PLOT_LOCK,
-        _figure,
-        _label,
-        _rc,
-        _save,
-        resolve_usetex,
+    from wavesimfem._plotting import (
+        PLOT_LOCK as _PLOT_LOCK,
     )
+    from wavesimfem._plotting import (
+        axis_label as _label,
+    )
+    from wavesimfem._plotting import (
+        make_figure as _figure,
+    )
+    from wavesimfem._plotting import (
+        rc_style as _rc,
+    )
+    from wavesimfem._plotting import (
+        save_figure as _save,
+    )
+    from wavesimfem.analysis import resolve_usetex
     from wavesimfem.structure_analysis import _configuration, _scalar
     from wavesimfem.units import (
         displacement_unit,
@@ -684,7 +692,7 @@ def _write_readme(
     destination: Path, diagnostics: Mapping[str, Any], *, usetex: bool = False
 ) -> None:
     """Keep interpretation and provenance beside the publication figures."""
-    from wavesimfem.analysis import _typography_note
+    from wavesimfem._plotting import typography_note as _typography_note
 
     component = diagnostics["components"]["y"]
     intervals = diagnostics["usable_frequency_intervals_hz"]

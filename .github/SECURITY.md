@@ -11,8 +11,8 @@ Security fixes are prioritized for the latest release line:
 
 | Version | Supported          |
 | ------- | ------------------ |
-| 1.0.x   | :white_check_mark: |
-| < 1.0   | :x:                |
+| 1.1.x   | :white_check_mark: |
+| < 1.1   | :x:                |
 
 ## Reporting a Vulnerability
 
@@ -50,12 +50,9 @@ External LaTeX rendering (`output.usetex: true`) invokes local `latex`,
 (`output.usetex: false`). Do not enable `usetex: true` when post-processing
 archives or configurations supplied by untrusted parties.
 
-### 4. Output Paths, MPI & HPC Environments
+### 4. Output Paths & HPC Environments
 - **Atomic writes**: Archives and reports are written atomically while honoring
   the process umask and existing file permissions. Use dedicated `output_dir`
   paths per run rather than shared world-writable directories.
-- **Distributed execution**: Multi-rank CPU simulations communicate over
-  standard MPI (`mpi4py` / MPICH / PETSc) communicators. On HPC clusters, run
-  MPI jobs within isolated internal cluster networks.
 - **GPU execution**: Optional CUDA acceleration uses CuPy (`cupy-cuda12x`) and
-  runs custom elementwise kernels locally on the selected NVIDIA GPU device.
+  runs custom matrix-free kernels locally on the selected NVIDIA GPU device.

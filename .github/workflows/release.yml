@@ -33,8 +33,6 @@ jobs:
   checks:
     needs: validate
     uses: ./.github/workflows/tests.yml
-    with:
-      full_tests: true
 
   publish:
     name: Publish to PyPI

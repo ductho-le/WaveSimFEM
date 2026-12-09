@@ -22,9 +22,8 @@
 #   Establish mesh, RK4 step, record-length, and sponge convergence; compare
 #   guided branches with an independent anisotropic multilayer solution.
 # Usage
-#   sh tools/run_cpu4.sh -c configs/02_plate_cfrp.yaml
-#   Add --dry-run to inspect resource estimates. Run from the repository root.
-#   Single-process CUDA runs can select --device cuda when available.
+#   wavesim -c configs/02_plate_cfrp.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
 # Conventions
 #   Numeric inputs use SI units; C uses Pa. Layer and mesh lists run bottom-to-top.
 #   API fields source_x and sensor_y refer to x1 and x2; source_fy is the
@@ -147,7 +146,7 @@ postprocess:
 
 output:
   output_dir: "results_02_plate_cfrp"
-  write_vtx: false
+  write_vtk: false
   quick_plot: true
   compress_output: false
   history_storage: memory     # Switch to disk if histories dominate available RAM

@@ -8,31 +8,71 @@ rad/mm), so seismic and ultrasonic records are both displayed naturally.
 
 from __future__ import annotations
 
-import logging
 import os
-import re
 import shutil
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from threading import RLock
 from typing import Any
 
 import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
-from matplotlib.figure import Figure
-from matplotlib.text import Text
 from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.signal import butter, sosfiltfilt
 
+from wavesimfem import _plotting
+from wavesimfem._plotting import (
+    BASE_RC as _BASE_RC,  # noqa: F401
+)
+from wavesimfem._plotting import (
+    FIGURE_FORMATS as FIGURE_FORMATS,
+)
+from wavesimfem._plotting import (
+    FIGURE_WIDTH_IN as FIGURE_WIDTH_IN,
+)
+from wavesimfem._plotting import (
+    FIGURE_WIDTH_MM as FIGURE_WIDTH_MM,
+)
+from wavesimfem._plotting import (
+    FONT_SIZE_PT as FONT_SIZE_PT,
+)
+from wavesimfem._plotting import (
+    PLOT_LOCK as _PLOT_LOCK,
+)
+from wavesimfem._plotting import (
+    TRACE_COLORS as TRACE_COLORS,
+)
+from wavesimfem._plotting import (
+    axis_label as _label,
+)
+from wavesimfem._plotting import (
+    format_title as _title,
+)
+from wavesimfem._plotting import (
+    latex_text as _latex_text,  # noqa: F401
+)
+from wavesimfem._plotting import (
+    make_figure as _figure,
+)
+from wavesimfem._plotting import (
+    rc_style as _rc,
+)
+from wavesimfem._plotting import (
+    robust_limit as _robust_limit,
+)
+from wavesimfem._plotting import (
+    style_line_axes as _line_axes,
+)
+from wavesimfem._plotting import (
+    typography_note as _typography_note,
+)
 from wavesimfem.materials import FLUID_SHEAR_RATIO, compute_rayleigh_speed
 from wavesimfem.numerics import dispersion_spectrum
 from wavesimfem.reporting import log, warn
 from wavesimfem.sources import describe_source, source_delay, source_duration, source_signal
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import (
-    Unit,
     fmt_frequency,
     frequency_unit,
     length_unit,
@@ -41,67 +81,6 @@ from wavesimfem.units import (
     time_unit,
     wavenumber_unit,
 )
-
-# Figures are built with the object-oriented API (``Figure`` + its own canvas),
-# so no pyplot state or global backend selection is involved. Matplotlib's
-# rcParams and rendering internals are global: serialize both plotting paths.
-_PLOT_LOCK = RLock()
-
-FIGURE_FORMATS = ("png", "pdf", "svg", "eps")
-FIGURE_WIDTH_MM = 190.0
-FIGURE_WIDTH_IN = FIGURE_WIDTH_MM / 25.4
-FONT_SIZE_PT = 10.0
-
-_BASE_RC = {
-    "font.family": "serif",
-    "font.serif": ["DejaVu Serif"],
-    "mathtext.fontset": "dejavuserif",
-    "font.size": 10,
-    "axes.labelsize": 10,
-    "axes.titlesize": 10,
-    "axes.titleweight": "bold",
-    "axes.titlepad": 4,
-    "axes.labelpad": 3,
-    "axes.spines.top": True,
-    "axes.spines.right": True,
-    "axes.spines.bottom": True,
-    "axes.spines.left": True,
-    "axes.edgecolor": "#7C8794",
-    "axes.linewidth": 0.7,
-    "axes.labelcolor": "#233044",
-    "text.color": "#233044",
-    "xtick.color": "#536273",
-    "ytick.color": "#536273",
-    "xtick.labelsize": 10,
-    "ytick.labelsize": 10,
-    "xtick.major.size": 3,
-    "ytick.major.size": 3,
-    "xtick.major.pad": 2.5,
-    "ytick.major.pad": 2.5,
-    "legend.fontsize": 10,
-    "legend.title_fontsize": 10,
-    "legend.borderpad": 0.3,
-    "legend.labelspacing": 0.3,
-    "legend.handlelength": 1.5,
-    "legend.columnspacing": 0.8,
-    "legend.frameon": False,
-    "grid.color": "#E3E8ED",
-    "grid.linewidth": 0.6,
-    "axes.axisbelow": True,
-    "lines.linewidth": 1.4,
-    "image.interpolation": "nearest",
-    "figure.facecolor": "white",
-    "savefig.facecolor": "white",
-    "pdf.fonttype": 42,
-    "ps.fonttype": 42,
-    "svg.fonttype": "none",
-    "text.usetex": False,
-    "savefig.bbox": None,
-    "savefig.pad_inches": 0,
-}
-
-TRACE_COLORS = ("#167D9A", "#D97732", "#7356A6")
-
 
 # Vertical-component axis labels for each archived physical observable.
 _AMPLITUDE_LABELS = {
@@ -112,28 +91,8 @@ _AMPLITUDE_LABELS = {
 }
 
 
-def _figure(height_mm: float, **kwargs: Any) -> Figure:
-    """Build a publication canvas at its final physical size, before layout."""
-    return Figure(figsize=(FIGURE_WIDTH_IN, height_mm / 25.4), **kwargs)
-
-
-def _typography_note(usetex: bool) -> str:
-    """Accurate prose description matching the resolved Matplotlib text mode."""
-    return "10 pt external LaTeX" if usetex else "10 pt built-in serif/mathtext"
-
-
-def _line_axes(ax: Axes) -> None:
-    """Quiet reference grid for quantitative line charts (not heatmaps)."""
-    ax.grid(True)
-    ax.xaxis.set_major_locator(MaxNLocator(nbins=6))
-    ax.yaxis.set_major_locator(MaxNLocator(nbins=5))
-    ax.margins(x=0.02)
-
-
-def _robust_limit(values: np.ndarray) -> float:
-    """A shared signed colour limit, with an explicit nonzero empty-data fallback."""
-    peak = float(np.max(np.abs(values)))
-    return max(float(np.percentile(np.abs(values), 99)), 0.05 * peak) if peak else 1.0
+def _save(fig: Any, base: str, formats: Sequence[str], dpi: int) -> list[str]:
+    return _plotting.save_figure(fig, base, formats, dpi)
 
 
 #: Archive keys of the SI dispersion limits and their legacy (MHz, rad/mm) fallbacks.
@@ -168,56 +127,6 @@ def resolve_usetex(usetex: bool | str = False) -> bool:
     return True
 
 
-def _rc(usetex: bool = False) -> dict[str, object]:
-    return {
-        **_BASE_RC,
-        "text.usetex": usetex,
-        "font.serif": ["Computer Modern Roman"] if usetex else ["DejaVu Serif"],
-    }
-
-
-def _title(text: str, usetex: bool) -> str:
-    """Bold title text in both rendering modes."""
-    return rf"\textbf{{{text}}}" if usetex else text
-
-
-def _latex_text(text: str) -> str:
-    """Escape literal labels while preserving intentional math and TeX commands."""
-    pieces = re.split(r"(?<!\\)\$", text)
-    for i, piece in enumerate(pieces):
-        piece = re.sub(r"(?<!\\)([%&#])", r"\\\1", piece)
-        if i % 2 == 0:
-            piece = re.sub(r"(?<!\\)_", r"\_", piece)
-        pieces[i] = piece
-    text = "$".join(pieces)
-    substitutions = {
-        "μ": r"\ensuremath{\mu}",
-        "µ": r"\ensuremath{\mu}",
-        "²": r"\ensuremath{^{2}}",
-        "³": r"\ensuremath{^{3}}",
-        "≥": r"\ensuremath{\geq}",
-        "≤": r"\ensuremath{\leq}",
-        "Δ": r"\ensuremath{\Delta}",
-        "λ": r"\ensuremath{\lambda}",
-        "α": r"\ensuremath{\alpha}",
-        "β": r"\ensuremath{\beta}",
-        "θ": r"\ensuremath{\theta}",
-        "π": r"\ensuremath{\pi}",
-        "−": "-",
-        "×": r"\ensuremath{\times}",
-        "°": r"\ensuremath{^{\circ}}",
-        "≈": r"\ensuremath{\approx}",
-        "–": "--",
-        "—": "---",
-        "·": r"\ensuremath{\cdot}",
-        "₀": r"\ensuremath{_{0}}",
-        "→": r"\ensuremath{\rightarrow}",
-    }
-    for char, replacement in substitutions.items():
-        text = text.replace(char, replacement)
-    return text
-
-
 def bandpass_filter(
     signals: np.ndarray, fs: float, f_center: float
 ) -> tuple[np.ndarray, tuple[float, float] | None]:
@@ -233,55 +142,6 @@ def bandpass_filter(
     if sos is None or signals.shape[0] <= 3 * (2 * len(sos) + 1):
         return signals, None
     return sosfiltfilt(sos, signals, axis=0), (f_lo, f_hi)
-
-
-def _save(fig: Figure, base: str, formats: Sequence[str], dpi: int) -> list[str]:
-    formats = tuple(ext.lower().lstrip(".") for ext in formats)
-    if not formats:
-        raise ValueError("At least one figure format is required")
-    for ext in formats:
-        if ext not in FIGURE_FORMATS:
-            raise ValueError(f"Unsupported figure format '{ext}'")
-    # Preserve the figure's rendering mode even outside its creation context.
-    text = next(iter(fig.findobj(match=Text)), None)
-    tex = resolve_usetex(text.get_usetex() if text is not None else False)
-    fig.set_size_inches(FIGURE_WIDTH_IN, fig.get_figheight(), forward=False)
-    # Tick labels can be created lazily. Set their defaults as well as all
-    # existing Text objects, including legends and colorbar offset numbers.
-    for ax in fig.axes:
-        ax.tick_params(axis="both", which="both", labelsize=FONT_SIZE_PT)
-        ax.get_xticklabels()
-        ax.get_yticklabels()
-        title = ax.get_title()
-        if tex and title and not title.startswith(r"\textbf{"):
-            ax.set_title(_title(title, True))
-    for artist in fig.findobj(match=Text):
-        artist.set_fontsize(FONT_SIZE_PT)
-        artist.set_fontfamily("serif")
-        artist.set_usetex(tex)
-        if tex:
-            artist.set_text(_latex_text(artist.get_text()))
-    paths = []
-    ps_logger = logging.getLogger("matplotlib.backends.backend_ps")
-    for ext in formats:
-        path = f"{base}.{ext}"
-        # EPS has no alpha channel; translucent legend frames/grid lines are
-        # flattened to opaque by design, so the backend's warning is suppressed.
-        previous = ps_logger.level
-        if ext == "eps":
-            ps_logger.setLevel(logging.ERROR)
-        try:
-            with matplotlib.rc_context(_rc(tex)), atomic_output(path, binary=True) as stream:
-                fig.savefig(stream, format=ext, dpi=dpi, bbox_inches=None)
-        finally:
-            ps_logger.setLevel(previous)
-        log(f"  Saved: {path}")
-        paths.append(path)
-    return paths
-
-
-def _label(quantity: str, unit: Unit) -> str:
-    return f"{quantity} [{unit.tex}]"
 
 
 def _band_text(band: tuple[float, float] | None) -> str:

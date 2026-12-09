@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Run a configured FEM case and record timing, per-rank peak RSS, and provenance.
+"""Run a configured WaveSimFEM case and record timing, peak RSS, and provenance.
 
-Use a fresh output directory for each process invocation. RSS is the operating
-system process-lifetime high-water mark (host memory only), not a sampled or GPU
-allocation measurement. Multi-rank sums are upper bounds, not simultaneous peaks.
+Use a fresh output directory for each invocation. RSS is the operating-system
+process-lifetime high-water mark (host memory only), not a GPU allocation
+measurement.
 """
 
 from __future__ import annotations
@@ -13,16 +13,22 @@ import hashlib
 import json
 import os
 import platform
-import resource
 import socket
 import sys
 import time
 from pathlib import Path
 
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows
+    resource = None  # type: ignore[assignment]
+
 
 def peak_rss_bytes(value: float | None = None, system: str | None = None) -> int:
     """Normalize getrusage's bytes on macOS and KiB on supported Linux hosts."""
     if value is None:
+        if resource is None:
+            return 0
         value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     system = system or platform.system()
     if system not in {"Darwin", "Linux"}:
@@ -30,7 +36,7 @@ def peak_rss_bytes(value: float | None = None, system: str | None = None) -> int
     return int(value * (1 if system == "Darwin" else 1024))
 
 
-_RESERVED_OVERRIDES = frozenset({"output_dir", "run_postprocess", "write_vtx"})
+_RESERVED_OVERRIDES = frozenset({"output_dir", "run_postprocess", "write_vtk", "write_vtx"})
 
 
 def parse_override(text: str) -> tuple[str, object]:
@@ -50,7 +56,7 @@ def parse_override(text: str) -> tuple[str, object]:
 
 
 def summarize_ranks(ranks: list[dict]) -> dict:
-    """Keep per-node peaks meaningful when individual rank peaks occur at different times."""
+    """Keep per-node peaks meaningful across process rows."""
     by_host: dict[str, int] = {}
     for row in ranks:
         by_host[row["hostname"]] = by_host.get(row["hostname"], 0) + row["peak_rss_bytes"]
@@ -86,99 +92,81 @@ def parser() -> argparse.ArgumentParser:
         metavar="KEY=JSON",
     )
     result.add_argument(
-        "--minimum-hosts", type=int, default=1, help="Fail if fewer hosts participate"
+        "--external-baseline",
+        type=Path,
+        default=None,
+        help="Optional external baseline JSON (e.g. from benchmarks_fenicsx/) to embed for reference",
     )
     return result
 
 
-def _run(args, MPI):
-    # These imports occur after the thread policy is applied in main().
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
     import numpy as np
     import yaml
 
     from wavesimfem import load_config, parse_and_resolve_config, run_simulation, set_verbosity
+    from wavesimfem._launcher import THREAD_ENV_VARS, cap_blas_threads
     from wavesimfem.config import flatten_config
-    from wavesimfem.parallel import THREAD_ENV_VARS
 
-    comm = MPI.COMM_WORLD
-    hosts = comm.allgather(socket.gethostname())
-    if args.minimum_hosts < 1:
-        raise ValueError("--minimum-hosts must be positive")
-    if len(set(hosts)) < args.minimum_hosts:
-        raise ValueError(
-            f"Expected at least {args.minimum_hosts} hosts, got {len(set(hosts))}: {sorted(set(hosts))}"
-        )
+    cap_blas_threads()
     output = args.output.resolve()
-    cfg = None
-    config_sha = None
-    if comm.rank == 0:
-        cfg = flatten_config(load_config(str(args.config)))
-        cfg.update(dict(args.overrides))
-        # Benchmark cost excludes plotting and VTX snapshots; output archives are included.
-        cfg.update(output_dir=str(output / "simulation"), run_postprocess=False, write_vtx=False)
-        parse_and_resolve_config(custom_cfg=dict(cfg))
-        config_sha = hashlib.sha256(args.config.read_bytes()).hexdigest()
-        output.mkdir(parents=True, exist_ok=False)
-    cfg = comm.bcast(cfg, root=0)
+    cfg = flatten_config(load_config(str(args.config)))
+    cfg.update(dict(args.overrides))
+    cfg.pop("write_vtx", None)
+    # Benchmark cost excludes plotting and VTK snapshots; output archives are included.
+    cfg.update(output_dir=str(output / "simulation"), run_postprocess=False, write_vtk=False)
+    parse_and_resolve_config(custom_cfg=dict(cfg))
+    config_sha = hashlib.sha256(args.config.read_bytes()).hexdigest()
+    output.mkdir(parents=True, exist_ok=False)
+
     set_verbosity("WARNING")
-    baseline = peak_rss_bytes()
-    comm.Barrier()
+    baseline_rss = peak_rss_bytes() if platform.system() in {"Darwin", "Linux"} else 0
     started = time.perf_counter()
     archive, _simulation_dir = run_simulation(cfg=cfg)
-    comm.Barrier()
     wall = time.perf_counter() - started
-    local = {
-        "rank": comm.rank,
-        "hostname": hosts[comm.rank],
+    rss_now = peak_rss_bytes() if platform.system() in {"Darwin", "Linux"} else 0
+
+    host = socket.gethostname()
+    row = {
+        "rank": 0,
+        "hostname": host,
         "pid": os.getpid(),
         "wall_seconds": wall,
-        "peak_rss_bytes": peak_rss_bytes(),
-        "baseline_peak_rss_bytes": baseline,
+        "peak_rss_bytes": rss_now,
+        "baseline_peak_rss_bytes": baseline_rss,
         "thread_environment": {key: os.environ.get(key) for key in THREAD_ENV_VARS},
         "cpu_affinity": sorted(os.sched_getaffinity(0))
         if hasattr(os, "sched_getaffinity")
         else None,
     }
-    ranks = comm.gather(local, root=0)
-    if comm.rank == 0:
-        with np.load(archive, allow_pickle=False) as data:
-            saved = yaml.safe_load(str(data["simulation_config_yaml"]))
-        report = {
-            "schema_version": 1,
-            "configuration_file": str(args.config.resolve()),
-            "configuration_file_sha256": config_sha,
-            "overrides": dict(args.overrides),
-            "effective_configuration": saved,
-            "archive": str(Path(archive).resolve()),
-            "archive_bytes": Path(archive).stat().st_size,
-            "platform": platform.platform(),
-            "python_executable": sys.executable,
-            "mpi_library": MPI.Get_library_version().strip(),
-            "measurement": {
-                "includes": "FEM setup, solve, MPI gathers, and output archive; no plots or VTX snapshots",
-                "peak_rss": "OS process-lifetime host-memory high-water mark; excludes GPU memory",
-                "rank_peak_sums": "Upper bounds: rank peaks need not occur at the same time",
-                "cache_state": "Uncontrolled: repeat fresh processes and report cold/warm runs separately",
-            },
-            "summary": summarize_ranks(ranks),
-            "ranks": ranks,
-        }
-        write_report(output / "benchmark.json", report)
-        print(json.dumps({"benchmark": str(output / "benchmark.json"), **report["summary"]}))
-    comm.Barrier()
+    ranks = [row]
+
+    with np.load(archive, allow_pickle=False) as data:
+        saved = yaml.safe_load(str(data["simulation_config_yaml"]))
+    report: dict[str, object] = {
+        "schema_version": 2,
+        "configuration_file": str(args.config.resolve()),
+        "configuration_file_sha256": config_sha,
+        "overrides": dict(args.overrides),
+        "effective_configuration": saved,
+        "archive": str(Path(archive).resolve()),
+        "archive_bytes": Path(archive).stat().st_size,
+        "platform": platform.platform(),
+        "python_executable": sys.executable,
+        "measurement": {
+            "includes": "FEM setup, solve, and output archive; no plots or VTK snapshots",
+            "peak_rss": "OS process-lifetime host-memory high-water mark; excludes GPU memory",
+            "cache_state": "Uncontrolled: repeat fresh processes and report cold/warm runs separately",
+        },
+        "summary": summarize_ranks(ranks),
+        "ranks": ranks,
+    }
+    if args.external_baseline is not None:
+        report["external_baseline"] = json.loads(args.external_baseline.read_text(encoding="utf-8"))
+    write_report(output / "benchmark.json", report)
+    print(json.dumps({"benchmark": str(output / "benchmark.json"), **report["summary"]}))
     return 0
-
-
-def main(argv: list[str] | None = None) -> int:
-    args = parser().parse_args(argv)
-    from wavesimfem.parallel import apply_thread_policy
-
-    apply_thread_policy()
-    from mpi4py import MPI
-
-    from wavesimfem.solvers import mpi_fail_fast
-
-    return mpi_fail_fast(_run)(args, MPI)
 
 
 if __name__ == "__main__":

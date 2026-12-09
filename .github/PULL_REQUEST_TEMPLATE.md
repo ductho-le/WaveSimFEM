@@ -14,6 +14,6 @@
 
 - [ ] `ruff check src tests tools` and `ruff format --check src tests tools` pass
 - [ ] `python -m pytest` passes locally (or `python -m pytest -m "not slow"` for non-physics edits)
-- [ ] MPI / acoustic verification run if solver or parallel code was modified
+- [ ] Acoustic / GPU verification run if solver or kernel code was modified
 - [ ] Updated `CHANGELOG.md` under `## [Unreleased]` (if user-visible)
 - [ ] Updated documentation / `configs/template.yaml` (if schema or CLI changed)

@@ -6,7 +6,7 @@ release workflow.
 
 ## Ways to Contribute
 
-- **Bug Reports**: Open an issue with OS, Python/DOLFINx/PETSc/CuPy versions,
+- **Bug Reports**: Open an issue with OS, Python/NumPy/SciPy/CuPy versions,
   and a minimal YAML configuration to reproduce the problem.
 - **Feature Requests**: Propose new physics models, boundary conditions,
   post-processing diagnostics, or backend optimizations.
@@ -16,28 +16,23 @@ release workflow.
 
 ## Development Setup
 
-DOLFINx, PETSc, `petsc4py`, and `mpi4py` can be installed either with **Conda**
-via [`environment.yml`](../environment.yml) or without managing Conda manually
-using **[Pixi](https://pixi.sh)** via [`pixi.toml`](../pixi.toml)
-(`pixi run -e dev test-fast`, `pixi run -e dev lint`):
+WaveSimFEM is a 100% standalone pure-`pip` package with no Conda, Docker, or
+system FEM dependencies:
 
 ```bash
 # Clone the repository
 git clone https://github.com/ductho-le/WaveSimFEM.git
 cd WaveSimFEM
 
-# Create and activate the Conda environment (Linux & macOS)
-conda env create -f environment.yml
-conda activate wavesim
+# Create and activate a virtual environment (Python 3.11+)
+python -m venv .venv
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 
-# Install WaveSimFEM in editable mode
-pip install -e .
-
-# Optional: install dev & release tooling (twine, packaging, pre-commit)
+# Install WaveSimFEM in editable mode with dev & test tooling
 pip install -e ".[dev]"
 
 # Optional: NVIDIA CUDA GPU support
-pip install -e ".[cuda]"
+pip install -e ".[cuda,dev]"
 
 # Install pre-commit hooks (recommended for all contributors)
 pre-commit install
@@ -92,27 +87,20 @@ pre-commit run clean-junk --hook-stage manual
 - Add type annotations on public functions and classes (`py.typed` is shipped).
 - Preserve lazy top-level imports in `src/wavesimfem/__init__.py` so lightweight
   modules (`config`, `units`, `sources`, `analysis`, `lamb`, `characterisation`)
-  never require DOLFINx, PETSc, or MPI at import time.
-- Keep `ruff==0.16.9` aligned across `pyproject.toml`, `environment.yml`,
-  `pixi.toml`, `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
-- Keep `fenics-dolfinx=0.10.0` aligned across `environment.yml`, `pixi.toml`,
-  `Dockerfile`, and `containers/Apptainer*.def`.
+  import quickly without pulling in GPU or heavy solver modules.
+- Keep `ruff==0.16.9` aligned across `pyproject.toml`,
+  `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
 
 ## Running Tests & Verification
 
 Run the full local suite before opening a pull request:
 
 ```bash
-# Full local test suite (serial, including physics verification)
+# Full local test suite (CPU + live CUDA if available)
 python -m pytest
 
 # Fast local subset (excludes slow end-to-end physics verification)
 python -m pytest -m "not slow"
-
-# Distributed checks on 2 MPI ranks
-mpiexec -n 2 python -m pytest -q -p no:cacheprovider \
-  tests/test_numerics.py tests/test_acoustic_time.py \
-  -k "exact_point or gather or distributed or rank_local"
 
 # Continuum acoustic verification suite
 python tools/verify_acoustics.py --case all
@@ -136,16 +124,12 @@ rm -rf "$SMOKE_DIR"
 
 ### Continuous Integration
 
-- **Pushes to `main` & Pull Requests** run lightweight CI in
-  [`tests.yml`](workflows/tests.yml): Ruff lint & format checks, pure-Python &
-  array backend tests, wheel/sdist build, `twine check --strict`, and isolated
-  `smoke_installed.py` verification from outside the checkout.
-- **Full DOLFINx / MPI / LaTeX Matrix** runs automatically every week on
-  schedule, on every release tag (`v*.*.*`), and on demand via:
-
-```bash
-gh workflow run tests.yml -f full_tests=true
-```
+- **Every push to `main`, Pull Request, weekly schedule, and release tag** runs
+  the pure-`pip` workflow in [`tests.yml`](workflows/tests.yml): Ruff lint &
+  format checks, full CPU pytest matrix on Python 3.11 & 3.12 with coverage,
+  CLI `--dry-run` checks across bundled configs, wheel/sdist build, `twine
+  check --strict`, and isolated `smoke_installed.py` verification from outside
+  the checkout.
 
 ## Pull Request Process
 
@@ -164,15 +148,15 @@ When contributing a new configuration under [`configs/`](../configs/):
 - Follow the header, unit, and explicit-mesh (`mesh.nx`, `mesh.ny_per_region`)
   conventions documented in [`configs/README.md`](../configs/README.md).
 - Verify dry-run sizing with `wavesim -c configs/<your_file>.yaml --dry-run`.
-- Ensure the configuration passes `tests/test_examples.py` and uses
+- Ensure the configuration passes `tests/solvers/test_examples.py` and uses
   `output.usetex: false` unless testing external LaTeX output explicitly.
 
 ## Releasing (Maintainers)
 
 Releases are automated via [`.github/workflows/release.yml`](workflows/release.yml).
 Pushing a semantic version tag (`vX.Y.Z`) validates metadata, runs lint and the
-full DOLFINx/MPI test matrix, verifies wheel/sdist installations, publishes to
-PyPI via OIDC Trusted Publishing, and creates a GitHub Release with notes
+full Python 3.11/3.12 test matrix, verifies wheel/sdist installations, publishes
+to PyPI via OIDC Trusted Publishing, and creates a GitHub Release with notes
 extracted from `CHANGELOG.md`.
 
 ### Release Checklist
@@ -197,10 +181,8 @@ extracted from `CHANGELOG.md`.
    ```
 
 5. **GitHub Actions** runs the full release gate before publishing to PyPI
-   (requires PyPI Trusted Publishing configured for the `pypi` environment),
-   creating the GitHub Release, and publishing multi-arch CPU + CUDA container
-   images to `ghcr.io/ductho-le/wavesimfem` via
-   [`.github/workflows/containers.yml`](workflows/containers.yml).
+   (requires PyPI Trusted Publishing configured for the `pypi` environment) and
+   creating the GitHub Release.
 
 ### Versioning
 

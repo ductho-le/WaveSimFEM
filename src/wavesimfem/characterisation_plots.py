@@ -12,15 +12,27 @@ from matplotlib.colors import Normalize
 from matplotlib.figure import Figure
 from scipy.signal import spectrogram
 
-from wavesimfem.analysis import (
+from wavesimfem import _plotting
+from wavesimfem._plotting import (
     TRACE_COLORS,
-    _figure,
-    _label,
-    _line_axes,
-    _robust_limit,
-    _save,
+)
+from wavesimfem._plotting import (
+    axis_label as _label,
+)
+from wavesimfem._plotting import (
+    make_figure as _figure,
+)
+from wavesimfem._plotting import (
+    robust_limit as _robust_limit,
+)
+from wavesimfem._plotting import (
+    style_line_axes as _line_axes,
 )
 from wavesimfem.units import frequency_unit, length_unit, observable_unit, time_unit
+
+
+def _save(fig: Figure, base: str, formats: Sequence[str], dpi: int) -> list[str]:
+    return _plotting.save_figure(fig, base, formats, dpi)
 
 
 def render_characterisation(

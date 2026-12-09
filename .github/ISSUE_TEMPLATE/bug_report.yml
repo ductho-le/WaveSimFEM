@@ -46,10 +46,10 @@ body:
       label: Environment Details
       description: Fill in the versions and hardware used.
       value: |
-        - OS: (e.g., Ubuntu 24.04 / macOS 15 arm64)
-        - Python: (e.g., 3.11.x)
+        - OS: (e.g., Ubuntu 24.04 / macOS 15 arm64 / Windows 11)
+        - Python: (e.g., 3.12.x)
         - WaveSimFEM (`wavesim --version`):
-        - DOLFINx / PETSc: (e.g., 0.10.0 / 3.24.x)
-        - Backend: (CPU single-rank / MPI N ranks / CUDA + CuPy version)
+        - NumPy / SciPy / CuPy: (e.g., 2.x / 1.15.x / 14.x or CPU-only)
+        - Backend: (CPU matrix-free / CPU CSR / Implicit Newmark / CUDA GPU model)
     validations:
       required: true

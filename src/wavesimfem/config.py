@@ -15,6 +15,7 @@ import difflib
 import json
 import os
 import tomllib
+import warnings
 from collections.abc import Mapping
 from typing import Any
 
@@ -31,6 +32,7 @@ from wavesimfem.materials import (
     sizing_wavelength,
     structure_from_config,
 )
+from wavesimfem.reporting import warn
 from wavesimfem.sources import DEFAULT_N_CYCLES, SOURCE_TYPES
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import parse_quantity
@@ -126,6 +128,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         for k in (
             "output_dir",
             "target_snapshots",
+            "write_vtk",
             "write_vtx",
             "quick_plot",
             "compress_output",
@@ -151,7 +154,7 @@ DEFAULTS: dict[str, Any] = {
     "solver_type": "explicit",
     "device": "auto",
     "precision": "double",
-    "engine": "auto",  # auto | matrix_free | csr | petsc
+    "engine": "auto",  # auto | matrix_free | csr
     "integrator": "rk4",  # rk4 (4th-order exact) | central_diff (2nd-order leapfrog)
     "step_bound": "gershgorin",  # gershgorin (certified) | lanczos (tight matrix-free spectral norm)
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
@@ -205,7 +208,7 @@ DEFAULTS: dict[str, Any] = {
     "disp_k_max": None,  # auto: sizing wavenumber at disp_f_max, limited by spatial Nyquist
     "output_dir": None,
     "target_snapshots": 200,
-    "write_vtx": False,
+    "write_vtk": False,
     "quick_plot": True,
     "compress_output": False,
     "history_storage": "memory",  # disk: scratch-backed histories with bounded collection RAM
@@ -532,7 +535,7 @@ def _validate_output_options(cfg: dict[str, Any]) -> None:
     for key in (
         "run_postprocess",
         "structure_analysis",
-        "write_vtx",
+        "write_vtk",
         "quick_plot",
         "compress_output",
     ):
@@ -940,6 +943,10 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
         ("degree", 1),
     ):
         _int(cfg, key, minimum)
+    if cfg["degree"] not in (1, 2):
+        raise ValueError(
+            f"'degree' must be 1 or 2 (structured Q1/Q2 elements), got {cfg['degree']!r}"
+        )
 
     summary = structure_from_config(cfg)
     if not summary["has_acoustic"] and cfg["absorb_length"] == 0:
@@ -959,11 +966,10 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     engine = cfg["engine"]
     integrator = cfg["integrator"]
     step_bound = cfg["step_bound"]
-    dev_req = str(cfg["device"])
     if solver == "implicit":
         if engine in ("matrix_free", "csr"):
             raise ValueError(
-                f"engine '{engine}' applies to explicit runs only; implicit runs use PETSc."
+                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
             )
         if integrator == "central_diff":
             raise ValueError(
@@ -973,49 +979,11 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
             raise ValueError(
                 "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
             )
-    else:
-        if engine == "petsc":
-            if dev_req.startswith("cuda"):
-                raise ValueError(
-                    f"engine='petsc' runs on CPU only and cannot be combined with device='{dev_req}'."
-                )
-            if step_bound == "lanczos":
-                raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
-            if integrator == "central_diff":
-                raise ValueError(
-                    "integrator='central_diff' requires engine='matrix_free' (or 'auto')."
-                )
-        elif engine == "csr":
-            if step_bound == "lanczos":
-                raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
-            if integrator == "central_diff":
-                raise ValueError(
-                    "integrator='central_diff' requires engine='matrix_free' (or 'auto')."
-                )
-        elif engine == "matrix_free":
-            if int(cfg["degree"]) not in (1, 2):
-                raise ValueError(
-                    f"engine='matrix_free' supports Q1 and Q2 elements (degree 1 or 2); "
-                    f"got degree={int(cfg['degree'])}"
-                )
-            if cfg.get("write_vtx", False):
-                raise ValueError(
-                    "write_vtx=True is not supported by engine='matrix_free'; "
-                    "use engine='csr' or engine='auto' for ParaView VTX export."
-                )
-        else:  # engine == "auto"
-            if step_bound == "lanczos" and (
-                int(cfg["degree"]) not in (1, 2) or cfg.get("write_vtx", False)
-            ):
-                raise ValueError(
-                    "step_bound='lanczos' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
-                )
-            if integrator == "central_diff" and (
-                int(cfg["degree"]) not in (1, 2) or cfg.get("write_vtx", False)
-            ):
-                raise ValueError(
-                    "integrator='central_diff' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
-                )
+    elif engine == "csr":
+        if step_bound == "lanczos":
+            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if integrator == "central_diff":
+            raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
     if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
@@ -1073,6 +1041,7 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         "step_bound": "step_bound",
         "record_energy": "record_energy",
         "cuda_graphs": "cuda_graphs",
+        "write_vtk": "write_vtk",
         "usetex": "usetex",
     }
     legacy_for = {key: legacy for legacy, (key, _) in LEGACY_DISPERSION_KEYS.items()}
@@ -1081,6 +1050,21 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         if value is not None:
             resolved[key] = value
             resolved.pop(legacy_for.get(key, ""), None)  # CLI wins over legacy file keys
+    legacy_vtx_arg = getattr(args, "write_vtx", None)
+    if legacy_vtx_arg is not None:
+        if not isinstance(legacy_vtx_arg, (bool, np.bool_)):
+            raise ValueError(f"'write_vtx' must be true or false, got {legacy_vtx_arg!r}")
+        explicit_vtk_arg = getattr(args, "write_vtk", None)
+        if explicit_vtk_arg is not None and bool(explicit_vtk_arg) != bool(legacy_vtx_arg):
+            raise ValueError("Specify only one of '--write-vtk' and deprecated alias '--write-vtx'")
+        msg = (
+            "write_vtx (--write-vtx) is deprecated and mapped to write_vtk (--write-vtk) "
+            "(writes native binary ParaView .vtr/.pvd files)."
+        )
+        warn(msg)
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
+        if explicit_vtk_arg is None:
+            resolved["write_vtk"] = bool(legacy_vtx_arg)
     if (
         getattr(args, "max_frequency", None) is not None
         and getattr(args, "min_frequency", None) is None
@@ -1123,8 +1107,30 @@ def parse_and_resolve_config(
         raise ValueError("A configuration file path or configuration dictionary must be provided.")
 
     resolved = flatten_config(raw_cfg)
+
+    # Smooth backward-compatible alias: output.write_vtx -> output.write_vtk
+    # Resolved before CLI overrides so --write-vtk / --no-write-vtk always win cleanly.
+    raw_vtk = resolved.get("write_vtk")
+    raw_vtx = resolved.pop("write_vtx", None)
+    if raw_vtx is not None:
+        if not isinstance(raw_vtx, (bool, np.bool_)):
+            raise ValueError(f"'write_vtx' must be true or false, got {raw_vtx!r}")
+        if raw_vtk is not None and bool(raw_vtk) != bool(raw_vtx):
+            raise ValueError(
+                "Specify only one of 'output.write_vtk' and deprecated alias 'output.write_vtx'"
+            )
+        if raw_vtk is None:
+            msg = (
+                "output.write_vtx is deprecated and mapped to output.write_vtk "
+                "(writes native binary ParaView .vtr/.pvd files)."
+            )
+            warn(msg)
+            warnings.warn(msg, DeprecationWarning, stacklevel=2)
+            resolved["write_vtk"] = bool(raw_vtx)
+
     if args is not None:
         _apply_cli_overrides(resolved, args)
+
     for key, value in DEFAULTS.items():
         if resolved.get(key) is None:
             resolved[key] = (
@@ -1158,9 +1164,9 @@ def parse_and_resolve_config(
     if resolved["precision"] not in ("double", "single"):
         raise ValueError(f"precision must be 'double' or 'single', got '{resolved['precision']}'")
     resolved["engine"] = str(resolved["engine"]).lower().strip().replace("-", "_")
-    if resolved["engine"] not in ("auto", "matrix_free", "csr", "petsc"):
+    if resolved["engine"] not in ("auto", "matrix_free", "csr"):
         raise ValueError(
-            f"engine must be one of ('auto', 'matrix_free', 'csr', 'petsc'), got '{resolved['engine']}'"
+            f"engine must be one of ('auto', 'matrix_free', 'csr'), got '{resolved['engine']}'"
         )
     resolved["integrator"] = str(resolved["integrator"]).lower().strip().replace("-", "_")
     if resolved["integrator"] not in ("rk4", "central_diff"):
@@ -1218,12 +1224,13 @@ resolve_and_apply_config = parse_and_resolve_config
 
 
 TEMPLATE_CONFIG = """# ==============================================================================
-# WaveSimFEM: A GPU-accelerated finite element framework for acoustic and elastic wave propagation in layered media
+# WaveSimFEM: Standalone matrix-free GPU finite element framework for coupled
+# acoustic and elastic wave propagation in layered media
 # ==============================================================================
 
 solver:
-  type: "explicit"              # "explicit" (lumped-mass RK4) or "implicit" (Newmark-beta)
-  CFL: 0.8                      # Required for explicit: fraction (0, 1] of the assembled stability certificate
+  type: "explicit"              # "explicit" (lumped-mass RK4/CD2) or "implicit" (SciPy Newmark-beta)
+  CFL: 0.8                      # Required for explicit: fraction (0, 1] of the stability certificate
   steps_per_period: 40          # Implicit only: Newmark steps per period at max_frequency
   time_factor: 1.2              # Travel-time margin plus source pulse length
   min_group_velocity: null     # [m/s] Independent bound for the modes/frequencies to retain
@@ -1231,11 +1238,11 @@ solver:
   # guarantee higher-mode arrivals near cutoffs. Set duration or this bound.
   beta: 0.25                    # Newmark-beta (implicit only)
   gamma: 0.5                    # Newmark-gamma (implicit only)
-  dt: null                      # Optional maximum time step [s]; explicit stability checked after assembly
+  dt: null                      # Optional maximum time step [s]; explicit stability checked at setup
   duration: null                # Optional duration [s]; overrides time_factor
-  device: "auto"                # Explicit, single-process only: auto | cpu | cuda | cuda:N
-  precision: "double"           # Explicit device engine: "double" or "single"
-  engine: "auto"                # Explicit engine: auto | matrix_free | csr | petsc
+  device: "auto"                # Explicit compute device: auto | cpu | cuda | cuda:N
+  precision: "double"           # Explicit precision: "double" or "single"
+  engine: "auto"                # Explicit engine: auto | matrix_free | csr
   integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd-order leapfrog)
   step_bound: "gershgorin"      # Explicit bound: gershgorin (certified) | lanczos (tight)
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
@@ -1291,7 +1298,7 @@ excitation:
 mesh:
   nx: 640                      # Required exact longitudinal element count; verify mesh convergence
   ny_per_region: [6]           # Required exact counts, bottom-to-top (including any halfspaces)
-  degree: 2                     # Lagrange polynomial order (Q2 quadrilaterals)
+  degree: 2                     # Structured Lagrange polynomial order (1 or 2 for Q1/Q2 quadrilaterals)
   # Frequency and wavelength controls below support time stepping, arrival
   # estimates, source/sensor defaults, and plots; they never change mesh counts.
   max_frequency: null           # [Hz] Analysis/time-step band edge (null = 3 * f_center)
@@ -1322,8 +1329,8 @@ postprocess:
 
 output:
   output_dir: null              # null = results_wavesim_{solver}
-  write_vtx: false              # ADIOS2 VTX (.bp) export for ParaView
-  target_snapshots: 200         # VTX snapshot count
+  write_vtk: false              # Native binary VTK (.vtr / .pvd) wavefield snapshots for ParaView
+  target_snapshots: 200         # VTK snapshot count
   quick_plot: true              # Overview figure (disabled by --no-postprocess)
   compress_output: false        # Write sensor_data.npz with zlib compression
   history_storage: memory       # memory | disk (temporary maps; FFT postprocess still needs RAM)

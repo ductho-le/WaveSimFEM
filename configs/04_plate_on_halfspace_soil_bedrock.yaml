@@ -13,9 +13,8 @@
 #   coarser because its shear speed is six times the soil speed. Establish mesh,
 #   time-step, and depth convergence before interpreting the low-frequency branch.
 # Usage
-#   sh tools/run_cpu4.sh -c configs/04_plate_on_halfspace_soil_bedrock.yaml
-#   Add --dry-run to inspect resource estimates. Run from the repository root.
-#   The launcher uses four MPI ranks with one library thread per rank.
+#   wavesim -c configs/04_plate_on_halfspace_soil_bedrock.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
 # Conventions
 #   Numeric inputs use SI units; null selects automatic sizing. Mesh region counts
 #   run bottom-to-top. See template.yaml and README.md for parameter guidance.
@@ -105,7 +104,7 @@ postprocess:
 # Receiver histories and figures; full-field output is optional.
 output:
   output_dir: "results_04_plate_on_halfspace_soil_bedrock"
-  write_vtx: false
+  write_vtk: false
   quick_plot: true
   compress_output: false
   history_storage: memory

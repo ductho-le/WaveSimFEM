@@ -1,0 +1,600 @@
+"""NumPy CPU executor for the structured Q1/Q2 matrix-free explicit engine."""
+
+from __future__ import annotations
+
+import time as pytime
+from collections.abc import Callable
+from typing import Any
+
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+
+from wavesimfem.matrix_free.model import (
+    StructuredWaveModel,
+    _apply_1d_mass_x,
+    _apply_fluid_phys_op,
+    _apply_solid_phys_op,
+    _fluid_cells_contract,
+    _mass_cells_contract,
+    _normalize_precision,
+    _precompute_source_table,
+    _ref_1d_basis,
+)
+from wavesimfem.storage import HistoryStore
+
+__all__ = ["MatrixFreeCPUExecutor"]
+
+
+# ---------------------------------------------------------------------------
+# Vectorized CPU Matrix-Free Executor (Exact Reference + Fast CPU Backend)
+# ---------------------------------------------------------------------------
+class MatrixFreeCPUExecutor:
+    """Vectorized NumPy matrix-free RK4 executor (FP64 or FP32)."""
+
+    def __init__(self, model: StructuredWaveModel, precision: str = "double") -> None:
+        self.model = model
+        prec = _normalize_precision(precision)
+        self.dtype = np.dtype(np.float32 if prec == "single" else np.float64)
+        self.precision = prec
+        self.engine_name = "matrix_free_cpu"
+        self.used_cuda_graphs = False
+
+        # Precompute 2D scaling factors in working precision
+        self._inv_s = (
+            (model.inv_sqrt_wy_s[:, None] * model.inv_sqrt_wx[None, :]).astype(self.dtype)
+            if model.Ny_s > 0
+            else None
+        )
+        self._inv_p = (
+            (model.inv_sqrt_wy_p[:, None] * model.inv_sqrt_wx[None, :]).astype(self.dtype)
+            if model.Ny_f > 0
+            else None
+        )
+        self._free_p = model.free_p_mask.astype(self.dtype) if model.Ny_f > 0 else None
+        self._load_u1 = model.load_u1.astype(self.dtype) if model.load_u1 is not None else None
+        self._load_u2 = model.load_u2.astype(self.dtype) if model.load_u2 is not None else None
+        self._load_p0 = model.load_p0.astype(self.dtype) if model.load_p0 is not None else None
+        self._load_dp = model.load_dp.astype(self.dtype) if model.load_dp is not None else None
+
+        # Validate precision finiteness (matching solvers_gpu / CoupledArrayRK4)
+        for name, arr in (
+            ("solid mass scaling", self._inv_s),
+            ("fluid mass scaling", self._inv_p),
+            ("solid load u1", self._load_u1),
+            ("solid load u2", self._load_u2),
+            ("fluid load p0", self._load_p0),
+            ("fluid load dp", self._load_dp),
+        ):
+            if arr is not None and not np.isfinite(arr).all():
+                raise ValueError(
+                    f"Matrix-free {name} exceeds the requested floating-point precision ({self.precision})"
+                )
+
+    def _stage_rhs(
+        self,
+        u1: np.ndarray | None,
+        u2: np.ndarray | None,
+        v1: np.ndarray | None,
+        v2: np.ndarray | None,
+        p: np.ndarray | None,
+        w: np.ndarray | None,
+        s_row: np.ndarray,
+    ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Compute energy-scaled accelerations ``(a1, a2, ap)`` for one RK4 stage."""
+        m = self.model
+        self.used_cuda_graphs = False
+        dt_t = self.dtype
+        a1 = a2 = ap = None
+        au2_phys_ifaces: dict[int, np.ndarray] = {}
+
+        if m.Ny_s > 0:
+            assert u1 is not None and u2 is not None and v1 is not None and v2 is not None
+            assert self._inv_s is not None
+            inv_s = self._inv_s
+            u1_ph = (u1 * inv_s).astype(np.float64, copy=False)
+            u2_ph = (u2 * inv_s).astype(np.float64, copy=False)
+            r1, r2 = _apply_solid_phys_op(m, u1_ph, u2_ph, include_k=True, include_d=False)
+            if m.solid_has_damping:
+                v1_ph = (v1 * inv_s).astype(np.float64, copy=False)
+                v2_ph = (v2 * inv_s).astype(np.float64, copy=False)
+                d1, d2 = _apply_solid_phys_op(m, v1_ph, v2_ph, include_k=False, include_d=True)
+                r1 += d1
+                r2 += d2
+            if m.n_ifaces > 0 and p is not None and self._inv_p is not None:
+                for _, s_r, f_r, sign in m.interfaces:
+                    p_row_ph = (p[f_r] * self._inv_p[f_r]).astype(np.float64, copy=False)
+                    r2[s_r] += sign * _apply_1d_mass_x(p_row_ph, m.degree, m.nx, m.hx)
+            a1 = (-r1.astype(dt_t, copy=False)) * inv_s
+            a2 = (-r2.astype(dt_t, copy=False)) * inv_s
+            sf = dt_t.type(s_row[0])
+            if sf != 0.0:
+                if self._load_u1 is not None:
+                    a1 = a1 + sf * self._load_u1
+                if self._load_u2 is not None:
+                    a2 = a2 + sf * self._load_u2
+            for slot, s_r, _, _ in m.interfaces:
+                au2_phys_ifaces[slot] = (a2[s_r] * inv_s[s_r]).astype(np.float64, copy=False)
+
+        if m.Ny_f > 0:
+            assert (
+                p is not None
+                and w is not None
+                and self._inv_p is not None
+                and self._free_p is not None
+            )
+            inv_p = self._inv_p
+            p_ph = (p * inv_p).astype(np.float64, copy=False)
+            rp = _apply_fluid_phys_op(m, p_ph, include_k=True, include_d=False)
+            if m.fluid_has_damping:
+                w_ph = (w * inv_p).astype(np.float64, copy=False)
+                rp += _apply_fluid_phys_op(m, w_ph, include_k=False, include_d=True)
+            for slot, _, f_r, sign in m.interfaces:
+                if slot in au2_phys_ifaces:
+                    rp[f_r] -= sign * _apply_1d_mass_x(au2_phys_ifaces[slot], m.degree, m.nx, m.hx)
+            ap = ((-rp.astype(dt_t, copy=False)) * inv_p) * self._free_p
+            s0 = dt_t.type(s_row[0])
+            if self._load_p0 is not None and s0 != 0.0:
+                ap = ap + s0 * self._load_p0
+            if len(s_row) > 2 and self._load_dp is not None:
+                s2 = dt_t.type(s_row[2])
+                if s2 != 0.0:
+                    ap = ap + s2 * self._load_dp
+            ap *= self._free_p
+
+        return a1, a2, ap
+
+    def sample_sensors(
+        self,
+        u1: np.ndarray | None,
+        u2: np.ndarray | None,
+        v1: np.ndarray | None,
+        v2: np.ndarray | None,
+        p: np.ndarray | None,
+        p_int: np.ndarray | None,
+        pres_g: float,
+        pres_I: float,
+    ) -> list[np.ndarray]:
+        """Sample configured sensors directly from energy-scaled state arrays."""
+        m = self.model
+        n_s = len(m.sensor_x)
+        ncomp = 1 if m.observable == "pressure" else 2
+        if n_s == 0:
+            return [np.empty(0, dtype=self.dtype) for _ in range(ncomp)]
+        p1 = m.degree + 1
+        xb = m.sens_xbase
+        yb = m.sens_ybase
+        wx = m.sens_wx
+        wy = m.sens_wy
+
+        if m.observable in ("displacement", "velocity"):
+            f1 = u1 if m.observable == "displacement" else v1
+            f2 = u2 if m.observable == "displacement" else v2
+            assert f1 is not None and f2 is not None and self._inv_s is not None
+            out1 = np.zeros(n_s, dtype=self.dtype)
+            out2 = np.zeros(n_s, dtype=self.dtype)
+            inv_s = self._inv_s
+            for by in range(p1):
+                gy = yb + by
+                wy_b = wy[:, by]
+                for bx in range(p1):
+                    gx = xb + bx
+                    w_tot = (wy_b * wx[:, bx]).astype(self.dtype) * inv_s[gy, gx]
+                    out1 += w_tot * f1[gy, gx]
+                    out2 += w_tot * f2[gy, gx]
+            return [out1, out2]
+
+        if m.observable == "pressure":
+            assert p is not None and self._inv_p is not None
+            out_p = np.zeros(n_s, dtype=self.dtype)
+            inv_p = self._inv_p
+            for by in range(p1):
+                gy = yb + by
+                wy_b = wy[:, by]
+                for bx in range(p1):
+                    gx = xb + bx
+                    w_tot = (wy_b * wx[:, bx]).astype(self.dtype) * inv_p[gy, gx]
+                    out_p += w_tot * p[gy, gx]
+            if m.sens_pres_val is not None and pres_g != 0.0:
+                out_p += self.dtype.type(pres_g) * m.sens_pres_val.astype(self.dtype)
+            return [out_p]
+
+        # particle_velocity = -(1/rho_f) * grad(I)
+        assert p_int is not None and self._inv_p is not None
+        assert m.sens_dwx is not None and m.sens_dwy is not None
+        vx = np.zeros(n_s, dtype=self.dtype)
+        vy = np.zeros(n_s, dtype=self.dtype)
+        inv_p = self._inv_p
+        dwx = m.sens_dwx
+        dwy = m.sens_dwy
+        for by in range(p1):
+            gy = yb + by
+            wy_b = wy[:, by]
+            dwy_b = dwy[:, by]
+            for bx in range(p1):
+                gx = xb + bx
+                val = p_int[gy, gx] * inv_p[gy, gx]
+                vx += (wy_b * dwx[:, bx]).astype(self.dtype) * val
+                vy += (dwy_b * wx[:, bx]).astype(self.dtype) * val
+        if m.sens_pres_grad_x is not None and m.sens_pres_grad_y is not None and pres_I != 0.0:
+            vx += self.dtype.type(pres_I) * m.sens_pres_grad_x.astype(self.dtype)
+            vy += self.dtype.type(pres_I) * m.sens_pres_grad_y.astype(self.dtype)
+        return [vx, vy]
+
+    def fluid_energy(
+        self, p: np.ndarray | None, p_int: np.ndarray | None, pres_g: float, pres_I: float
+    ) -> tuple[float, float]:
+        """Exact matrix-free consistent fluid energy ``(0.5 p^T M_p p, 0.5 I^T K_p I)``."""
+        m = self.model
+        if m.Ny_f == 0 or p is None or p_int is None:
+            return 0.0, 0.0
+        inv_p = m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :]
+        p_ph = p.astype(np.float64) * inv_p
+        I_ph = p_int.astype(np.float64) * inv_p
+        if m.pres_field is not None:
+            if pres_g != 0.0:
+                p_ph = p_ph + pres_g * m.pres_field
+            if pres_I != 0.0:
+                I_ph = I_ph + pres_I * m.pres_field
+
+        deg = m.degree
+        p1 = deg + 1
+        hx = m.hx
+        _, _, m1, k1, _ = _ref_1d_basis(deg)
+        ep = 0.0
+        ek = 0.0
+        for slab in m.fluid_slabs:
+            c0, c1 = slab.cell_row_start, slab.cell_row_end
+            r0, r1 = slab.node_row_start, slab.node_row_end + 1
+            hy = m.f_cell_hy[c0:c1]
+            inv_K = m.f_cell_inv_K[c0:c1]
+            inv_rho = m.f_cell_inv_rho[c0:c1]
+
+            p_cells = sliding_window_view(p_ph[r0:r1], (p1, p1))[::deg, ::deg]
+            mp_cells = _mass_cells_contract(p_cells, m1, m1, inv_K * hx * hy)
+            ep += 0.5 * float(np.sum(p_cells * mp_cells))
+
+            I_cells = sliding_window_view(I_ph[r0:r1], (p1, p1))[::deg, ::deg]
+            kp_cells = _fluid_cells_contract(I_cells, m1, k1, m1, k1, hx, hy, inv_rho)
+            ek += 0.5 * float(np.sum(I_cells * kp_cells))
+        return ep, ek
+
+    def run(
+        self,
+        dt: float,
+        n_steps: int,
+        stride: int,
+        *,
+        integrator: str = "rk4",
+        record_energy: bool = True,
+        history_store: HistoryStore | None = None,
+        report_every: int | None = None,
+        log_func: Callable[[str], None] | None = None,
+        vtk_writer: Any | None = None,
+        save_every: int = 1,
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
+        """Run explicit time integration (``'rk4'`` or ``'central_diff'``) on CPU."""
+        if integrator == "central_diff":
+            return self._run_central_diff(
+                dt,
+                n_steps,
+                stride,
+                record_energy=record_energy,
+                history_store=history_store,
+                report_every=report_every,
+                log_func=log_func,
+                vtk_writer=vtk_writer,
+                save_every=save_every,
+            )
+        if integrator != "rk4":
+            raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
+        m = self.model
+        self.used_cuda_graphs = False
+        dt_t = self.dtype
+        dt_s = dt_t.type(dt)
+        half_dt = dt_t.type(0.5 * dt)
+        dt6 = dt_t.type(dt / 6.0)
+        two = dt_t.type(2.0)
+
+        src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
+            m.cfg, dt, n_steps, m.field_layout, n_stages=4
+        )
+        n_samples = n_steps // stride + 1
+        times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
+        ncomp = 1 if m.observable == "pressure" else 2
+        n_sensors = len(m.sensor_x)
+        alloc = history_store.zeros if history_store is not None else np.zeros
+        histories = [alloc((n_samples, n_sensors), dtype=dt_t) for _ in range(ncomp)]
+        fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
+
+        u1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        u2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        v1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        v2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+
+        # Initial sample t = 0
+        g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
+        I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
+        init_vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, g0, I0)
+        for c_i in range(ncomp):
+            histories[c_i][0] = init_vals[c_i]
+        if record_energy and m.Ny_f > 0:
+            fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
+
+        def _emit_vtk(step_now: int, gk_val: float) -> None:
+            if vtk_writer is None:
+                return
+            u1_p = (u1 * self._inv_s) if u1 is not None else None
+            u2_p = (u2 * self._inv_s) if u2 is not None else None
+            v1_p = (v1 * self._inv_s) if v1 is not None else None
+            v2_p = (v2 * self._inv_s) if v2 is not None else None
+            if p is not None:
+                p_p = p * self._inv_p
+                if m.pres_field is not None and gk_val != 0.0:
+                    p_p = p_p + gk_val * m.pres_field
+            else:
+                p_p = None
+            vtk_writer.write_step(
+                step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p
+            )
+
+        _emit_vtk(0, g0)
+        save_every_use = max(1, int(save_every))
+        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        t_loop = pytime.perf_counter()
+
+        for step_idx in range(n_steps):
+            st = src_table[step_idx]
+            # Stage 1
+            a1_1, a2_1, ap_1 = self._stage_rhs(u1, u2, v1, v2, p, w, st[0])
+            if m.Ny_s > 0:
+                acc_u1 = v1.copy()
+                acc_u2 = v2.copy()
+                acc_v1 = a1_1.copy()
+                acc_v2 = a2_1.copy()
+                tu1 = u1 + half_dt * v1
+                tu2 = u2 + half_dt * v2
+                tv1 = v1 + half_dt * a1_1
+                tv2 = v2 + half_dt * a2_1
+            else:
+                tu1 = tu2 = tv1 = tv2 = None
+            if m.Ny_f > 0:
+                acc_p = w.copy()
+                acc_w = ap_1.copy()
+                acc_I = p.copy()
+                tp = p + half_dt * w
+                tw = w + half_dt * ap_1
+            else:
+                tp = tw = None
+
+            # Stage 2
+            a1_2, a2_2, ap_2 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[1])
+            if m.Ny_s > 0:
+                acc_u1 += two * tv1
+                acc_u2 += two * tv2
+                acc_v1 += two * a1_2
+                acc_v2 += two * a2_2
+                tu1 = u1 + half_dt * tv1
+                tu2 = u2 + half_dt * tv2
+                tv1 = v1 + half_dt * a1_2
+                tv2 = v2 + half_dt * a2_2
+            if m.Ny_f > 0:
+                acc_p += two * tw
+                acc_w += two * ap_2
+                acc_I += two * tp
+                tp = p + half_dt * tw
+                tw = w + half_dt * ap_2
+
+            # Stage 3
+            a1_3, a2_3, ap_3 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[2])
+            if m.Ny_s > 0:
+                acc_u1 += two * tv1
+                acc_u2 += two * tv2
+                acc_v1 += two * a1_3
+                acc_v2 += two * a2_3
+                tu1 = u1 + dt_s * tv1
+                tu2 = u2 + dt_s * tv2
+                tv1 = v1 + dt_s * a1_3
+                tv2 = v2 + dt_s * a2_3
+            if m.Ny_f > 0:
+                acc_p += two * tw
+                acc_w += two * ap_3
+                acc_I += two * tp
+                tp = p + dt_s * tw
+                tw = w + dt_s * ap_3
+
+            # Stage 4
+            a1_4, a2_4, ap_4 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[3])
+            if m.Ny_s > 0:
+                u1 += dt6 * (acc_u1 + tv1)
+                u2 += dt6 * (acc_u2 + tv2)
+                v1 += dt6 * (acc_v1 + a1_4)
+                v2 += dt6 * (acc_v2 + a2_4)
+            if m.Ny_f > 0:
+                p += dt6 * (acc_p + tw)
+                w += dt6 * (acc_w + ap_4)
+                p_int += dt6 * (acc_I + tp)
+
+            step = step_idx + 1
+            gk_step = float(pres_g_steps[step]) if pres_g_steps is not None else 0.0
+            if step % stride == 0:
+                row = step // stride
+                Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
+                vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, gk_step, Ik)
+                for c_i in range(ncomp):
+                    histories[c_i][row] = vals[c_i]
+                if record_energy and m.Ny_f > 0:
+                    fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
+
+            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
+                _emit_vtk(step, gk_step)
+
+            if step % rep == 0 or step == n_steps:
+                for arr in (u1, u2, v1, v2, p, w, p_int):
+                    if arr is not None and not np.isfinite(arr).all():
+                        raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
+                if log_func is not None and step % rep == 0:
+                    elapsed = pytime.perf_counter() - t_loop
+                    eta = elapsed / step * (n_steps - step)
+                    log_func(
+                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                        f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                    )
+
+        loop_seconds = pytime.perf_counter() - t_loop
+        self._last_U1 = u1
+        self._last_U2 = u2
+        self._last_V1 = v1
+        self._last_V2 = v2
+        self._last_P = p
+        self._last_W = w
+        return times, histories, fluid_energy, loop_seconds
+
+    def _run_central_diff(
+        self,
+        dt: float,
+        n_steps: int,
+        stride: int,
+        *,
+        record_energy: bool = True,
+        history_store: HistoryStore | None = None,
+        report_every: int | None = None,
+        log_func: Callable[[str], None] | None = None,
+        vtk_writer: Any | None = None,
+        save_every: int = 1,
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
+        """Run 2nd-order leapfrog / central-difference time integration on CPU."""
+        m = self.model
+        self.used_cuda_graphs = False
+        dt_t = self.dtype
+        dt_s = dt_t.type(dt)
+        half_dt = dt_t.type(0.5 * dt)
+        c15 = dt_t.type(1.5)
+        c05 = dt_t.type(-0.5)
+        c20 = dt_t.type(2.0)
+
+        src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
+            m.cfg, dt, n_steps, m.field_layout, n_stages=1
+        )
+        n_samples = n_steps // stride + 1
+        times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
+        ncomp = 1 if m.observable == "pressure" else 2
+        n_sensors = len(m.sensor_x)
+        do_energy = bool(record_energy and m.Ny_f > 0)
+        need_p_int = bool(m.Ny_f > 0 and (m.observable == "particle_velocity" or do_energy))
+        alloc = history_store.zeros if history_store is not None else np.zeros
+        histories = [alloc((n_samples, n_sensors), dtype=dt_t) for _ in range(ncomp)]
+        fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
+
+        u1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        u2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        v1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        v2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
+        v1_prev = (
+            np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+            if (m.Ny_s > 0 and m.observable == "velocity")
+            else None
+        )
+        v2_prev = (
+            np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+            if (m.Ny_s > 0 and m.observable == "velocity")
+            else None
+        )
+        p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if need_p_int else None
+
+        # Initial sample t = 0
+        g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
+        I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
+        init_vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, g0, I0)
+        for c_i in range(ncomp):
+            histories[c_i][0] = init_vals[c_i]
+        if do_energy:
+            fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
+
+        def _emit_vtk_cd(step_now: int, gk_val: float) -> None:
+            if vtk_writer is None:
+                return
+            u1_p = (u1 * self._inv_s) if u1 is not None else None
+            u2_p = (u2 * self._inv_s) if u2 is not None else None
+            v1_p = (v1 * self._inv_s) if v1 is not None else None
+            v2_p = (v2 * self._inv_s) if v2 is not None else None
+            if p is not None:
+                p_p = p * self._inv_p
+                if m.pres_field is not None and gk_val != 0.0:
+                    p_p = p_p + gk_val * m.pres_field
+            else:
+                p_p = None
+            vtk_writer.write_step(
+                step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p
+            )
+
+        _emit_vtk_cd(0, g0)
+        save_every_use = max(1, int(save_every))
+        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        t_loop = pytime.perf_counter()
+
+        for step_idx in range(n_steps):
+            dt_v = half_dt if step_idx == 0 else dt_s
+            a1, a2, ap = self._stage_rhs(u1, u2, v1, v2, p, w, src_table[step_idx, 0])
+            if m.Ny_s > 0:
+                if v1_prev is not None and v2_prev is not None:
+                    v1_prev[:] = v1
+                    v2_prev[:] = v2
+                v1 = v1 + dt_v * a1
+                v2 = v2 + dt_v * a2
+                u1 = u1 + dt_s * v1
+                u2 = u2 + dt_s * v2
+            if m.Ny_f > 0:
+                p_old = p
+                w = w + dt_v * ap
+                p = p_old + dt_s * w
+                if p_int is not None:
+                    p_int += half_dt * (p_old + p)
+
+            step = step_idx + 1
+            gk_step = float(pres_g_steps[step]) if pres_g_steps is not None else 0.0
+            if step % stride == 0:
+                row = step // stride
+                Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
+                if m.observable == "velocity" and v1 is not None and v2 is not None:
+                    if step == 1:
+                        sv1, sv2 = c20 * v1, c20 * v2
+                    else:
+                        assert v1_prev is not None and v2_prev is not None
+                        sv1 = c15 * v1 + c05 * v1_prev
+                        sv2 = c15 * v2 + c05 * v2_prev
+                    vals = self.sample_sensors(u1, u2, sv1, sv2, p, p_int, gk_step, Ik)
+                else:
+                    vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, gk_step, Ik)
+                for c_i in range(ncomp):
+                    histories[c_i][row] = vals[c_i]
+                if do_energy:
+                    fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
+
+            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
+                _emit_vtk_cd(step, gk_step)
+
+            if step % rep == 0 or step == n_steps:
+                for arr in (u1, u2, v1, v2, p, w, p_int):
+                    if arr is not None and not np.isfinite(arr).all():
+                        raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
+                if log_func is not None and step % rep == 0:
+                    elapsed = pytime.perf_counter() - t_loop
+                    eta = elapsed / step * (n_steps - step)
+                    log_func(
+                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                        f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                    )
+
+        loop_seconds = pytime.perf_counter() - t_loop
+        self._last_U1 = u1
+        self._last_U2 = u2
+        self._last_V1 = v1
+        self._last_V2 = v2
+        self._last_P = p
+        self._last_W = w
+        return times, histories, fluid_energy, loop_seconds

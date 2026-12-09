@@ -19,17 +19,29 @@ from matplotlib.axes import Axes
 from matplotlib.ticker import MaxNLocator
 from mpl_toolkits.axes_grid1 import make_axes_locatable
 
-from wavesimfem.analysis import (
-    _PLOT_LOCK,
-    _figure,
-    _label,
-    _line_axes,
-    _rc,
-    _robust_limit,
-    _save,
-    _typography_note,
-    resolve_usetex,
+from wavesimfem import _plotting
+from wavesimfem._plotting import (
+    PLOT_LOCK as _PLOT_LOCK,
 )
+from wavesimfem._plotting import (
+    axis_label as _label,
+)
+from wavesimfem._plotting import (
+    make_figure as _figure,
+)
+from wavesimfem._plotting import (
+    rc_style as _rc,
+)
+from wavesimfem._plotting import (
+    robust_limit as _robust_limit,
+)
+from wavesimfem._plotting import (
+    style_line_axes as _line_axes,
+)
+from wavesimfem._plotting import (
+    typography_note as _typography_note,
+)
+from wavesimfem.analysis import resolve_usetex
 from wavesimfem.reporting import log
 from wavesimfem.storage import atomic_output
 from wavesimfem.structure_analysis import _scalar, reference_dispersion, structure_profile
@@ -47,6 +59,10 @@ from wavesimfem.wave_spectra import phase_velocity_spectrum, polarization_spectr
 _BLUE, _ORANGE, _PURPLE, _GREEN = "#167D9A", "#D97732", "#7356A6", "#248267"
 _INK, _MUTED = "#233044", "#667085"
 _COLORS = (_BLUE, _ORANGE, _PURPLE, _GREEN)
+
+
+def _save(fig: Any, base: str, formats: Sequence[str], dpi: int) -> list[str]:
+    return _plotting.save_figure(fig, base, formats, dpi)
 
 
 def _finite(value: Any) -> float | None:

@@ -351,7 +351,16 @@ def write_characterisation(
     """Write publication panels, a README, receiver CSV, and finite SI-valued metrics."""
     import matplotlib
 
-    from wavesimfem.analysis import _PLOT_LOCK, _rc, _typography_note, resolve_usetex
+    from wavesimfem._plotting import (
+        PLOT_LOCK as _PLOT_LOCK,
+    )
+    from wavesimfem._plotting import (
+        rc_style as _rc,
+    )
+    from wavesimfem._plotting import (
+        typography_note as _typography_note,
+    )
+    from wavesimfem.analysis import resolve_usetex
     from wavesimfem.characterisation_plots import render_characterisation
     from wavesimfem.structure_analysis import _scalar
 

@@ -963,8 +963,8 @@ def _element_integrands(
     """Quadrature weights, scalar shape values and strain operators on an ``hx × hy`` cell.
 
     Uses tensor-product Gauss-Lobatto-Legendre (GLL) Lagrange nodes and
-    ``2 * degree + 1`` Gauss-Legendre quadrature, matching DOLFINx ``("Q", p)``
-    with ``LagrangeVariant.gll_warped`` without requiring ``basix`` at preflight.
+    ``2 * degree + 1`` Gauss-Legendre quadrature on ``Q_p`` quadrilateral elements
+    using Gauss-Lobatto-Legendre nodal coordinates in pure NumPy.
     """
     wq, basis, dbasis = _gll_reference_1d(int(degree))
     nq1, n1 = basis.shape
@@ -1143,9 +1143,9 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
     requested_engine = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     requested_device = str(cfg.get("device", "auto")).lower().strip()
     precision = str(cfg.get("precision", "double")).lower().strip()
-    mf_eligible = degree in (1, 2) and not bool(cfg.get("write_vtx", False))
+    mf_eligible = degree in (1, 2)
     if stype == "implicit":
-        engine_est = "petsc"
+        engine_est = "scipy"
         integrator = "newmark"
         step_bound = "not_applicable"
         effective_precision = "double"
@@ -1153,7 +1153,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
         step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
         effective_precision = precision if precision in ("single", "double") else "double"
-        if requested_engine in ("petsc", "csr", "matrix_free"):
+        if requested_engine in ("csr", "matrix_free"):
             engine_est = requested_engine
         elif mf_eligible and (
             requested_device.startswith("cuda")
@@ -1163,8 +1163,6 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             engine_est = "matrix_free"
         else:
             engine_est = "csr"
-        if engine_est == "petsc":
-            effective_precision = "double"
 
     duration_basis, warnings = duration_sizing_notes(cfg, summary)
     element_dt_limit = None
@@ -1216,7 +1214,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
     dt_val, nsteps_est, stride = sampled_time_grid(cfg, layout, dt_est)
 
     n_samples = nsteps_est // stride + 1
-    # Float64 is conservative for single precision and matches PETSc histories.
+    # Float64 is conservative for single precision and matches double-precision histories.
     observable = cfg.get("sensor_observable", "auto")
     if observable == "auto":
         _, candidates = sensor_region_candidates(cfg, summary)
@@ -1247,7 +1245,8 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             else (1 if stype == "implicit" else 2)
         )
         total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)
-        solver_overhead_mb = 2 * mat_mem_mb  # workspace; LU/GAMG fill is problem-dependent
+        # SuperLU sparse direct factorization fill on 2D structured grids scales as ~3-6x mat_mem_mb
+        solver_overhead_mb = (4.0 if stype == "implicit" else 2.0) * mat_mem_mb
     history_size_mb = n_components * int(cfg["n_sensors"]) * n_samples * 8 / 1024**2
     timestamp_mem_mb = n_samples * 8 / 1024**2
     history_storage = str(cfg.get("history_storage", "memory"))
@@ -1320,7 +1319,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         )
         source_type = str(cfg.get("source_type") or "ricker")
         if stype == "implicit":
-            engine_desc = "petsc (Newmark-β, double)"
+            engine_desc = "scipy (Newmark-β SuperLU, double)"
         elif engine_est == "matrix_free":
             engine_desc = (
                 f"matrix_free ({integrator}, {step_bound}, {effective_precision}; "

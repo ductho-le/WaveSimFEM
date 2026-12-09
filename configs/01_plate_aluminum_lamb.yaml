@@ -11,9 +11,8 @@
 #   at 2 MHz. Compare A0/S0 with Rayleigh-Lamb theory and establish mesh, time-step,
 #   and recording-window convergence for the selected modes.
 # Usage
-#   sh tools/run_cpu4.sh -c configs/01_plate_aluminum_lamb.yaml
-#   Add --dry-run to inspect resource estimates. Run from the repository root.
-#   The launcher uses four MPI ranks with one library thread per rank.
+#   wavesim -c configs/01_plate_aluminum_lamb.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
 # Conventions
 #   Numeric inputs use SI units; null selects automatic sizing. Mesh counts are
 #   elements. See template.yaml for parameter definitions and README.md for setup.
@@ -25,7 +24,7 @@
 solver:
   type: "explicit"
   CFL: 0.8                     # Fraction of the assembled RK4 stability limit
-  device: cpu                  # CPU execution; MPI process count is set by the launcher
+  device: cpu                  # CPU execution (pass --device cuda for NVIDIA GPU)
   precision: double
   dt: null                     # Assembled RK4 stability bound selects the step
   duration: null               # Automatic A0-aware window, not all cutoff arrivals
@@ -95,7 +94,7 @@ postprocess:
 # Receiver histories and figures; full-field output is optional.
 output:
   output_dir: "results_01_plate_aluminum_lamb"
-  write_vtx: false
+  write_vtk: false
   quick_plot: true
   compress_output: false        # Avoid compression CPU cost
   history_storage: memory       # Use disk if preflight exceeds available RAM

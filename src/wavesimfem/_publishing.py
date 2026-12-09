@@ -1,0 +1,348 @@
+"""Shared simulation result containers and atomic archive publishing.
+
+Used uniformly across the matrix-free explicit engine, pure-SciPy/CuPy sparse
+CSR engine, and pure-SciPy consistent-mass implicit Newmark-beta solver so
+every solver emits identical ``sensor_data.npz`` schemas, provenance metadata,
+and optional quick-overview plots.
+
+Heavy plotting dependencies (``matplotlib``) are imported lazily only when
+``quick_plot`` and ``run_postprocess`` are both enabled.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import platform
+import tempfile
+import time as pytime
+import uuid
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from wavesimfem.config import dump_config
+from wavesimfem.reporting import log, warn
+from wavesimfem.storage import _output_mode, atomic_output
+
+if TYPE_CHECKING:
+    from wavesimfem.matrix_free.model import StructuredWaveModel
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+DAMPING_LIMITED_RATIO = 2.0
+ELASTIC_ARCHIVE_SCHEMA_VERSION = 1
+
+__all__ = [
+    "DAMPING_LIMITED_RATIO",
+    "ELASTIC_ARCHIVE_SCHEMA_VERSION",
+    "PACKAGE_DIR",
+    "MatrixFreeAcousticResult",
+    "MatrixFreeSolveResult",
+    "archive_fields",
+    "publish_archive",
+    "publish_simulation_result",
+    "runtime_record",
+]
+
+
+@dataclass
+class MatrixFreeSolveResult:
+    """Result container for pure-solid (elastic / viscoelastic) simulations."""
+
+    times: np.ndarray
+    sensor_data_x: np.ndarray
+    sensor_data_y: np.ndarray
+    dt: float
+    n_steps: int
+    setup_seconds: float
+    loop_seconds: float
+    runtime: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def sample_stride(self) -> int:
+        return int(self.runtime.get("sample_stride", 1))
+
+
+@dataclass
+class MatrixFreeAcousticResult:
+    """Result container for coupled fluid-solid and field-aware acoustic simulations."""
+
+    times: np.ndarray
+    histories: dict[str, np.ndarray]
+    dt: float
+    n_steps: int
+    setup_seconds: float
+    loop_seconds: float
+    runtime: dict[str, Any] = field(default_factory=dict)
+    fluid_energy: np.ndarray = field(default_factory=lambda: np.empty((0, 2)))
+
+    @property
+    def sample_stride(self) -> int:
+        return int(self.runtime.get("sample_stride", 1))
+
+
+def _material_fields(region: Mapping[str, Any]) -> dict[str, Any]:
+    model = region["material_model"]
+    if model == "isotropic":
+        return {"E": region["E"], "nu": region["nu"]}
+    if model == "fluid":
+        return {"c_fluid": region["c_fluid"], "K": region["K"]}
+    fields: dict[str, Any] = {"C_ij": region["C_mat"]}
+    if model == "viscoelastic":
+        fields["Cv_ij"] = region["Cv_mat"]
+    return fields
+
+
+def archive_fields(model: StructuredWaveModel) -> dict[str, Any]:
+    """Build standard physical/geometry metadata fields for ``sensor_data.npz``."""
+    cfg, s = model.cfg, model.summary
+    plate, regions = s["plate_layers"], s["all_regions"]
+    mode = s["structure_mode"]
+    top = plate[-1] if plate else s["bottom_halfspace"]
+    n_plate = len(plate)
+    fields: dict[str, Any] = {
+        "sensor_x": model.sensor_x,
+        "sensor_y": model.sensor_y,
+        "sensor_coords": np.column_stack(
+            [model.sensor_x, np.full_like(model.sensor_x, model.sensor_y)]
+        ),
+        "load_y": model.load_y,
+        "f_center": cfg["f_center"],
+        "f_centers": np.array([cfg["f_center"]]),
+        "plate_length": model.layout.plate_length,
+        "plate_thickness": s["H_plate"],
+        "rho": s["rho_plate_top"],
+        "c_L": s["c_L_plate_top"],
+        "c_T": s["c_T_plate_top"],
+        "has_fluid": s["has_fluid"],
+        "is_fluid_top": bool(top.get("is_fluid", False)),
+        "structure_mode": mode,
+        "material_model": (
+            f"{mode} ({n_plate} plate layers)"
+            if n_plate > 1 or mode != "1_layer"
+            else plate[0]["material_model"]
+        ),
+        "n_layers": n_plate,
+        "layers_names": np.array([r["name"] for r in plate], dtype="U"),
+        "layers_thicknesses": np.array([r["thickness"] for r in plate]),
+        "layers_rhos": np.array([r["rho"] for r in plate]),
+        "layers_models": np.array([r["material_model"] for r in plate], dtype="U"),
+        "all_regions_names": np.array([r["name"] for r in regions], dtype="U"),
+        "all_regions_thicknesses": np.array([r["thickness"] for r in regions]),
+        "all_regions_roles": np.array([r["role"] for r in regions], dtype="U"),
+        "all_regions_models": np.array([r["material_model"] for r in regions], dtype="U"),
+        "fluid_formulations": np.array(
+            [r.get("fluid_formulation", "") for r in regions], dtype="U"
+        ),
+        "has_acoustic": s.get("has_acoustic", False),
+        "has_legacy_fluid": s.get("has_legacy_fluid", s["has_fluid"]),
+        "has_bottom_halfspace": s["has_bottom_halfspace"],
+        "has_top_halfspace": s["has_top_halfspace"],
+        "y_min": s["y_min"],
+        "y_max": s["y_max"],
+        "source_x": cfg["source_x"],
+        "sensor_offset": cfg["sensor_offset"],
+        "sensor_pitch": cfg["sensor_pitch"],
+        "source_type": cfg["source_type"],
+        "n_cycles": int(cfg.get("n_cycles") or 0),
+        "disp_f_min": cfg["disp_f_min"],
+        "disp_f_max": cfg["disp_f_max"],
+        "disp_k_min": cfg["disp_k_min"],
+        "disp_k_max": cfg["disp_k_max"],
+        "config_source": str(cfg.get("_config_source", "")),
+    }
+    if fields["c_T"] is None:
+        del fields["c_T"]
+    if s.get("c_fluid_min") is not None:
+        fields["c_fluid"] = s["c_fluid_min"]
+    if n_plate == 1:
+        fields.update(_material_fields(plate[0]))
+    elif mode == "halfspace":
+        hs = s["bottom_halfspace"]
+        if hs.get("c_R") is not None:
+            fields["c_R"] = hs["c_R"]
+        fields.update(_material_fields(hs))
+        fields.update(
+            total_depth=s["H_domain"],
+            halfspace_depth=s["H_domain"] - hs["absorb_depth"],
+            absorb_depth_bottom=hs["absorb_depth"],
+        )
+    return fields
+
+
+def runtime_record(
+    model: StructuredWaveModel,
+    result: MatrixFreeSolveResult | MatrixFreeAcousticResult,
+) -> dict[str, Any]:
+    """Assemble runtime provenance metadata including package source SHA-256 hashes."""
+    import scipy
+
+    from wavesimfem import __version__
+
+    source_hashes = {
+        p.relative_to(PACKAGE_DIR).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+        for p in sorted(PACKAGE_DIR.rglob("*.py"))
+        if "__pycache__" not in p.parts
+    }
+    return {
+        "wavesimfem": __version__,
+        "dt": result.dt,
+        "steps": result.n_steps,
+        "duration": result.n_steps * result.dt,
+        "nx": model.layout.nx,
+        "ny_per_region": model.layout.ny_per_region,
+        "h_x": model.layout.h_x,
+        "h_y_per_region": model.layout.h_y_per_region,
+        "ndofs": model.ndofs_global,
+        "history_storage": model.cfg["history_storage"],
+        "run_id": str(uuid.uuid4()),
+        "mesh_frequency": model.layout.mesh_frequency,
+        **result.runtime,
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "source_sha256": source_hashes,
+    }
+
+
+def publish_archive(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str) -> str:
+    """Atomically write ``sensor_data.npz`` and ``simulation_config.yaml``."""
+    os.makedirs(out_dir, exist_ok=True)
+    saved_npz = os.path.join(out_dir, "sensor_data.npz")
+    saved_cfg = os.path.join(out_dir, "simulation_config.yaml")
+    with tempfile.TemporaryDirectory(prefix=".wavesim-output-", dir=out_dir) as staging:
+        staged_cfg = os.path.join(staging, "simulation_config.yaml")
+        staged_npz = os.path.join(staging, "sensor_data.npz")
+        dump_config(cfg, staged_cfg)
+        with open(staged_cfg, encoding="utf-8") as stream:
+            config_text = stream.read()
+        complete = {**archive, "simulation_config_yaml": config_text}
+        with atomic_output(staged_npz, binary=True) as stream:
+            writer = np.savez_compressed if cfg["compress_output"] else np.savez
+            writer(stream, **complete)
+        os.chmod(staged_npz, _output_mode(Path(saved_npz)))
+        os.chmod(staged_cfg, _output_mode(Path(saved_cfg)))
+        os.replace(staged_npz, saved_npz)
+        try:
+            os.replace(staged_cfg, saved_cfg)
+        except OSError as exc:
+            warn(
+                f"Sensor archive committed, but configuration sidecar could not be updated: {exc}. "
+                "Use the archive's simulation_config_yaml for this run."
+            )
+        else:
+            log(f"  Saved simulation configuration: {saved_cfg}")
+    log(f"  Saved simulation sensor data: {saved_npz}")
+    return saved_npz
+
+
+def publish_simulation_result(
+    cfg: dict[str, Any],
+    model: StructuredWaveModel,
+    result: MatrixFreeSolveResult | MatrixFreeAcousticResult,
+    out_dir: str,
+    wall_t0: float,
+    label: str,
+    *,
+    setup_label: str = "Setup / factorise",
+) -> tuple[str, str]:
+    """Log performance summary, publish ``sensor_data.npz`` + YAML, and emit quick plot."""
+    wall = pytime.perf_counter() - wall_t0
+    loop = max(result.loop_seconds, 1e-12)
+    log(f"\n{'═' * 58}\n  Performance Summary ({label})\n{'═' * 58}")
+    log(f"  Total wall time:     {wall:.2f} s")
+    log(f"  ├─ {setup_label}: {result.setup_seconds:.3f} s")
+    log(f"  ├─ Time-step loop:    {result.loop_seconds:.2f} s")
+    log(f"  └─ Per-step average:  {loop / max(1, result.n_steps) * 1e3:.3f} ms/step")
+    log(f"  Throughput:           {result.n_steps / loop:.0f} steps/s\n{'═' * 58}")
+
+    cfg["sensor_y"] = float(model.sensor_y)
+    cfg["load_y"] = float(model.load_y)
+    cfg["runtime"] = runtime_record(model, result)
+
+    if not model.field_layout:
+        assert isinstance(result, MatrixFreeSolveResult)
+        archive = {
+            "schema_version": ELASTIC_ARCHIVE_SCHEMA_VERSION,
+            "times": result.times,
+            "dt": result.dt,
+            "sample_stride": result.runtime["sample_stride"],
+            "sensor_data_x": result.sensor_data_x,
+            "sensor_data_y": result.sensor_data_y,
+            "run_id": cfg["runtime"]["run_id"],
+            **archive_fields(model),
+        }
+        saved_npz = publish_archive(cfg, archive, out_dir)
+        if cfg["quick_plot"] and cfg["run_postprocess"]:
+            from wavesimfem.analysis import plot_quick_overview
+
+            plot_quick_overview(
+                result.times,
+                model.sensor_x,
+                result.sensor_data_y,
+                cfg["f_center"],
+                cfg["source_x"],
+                os.path.join(out_dir, "quick_results.png"),
+                source_type=cfg["source_type"],
+                n_cycles=cfg.get("n_cycles"),
+                usetex=cfg["usetex"],
+            )
+        return saved_npz, out_dir
+
+    assert isinstance(result, MatrixFreeAcousticResult)
+    unit = {
+        "pressure": "Pa",
+        "displacement": "m",
+        "velocity": "m/s",
+        "particle_velocity": "m/s",
+    }[model.observable]
+    cfg["sensor_region"] = model.sensor_region["name"]
+    cfg["sensor_observable"] = model.observable
+    archive = {
+        **archive_fields(model),
+        **result.histories,
+        "schema_version": 2,
+        "times": result.times,
+        "dt": result.dt,
+        "sample_stride": result.runtime["sample_stride"],
+        "run_id": cfg["runtime"]["run_id"],
+        "sensor_observable": model.observable,
+        "sensor_units": unit,
+        "sensor_region": model.sensor_region["name"],
+        "sensor_components": np.array(
+            ["pressure"] if model.observable == "pressure" else ["x", "y"]
+        ),
+        "source_kind": cfg["source_kind"],
+        "source_units": cfg.get("source_units", "Pa"),
+        "initial_state": "rest",
+        "fluid_pressure_energy": result.fluid_energy[:, 0],
+        "fluid_kinetic_energy": result.fluid_energy[:, 1],
+        "energy_units": "J/m",
+        "energy_description": (
+            "Physical acoustic pressure and particle-velocity energy per unit out-of-plane "
+            "length; velocity integrated from rest. Sponge-domain energy is affected by "
+            "numerical truncation."
+            if cfg.get("record_energy", True)
+            else "Fluid energy diagnostics disabled (solver.record_energy: false); arrays are zero."
+        ),
+    }
+    saved_npz = publish_archive(cfg, archive, out_dir)
+    if cfg["quick_plot"] and cfg["run_postprocess"]:
+        from wavesimfem.analysis import plot_quick_overview
+
+        plot_quick_overview(
+            result.times,
+            model.sensor_x,
+            list(result.histories.values())[-1],
+            cfg["f_center"],
+            cfg["source_x"],
+            os.path.join(out_dir, "quick_results.png"),
+            source_type=cfg["source_type"],
+            n_cycles=cfg.get("n_cycles"),
+            usetex=cfg["usetex"],
+            observable=model.observable,
+        )
+    return saved_npz, out_dir

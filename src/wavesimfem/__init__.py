@@ -1,8 +1,8 @@
-"""WaveSimFEM: A GPU-accelerated finite element framework for acoustic and elastic wave propagation in layered media.
+"""WaveSimFEM: A standalone matrix-free GPU finite element framework for coupled acoustic and elastic wave propagation in layered media.
 
-Public symbols are resolved lazily so that ``import wavesimfem`` (and
-lightweight modules such as :mod:`wavesimfem.config`) do not pull in
-DOLFINx, PETSc, or MPI until a FEM feature is actually used.
+Public symbols are resolved lazily so that ``import wavesimfem`` remains fast
+and optional GPU / plotting dependencies (CuPy, Matplotlib) are loaded only
+when requested.
 """
 
 from __future__ import annotations
@@ -18,12 +18,6 @@ except PackageNotFoundError:  # pragma: no cover - source tree without installat
 
 # Public name -> defining submodule
 _EXPORTS: dict[str, str] = {
-    # acoustics
-    "AcousticProblem": "acoustics",
-    "AcousticSolveResult": "acoustics",
-    "build_acoustic_problem": "acoustics",
-    "run_acoustic_simulation": "acoustics",
-    "solve_acoustic": "acoustics",
     # analysis
     "plot_full_analysis": "analysis",
     "plot_quick_overview": "analysis",
@@ -43,6 +37,8 @@ _EXPORTS: dict[str, str] = {
     "DeviceUnavailableError": "device",
     "detect_available_devices": "device",
     "select_device": "device",
+    # implicit
+    "ImplicitNewmarkStepper": "implicit",
     # lamb
     "separate_fundamentals": "lamb",
     "write_lamb_report": "lamb",
@@ -61,37 +57,44 @@ _EXPORTS: dict[str, str] = {
     "run_matrix_free_simulation": "matrix_free",
     "solve_matrix_free": "matrix_free",
     # numerics
-    "PetscRK4": "numerics",
-    "PointSensors": "numerics",
     "RK4_STABILITY_RADIUS": "numerics",
     "dispersion_spectrum": "numerics",
     "operator_bound": "numerics",
     "rk4_step": "numerics",
     "time_grid": "numerics",
     "validate_tensor": "numerics",
-    # parallel
-    "limit_threads_per_rank": "parallel",
     # reporting
     "set_verbosity": "reporting",
+    # solvers
+    "AcousticSolveResult": "solvers",
+    "SolveResult": "solvers",
+    "build_problem": "solvers",
+    "run_simulation": "solvers",
+    "solve_explicit": "solvers",
+    "solve_explicit_csr": "solvers",
+    "solve_implicit": "solvers",
+    # solvers_gpu
+    "integrate_coupled_explicit_rk4": "solvers_gpu",
+    "integrate_explicit_rk4": "solvers_gpu",
+    "solve_explicit_rk4_device": "solvers_gpu",
     # sources
     "SOURCE_TYPES": "sources",
     "ricker": "sources",
     "source_signal": "sources",
     "tone_burst": "sources",
+    # sparse_ops
+    "SparseWaveOperators": "sparse_ops",
+    "assemble_sparse_operators": "sparse_ops",
+    "coupled_bounds_from_sparse": "sparse_ops",
+    "node_coordinates": "sparse_ops",
     # structure_analysis
     "reference_dispersion": "structure_analysis",
     "structure_profile": "structure_analysis",
     # units
     "parse_quantity": "units",
-    # solvers
-    "run_simulation": "solvers",
-    "build_problem": "solvers",
-    "solve_explicit": "solvers",
-    "solve_implicit": "solvers",
-    # solvers_gpu
-    "build_sensor_interpolation_matrix": "solvers_gpu",
-    "integrate_explicit_rk4": "solvers_gpu",
-    "solve_explicit_rk4_device": "solvers_gpu",
+    # vtk_export
+    "StructuredVTKWriter": "vtk_export",
+    "read_vtr_file": "vtk_export",
     # wave_reports
     "write_structure_report": "wave_reports",
     # wave_spectra
@@ -102,33 +105,35 @@ _EXPORTS: dict[str, str] = {
 __all__ = [
     "RK4_STABILITY_RADIUS",
     "SOURCE_TYPES",
-    "AcousticProblem",
     "AcousticSolveResult",
     "DeviceInfo",
     "DeviceUnavailableError",
+    "ImplicitNewmarkStepper",
     "MatrixFreeAcousticResult",
     "MatrixFreeSolveResult",
-    "PetscRK4",
-    "PointSensors",
+    "SolveResult",
+    "SparseWaveOperators",
+    "StructuredVTKWriter",
     "StructuredWaveModel",
     "__version__",
+    "assemble_sparse_operators",
     "bandpass_filter",
-    "build_acoustic_problem",
     "build_matrix_free_model",
     "build_problem",
-    "build_sensor_interpolation_matrix",
     "compute_rayleigh_speed",
+    "coupled_bounds_from_sparse",
     "detect_available_devices",
     "dispersion_spectrum",
     "dump_config",
     "flatten_config",
     "generate_template_config",
+    "integrate_coupled_explicit_rk4",
     "integrate_explicit_rk4",
-    "limit_threads_per_rank",
     "load_config",
     "matrix_free_gershgorin_bounds",
     "matrix_free_lanczos_bounds",
     "measure_packets",
+    "node_coordinates",
     "operator_bound",
     "parse_and_resolve_config",
     "parse_quantity",
@@ -137,19 +142,19 @@ __all__ = [
     "plot_quick_overview",
     "polarization_spectrum",
     "preflight_estimate",
+    "read_vtr_file",
     "reference_dispersion",
     "resolve_and_apply_config",
     "ricker",
     "rk4_step",
-    "run_acoustic_simulation",
     "run_batched_sweep",
     "run_matrix_free_simulation",
     "run_simulation",
     "select_device",
     "separate_fundamentals",
     "set_verbosity",
-    "solve_acoustic",
     "solve_explicit",
+    "solve_explicit_csr",
     "solve_explicit_rk4_device",
     "solve_implicit",
     "solve_matrix_free",
@@ -179,13 +184,6 @@ def __dir__() -> list[str]:
 
 
 if TYPE_CHECKING:  # pragma: no cover - static analysers only
-    from wavesimfem.acoustics import (
-        AcousticProblem,
-        AcousticSolveResult,
-        build_acoustic_problem,
-        run_acoustic_simulation,
-        solve_acoustic,
-    )
     from wavesimfem.analysis import bandpass_filter, plot_full_analysis, plot_quick_overview
     from wavesimfem.characterisation import measure_packets, write_characterisation
     from wavesimfem.config import (
@@ -202,6 +200,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         detect_available_devices,
         select_device,
     )
+    from wavesimfem.implicit import ImplicitNewmarkStepper
     from wavesimfem.lamb import separate_fundamentals, write_lamb_report
     from wavesimfem.materials import (
         compute_rayleigh_speed,
@@ -221,24 +220,36 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
     )
     from wavesimfem.numerics import (
         RK4_STABILITY_RADIUS,
-        PetscRK4,
-        PointSensors,
         dispersion_spectrum,
         operator_bound,
         rk4_step,
         time_grid,
         validate_tensor,
     )
-    from wavesimfem.parallel import limit_threads_per_rank
     from wavesimfem.reporting import set_verbosity
-    from wavesimfem.solvers import build_problem, run_simulation, solve_explicit, solve_implicit
+    from wavesimfem.solvers import (
+        AcousticSolveResult,
+        SolveResult,
+        build_problem,
+        run_simulation,
+        solve_explicit,
+        solve_explicit_csr,
+        solve_implicit,
+    )
     from wavesimfem.solvers_gpu import (
-        build_sensor_interpolation_matrix,
+        integrate_coupled_explicit_rk4,
         integrate_explicit_rk4,
         solve_explicit_rk4_device,
     )
     from wavesimfem.sources import SOURCE_TYPES, ricker, source_signal, tone_burst
+    from wavesimfem.sparse_ops import (
+        SparseWaveOperators,
+        assemble_sparse_operators,
+        coupled_bounds_from_sparse,
+        node_coordinates,
+    )
     from wavesimfem.structure_analysis import reference_dispersion, structure_profile
     from wavesimfem.units import parse_quantity
+    from wavesimfem.vtk_export import StructuredVTKWriter, read_vtr_file
     from wavesimfem.wave_reports import write_structure_report
     from wavesimfem.wave_spectra import phase_velocity_spectrum, polarization_spectrum

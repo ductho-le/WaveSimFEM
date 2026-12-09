@@ -3,11 +3,12 @@
 
 Benchmarks the structured Q1/Q2 matrix-free explicit engine (exact RK4 and opt-in
 2nd-order ``central_diff`` leapfrog, FP64 and FP32, Gershgorin and Lanczos bounds,
-CUDA Graphs) head-to-head against assembled DOLFINx CSR on GPU (FP64 & matched FP32)
-and CPU across five canonical problems spanning 144k to 2.72M DOFs.
+CUDA Graphs) head-to-head against pure-SciPy/CuPy assembled CSR on GPU (FP64 &
+matched FP32) and CPU across five canonical problems spanning 144k to 2.72M DOFs,
+with optional external baseline JSON import for FEniCSx comparisons.
 
 Each ``(case, mode)`` pair runs in a fresh isolated subprocess so GPU VRAM
-high-water marks and zero-DOLFINx startup timings are uncontaminated.
+high-water marks and cold/warm startup timings are uncontaminated.
 
 Usage
 -----
@@ -361,7 +362,7 @@ MODE_GROUPS: dict[str, tuple[str, ...]] = {
 # Provenance & Isolated Subprocess Worker
 # ---------------------------------------------------------------------------
 def collect_metadata() -> dict[str, Any]:
-    """Gather hardware, CUDA/CuPy, DOLFINx, and WaveSimFEM version metadata."""
+    """Gather hardware, CUDA/CuPy, and WaveSimFEM version metadata."""
     import wavesimfem
 
     meta: dict[str, Any] = {
@@ -375,7 +376,6 @@ def collect_metadata() -> dict[str, Any]:
         "vram_gb": None,
         "cuda_runtime": None,
         "cupy": None,
-        "dolfinx": None,
     }
     try:
         import cupy as cp
@@ -391,12 +391,6 @@ def collect_metadata() -> dict[str, Any]:
             meta["vram_gb"] = round(float(props["totalGlobalMem"]) / (1024**3), 2)
             rt = int(cp.cuda.runtime.runtimeGetVersion())
             meta["cuda_runtime"] = f"{rt // 1000}.{(rt % 1000) // 10}"
-    except Exception:
-        pass
-    try:
-        import dolfinx
-
-        meta["dolfinx"] = getattr(dolfinx, "__version__", "installed")
     except Exception:
         pass
     return meta
@@ -424,9 +418,10 @@ def _build_case_cfg(case: BenchmarkCase, mode: BenchmarkMode, *, quick: bool) ->
             "cuda_graphs": mode.cuda_graphs,
             "record_energy": mode.record_energy,
             "run_postprocess": False,
-            "write_vtx": False,
+            "write_vtk": False,
         }
     )
+    raw.pop("write_vtx", None)
     return parse_and_resolve_config(custom_cfg=raw)
 
 
@@ -482,50 +477,22 @@ def _run_worker_once(case: BenchmarkCase, mode: BenchmarkMode, *, quick: bool) -
             used_graphs = bool(res.runtime.get("cuda_graphs", False))
         else:
             from wavesimfem.device import CPU_DEVICE, select_device
-            from wavesimfem.materials import structure_from_config
+            from wavesimfem.solvers import build_problem, solve_explicit_csr
 
             dev = CPU_DEVICE if mode.device == "cpu" else select_device(mode.device)
-            summary = structure_from_config(cfg)
-            if summary["has_acoustic"]:
-                from wavesimfem.acoustics import build_acoustic_problem, solve_acoustic
+            model = build_problem(cfg)
+            t_build = time.perf_counter() - t0
+            res = solve_explicit_csr(model, device=dev, quiet=True)
+            if is_gpu:
+                import cupy as cp
 
-                problem = build_acoustic_problem(cfg, summary)
-                try:
-                    t_build = time.perf_counter() - t0
-                    res = solve_acoustic(problem, device=dev)
-                    if is_gpu:
-                        import cupy as cp
-
-                        cp.cuda.runtime.deviceSynchronize()
-                    wall_s = time.perf_counter() - t0
-                    setup_s = t_build + float(res.setup_seconds)
-                    loop_s = float(res.loop_seconds)
-                    n_steps = int(res.n_steps)
-                    dt = float(res.dt)
-                    ndofs = int(problem.ndofs_global)
-                finally:
-                    if hasattr(problem, "destroy"):
-                        problem.destroy()
-            else:
-                from wavesimfem.solvers import build_problem, solve_explicit
-
-                problem = build_problem(cfg)
-                try:
-                    t_build = time.perf_counter() - t0
-                    res = solve_explicit(problem, device=dev)
-                    if is_gpu:
-                        import cupy as cp
-
-                        cp.cuda.runtime.deviceSynchronize()
-                    wall_s = time.perf_counter() - t0
-                    setup_s = t_build + float(res.setup_seconds)
-                    loop_s = float(res.loop_seconds)
-                    n_steps = int(res.n_steps)
-                    dt = float(res.dt)
-                    ndofs = int(problem.V.dofmap.index_map.size_global * 2)
-                finally:
-                    if hasattr(problem, "destroy"):
-                        problem.destroy()
+                cp.cuda.runtime.deviceSynchronize()
+            wall_s = time.perf_counter() - t0
+            setup_s = t_build + float(res.setup_seconds)
+            loop_s = float(res.loop_seconds)
+            n_steps = int(res.n_steps)
+            dt = float(res.dt)
+            ndofs = int(model.n_solid_dofs + model.n_fluid_dofs)
             used_graphs = False
 
         if is_gpu:
@@ -672,9 +639,10 @@ def run_accuracy_suite(
                 "step_bound": "lanczos",
                 "record_energy": False,
                 "run_postprocess": False,
-                "write_vtx": False,
+                "write_vtk": False,
             }
         )
+        raw_base.pop("write_vtx", None)
         cfg_rk4 = parse_and_resolve_config(
             custom_cfg={**raw_base, "integrator": "rk4", "CFL": 0.8},
         )
@@ -821,13 +789,18 @@ def format_markdown_tables(data: dict[str, Any], rows: list[dict[str, Any]]) -> 
     vram = meta.get("vram_gb")
     hw_line = f"{gpu}" + (f" (SM {cc}, {vram} GB)" if cc and vram else "")
 
+    sw_parts = [
+        f"WaveSimFEM `{meta.get('wavesimfem', '?')}`",
+        f"CuPy `{meta.get('cupy', '?')}`",
+        f"CUDA `{meta.get('cuda_runtime', '?')}`",
+    ]
+    if meta.get("external_baseline"):
+        sw_parts.append(f"External baseline `{meta['external_baseline']}`")
     lines: list[str] = [
         "# WaveSimFEM Matrix-Free Benchmark Summary",
         "",
         f"- **Hardware**: {hw_line}",
-        f"- **Software**: WaveSimFEM `{meta.get('wavesimfem', '?')}`, "
-        f"CuPy `{meta.get('cupy', '?')}`, CUDA `{meta.get('cuda_runtime', '?')}`, "
-        f"DOLFINx `{meta.get('dolfinx', '?')}`",
+        f"- **Software**: {', '.join(sw_parts)}",
         "",
     ]
 
@@ -1196,11 +1169,11 @@ def _plot_fig2_vram_and_setup(
     ax1.grid(True, which="major", linestyle=":", alpha=0.35)
     ax1.legend(loc="upper left", ncol=1, fontsize=7.1, handlelength=1.6)
 
-    # Panel (b): Warm setup time (DOLFINx CSR vs Matrix-Free Gershgorin / Lanczos)
+    # Panel (b): Warm setup time (CSR assembly vs Matrix-Free Gershgorin / Lanczos)
     x = np.arange(len(cases), dtype=float)
     labels = [_short_case_label(c, dof_map[c]) for c in cases]
     setup_series = [
-        ("csr_gpu_fp64", "DOLFINx CSR assembly", _C_CHARCOAL),
+        ("csr_gpu_fp64", "Sparse CSR assembly", _C_CHARCOAL),
         ("mf_gpu_fp64_graph", "Matrix-Free (Gershgorin)", _C_BLUE),
         ("mf_gpu_fp32_lanczos_noE", "Matrix-Free (GPU Lanczos)", _C_TEAL),
     ]
@@ -1602,6 +1575,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="RESULTS_JSON",
         help="Skip live benchmarking and render tables/figures from an existing results.json",
     )
+    p.add_argument(
+        "--external-baseline",
+        type=Path,
+        default=None,
+        metavar="BASELINE_JSON",
+        help="Optional external baseline JSON (e.g., FEniCSx/PETSc records) to merge before plotting",
+    )
     # Internal isolated worker flags (not part of public CLI usage)
     p.add_argument("--_worker-case", type=str, default=None, help=argparse.SUPPRESS)
     p.add_argument("--_worker-mode", type=str, default=None, help=argparse.SUPPRESS)
@@ -1666,8 +1646,15 @@ def main(argv: list[str] | None = None) -> int:
         )
         accuracy = run_accuracy_suite(list(args.cases), device=dev, quick=args.quick)
 
+    if args.external_baseline is not None:
+        ext_data = json.loads(args.external_baseline.read_text(encoding="utf-8"))
+        ext_records = ext_data.get("records", [])
+        if isinstance(ext_records, list):
+            records.extend(ext_records)
+        meta["external_baseline"] = args.external_baseline.name
+
     data: dict[str, Any] = {
-        "schema_version": 1,
+        "schema_version": 2,
         "metadata": meta,
         "quick": bool(args.quick),
         "records": records,

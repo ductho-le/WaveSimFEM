@@ -124,26 +124,22 @@ def main():
     )
     parser.add_argument("--resume", action="store_true", help="Reuse completed variant archives")
     args = parser.parse_args()
-    from wavesimfem.parallel import apply_thread_policy
-
-    apply_thread_policy()
-    from mpi4py import MPI
 
     from wavesimfem import run_simulation, set_verbosity
+    from wavesimfem._launcher import cap_blas_threads
 
-    comm = MPI.COMM_WORLD
+    cap_blas_threads()
     output_dir = args.output.resolve()
-    if comm.rank == 0:
-        output_dir.mkdir(parents=True, exist_ok=args.resume)
-    comm.Barrier()
+    output_dir.mkdir(parents=True, exist_ok=args.resume)
     cfg = parse_and_resolve_config(config_path=args.config)
     # Resolve coordinates before varying resolution; only the receiver count is
     # reduced to the first nine original positions to limit archive size.
+    cfg.pop("write_vtx", None)
     cfg.update(
         duration=args.duration,
         n_sensors=min(9, cfg["n_sensors"]),
         run_postprocess=False,
-        write_vtx=False,
+        write_vtk=False,
     )
     cfg = apply_frequency_override(cfg, args.frequency)
     cfg = parse_and_resolve_config(custom_cfg=cfg)
@@ -153,15 +149,12 @@ def main():
     for index, variant in enumerate(variants):
         current = dict(variant, output_dir=str(output_dir / str(index)))
         archive = Path(current["output_dir"]) / "sensor_data.npz"
-        reuse = comm.bcast(args.resume and archive.exists() if comm.rank == 0 else None, root=0)
+        reuse = bool(args.resume and archive.exists())
         wall = None
         if not reuse:
-            comm.Barrier()
             start = time.perf_counter()
             archive, _ = run_simulation(cfg=current)
-            wall = comm.allreduce(time.perf_counter() - start, op=MPI.MAX)
-        if comm.rank != 0:
-            continue
+            wall = time.perf_counter() - start
         with np.load(archive, allow_pickle=False) as data:
             times = data["times"]
             values = _extract_history(data)
@@ -177,12 +170,9 @@ def main():
             wall_seconds=wall,
             ndofs=runtime["ndofs"],
             dt=dt,
-            mpi_ranks=runtime["mpi_ranks"],
         )
         reports.append(report)
         print(json.dumps(report), flush=True)
-    if comm.rank != 0:
-        return
     # Interpolate each reference onto the candidate's sample grid. Sampling is
     # far denser than the source band; compare all components without shifting.
     for index, reference in ((1, 0), (2, 1), (2, 0)):
@@ -209,9 +199,4 @@ def main():
 
 
 if __name__ == "__main__":
-    from wavesimfem.parallel import apply_thread_policy
-
-    apply_thread_policy()
-    from wavesimfem.solvers import mpi_fail_fast
-
-    mpi_fail_fast(main)()
+    main()

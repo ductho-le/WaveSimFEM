@@ -72,3 +72,6 @@ htmlcov/
 
 # Manuscript
 /manuscript
+
+# Local FEniCSx / DOLFINx / PETSc reference archive (not shipped in standalone repo)
+benchmarks_fenicsx/

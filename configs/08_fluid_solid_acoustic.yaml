@@ -79,6 +79,6 @@ output:
   output_dir: results_08_fluid_solid_acoustic
   history_storage: memory
   quick_plot: true
-  write_vtx: false
+  write_vtk: false
   figure_formats: [png]
   usetex: false

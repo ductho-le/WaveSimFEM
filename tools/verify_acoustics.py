@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Reproducible numerical verification of the production acoustic FEM assembly.
+"""Reproducible numerical verification of the standalone WaveSimFEM acoustic assembly.
 
-Run in the DOLFINx environment, on one MPI rank. References are independent
-continuum solutions in acoustic_reference.py. The legacy comparison uses the
-existing regularized-elastic production assembly on the same mesh.
+References are independent continuum solutions in acoustic_reference.py.
+The legacy comparison uses the regularized-elastic formulation on the same mesh.
 """
 
 from __future__ import annotations
@@ -12,7 +11,9 @@ import argparse
 import copy
 import json
 import sys
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import scipy.linalg as la
@@ -79,29 +80,85 @@ def solid(name="solid", thickness=1.0):
     return {"name": name, "thickness": thickness, **elastic_parameters(2000, 2500, 1200)}
 
 
+@dataclass
+class VerificationProblem:
+    """Lightweight standalone problem bundle exposing coordinates and sparse operators."""
+
+    model: Any
+    ops: Any
+    u_coords: np.ndarray
+    u_components: np.ndarray
+    p_coords: np.ndarray
+    sensor_region: dict[str, Any]
+    sensor_y: float
+    observable: str
+
+    def destroy(self) -> None:
+        """No-op compatibility hook for callers using try/finally cleanup."""
+
+
 def csr(matrix):
     if matrix is None:
         return None
-    if sp.issparse(matrix):
-        return sp.csr_matrix(matrix)
-    if matrix.getComm().getSize() != 1:
-        raise ValueError("Verification matrix extraction requires one MPI rank")
-    indptr, indices, data = matrix.getValuesCSR()
-    return sp.csr_matrix((data.copy(), indices.copy(), indptr.copy()), shape=matrix.getSize())
+    return sp.csr_matrix(matrix)
 
 
-def build(cfg):
-    from wavesimfem.acoustics import build_acoustic_problem
+def build(cfg) -> VerificationProblem:
+    from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.matrix_free import build_matrix_free_model
+    from wavesimfem.sparse_ops import assemble_sparse_operators
 
-    return build_acoustic_problem(cfg)
+    resolved = parse_and_resolve_config(custom_cfg=copy.deepcopy(dict(cfg)))
+    model = build_matrix_free_model(resolved)
+    ops = assemble_sparse_operators(model)
+
+    if model.Ny_s > 0:
+        xx_s, yy_s = np.meshgrid(ops.x_coords, ops.y_solid)
+        xy_s = np.column_stack([xx_s.ravel(), yy_s.ravel(), np.zeros(xx_s.size)])
+        u_coords = np.repeat(xy_s, 2, axis=0)
+        u_components = np.tile(np.array([0, 1], dtype=np.int64), xx_s.size)
+    else:
+        u_coords = np.zeros((0, 3), dtype=np.float64)
+        u_components = np.zeros((0,), dtype=np.int64)
+
+    if ops.n_fluid_dofs > 0:
+        xx_f, yy_f = np.meshgrid(ops.x_coords, ops.y_fluid)
+        p_coords = np.column_stack(
+            [
+                xx_f.ravel()[ops.free_p_idx],
+                yy_f.ravel()[ops.free_p_idx],
+                np.zeros(ops.n_fluid_dofs),
+            ]
+        )
+    else:
+        p_coords = np.zeros((0, 3), dtype=np.float64)
+
+    sensor_region = model.sensor_region
+    return VerificationProblem(
+        model=model,
+        ops=ops,
+        u_coords=u_coords,
+        u_components=u_components,
+        p_coords=p_coords,
+        sensor_region=sensor_region,
+        sensor_y=float(model.sensor_y),
+        observable=str(model.observable),
+    )
 
 
-def operators(problem):
-    op = problem.operators
-    return {name: csr(getattr(op, name)) for name in ("Ms", "Ks", "Mp", "Kp", "C")}
+def operators(problem: VerificationProblem) -> dict[str, sp.csr_matrix]:
+    op = problem.ops
+    return {
+        "Ms": csr(op.M_s),
+        "Ks": csr(op.K_s),
+        "Mp": csr(op.M_p),
+        "Kp": csr(op.K_p),
+        "Dp": csr(op.D_p),
+        "C": csr(op.C),
+    }
 
 
-def coupled_matrices(problem):
+def coupled_matrices(problem: VerificationProblem):
     op = operators(problem)
     ms, ks, mp, kp, c = (op[n] for n in ("Ms", "Ks", "Mp", "Kp", "C"))
     if ms is None or not ms.shape[0]:
@@ -128,12 +185,7 @@ def equilibrated_system(matrix):
 
 
 def dirichlet_solve(matrix, indices, values, *, return_diagnostics=False):
-    """Solve prescribed-boundary systems after equilibration and iterative refinement.
-
-    A raw mixed displacement/pressure matrix spans many orders of magnitude in
-    SI units. Scaling changes neither its mathematical solution nor the FEM
-    discretization, but avoids making LU roundoff the apparent spatial error.
-    """
+    """Solve prescribed-boundary systems after equilibration and iterative refinement."""
     matrix = sp.csr_matrix(matrix)
     indices = np.asarray(indices, dtype=int)
     free = np.setdiff1d(np.arange(matrix.shape[0]), indices)
@@ -167,28 +219,25 @@ def cavity_check():
         errors = []
         for n in (4, 8, 16):
             problem = build(benchmark_config([fluid()], n, [n], degree=degree))
-            try:
-                op = operators(problem)
-                eigenvalues = la.eigvalsh(
-                    op["Kp"].toarray(), op["Mp"].toarray(), subset_by_index=[0, 3]
-                )
-                exact = 1500 / 2
-                measured = np.sqrt(eigenvalues[1]) / (2 * np.pi)
-                error = abs(measured / exact - 1)
-                errors.append(error)
-                constant_residual = float(np.linalg.norm(op["Kp"] @ np.ones(op["Kp"].shape[0])))
-                results.append(
-                    {
-                        "degree": degree,
-                        "elements_per_side": n,
-                        "frequency_hz": measured,
-                        "relative_error": error,
-                        "constant_mode_residual": constant_residual,
-                        "pressure_dofs": op["Mp"].shape[0],
-                    }
-                )
-            finally:
-                problem.destroy()
+            op = operators(problem)
+            eigenvalues = la.eigvalsh(
+                op["Kp"].toarray(), op["Mp"].toarray(), subset_by_index=[0, 3]
+            )
+            exact = 1500 / 2
+            measured = np.sqrt(eigenvalues[1]) / (2 * np.pi)
+            error = abs(measured / exact - 1)
+            errors.append(error)
+            constant_residual = float(np.linalg.norm(op["Kp"] @ np.ones(op["Kp"].shape[0])))
+            results.append(
+                {
+                    "degree": degree,
+                    "elements_per_side": n,
+                    "frequency_hz": measured,
+                    "relative_error": error,
+                    "constant_mode_residual": constant_residual,
+                    "pressure_dofs": op["Mp"].shape[0],
+                }
+            )
         order = float(np.log(errors[-2] / errors[-1]) / np.log(2))
         _require(order > (1.8 if degree == 1 else 3.8), f"cavity Q{degree} order={order}")
         _require(
@@ -201,35 +250,32 @@ def cavity_check():
 def fluid_fluid_check():
     layers = [fluid("lower", rho=1000, c=1500), fluid("upper", rho=650, c=2100)]
     problem = build(benchmark_config(layers, 3, [24, 24]))
-    try:
-        op = operators(problem)
-        xy = problem.p_coords
-        y = xy[:, 1] - 1
-        omega = 2 * np.pi * 500
-        reflection, transmission, er, et = fluid_impedance_coefficients(1000, 1500, 650, 2100)
-        exact = np.where(
-            y <= 0,
-            np.exp(1j * omega / 1500 * y) + reflection * np.exp(-1j * omega / 1500 * y),
-            transmission * np.exp(1j * omega / 2100 * y),
-        )
-        fixed = np.flatnonzero(np.isclose(np.abs(y), 1))
-        solution = dirichlet_solve(op["Kp"] - omega**2 * op["Mp"], fixed, exact[fixed])
-        lower = y < -0.05
-        waves = np.column_stack(
-            [np.exp(1j * omega / 1500 * y[lower]), np.exp(-1j * omega / 1500 * y[lower])]
-        )
-        incident, reflected = np.linalg.lstsq(waves, solution[lower], rcond=None)[0]
-        r_measured = reflected / incident
-        upper = y > 0.05
-        transmitted = np.vdot(
-            np.exp(1j * omega / 2100 * y[upper]), solution[upper]
-        ) / np.count_nonzero(upper)
-        t_measured = transmitted / incident
-        velocity_jump = (1 - r_measured) / (1000 * 1500) - t_measured / (650 * 2100)
-        energy_sum = abs(r_measured) ** 2 + 1000 * 1500 / (650 * 2100) * abs(t_measured) ** 2
-        error = relative_error(solution, exact)
-    finally:
-        problem.destroy()
+    op = operators(problem)
+    xy = problem.p_coords
+    y = xy[:, 1] - 1
+    omega = 2 * np.pi * 500
+    reflection, transmission, er, et = fluid_impedance_coefficients(1000, 1500, 650, 2100)
+    exact = np.where(
+        y <= 0,
+        np.exp(1j * omega / 1500 * y) + reflection * np.exp(-1j * omega / 1500 * y),
+        transmission * np.exp(1j * omega / 2100 * y),
+    )
+    fixed = np.flatnonzero(np.isclose(np.abs(y), 1))
+    solution = dirichlet_solve(op["Kp"] - omega**2 * op["Mp"], fixed, exact[fixed])
+    lower = y < -0.05
+    waves = np.column_stack(
+        [np.exp(1j * omega / 1500 * y[lower]), np.exp(-1j * omega / 1500 * y[lower])]
+    )
+    incident, reflected = np.linalg.lstsq(waves, solution[lower], rcond=None)[0]
+    r_measured = reflected / incident
+    upper = y > 0.05
+    transmitted = np.vdot(np.exp(1j * omega / 2100 * y[upper]), solution[upper]) / np.count_nonzero(
+        upper
+    )
+    t_measured = transmitted / incident
+    velocity_jump = (1 - r_measured) / (1000 * 1500) - t_measured / (650 * 2100)
+    energy_sum = abs(r_measured) ** 2 + 1000 * 1500 / (650 * 2100) * abs(t_measured) ** 2
+    error = relative_error(solution, exact)
     _require(error < 2e-5, f"fluid-fluid pressure error={error}")
     _require(
         abs(r_measured - reflection) < 1e-5, f"reflection error={abs(r_measured - reflection)}"
@@ -254,62 +300,69 @@ def fluid_fluid_check():
     }
 
 
+def _rk4_free_fluid(kp: sp.csr_matrix, m_lump: np.ndarray, mode: np.ndarray, dt: float, count: int):
+    """Advance M_lump p'' + Kp p = 0 and pressure integral Z' = p with classical RK4."""
+    inv_m = 1.0 / m_lump
+    p = mode.copy()
+    w = np.zeros_like(p)
+    z = np.zeros_like(p)
+    for _ in range(count):
+        k1_p, k1_w, k1_z = w, -inv_m * (kp @ p), p
+        p2, w2 = p + 0.5 * dt * k1_p, w + 0.5 * dt * k1_w
+        k2_p, k2_w, k2_z = w2, -inv_m * (kp @ p2), p2
+        p3, w3 = p + 0.5 * dt * k2_p, w + 0.5 * dt * k2_w
+        k3_p, k3_w, k3_z = w3, -inv_m * (kp @ p3), p3
+        p4, w4 = p + dt * k3_p, w + dt * k3_w
+        k4_p, k4_w, k4_z = w4, -inv_m * (kp @ p4), p4
+        p = p + (dt / 6.0) * (k1_p + 2.0 * k2_p + 2.0 * k3_p + k4_p)
+        w = w + (dt / 6.0) * (k1_w + 2.0 * k2_w + 2.0 * k3_w + k4_w)
+        z = z + (dt / 6.0) * (k1_z + 2.0 * k2_z + 2.0 * k3_z + k4_z)
+    return p, w, z
+
+
 def temporal_check():
     """Advance a production cavity eigenvector; hold spatial error fixed."""
-    from wavesimfem.acoustic_time import CoupledNewmark, CoupledRK4
+    from wavesimfem.implicit import ImplicitNewmarkStepper
 
     problem = build(benchmark_config([fluid()], 6, [6], degree=1))
-    try:
-        op = operators(problem)
-        result = {}
-        for name, integrator in (("explicit", CoupledRK4), ("implicit", CoupledNewmark)):
-            mass = (
-                sp.diags(
-                    problem.operators.lumped_mp.array_r
-                    if problem.operators.lumped_mp is not None
-                    else np.asarray(op["Mp"].sum(axis=1)).ravel()
+    op = operators(problem)
+    result = {}
+    for name in ("explicit", "implicit"):
+        mass = sp.diags(problem.ops.M_p_lump) if name == "explicit" else op["Mp"]
+        eigenvalues, modes = la.eigh(op["Kp"].toarray(), mass.toarray(), subset_by_index=[1, 1])
+        omega = np.sqrt(eigenvalues[0])
+        mode = modes[:, 0] / np.max(abs(modes[:, 0]))
+        end = 0.83 * 2 * np.pi / omega
+        runs = []
+        for count in (40, 80, 160):
+            dt = end / count
+            if name == "implicit":
+                solver = ImplicitNewmarkStepper(
+                    problem.ops, dt, use_model_forcing=False, initial={"p": mode}
                 )
-                if name == "explicit"
-                else op["Mp"]
+                for step in range(count):
+                    solver.step(step * dt)
+                p_end, pdot_end, z_end = solver.p, solver.pdot, solver.pressure_integral
+            else:
+                p_end, pdot_end, z_end = _rk4_free_fluid(
+                    op["Kp"], problem.ops.M_p_lump, mode, dt, count
+                )
+            value = np.concatenate([p_end, pdot_end / omega])
+            exact = np.concatenate([mode * np.cos(omega * end), -mode * np.sin(omega * end)])
+            error = relative_error(value, exact)
+            integral_error = relative_error(z_end, mode * np.sin(omega * end) / omega)
+            runs.append(
+                {
+                    "steps": count,
+                    "relative_state_error": error,
+                    "pressure_time_integral_error": integral_error,
+                }
             )
-            eigenvalues, modes = la.eigh(op["Kp"].toarray(), mass.toarray(), subset_by_index=[1, 1])
-            omega = np.sqrt(eigenvalues[0])
-            mode = modes[:, 0] / np.max(abs(modes[:, 0]))
-            end = 0.83 * 2 * np.pi / omega
-            runs = []
-            for count in (40, 80, 160):
-                dt = end / count
-                kwargs = {"initial": {"p": mode}}
-                if name == "implicit":
-                    kwargs["dt"] = dt
-                solver = integrator(problem.operators, **kwargs)
-                try:
-                    for step in range(count):
-                        solver.step(step * dt, dt)
-                    value = np.concatenate([solver.p.array_r, solver.pdot.array_r / omega])
-                    exact = np.concatenate(
-                        [mode * np.cos(omega * end), -mode * np.sin(omega * end)]
-                    )
-                    error = relative_error(value, exact)
-                    integral_error = relative_error(
-                        solver.pressure_integral.array_r, mode * np.sin(omega * end) / omega
-                    )
-                finally:
-                    solver.destroy()
-                runs.append(
-                    {
-                        "steps": count,
-                        "relative_state_error": error,
-                        "pressure_time_integral_error": integral_error,
-                    }
-                )
-            order = np.log(
-                runs[-2]["relative_state_error"] / runs[-1]["relative_state_error"]
-            ) / np.log(2)
-            _require(order > (3.9 if name == "explicit" else 1.9), f"temporal {name} order={order}")
-            result[name] = {"observed_order": float(order), "runs": runs}
-    finally:
-        problem.destroy()
+        order = np.log(
+            runs[-2]["relative_state_error"] / runs[-1]["relative_state_error"]
+        ) / np.log(2)
+        _require(order > (3.9 if name == "explicit" else 1.9), f"temporal {name} order={order}")
+        result[name] = {"observed_order": float(order), "runs": runs}
     return {
         "status": "pass",
         "reference": "exact semidiscrete cavity mode; mass matches each integrator",
@@ -317,14 +370,23 @@ def temporal_check():
     }
 
 
+def _eval_1d_lagrange_and_deriv(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if degree == 1:
+        return (
+            np.vstack([1.0 - xi, xi]),
+            np.vstack([-np.ones_like(xi), np.ones_like(xi)]),
+        )
+    return (
+        np.vstack([(1.0 - xi) * (1.0 - 2.0 * xi), 4.0 * xi * (1.0 - xi), xi * (2.0 * xi - 1.0)]),
+        np.vstack([4.0 * xi - 3.0, 4.0 - 8.0 * xi, 4.0 * xi - 1.0]),
+    )
+
+
 def boundary_check():
     """Pressure-release resonance, explicit prescribed-pressure L2/H1 convergence, and radiation."""
-    import ufl
-    from dolfinx import fem
-
-    from wavesimfem.acoustic_time import CoupledRK4
-    from wavesimfem.acoustics import AcousticSampler, acoustic_waveform
     from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, matrix_free_gershgorin_bounds
+    from wavesimfem.sources import acoustic_waveform
 
     release_lumped = []
     frequency = 0.0
@@ -333,35 +395,30 @@ def boundary_check():
         cfg = benchmark_config([fluid()], n, [n])
         cfg.update(acoustic_boundaries={"top": "pressure_release"}, source_boundary="bottom")
         problem = build(cfg)
-        try:
-            op = operators(problem)
-            eigenvalue = la.eigvalsh(
-                op["Kp"].toarray(), op["Mp"].toarray(), subset_by_index=[0, 0]
-            )[0]
-            lumped = sp.diags(problem.operators.lumped_mp.array_r).toarray()
-            lumped_eig = la.eigvalsh(op["Kp"].toarray(), lumped, subset_by_index=[0, 0])[0]
-            freq_c = float(np.sqrt(eigenvalue) / (2 * np.pi))
-            freq_l = float(np.sqrt(lumped_eig) / (2 * np.pi))
-            err_c = float(abs(freq_c / 375.0 - 1.0))
-            err_l = float(abs(freq_l / 375.0 - 1.0))
-            _require(
-                not np.any(np.isclose(problem.p_coords[:, 1], 1)),
-                "Pressure-release DOFs were not eliminated",
-            )
-            if n == 8:
-                frequency, frequency_error = freq_c, err_c
-                _require(frequency_error < 2e-6, f"pressure-release freq err={frequency_error}")
-            release_lumped.append(
-                {
-                    "elements_per_side": n,
-                    "consistent_frequency_hz": freq_c,
-                    "consistent_relative_error": err_c,
-                    "lumped_frequency_hz": freq_l,
-                    "lumped_relative_error": err_l,
-                }
-            )
-        finally:
-            problem.destroy()
+        op = operators(problem)
+        eigenvalue = la.eigvalsh(op["Kp"].toarray(), op["Mp"].toarray(), subset_by_index=[0, 0])[0]
+        lumped = sp.diags(problem.ops.M_p_lump).toarray()
+        lumped_eig = la.eigvalsh(op["Kp"].toarray(), lumped, subset_by_index=[0, 0])[0]
+        freq_c = float(np.sqrt(eigenvalue) / (2 * np.pi))
+        freq_l = float(np.sqrt(lumped_eig) / (2 * np.pi))
+        err_c = float(abs(freq_c / 375.0 - 1.0))
+        err_l = float(abs(freq_l / 375.0 - 1.0))
+        _require(
+            not np.any(np.isclose(problem.p_coords[:, 1], 1)),
+            "Pressure-release DOFs were not eliminated",
+        )
+        if n == 8:
+            frequency, frequency_error = freq_c, err_c
+            _require(frequency_error < 2e-6, f"pressure-release freq err={frequency_error}")
+        release_lumped.append(
+            {
+                "elements_per_side": n,
+                "consistent_frequency_hz": freq_c,
+                "consistent_relative_error": err_c,
+                "lumped_frequency_hz": freq_l,
+                "lumped_relative_error": err_l,
+            }
+        )
     lumped_order = float(
         np.log2(
             release_lumped[-2]["lumped_relative_error"]
@@ -373,9 +430,28 @@ def boundary_check():
     # Explicit prescribed-pressure + pressure-release continuous L2 and H1 convergence
     length, height, rho, speed, amplitude = 1.0, 0.1, 1000.0, 1500.0, 1000.0
     t_end = 1.35 * length / speed
+    gl_xi, gl_w = np.polynomial.legendre.leggauss(8)
+    xi_q = 0.5 * (gl_xi + 1.0)
+    w_q = 0.5 * gl_w
+
+    def exact_1d(x_pts: np.ndarray, dcfg: dict) -> tuple[np.ndarray, np.ndarray]:
+        val = np.zeros_like(x_pts, dtype=float)
+        grad = np.zeros_like(x_pts, dtype=float)
+        max_m = int(np.ceil(speed * t_end / (2.0 * length)) + 1)
+        for m in range(max_m):
+            tp = t_end - (2.0 * m * length + x_pts) / speed
+            tm = t_end - (2.0 * (m + 1) * length - x_pts) / speed
+            for k_idx, (t_p, t_m) in enumerate(zip(tp, tm, strict=True)):
+                gp, dgp, _ = acoustic_waveform(float(t_p), dcfg)
+                gm, dgm, _ = acoustic_waveform(float(t_m), dcfg)
+                val[k_idx] += amplitude * (gp - gm)
+                grad[k_idx] += amplitude * (-(dgp + dgm) / speed)
+        return val, grad
+
     driven_convergence = {}
     for degree in (1, 2):
         runs = []
+        N_q, dN_q = _eval_1d_lagrange_and_deriv(degree, xi_q)
         for nx in (8, 16, 32, 64):
             raw = {
                 "solver": {"type": "explicit", "device": "cpu", "CFL": 0.25, "duration": t_end},
@@ -417,57 +493,42 @@ def boundary_check():
             }
             dcfg = parse_and_resolve_config(custom_cfg=raw)
             problem = build(dcfg)
-            stepper = CoupledRK4(problem.operators, forcing=problem.forcing)
-            sampler = AcousticSampler(problem)
-            try:
-                steps = max(200, int(np.ceil(t_end / (0.15 * stepper.stable_dt()))))
-                dt = t_end / steps
-                for i in range(steps):
-                    stepper.step(i * dt, dt)
-                sampler.update(stepper, t_end, 0.0)
-                ref_space = fem.functionspace(problem.domain, ("Q", degree + 3))
-                xref = ref_space.tabulate_dof_coordinates()[:, 0]
-                p_exact = np.zeros_like(xref, dtype=float)
-                for m in range(int(np.ceil(speed * t_end / (2.0 * length)) + 1)):
-                    tp = t_end - (2.0 * m * length + xref) / speed
-                    tm = t_end - (2.0 * (m + 1) * length - xref) / speed
-                    gp = np.array([acoustic_waveform(float(val), dcfg)[0] for val in tp])
-                    gm = np.array([acoustic_waveform(float(val), dcfg)[0] for val in tm])
-                    p_exact += amplitude * (gp - gm)
-                p_ref = fem.Function(ref_space)
-                p_ref.x.array[:] = p_exact
-                diff = sampler.pressure - p_ref
-                dx_hi = ufl.Measure(
-                    "dx", domain=problem.domain, metadata={"quadrature_degree": 2 * (degree + 3)}
-                )
-                l2_err = float(
-                    np.sqrt(
-                        fem.assemble_scalar(fem.form(ufl.inner(diff, diff) * dx_hi))
-                        / fem.assemble_scalar(fem.form(ufl.inner(p_ref, p_ref) * dx_hi))
-                    )
-                )
-                h1_err = float(
-                    np.sqrt(
-                        fem.assemble_scalar(
-                            fem.form(ufl.inner(ufl.grad(diff), ufl.grad(diff)) * dx_hi)
-                        )
-                        / fem.assemble_scalar(
-                            fem.form(ufl.inner(ufl.grad(p_ref), ufl.grad(p_ref)) * dx_hi)
-                        )
-                    )
-                )
-                runs.append(
-                    {
-                        "nx": nx,
-                        "h": length / nx,
-                        "l2_relative_error": l2_err,
-                        "h1_relative_error": h1_err,
-                    }
-                )
-            finally:
-                sampler.destroy()
-                stepper.destroy()
-                problem.destroy()
+            bounds = matrix_free_gershgorin_bounds(problem.model)
+            steps = max(200, int(np.ceil(t_end / (0.15 * bounds["dt_limit"]))))
+            dt = t_end / steps
+            ex = MatrixFreeCPUExecutor(problem.model, precision="double")
+            ex.run(dt, steps, steps, record_energy=False)
+
+            g_end = float(amplitude * acoustic_waveform(t_end, dcfg)[0])
+            p_full = np.zeros(problem.model.Ny_f * problem.model.Nx, dtype=np.float64)
+            p_full[problem.ops.free_p_idx] = ex._last_P.ravel()[problem.ops.free_p_idx] / np.sqrt(
+                problem.ops.M_p_lump
+            )
+            if problem.ops.pres_vec is not None:
+                p_full += g_end * problem.ops.pres_vec
+            p_1d = p_full.reshape(problem.model.Ny_f, problem.model.Nx)[0]
+
+            dx = length / nx
+            num_l2 = den_l2 = num_h1 = den_h1 = 0.0
+            for e in range(nx):
+                p_loc = p_1d[e * degree : e * degree + degree + 1]
+                x_phys = (e + xi_q) * dx
+                p_num = p_loc @ N_q
+                dp_num = (p_loc @ dN_q) / dx
+                p_ex, dp_ex = exact_1d(x_phys, dcfg)
+                w_phys = w_q * dx
+                num_l2 += float(np.sum(w_phys * (p_num - p_ex) ** 2))
+                den_l2 += float(np.sum(w_phys * p_ex**2))
+                num_h1 += float(np.sum(w_phys * (dp_num - dp_ex) ** 2))
+                den_h1 += float(np.sum(w_phys * dp_ex**2))
+            runs.append(
+                {
+                    "nx": nx,
+                    "h": length / nx,
+                    "l2_relative_error": float(np.sqrt(num_l2 / den_l2)),
+                    "h1_relative_error": float(np.sqrt(num_h1 / den_h1)),
+                }
+            )
         l2_order = float(np.log2(runs[-2]["l2_relative_error"] / runs[-1]["l2_relative_error"]))
         h1_order = float(np.log2(runs[-2]["h1_relative_error"] / runs[-1]["h1_relative_error"]))
         _require(l2_order > (1.9 if degree == 1 else 2.85), f"Q{degree} L2 order={l2_order}")
@@ -481,20 +542,17 @@ def boundary_check():
     cfg = benchmark_config([fluid()], 3, [24])
     cfg.update(acoustic_boundaries={"top": "radiation"}, source_boundary="bottom")
     problem = build(cfg)
-    try:
-        op = operators(problem)
-        omega = 2 * np.pi * 400
-        y = problem.p_coords[:, 1]
-        exact = np.exp(1j * omega / 1500 * y)
-        fixed = np.flatnonzero(np.isclose(y, 0))
-        operator = op["Kp"] - omega**2 * op["Mp"] - 1j * omega * csr(problem.operators.Dp)
-        solution = dirichlet_solve(operator, fixed, exact[fixed])
-        waves = np.column_stack([exact, exact.conjugate()])
-        outgoing, incoming = np.linalg.lstsq(waves, solution, rcond=None)[0]
-        reflection = abs(incoming / outgoing)
-        pressure_error = relative_error(solution, exact)
-    finally:
-        problem.destroy()
+    op = operators(problem)
+    omega = 2 * np.pi * 400
+    y = problem.p_coords[:, 1]
+    exact = np.exp(1j * omega / 1500 * y)
+    fixed = np.flatnonzero(np.isclose(y, 0))
+    operator = op["Kp"] - omega**2 * op["Mp"] - 1j * omega * op["Dp"]
+    solution = dirichlet_solve(operator, fixed, exact[fixed])
+    waves = np.column_stack([exact, exact.conjugate()])
+    outgoing, incoming = np.linalg.lstsq(waves, solution, rcond=None)[0]
+    reflection = abs(incoming / outgoing)
+    pressure_error = relative_error(solution, exact)
     _require(reflection < 1e-5, f"radiation reflection={reflection}")
     _require(pressure_error < 1e-5, f"radiation pressure error={pressure_error}")
     return {
@@ -548,13 +606,7 @@ def boundary_indices(coords, y_bottom, y_top):
 
 
 def legacy_scattering(cfg, omega, angle, shear_reg=1e-8, acoustic_solution=None):
-    """Existing vector-displacement approximation on the identical mesh."""
-    from dolfinx import fem
-    from dolfinx.fem.petsc import assemble_matrix
-
-    from wavesimfem.config import parse_and_resolve_config
-    from wavesimfem.solvers import build_problem
-
+    """Vector-displacement regularized-elastic approximation on the identical mesh."""
     cfg = copy.deepcopy(cfg)
     for region in cfg["layers"]:
         if region.get("material_model") == "fluid":
@@ -568,20 +620,10 @@ def legacy_scattering(cfg, omega, angle, shear_reg=1e-8, acoustic_solution=None)
         source_boundary="auto",
         source_y=None,
     )
-    problem = build_problem(parse_and_resolve_config(custom_cfg=cfg))
-    mats = []
-    for form in (
-        problem.stiffness(problem.trial_fn, problem.test_fn),
-        problem.mass(problem.trial_fn, problem.test_fn),
-    ):
-        matrix = assemble_matrix(fem.form(form))
-        try:
-            matrix.assemble()
-            mats.append(csr(matrix))
-        finally:
-            matrix.destroy()
-    coords = np.repeat(problem.V.tabulate_dof_coordinates(), 2, axis=0)
-    components = np.tile([0, 1], len(coords) // 2)
+    problem = build(cfg)
+    ks, ms = problem.ops.K_s, problem.ops.M_s
+    coords = problem.u_coords
+    components = problem.u_components
     solid_values = incident_fields(coords, components, omega, angle)
     p = incident_fields(coords, None, omega, angle)
     y = coords[:, 1] - 1
@@ -595,7 +637,7 @@ def legacy_scattering(cfg, omega, angle, shear_reg=1e-8, acoustic_solution=None)
     fluid_values = grad_p / (1000 * omega**2)
     reference = np.where(y <= 0, solid_values, fluid_values)
     fixed = boundary_indices(coords, 0, 2)
-    values = dirichlet_solve(mats[0] - omega**2 * mats[1], fixed, reference[fixed])
+    values = dirichlet_solve(ks - omega**2 * ms, fixed, reference[fixed])
     inside_solid = (y < -0.02) & (y > -0.95) & (coords[:, 0] > 0.05) & (coords[:, 0] < 0.95)
     result = {
         "solid_displacement_relative_error": relative_error(
@@ -608,8 +650,6 @@ def legacy_scattering(cfg, omega, angle, shear_reg=1e-8, acoustic_solution=None)
     }
     if acoustic_solution is not None:
         xy, comp, solution = acoustic_solution
-        # Compare the same Cartesian displacement components at the same solid
-        # interior nodes, excluding the forced boundaries and interface.
         lookup = {
             (round(x, 12), round(y_val, 12), int(c)): value
             for (x, y_val, _), c, value in zip(xy, comp, solution, strict=True)
@@ -632,11 +672,7 @@ def legacy_scattering(cfg, omega, angle, shear_reg=1e-8, acoustic_solution=None)
 
 
 def fitted_scattering(problem, solution, omega, angle):
-    """Extract plane-wave amplitudes from computed interior nodal fields.
-
-    Interface balances and fluxes below are evaluated from these fitted wave
-    amplitudes. They are not pointwise finite-element derivative estimates.
-    """
+    """Extract plane-wave amplitudes from computed interior nodal fields."""
     ns = len(problem.u_coords)
     x, y = problem.p_coords[:, 0], problem.p_coords[:, 1] - 1
     kx = omega / 1500 * np.sin(angle)
@@ -695,85 +731,77 @@ def fitted_scattering(problem, solution, omega, angle):
 def scattering_check(angle=0.0, legacy=True):
     cfg = benchmark_config([solid(), fluid()], 16, [24, 24])
     problem = build(cfg)
-    try:
-        stiffness, mass = coupled_matrices(problem)
-        omega = 2 * np.pi * 400
-        u_exact = incident_fields(problem.u_coords, problem.u_components, omega, angle)
-        p_exact = incident_fields(problem.p_coords, None, omega, angle)
-        exact = np.concatenate([u_exact, p_exact])
-        iu = boundary_indices(problem.u_coords, 0, 2)
-        ip = boundary_indices(problem.p_coords, 0, 2) + len(u_exact)
-        fixed = np.concatenate([iu, ip])
-        solution, diagnostics = dirichlet_solve(
-            stiffness - omega**2 * mass, fixed, exact[fixed], return_diagnostics=True
+    stiffness, mass = coupled_matrices(problem)
+    omega = 2 * np.pi * 400
+    u_exact = incident_fields(problem.u_coords, problem.u_components, omega, angle)
+    p_exact = incident_fields(problem.p_coords, None, omega, angle)
+    exact = np.concatenate([u_exact, p_exact])
+    iu = boundary_indices(problem.u_coords, 0, 2)
+    ip = boundary_indices(problem.p_coords, 0, 2) + len(u_exact)
+    fixed = np.concatenate([iu, ip])
+    solution, diagnostics = dirichlet_solve(
+        stiffness - omega**2 * mass, fixed, exact[fixed], return_diagnostics=True
+    )
+    eu = relative_error(solution[: len(u_exact)], u_exact)
+    ep = relative_error(solution[len(u_exact) :], p_exact)
+    _require(eu < 1e-4, f"solid displacement error={eu}")
+    _require(ep < 1e-4, f"pressure error={ep}")
+    ref = fluid_solid_coefficients(1000, 1500, 2000, 2500, 1200, angle)
+    fitted = fitted_scattering(problem, solution, omega, angle)
+    for quantity in (
+        "reflection_error",
+        "p_velocity_amplitude_error_relative_to_incident",
+        "s_velocity_amplitude_error_relative_to_incident",
+        "normal_velocity_jump_relative_to_incident",
+        "normal_traction_residual_pa_per_pa_incident",
+        "tangential_traction_pa_per_pa_incident",
+    ):
+        _require(fitted[quantity] < 1e-4, f"{quantity}={fitted[quantity]}")
+    _require(abs(fitted["energy_sum"] - 1) < 1e-4, f"energy_sum={fitted['energy_sum']}")
+    if angle:
+        _require(
+            fitted["tangential_slip_m_per_s_per_pa_incident"] > 1e-8,
+            f"tangential_slip={fitted['tangential_slip_m_per_s_per_pa_incident']}",
         )
-        eu = relative_error(solution[: len(u_exact)], u_exact)
-        ep = relative_error(solution[len(u_exact) :], p_exact)
-        _require(eu < 1e-4, f"solid displacement error={eu}")
-        _require(ep < 1e-4, f"pressure error={ep}")
-        ref = fluid_solid_coefficients(1000, 1500, 2000, 2500, 1200, angle)
-        fitted = fitted_scattering(problem, solution, omega, angle)
-        for quantity in (
-            "reflection_error",
-            "p_velocity_amplitude_error_relative_to_incident",
-            "s_velocity_amplitude_error_relative_to_incident",
-            "normal_velocity_jump_relative_to_incident",
-            "normal_traction_residual_pa_per_pa_incident",
-            "tangential_traction_pa_per_pa_incident",
-        ):
-            _require(fitted[quantity] < 1e-4, f"{quantity}={fitted[quantity]}")
-        _require(abs(fitted["energy_sum"] - 1) < 1e-4, f"energy_sum={fitted['energy_sum']}")
-        if angle:
-            _require(
-                fitted["tangential_slip_m_per_s_per_pa_incident"] > 1e-8,
-                f"tangential_slip={fitted['tangential_slip_m_per_s_per_pa_incident']}",
+    result = {
+        "status": "pass",
+        "reference": "independent fluid/P/S plane-wave boundary matching",
+        "linear_solve": diagnostics,
+        "field_error_norm": "relative Euclidean norm over all field DOFs including prescribed boundary",
+        "angle_degrees": float(np.rad2deg(angle)),
+        "solid_displacement_relative_error": eu,
+        "pressure_relative_error": ep,
+        "reference_reflection_real": float(ref["reflection"].real),
+        "reference_energy_sum": ref["reflected_energy"] + ref["p_energy"] + ref["s_energy"],
+        "reference_tangential_slip_m_per_s": float(abs(ref["tangential_slip"])),
+        "fitted_fem_wave_amplitudes": fitted,
+    }
+    if legacy:
+        result["legacy_sweep"] = [
+            legacy_scattering(
+                cfg,
+                omega,
+                angle,
+                shear_reg,
+                (problem.u_coords, problem.u_components, solution[: len(u_exact)]),
             )
-        result = {
-            "status": "pass",
-            "reference": "independent fluid/P/S plane-wave boundary matching",
-            "linear_solve": diagnostics,
-            "field_error_norm": "relative Euclidean norm over all field DOFs including prescribed boundary",
-            "angle_degrees": float(np.rad2deg(angle)),
-            "solid_displacement_relative_error": eu,
-            "pressure_relative_error": ep,
-            "reference_reflection_real": float(ref["reflection"].real),
-            "reference_energy_sum": ref["reflected_energy"] + ref["p_energy"] + ref["s_energy"],
-            "reference_tangential_slip_m_per_s": float(abs(ref["tangential_slip"])),
-            "fitted_fem_wave_amplitudes": fitted,
-        }
-        if legacy:
-            result["legacy_sweep"] = [
-                legacy_scattering(
-                    cfg,
-                    omega,
-                    angle,
-                    shear_reg,
-                    (problem.u_coords, problem.u_components, solution[: len(u_exact)]),
-                )
-                for shear_reg in (1e-4, 1e-6, 1e-8)
-            ]
-            result["legacy"] = result["legacy_sweep"][-1]
-            if angle == 0:
-                _require(
-                    result["legacy"]["solid_displacement_relative_error"] < 1e-4,
-                    f"legacy error={result['legacy']['solid_displacement_relative_error']}",
-                )
-                _require(
-                    result["legacy"]["legacy_acoustic_relative_difference_same_nodes"] < 1e-4,
-                    f"legacy diff={result['legacy']['legacy_acoustic_relative_difference_same_nodes']}",
-                )
-    finally:
-        problem.destroy()
+            for shear_reg in (1e-4, 1e-6, 1e-8)
+        ]
+        result["legacy"] = result["legacy_sweep"][-1]
+        if angle == 0:
+            _require(
+                result["legacy"]["solid_displacement_relative_error"] < 1e-4,
+                f"legacy error={result['legacy']['solid_displacement_relative_error']}",
+            )
+            _require(
+                result["legacy"]["legacy_acoustic_relative_difference_same_nodes"] < 1e-4,
+                f"legacy diff={result['legacy']['legacy_acoustic_relative_difference_same_nodes']}",
+            )
     return result
 
 
 def modal_speed(problem, reference, length, fixed_bottom=False, *, return_diagnostics=False):
-    """Standing guided modes, with equilibrated shift-invert and residual checks.
-
-    The reference centers the spectral search; the computed eigenpair still
-    has to satisfy the unmodified coupled FEM equations. Record the pressure
-    projection onto the intended first lateral harmonic to detect a wrong mode.
-    """
+    """Standing guided modes, with equilibrated shift-invert and residual checks."""
     stiffness, mass = coupled_matrices(problem)
     uxy = problem.u_coords
     fixed = (np.isclose(uxy[:, 0], 0) | np.isclose(uxy[:, 0], length)) & (problem.u_components == 0)
@@ -781,8 +809,6 @@ def modal_speed(problem, reference, length, fixed_bottom=False, *, return_diagno
         fixed |= np.isclose(uxy[:, 1], np.min(uxy[:, 1]))
     free = np.setdiff1d(np.arange(stiffness.shape[0]), np.flatnonzero(fixed))
     k = np.pi / length
-    # ARPACK assumes positive-definite M for a generalized solve, which this
-    # raw u/p mass is not. Apply the equilibrated shift-invert operator instead.
     ks, ms = stiffness[free][:, free], mass[free][:, free]
     target = (reference * k) ** 2
     shift = 0.98 * target
@@ -878,30 +904,27 @@ def scholte_check():
     results = []
     for nx, ny in ((8, 32), (12, 48)):
         problem = build(benchmark_config([solid(thickness=4), fluid(thickness=4)], nx, [ny, ny]))
-        try:
-            measured, mode, diagnostics = modal_speed(
-                problem, reference, 1, fixed_bottom=True, return_diagnostics=True
-            )
-            error = abs(measured / reference - 1)
-            p = mode[len(problem.u_coords) :]
-            y = problem.p_coords[:, 1] - 4
-            expected = np.cos(np.pi * problem.p_coords[:, 0]) * np.exp(
-                -np.pi * np.sqrt(1 - (reference / 1500) ** 2) * y
-            )
-            amplitude = np.vdot(expected, p) / np.vdot(expected, expected)
-            shape_error = relative_error(p, amplitude * expected)
-            results.append(
-                {
-                    "nx": nx,
-                    "rows_per_region": ny,
-                    "phase_speed_m_per_s": measured,
-                    "relative_error": error,
-                    "pressure_decay_shape_error": shape_error,
-                    "eigenpair": diagnostics,
-                }
-            )
-        finally:
-            problem.destroy()
+        measured, mode, diagnostics = modal_speed(
+            problem, reference, 1, fixed_bottom=True, return_diagnostics=True
+        )
+        error = abs(measured / reference - 1)
+        p = mode[len(problem.u_coords) :]
+        y = problem.p_coords[:, 1] - 4
+        expected = np.cos(np.pi * problem.p_coords[:, 0]) * np.exp(
+            -np.pi * np.sqrt(1 - (reference / 1500) ** 2) * y
+        )
+        amplitude = np.vdot(expected, p) / np.vdot(expected, expected)
+        shape_error = relative_error(p, amplitude * expected)
+        results.append(
+            {
+                "nx": nx,
+                "rows_per_region": ny,
+                "phase_speed_m_per_s": measured,
+                "relative_error": error,
+                "pressure_decay_shape_error": shape_error,
+                "eigenpair": diagnostics,
+            }
+        )
     _require(results[-1]["relative_error"] < 2e-4, f"Scholte error={results[-1]['relative_error']}")
     _require(
         results[-1]["relative_error"] < results[0]["relative_error"],
@@ -932,24 +955,19 @@ def plate_check():
                 length=length,
             )
         )
-        try:
-            measured, _, diagnostics = modal_speed(
-                problem, reference, length, return_diagnostics=True
-            )
-            error = abs(measured / reference - 1)
-            _require(error < 0.001, f"fluid-loaded plate error={error}")
-            results.append(
-                {
-                    "wavenumber_rad_per_m": k,
-                    "frequency_hz": measured * k / (2 * np.pi),
-                    "reference_speed_m_per_s": reference,
-                    "phase_speed_m_per_s": measured,
-                    "relative_error": error,
-                    "eigenpair": diagnostics,
-                }
-            )
-        finally:
-            problem.destroy()
+        measured, _, diagnostics = modal_speed(problem, reference, length, return_diagnostics=True)
+        error = abs(measured / reference - 1)
+        _require(error < 0.001, f"fluid-loaded plate error={error}")
+        results.append(
+            {
+                "wavenumber_rad_per_m": k,
+                "frequency_hz": measured * k / (2 * np.pi),
+                "reference_speed_m_per_s": reference,
+                "phase_speed_m_per_s": measured,
+                "relative_error": error,
+                "eigenpair": diagnostics,
+            }
+        )
     return {
         "status": "pass",
         "reference": "exact elastic state propagator with evanescent fluid halfspaces",

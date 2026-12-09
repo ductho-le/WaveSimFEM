@@ -1,23 +1,21 @@
-"""Single-process explicit RK4 engine for CPU (SciPy) and CUDA (CuPy).
+"""Single-process explicit CSR RK4 engine for CPU (SciPy) and CUDA (CuPy).
 
 Design
 ------
 * **One integrator, many backends.** The RK4 recurrence is written once
-  (:func:`integrate_explicit_rk4`) against a minimal backend protocol
-  (sparse mat-vec, fused-free axpy updates, host transfer). Backends differ
-  only in their array library.
+  (:func:`integrate_explicit_rk4` for pure elastic solids and
+  :func:`integrate_coupled_explicit_rk4` for general coupled fluid-solid and
+  field-aware acoustic problems) against a minimal backend protocol (sparse
+  mat-vec, fused-free axpy updates, host transfer).
 * **Stacked operator.** The state ``z = [u; v]`` is advanced with a single
   sparse product ``[K | C] @ z`` per stage instead of two.
-* **Preallocated stage vectors.** Updates use ``out=``/in-place operations;
-  sparse products may allocate temporary vectors in the array library.
+* **Mass-normalized coupled operators.** For fluid-solid problems, every field
+  block is symmetrically normalized by ``M_L^{-1/2}`` in float64 before optional
+  float32 conversion, eliminating tiny acoustic SI mass underflow.
 * **Device-resident telemetry.** Sensor samples (decimated to the configured
-  sample rate) are written into a bounded on-device ring buffer and flushed to
-  host memory in large chunks, so there is no host synchronization per time step.
-* **Lazy imports.** CuPy is only imported when its backend is used.
-
-The distributed (MPI) explicit solver uses :class:`wavesimfem.numerics.PetscRK4`
-with PETSc operators; both implement the scheme of
-:func:`wavesimfem.numerics.rk4_step`.
+  sample rate) and consistent fluid energies are written into bounded on-device
+  ring buffers and flushed to host memory in large chunks.
+* **Lazy imports.** CuPy is only imported when a CUDA backend is selected.
 """
 
 from __future__ import annotations
@@ -32,53 +30,15 @@ import numpy as np
 import scipy.sparse as sp
 
 if TYPE_CHECKING:
-    import dolfinx
-
     from wavesimfem.device import DeviceInfo
+    from wavesimfem.sparse_ops import SparseWaveOperators
+    from wavesimfem.storage import HistoryStore
 
 CsrLike = sp.spmatrix | sp.sparray | tuple[np.ndarray, np.ndarray, np.ndarray]
 SnapshotCallback = Callable[[int, float, np.ndarray], None]
 
 DEFAULT_HISTORY_CHUNK_BYTES = 64 * 1024**2
-
-
-# ---------------------------------------------------------------------------
-# Sensor interpolation operator
-# ---------------------------------------------------------------------------
-def build_sensor_interpolation_matrix(
-    V: dolfinx.fem.FunctionSpace,
-    points: np.ndarray,
-    active_cells: list[int] | np.ndarray,
-    n_owned_dofs: int,
-) -> sp.csr_matrix:
-    """Exact sparse point-evaluation operator ``S`` with ``S @ u = u(points)``.
-
-    Row ``2i`` returns the x-displacement and row ``2i + 1`` the y-displacement
-    of sensor ``i``. Basis weights are obtained from DOLFINx point evaluation.
-    Cells are greedily coloured so that cells sharing a DOF are never probed in
-    the same batch; the number of ``eval`` calls is therefore
-    ``n_colours × n_cell_dofs × block_size`` rather than per sensor and DOF.
-    """
-    import dolfinx
-
-    from wavesimfem.numerics import point_evaluation_matrix
-
-    if V.mesh.comm.size != 1:
-        raise RuntimeError("build_sensor_interpolation_matrix is single-process only")
-    points = np.asarray(points, dtype=V.mesh.geometry.x.dtype).reshape(-1, 3)
-    cells = np.asarray(active_cells, dtype=np.int32)
-    n_pts = len(points)
-    if n_pts == 0:
-        return sp.csr_matrix((0, n_owned_dofs), dtype=np.float64)
-    full_matrix = point_evaluation_matrix(dolfinx.fem.Function(V), points, cells)
-    if full_matrix.shape[1] != n_owned_dofs:
-        raise ValueError(
-            f"Expected {n_owned_dofs} owned DOFs on a single-rank space, got {full_matrix.shape[1]}"
-        )
-    matrix = full_matrix.tocsr().astype(np.float64, copy=False)
-    matrix.data[np.abs(matrix.data) <= 1e-14] = 0.0
-    matrix.eliminate_zeros()
-    return matrix
+_RK4_STAGES = ((0.0, 1.0), (0.5, 2.0), (0.5, 2.0), (1.0, 1.0))
 
 
 # ---------------------------------------------------------------------------
@@ -233,7 +193,7 @@ def make_backend(
 
 
 # ---------------------------------------------------------------------------
-# Integrator
+# Pure Elastic Explicit CSR RK4 Integrator
 # ---------------------------------------------------------------------------
 def _as_csr(matrix: CsrLike, n_cols: int, *, n_rows: int | None = None) -> sp.csr_matrix:
     if isinstance(matrix, tuple):
@@ -292,42 +252,10 @@ def integrate_explicit_rk4(
     sample_every: int = 1,
     history_callback: Callable[[np.ndarray, np.ndarray], None] | None = None,
     retain_history: bool = True,
+    vtk_writer: Any | None = None,
+    solid_grid_shape: tuple[int, int] | None = None,
 ) -> ExplicitRK4Result:
-    """Integrate ``M_L ü + C u̇ + K u = s(t) f`` from rest with classical RK4.
-
-    Parameters
-    ----------
-    stiffness, damping
-        Square CSR operators (SciPy matrices or ``(indptr, indices, data)``).
-    inv_mass
-        Inverse lumped (diagonal) mass, shape ``(n,)``.
-    load_shape
-        Spatial load vector ``f`` scaled by ``source(t)``.
-    sensor_matrix
-        Point-evaluation operator of shape ``(2*n_sensors, n)``.
-    save_every
-        Snapshot cadence in completed steps (``0, save_every, ...``), always
-        including the final step. Callback timestamps are ``step * dt``.
-    report_interval
-        Progress/finite-check cadence in steps (``0`` → every ``n_steps//20``).
-    history_chunk_bytes
-        Sensor ring-buffer budget (at least one sample is buffered). With no
-        sensors, bounds the timestamps per streamed chunk instead.
-    sample_every
-        Sensor sampling cadence in steps (samples at ``t = 0, sample_every·dt, ...``).
-    history_callback
-        Receive chronological chunks ``(times, interleaved_sensor_values)`` on
-        the host, including the initial sample. Callback exceptions propagate.
-    retain_history
-        Set False with a history_callback to stream without retaining measurement
-        histories. Returned histories have zero rows; the full ``times`` array
-        still describes all samples and uses memory proportional to their count.
-
-    Raises
-    ------
-    FloatingPointError
-        If the state becomes non-finite (instability or bad input).
-    """
+    """Integrate ``M_L ü + C u̇ + K u = s(t) f`` from rest with classical RK4."""
     n_steps = _integer_parameter(n_steps, "n_steps", 1)
     if not isinstance(retain_history, bool) or (not retain_history and history_callback is None):
         raise ValueError("retain_history=False requires a history_callback")
@@ -360,7 +288,7 @@ def integrate_explicit_rk4(
         raise ValueError("sensor_matrix must have paired x/y rows")
     n_sensors = n_rows // 2
     stacked = sp.hstack([K, C], format="csr")
-    stacked.eliminate_zeros()  # sponge damping vanishes outside the absorbing layers
+    stacked.eliminate_zeros()
     stacked_nnz = stacked.nnz
 
     n_samples = n_steps // sample_every + 1
@@ -387,11 +315,11 @@ def integrate_explicit_rk4(
                 "Operators or inverse mass overflow/underflow the requested floating-point precision"
             )
 
-        z = backend.zeros(2 * n)  # state [u; v]
-        zt = backend.zeros(2 * n)  # stage state
-        acc = backend.zeros(2 * n)  # RK accumulator
+        z = backend.zeros(2 * n)
+        zt = backend.zeros(2 * n)
+        acc = backend.zeros(2 * n)
         scratch = backend.zeros(2 * n) if getattr(backend, "needs_scratch", True) else None
-        a = backend.zeros(n)  # acceleration
+        a = backend.zeros(n)
         u, v = z[:n], z[n:]
         ut, vt = zt[:n], zt[n:]
         du, dv = acc[:n], acc[n:]
@@ -425,29 +353,46 @@ def integrate_explicit_rk4(
                 if history_callback is not None:
                     history_callback(times[first : last_row + 1].copy(), values)
 
+        def emit_vtk(step_idx: int, t_snap: float) -> None:
+            if vtk_writer is None or solid_grid_shape is None:
+                return
+            ny_s, nx_s = solid_grid_shape
+            u_h = backend.to_host(u)
+            v_h = backend.to_host(v)
+            vtk_writer.write_step(
+                step_idx,
+                t_snap,
+                u1=u_h[0::2].reshape(ny_s, nx_s),
+                u2=u_h[1::2].reshape(ny_s, nx_s),
+                v1=v_h[0::2].reshape(ny_s, nx_s),
+                v2=v_h[1::2].reshape(ny_s, nx_s),
+            )
+
         if history_callback is not None:
             history_callback(times[:1].copy(), np.zeros((1, n_rows), dtype=backend.dtype))
         if snapshot_callback is not None:
             snapshot_callback(0, 0.0, backend.to_host(u))
+        emit_vtk(0, 0.0)
+
         t_loop = pytime.perf_counter()
         pending = 0
-        row = 0  # last recorded sample row (row 0 is the initial state)
+        row = 0
         for step in range(n_steps):
             t = step * dt
             s0 = float(source(t))
             s_mid = float(source(t + h2))
             s1 = float(source(t + dt))
-            # Stage 1: k1 = (v, a(u, v, t))
+            # Stage 1
             acceleration(z, s0)
             du[...] = v
             dv[...] = a
-            # Stage 2: k2u = v + h/2 k1v ; k2v = a(u + h/2 k1u, k2u)
+            # Stage 2
             backend.axpy(ut, u, h2, v)
             backend.axpy(vt, v, h2, a)
             acceleration(zt, s_mid)
             backend.add_scaled(du, 2.0, vt, u_scr)
             backend.add_scaled(dv, 2.0, a, a_scr)
-            # Stage 3: ut uses k2u (= vt) before vt is overwritten with k3u
+            # Stage 3
             backend.axpy(ut, u, h2, vt)
             backend.axpy(vt, v, h2, a)
             acceleration(zt, s_mid)
@@ -459,7 +404,6 @@ def integrate_explicit_rk4(
             acceleration(zt, s1)
             backend.add_inplace(du, vt)
             backend.add_inplace(dv, a)
-            # z += dt/6 * acc
             backend.add_scaled(z, dt / 6.0, acc, scratch)
 
             if (step + 1) % sample_every == 0:
@@ -472,10 +416,12 @@ def integrate_explicit_rk4(
                     pending = 0
 
             completed = step + 1
-            if snapshot_callback is not None and (
+            if (snapshot_callback is not None or vtk_writer is not None) and (
                 completed % save_every == 0 or completed == n_steps
             ):
-                snapshot_callback(completed, completed * dt, backend.to_host(u))
+                if snapshot_callback is not None:
+                    snapshot_callback(completed, completed * dt, backend.to_host(u))
+                emit_vtk(completed, completed * dt)
 
             if (step + 1) % check_every == 0 or step + 1 == n_steps:
                 if not backend.all_finite(z):
@@ -543,3 +489,418 @@ def solve_explicit_rk4_device(
         sample_every=sample_every,
     )
     return result.times, result.sensor_data_x, result.sensor_data_y
+
+
+# ---------------------------------------------------------------------------
+# Coupled / Field-Aware Explicit CSR RK4 Integrator (Pure SciPy / CuPy)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class CoupledExplicitRK4Result:
+    """Output of :func:`integrate_coupled_explicit_rk4`."""
+
+    times: np.ndarray
+    histories: list[np.ndarray]
+    fluid_energy: np.ndarray
+    loop_seconds: float
+
+
+def integrate_coupled_explicit_rk4(
+    ops: SparseWaveOperators,
+    dt: float,
+    n_steps: int,
+    backend: _NumpyLikeBackend,
+    *,
+    sample_every: int = 1,
+    save_every: int = 1,
+    record_energy: bool = True,
+    history_store: HistoryStore | None = None,
+    vtk_writer: Any | None = None,
+    report_interval: int = 0,
+    log_func: Callable[[str], None] | None = None,
+    history_chunk_bytes: int = DEFAULT_HISTORY_CHUNK_BYTES,
+) -> CoupledExplicitRK4Result:
+    """Mass-normalized explicit RK4 on :class:`SparseWaveOperators` (CPU SciPy or CUDA CuPy).
+
+    Handles pure solid, pure fluid, and coupled fluid-solid models with all 4
+    source kinds, all 4 sensor observables, consistent fluid energy, and
+    optional native VTK snapshots.
+    """
+    from wavesimfem.matrix_free.model import _precompute_source_table
+
+    m = ops.model
+    ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
+    n_total = 2 * ns + 2 * np_
+    n_samples = n_steps // sample_every + 1
+    times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt)
+    ncomp = 1 if m.observable == "pressure" else 2
+    n_sensors = len(m.sensor_x)
+    alloc = history_store.zeros if history_store is not None else np.zeros
+    histories = [alloc((n_samples, n_sensors), dtype=backend.dtype) for _ in range(ncomp)]
+    fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
+
+    src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
+        m.cfg, dt, n_steps, field_layout=True, n_stages=4
+    )
+    inv_sqrt_ms = 1.0 / np.sqrt(ops.M_s_lump) if ns > 0 else np.empty(0, dtype=np.float64)
+    inv_sqrt_mp = 1.0 / np.sqrt(ops.M_p_lump) if np_ > 0 else np.empty(0, dtype=np.float64)
+
+    def _norm_csr(mat: sp.csr_matrix, left: np.ndarray, right: np.ndarray) -> sp.csr_matrix:
+        if mat.shape[0] == 0 or mat.shape[1] == 0 or mat.nnz == 0:
+            return sp.csr_matrix(mat.shape, dtype=np.float64)
+        out = mat.copy()
+        rows = np.repeat(np.arange(out.shape[0], dtype=np.intp), np.diff(out.indptr))
+        out.data *= left[rows] * right[out.indices]
+        out.eliminate_zeros()
+        return out
+
+    ks_h = _norm_csr(ops.K_s, inv_sqrt_ms, inv_sqrt_ms)
+    ds_h = _norm_csr(ops.D_s, inv_sqrt_ms, inv_sqrt_ms)
+    kp_h = _norm_csr(ops.K_p, inv_sqrt_mp, inv_sqrt_mp)
+    dp_h = _norm_csr(ops.D_p, inv_sqrt_mp, inv_sqrt_mp)
+    c_h = _norm_csr(ops.C, inv_sqrt_ms, inv_sqrt_mp)
+
+    # Sensor operator acting on the mass-normalized state vector
+    obs = m.observable
+    s_pres_h: np.ndarray | None = None
+    if obs in ("displacement", "velocity"):
+        S_base = ops.S_disp if obs == "displacement" else ops.S_vel
+        assert S_base is not None
+        s_host = (S_base @ sp.diags(inv_sqrt_ms, shape=(ns, ns))).tocsr()
+    elif obs == "pressure":
+        assert ops.S_pres is not None
+        s_host = (ops.S_pres @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocsr()
+        s_pres_h = ops.sens_pres_val
+    else:
+        # Interleave S_pvel_x and S_pvel_y rows -> (2 * n_sensors, np_)
+        assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
+        sx = (ops.S_pvel_x @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
+        sy = (ops.S_pvel_y @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
+        s_host = sp.coo_matrix(
+            (
+                np.concatenate([sx.data, sy.data]),
+                (np.concatenate([2 * sx.row, 2 * sy.row + 1]), np.concatenate([sx.col, sy.col])),
+            ),
+            shape=(2 * n_sensors, np_),
+        ).tocsr()
+        if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
+            s_pres_h = np.empty(2 * n_sensors, dtype=np.float64)
+            s_pres_h[0::2] = ops.sens_pres_grad_x
+            s_pres_h[1::2] = ops.sens_pres_grad_y
+    s_host.eliminate_zeros()
+    n_sensor_rows = s_host.shape[0]
+
+    # Consistent fluid energy operators in mass-normalized coordinates
+    want_energy = bool(record_energy and m.Ny_f > 0)
+    mp_norm_h = _norm_csr(ops.M_p, inv_sqrt_mp, inv_sqrt_mp) if (want_energy and np_ > 0) else None
+    kp_norm_h = kp_h if (want_energy and np_ > 0) else None
+    m_cross_h: np.ndarray | None = None
+    k_cross_h: np.ndarray | None = None
+    m_dd = 0.0
+    k_dd = 0.0
+    if want_energy and ops.pres_vec is not None:
+        d_e = ops.pres_vec
+        md = ops.M_p_full @ d_e
+        kd = ops.K_p_full @ d_e
+        m_dd = float(np.dot(d_e, md))
+        k_dd = float(np.dot(d_e, kd))
+        if np_ > 0:
+            mc = md[ops.free_p_idx] * inv_sqrt_mp
+            kc = kd[ops.free_p_idx] * inv_sqrt_mp
+            if np.any(mc != 0.0):
+                m_cross_h = mc
+            if np.any(kc != 0.0):
+                k_cross_h = kc
+
+    # Lumped-mass forcing vectors (no M_{p,fD} term since GLL mass lumping is diagonal)
+    fs_norm_h = (ops.F_s_vec * inv_sqrt_ms) if (ops.F_s_vec is not None and ns > 0) else None
+    fp0_norm_h = (ops.F_p0_vec * inv_sqrt_mp) if (ops.F_p0_vec is not None and np_ > 0) else None
+    fpd_norm_h = (
+        (ops.F_p_dp_vec * inv_sqrt_mp) if (ops.F_p_dp_vec is not None and np_ > 0) else None
+    )
+
+    with backend.context():
+        xp = backend.xp
+        dt_scalar = backend.dtype.type
+
+        def _upload_csr(mat: sp.csr_matrix) -> Any:
+            dev_m = backend.csr(mat)
+            if dev_m.nnz > 0 and not backend.all_finite(dev_m.data):
+                raise ValueError("Operator exceeds the requested floating-point precision")
+            return dev_m
+
+        def _upload_vec(vec: np.ndarray | None) -> Any:
+            if vec is None:
+                return None
+            dev_v = backend.from_host(vec)
+            if not backend.all_finite(dev_v):
+                raise ValueError("Vector exceeds the requested floating-point precision")
+            return dev_v
+
+        if ns > 0:
+            solid_blocks = [ks_h, ds_h] + ([c_h] if np_ > 0 else [])
+            solid_h = sp.hstack(solid_blocks, format="csr")
+            solid_h.eliminate_zeros()
+            solid_op = _upload_csr(solid_h)
+        else:
+            solid_op = None
+
+        if np_ > 0:
+            pressure_h = sp.hstack([kp_h, dp_h], format="csr")
+            pressure_h.eliminate_zeros()
+            pressure_op = _upload_csr(pressure_h)
+        else:
+            pressure_op = None
+
+        coupling_t = _upload_csr(c_h.T.tocsr()) if (ns > 0 and np_ > 0 and c_h.nnz > 0) else None
+        sensor_op = _upload_csr(s_host) if n_sensor_rows > 0 else None
+        s_pres_dev = _upload_vec(s_pres_h)
+        sensor_scratch = (
+            backend.zeros(n_sensor_rows)
+            if (s_pres_dev is not None and getattr(backend, "needs_scratch", True))
+            else None
+        )
+
+        fs_dev = _upload_vec(fs_norm_h)
+        fp0_dev = _upload_vec(fp0_norm_h)
+        fpd_dev = _upload_vec(fpd_norm_h)
+
+        mp_op = _upload_csr(mp_norm_h) if mp_norm_h is not None else None
+        kp_op = _upload_csr(kp_norm_h) if kp_norm_h is not None else None
+        m_cross_dev = _upload_vec(m_cross_h)
+        k_cross_dev = _upload_vec(k_cross_h)
+
+        z = backend.zeros(n_total)
+        z_stage = backend.zeros(n_total)
+        z_total = backend.zeros(n_total)
+        z_deriv = backend.zeros(n_total)
+        z_scratch = backend.zeros(n_total) if getattr(backend, "needs_scratch", True) else None
+        p_int = backend.zeros(np_)
+        p_int_total = backend.zeros(np_)
+
+        du_d = z_deriv[:ns]
+        dv_d = z_deriv[ns : 2 * ns]
+        dp_d = z_deriv[2 * ns : 2 * ns + np_]
+        dpdot_d = z_deriv[2 * ns + np_ :]
+        scr_p = z_scratch[2 * ns : 2 * ns + np_] if z_scratch is not None else None
+
+        if obs == "displacement":
+            sens_state = z[:ns]
+        elif obs == "velocity":
+            sens_state = z[ns : 2 * ns]
+        elif obs == "pressure":
+            sens_state = z[2 * ns : 2 * ns + np_]
+        else:
+            sens_state = p_int
+
+        energy_cols = 2 if want_energy else 0
+        sample_bytes = max(1, (n_sensor_rows + energy_cols) * backend.dtype.itemsize)
+        chunk_rows = int(min(max(1, n_samples - 1), max(1, history_chunk_bytes // sample_bytes)))
+        ring = backend.zeros((chunk_rows, n_sensor_rows)) if n_sensor_rows > 0 else None
+        e_ring = backend.zeros((chunk_rows, 2)) if want_energy else None
+        e_dd_buf = (
+            np.zeros((chunk_rows, 2), dtype=np.float64)
+            if (want_energy and (m_dd != 0.0 or k_dd != 0.0))
+            else None
+        )
+
+        def _accel(state_z: Any, s_row: np.ndarray, out_au: Any, out_ap: Any) -> None:
+            c0 = float(s_row[0])
+            c2 = float(s_row[2])
+            if ns > 0:
+                res_s = backend.spmv(solid_op, state_z[: 2 * ns + np_])
+                if fs_dev is not None and c0 != 0.0:
+                    xp.multiply(fs_dev, dt_scalar(c0), out=out_au)
+                    out_au -= res_s
+                else:
+                    xp.negative(res_s, out=out_au)
+            if np_ > 0:
+                res_p = backend.spmv(pressure_op, state_z[2 * ns :])
+                has_fp = False
+                if fp0_dev is not None and c0 != 0.0:
+                    xp.multiply(fp0_dev, dt_scalar(c0), out=out_ap)
+                    has_fp = True
+                if fpd_dev is not None and c2 != 0.0:
+                    if not has_fp:
+                        xp.multiply(fpd_dev, dt_scalar(c2), out=out_ap)
+                        has_fp = True
+                    else:
+                        backend.add_scaled(out_ap, c2, fpd_dev, scr_p)
+                if has_fp:
+                    out_ap -= res_p
+                else:
+                    xp.negative(res_p, out=out_ap)
+                if coupling_t is not None:
+                    out_ap += backend.spmv(coupling_t, out_au)
+
+        pending = 0
+        write_cursor = 1
+
+        def _flush() -> None:
+            nonlocal pending, write_cursor
+            if pending == 0:
+                return
+            count = pending
+            end = write_cursor + count
+            if ring is not None:
+                vals = backend.to_host(ring[:count])
+                if ncomp == 1:
+                    histories[0][write_cursor:end] = vals
+                else:
+                    histories[0][write_cursor:end] = vals[:, 0::2]
+                    histories[1][write_cursor:end] = vals[:, 1::2]
+            if e_ring is not None:
+                en = backend.to_host(e_ring[:count]).astype(np.float64, copy=False)
+                if e_dd_buf is not None:
+                    en = en + e_dd_buf[:count]
+                fluid_energy[write_cursor:end] = en
+            write_cursor = end
+            pending = 0
+
+        def _record_sample(gk: float, Ik: float, *, into_row0: bool = False) -> None:
+            nonlocal pending
+            if sensor_op is not None:
+                sample = (
+                    backend.spmv(sensor_op, sens_state)
+                    if sensor_op.nnz > 0
+                    else backend.zeros(n_sensor_rows)
+                )
+                pres_scale = (
+                    gk if obs == "pressure" else (Ik if obs == "particle_velocity" else 0.0)
+                )
+                if s_pres_dev is not None and pres_scale != 0.0:
+                    backend.add_scaled(sample, pres_scale, s_pres_dev, sensor_scratch)
+                if into_row0:
+                    vh = backend.to_host(sample)
+                    if ncomp == 1:
+                        histories[0][0] = vh
+                    else:
+                        histories[0][0] = vh[0::2]
+                        histories[1][0] = vh[1::2]
+                else:
+                    assert ring is not None
+                    ring[pending] = sample
+
+            if want_energy:
+                if mp_op is not None and kp_op is not None:
+                    p_dev = z[2 * ns : 2 * ns + np_]
+                    ep = dt_scalar(0.5) * xp.dot(p_dev, backend.spmv(mp_op, p_dev))
+                    ek = dt_scalar(0.5) * xp.dot(p_int, backend.spmv(kp_op, p_int))
+                    if m_cross_dev is not None and gk != 0.0:
+                        ep = ep + dt_scalar(gk) * xp.dot(m_cross_dev, p_dev)
+                    if k_cross_dev is not None and Ik != 0.0:
+                        ek = ek + dt_scalar(Ik) * xp.dot(k_cross_dev, p_int)
+                else:
+                    ep = dt_scalar(0.0)
+                    ek = dt_scalar(0.0)
+                if into_row0:
+                    fluid_energy[0, 0] = float(backend.to_host(ep)) + 0.5 * gk * gk * m_dd
+                    fluid_energy[0, 1] = float(backend.to_host(ek)) + 0.5 * Ik * Ik * k_dd
+                else:
+                    assert e_ring is not None
+                    e_ring[pending, 0] = ep
+                    e_ring[pending, 1] = ek
+                    if e_dd_buf is not None:
+                        e_dd_buf[pending, 0] = 0.5 * gk * gk * m_dd
+                        e_dd_buf[pending, 1] = 0.5 * Ik * Ik * k_dd
+
+            if not into_row0:
+                pending += 1
+                if pending == chunk_rows:
+                    _flush()
+
+        def _emit_vtk(step_idx: int, gk: float) -> None:
+            if vtk_writer is None:
+                return
+            u1_h = u2_h = v1_h = v2_h = p_h = None
+            if ns > 0:
+                u_ph = backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms
+                v_ph = backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
+                u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
+                u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
+                v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
+                v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
+            if m.Ny_f > 0:
+                p_full = np.zeros(m.n_fluid_all_dofs, dtype=np.float64)
+                if np_ > 0:
+                    p_free = (
+                        backend.to_host(z[2 * ns : 2 * ns + np_]).astype(np.float64, copy=False)
+                        * inv_sqrt_mp
+                    )
+                    p_full[ops.free_p_idx] = p_free
+                if ops.pres_vec is not None and gk != 0.0:
+                    p_full += gk * ops.pres_vec
+                p_h = p_full.reshape(m.Ny_f, m.Nx)
+            vtk_writer.write_step(
+                step_idx, step_idx * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
+            )
+
+        # Initial t = 0 recording
+        g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
+        I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
+        _record_sample(g0, I0, into_row0=True)
+        _emit_vtk(0, g0)
+
+        check_every = report_interval if report_interval > 0 else max(1, n_steps // 10)
+        log = log_func or (lambda _msg: None)
+        backend.synchronize()
+        t_loop = pytime.perf_counter()
+
+        for step_idx in range(n_steps):
+            st = src_table[step_idx]
+            stage = z
+            for s_i, (_, weight) in enumerate(_RK4_STAGES):
+                if ns > 0:
+                    du_d[...] = stage[ns : 2 * ns]
+                if np_ > 0:
+                    dp_d[...] = stage[2 * ns + np_ :]
+                _accel(stage, st[s_i], dv_d, dpdot_d)
+                stage_p = stage[2 * ns : 2 * ns + np_]
+                if s_i == 0:
+                    z_total[...] = z_deriv
+                    if np_ > 0:
+                        p_int_total[...] = stage_p
+                elif weight == 1.0:
+                    backend.add_inplace(z_total, z_deriv)
+                    if np_ > 0:
+                        backend.add_inplace(p_int_total, stage_p)
+                else:
+                    backend.add_scaled(z_total, weight, z_deriv, z_scratch)
+                    if np_ > 0:
+                        backend.add_scaled(p_int_total, weight, stage_p, scr_p)
+                if s_i < 3:
+                    h = (0.5 if s_i < 2 else 1.0) * dt
+                    backend.axpy(z_stage, z, h, z_deriv)
+                    stage = z_stage
+            backend.add_scaled(z, dt / 6.0, z_total, z_scratch)
+            if np_ > 0:
+                backend.add_scaled(p_int, dt / 6.0, p_int_total, scr_p)
+
+            step = step_idx + 1
+            gk = float(pres_g_steps[step]) if pres_g_steps is not None else 0.0
+            Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
+            if step % sample_every == 0:
+                _record_sample(gk, Ik)
+            if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
+                _emit_vtk(step, gk)
+            if step % check_every == 0 or step == n_steps:
+                if not backend.all_finite(z) or not backend.all_finite(p_int):
+                    raise FloatingPointError(
+                        f"Non-finite coupled CSR state at step {step}/{n_steps}"
+                    )
+                if report_interval > 0 and step % check_every == 0:
+                    elapsed = pytime.perf_counter() - t_loop
+                    eta = elapsed / step * (n_steps - step)
+                    log(
+                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                        f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                    )
+        _flush()
+        backend.synchronize()
+        loop_seconds = pytime.perf_counter() - t_loop
+
+    return CoupledExplicitRK4Result(
+        times=times,
+        histories=histories,
+        fluid_energy=fluid_energy,
+        loop_seconds=loop_seconds,
+    )

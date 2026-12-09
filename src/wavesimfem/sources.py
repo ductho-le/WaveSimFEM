@@ -13,7 +13,8 @@ Two waveforms are provided:
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -160,6 +161,60 @@ def compile_source(
         return amp * (1.0 - 2.0 * a) * math.exp(-a)
 
     return _eval_ricker
+
+
+def acoustic_waveform(t: float, cfg: Mapping[str, Any]) -> tuple[float, float, float]:
+    """Return ``(g(t), g'(t), g''(t))`` for an acoustic excitation.
+
+    Uses a C2 quintic turn-on ramp over ``[0, 0.25 / f_center]`` for Ricker
+    wavelets so ``g(0) = g'(0) = g''(0) = 0`` for consistent-mass Dirichlet
+    pressure lifting, and the analytical derivatives of the Hann-windowed
+    tone burst on ``[0, n_cycles / f_center]``.
+    """
+    t_val = float(t)
+    f = _check_f0(cfg["f_center"])
+    source_type = str(cfg["source_type"])
+    _check_type(source_type)
+    if source_type == "tone_burst":
+        n = _resolve_n_cycles(cfg.get("n_cycles"))
+        if t_val < 0.0 or t_val > n / f:
+            return 0.0, 0.0, 0.0
+        w = 2.0 * math.pi * f
+        a = w / n
+        cos_at = math.cos(a * t_val)
+        sin_at = math.sin(a * t_val)
+        env = 0.5 * (1.0 - cos_at)
+        de = 0.5 * a * sin_at
+        dde = 0.5 * a * a * cos_at
+        s = math.sin(w * t_val)
+        c = math.cos(w * t_val)
+        g = env * s
+        dg = de * s + env * w * c
+        ddg = dde * s + 2.0 * de * w * c - env * w * w * s
+        return g, dg, ddg
+
+    if t_val < 0.0:
+        return 0.0, 0.0, 0.0
+    a = math.pi * f
+    a2 = a * a
+    x = a * (t_val - 1.5 / f)
+    x2 = x * x
+    e = math.exp(-x2)
+    g = (1.0 - 2.0 * x2) * e
+    dg = a * (4.0 * x2 - 6.0) * x * e
+    ddg = a2 * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
+
+    ramp = 0.25 / f
+    if t_val < ramp:
+        z = t_val / ramp
+        z2 = z * z
+        r = z2 * z * (10.0 - 15.0 * z + 6.0 * z2)
+        dr = z2 * (30.0 - 60.0 * z + 30.0 * z2) / ramp
+        ddr = z * (60.0 - 180.0 * z + 120.0 * z2) / (ramp * ramp)
+        ddg = ddr * g + 2.0 * dr * dg + r * ddg
+        dg = dr * g + r * dg
+        g = r * g
+    return g, dg, ddg
 
 
 def describe_source(source_type: str, n_cycles: int | None = None) -> str:

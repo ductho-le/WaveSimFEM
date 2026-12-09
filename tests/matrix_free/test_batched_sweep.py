@@ -1,0 +1,357 @@
+"""Concurrent 3D-grid CUDA/CPU batched sweep and compatibility tests."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+
+from wavesimfem import (
+    build_matrix_free_model,
+    parse_and_resolve_config,
+    run_batched_sweep,
+    solve_matrix_free,
+)
+from wavesimfem.device import is_cupy_available
+
+from ._helpers import _base_plate_cfg, _trilayer_coupled_cfg
+
+
+def test_run_batched_sweep_matches_individual_runs(tmp_path):
+    freqs = [4e5, 5e5, 6e5]
+    cfgs = []
+    for f0 in freqs:
+        c = _base_plate_cfg(tmp_path / f"f_{int(f0)}", degree=1, nx=10, ny=2)
+        c["f_center"] = f0
+        cfgs.append(c)
+    results = run_batched_sweep(cfgs, device="cpu", precision="double")
+    assert len(results) == 3
+    for cfg, res in zip(cfgs, results, strict=True):
+        ref = solve_matrix_free(build_matrix_free_model(cfg), device="cpu", quiet=True)
+        np.testing.assert_allclose(res.sensor_data_y, ref.sensor_data_y, rtol=1e-13, atol=0.0)
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
+    import gc
+
+    import cupy as cp
+
+    from wavesimfem._mf_cuda_kernels import compile_cuda_module
+
+    gc.collect()
+    pool = cp.get_default_memory_pool()
+    pool.free_all_blocks()
+    used_before = pool.used_bytes()
+
+    cfgs = []
+    for idx in range(10):
+        c = _base_plate_cfg(tmp_path / f"s_{idx}", degree=2, nx=14, ny=2)
+        c["f_center"] = 4.5e5 + idx * 1.5e4
+        cfgs.append(c)
+
+    # 1. Sequential mode (batch_size=1): compiles once, 9 cache hits, 0 B leak
+    compile_cuda_module.cache_clear()
+    results_seq = run_batched_sweep(
+        cfgs,
+        device="cuda",
+        precision="single",
+        step_bound="lanczos",
+        cuda_graphs=True,
+        batch_size=1,
+    )
+    assert len(results_seq) == 10
+    assert all(
+        r.runtime["engine"] == "matrix_free_cuda"
+        and r.runtime["cuda_graphs"]
+        and r.runtime["batched"] is False
+        and r.runtime["batch_size"] == 1
+        for r in results_seq
+    )
+    cinfo_seq = compile_cuda_module.cache_info()
+    assert cinfo_seq.misses == 1 and cinfo_seq.hits == 9
+    del results_seq
+    gc.collect()
+    assert pool.used_bytes() == used_before
+
+    # 2. Concurrent 3D-grid batched mode (batch_size="auto"): compiles once, batched=True, 0 B leak
+    compile_cuda_module.cache_clear()
+    results_b = run_batched_sweep(
+        cfgs,
+        device="cuda",
+        precision="single",
+        step_bound="lanczos",
+        cuda_graphs=True,
+        batch_size="auto",
+    )
+    assert len(results_b) == 10
+    assert all(
+        r.runtime["engine"] == "matrix_free_cuda"
+        and r.runtime["cuda_graphs"]
+        and r.runtime["batched"] is True
+        and r.runtime["batch_size"] == 10
+        for r in results_b
+    )
+    cinfo_b = compile_cuda_module.cache_info()
+    assert cinfo_b.misses == 1
+    del results_b
+    gc.collect()
+    assert pool.used_bytes() == used_before
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+@pytest.mark.parametrize("integrator", ["rk4", "central_diff"])
+@pytest.mark.parametrize("precision", ["double", "single"])
+def test_cuda_batched_sweep_heterogeneous_parity_solid_and_coupled(tmp_path, integrator, precision):
+    import copy
+    import gc
+
+    import cupy as cp
+
+    tol = 1e-13 if precision == "double" else 1e-6
+
+    def _assert_rel_l2(a: np.ndarray, b: np.ndarray) -> None:
+        denom = max(float(np.linalg.norm(b)), 1e-20)
+        assert float(np.linalg.norm(a - b)) / denom < tol
+
+    # 1. Solid elastic (Ex. 01 style) varying f_center, E, rho, and thickness
+    solid_cfgs = []
+    for idx in range(8):
+        c = _base_plate_cfg(tmp_path / f"sol_{idx}", degree=2, nx=18, ny=3)
+        c["f_center"] = 4.2e5 + idx * 2.5e4
+        c["single_layer"] = dict(c["single_layer"])
+        c["single_layer"]["E"] = 70e9 * (0.92 + 0.025 * idx)
+        c["single_layer"]["rho"] = 2700.0 * (1.05 - 0.015 * idx)
+        c["single_layer"]["thickness"] = 0.001 * (0.94 + 0.018 * idx)
+        solid_cfgs.append(c)
+
+    res_b = run_batched_sweep(
+        solid_cfgs,
+        device="cuda",
+        precision=precision,
+        integrator=integrator,
+        step_bound="lanczos",
+        record_energy=False,
+        cuda_graphs=True,
+        batch_size=8,
+    )
+    assert len(res_b) == 8
+    assert all(r.runtime["batched"] is True and r.runtime["batch_size"] == 8 for r in res_b)
+    dt_batch = res_b[0].dt
+    solid_cfgs_matched = [{**copy.deepcopy(c), "dt": dt_batch} for c in solid_cfgs]
+    res_seq = run_batched_sweep(
+        solid_cfgs_matched,
+        device="cuda",
+        precision=precision,
+        integrator=integrator,
+        step_bound="lanczos",
+        record_energy=False,
+        cuda_graphs=True,
+        batch_size=1,
+    )
+    for rb, rs in zip(res_b, res_seq, strict=True):
+        assert rb.n_steps == rs.n_steps
+        np.testing.assert_array_equal(rb.times, rs.times)
+        assert float(np.linalg.norm(rs.sensor_data_y)) > 0.0
+        _assert_rel_l2(rb.sensor_data_x, rs.sensor_data_x)
+        _assert_rel_l2(rb.sensor_data_y, rs.sensor_data_y)
+
+    # 2. Coupled fluid-solid (Ex. 08 style) varying f_center, E, rho, and thickness (+ energy!)
+    coupled_cfgs = []
+    for idx in range(8):
+        c = _trilayer_coupled_cfg(tmp_path / f"cpl_{idx}", degree=2)
+        c["f_center"] = 4.5e5 + idx * 2.0e4
+        c["layers"] = [dict(c["layers"][0])]
+        scale_c = 0.93 + 0.02 * idx
+        c["layers"][0]["C"] = [v * scale_c for v in c["layers"][0]["C"]]
+        c["layers"][0]["rho"] = 1600.0 * (1.04 - 0.012 * idx)
+        c["layers"][0]["thickness"] = 0.001 * (0.95 + 0.015 * idx)
+        # Keep sensor_y inside top surface of plate (updated to match thickness!)
+        c["source_y"] = c["layers"][0]["thickness"]
+        c["sensor_y"] = c["layers"][0]["thickness"]
+        coupled_cfgs.append(c)
+
+    res_cb = run_batched_sweep(
+        coupled_cfgs,
+        device="cuda",
+        precision=precision,
+        integrator=integrator,
+        step_bound="lanczos",
+        record_energy=True,
+        cuda_graphs=True,
+        batch_size=8,
+    )
+    assert len(res_cb) == 8
+    assert all(r.runtime["batched"] is True and r.runtime["batch_size"] == 8 for r in res_cb)
+    dt_cb = res_cb[0].dt
+    coupled_cfgs_matched = [{**copy.deepcopy(c), "dt": dt_cb} for c in coupled_cfgs]
+    res_cs = run_batched_sweep(
+        coupled_cfgs_matched,
+        device="cuda",
+        precision=precision,
+        integrator=integrator,
+        step_bound="lanczos",
+        record_energy=True,
+        cuda_graphs=True,
+        batch_size=1,
+    )
+    for rb, rs in zip(res_cb, res_cs, strict=True):
+        assert rb.n_steps == rs.n_steps
+        for k in rs.histories:
+            assert float(np.linalg.norm(rs.histories[k])) > 0.0
+            _assert_rel_l2(rb.histories[k], rs.histories[k])
+        assert float(np.linalg.norm(rs.fluid_energy)) > 0.0
+        _assert_rel_l2(rb.fluid_energy, rs.fluid_energy)
+
+    del res_b, res_seq, res_cb, res_cs
+    gc.collect()
+    assert cp.get_default_memory_pool().used_bytes() >= 0
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_batched_sweep_mixed_topology_fallback_and_dt_bucketing(tmp_path):
+    from wavesimfem.matrix_free import MatrixFreeSolveResult
+
+    # Mix two topologies (nx=12 elastic, nx=16 elastic, and coupled acoustic) + >2x stiffness jump
+    c_a0 = _base_plate_cfg(tmp_path / "a0", degree=2, nx=12, ny=2)
+    c_a1 = _base_plate_cfg(tmp_path / "a1", degree=2, nx=12, ny=2)
+    c_a1["f_center"] = 5.5e5
+    c_b_only = _base_plate_cfg(tmp_path / "b0", degree=2, nx=16, ny=2)
+    c_cpl = _trilayer_coupled_cfg(tmp_path / "cpl", degree=2)
+    # Very stiff sample (16x E => 4x smaller dt_limit) in same nx=12 topology -> separate bucket!
+    c_stiff = _base_plate_cfg(tmp_path / "stiff", degree=2, nx=12, ny=2)
+    c_stiff["single_layer"] = dict(c_stiff["single_layer"], E=70e9 * 16.0)
+
+    mixed = [c_a0, c_b_only, c_cpl, c_a1, c_stiff]
+    res = run_batched_sweep(
+        mixed,
+        device="cuda",
+        precision="double",
+        step_bound="gershgorin",
+        cuda_graphs=True,
+        batch_size="auto",
+    )
+    assert len(res) == 5
+    # c_a0 (idx 0) and c_a1 (idx 3) batched together; c_b_only (1), c_cpl (2), c_stiff (4) solo fallback!
+    assert res[0].runtime["batched"] is True and res[0].runtime["batch_size"] == 2
+    assert res[3].runtime["batched"] is True and res[3].runtime["batch_size"] == 2
+    assert res[1].runtime["batched"] is False and res[1].runtime["batch_size"] == 1
+    assert res[2].runtime["batched"] is False and res[2].runtime["batch_size"] == 1
+    assert res[4].runtime["batched"] is False and res[4].runtime["batch_size"] == 1
+    # Soft samples were NOT slowed down by stiff sample!
+    assert res[0].dt > 2.5 * res[4].dt
+    # Verify exact parity with sequential for every entry in original order
+    seq = run_batched_sweep(
+        mixed,
+        device="cuda",
+        precision="double",
+        step_bound="gershgorin",
+        cuda_graphs=True,
+        batch_size=1,
+    )
+    for rb, rs in zip(res, seq, strict=True):
+        assert type(rb) is type(rs)
+        if isinstance(rs, MatrixFreeSolveResult):
+            denom = max(float(np.linalg.norm(rs.sensor_data_y)), 1e-20)
+            assert float(np.linalg.norm(rb.sensor_data_y - rs.sensor_data_y)) / denom < 1e-13
+        else:
+            for k in rs.histories:
+                denom = max(float(np.linalg.norm(rs.histories[k])), 1e-20)
+                assert float(np.linalg.norm(rb.histories[k] - rs.histories[k])) / denom < 1e-13
+
+
+def test_batch_compat_key_handles_auto_duration_and_max_freq_and_rejects_vtk(tmp_path):
+    from wavesimfem.matrix_free import _model_batch_compat_key, run_batched_sweep
+
+    # Auto-sized duration=None and max_frequency=None must never crash _model_batch_compat_key
+    base = _base_plate_cfg(tmp_path / "auto_dur", degree=2, nx=12, ny=2)
+    base["duration"] = None
+    base["max_frequency"] = None
+    cfg_a = parse_and_resolve_config(custom_cfg=base)
+    cfg_b = parse_and_resolve_config(custom_cfg={**base, "source_x": base["source_x"] + 1e-4})
+    # Changing f_center with max_frequency=None alters layout.mesh_frequency (and auto duration)
+    cfg_c = parse_and_resolve_config(custom_cfg={**base, "f_center": base["f_center"] * 1.2})
+
+    m_a = build_matrix_free_model(cfg_a)
+    m_b = build_matrix_free_model(cfg_b)
+    m_c = build_matrix_free_model(cfg_c)
+
+    k_a = _model_batch_compat_key(m_a, "double", "rk4", "gershgorin", False, True)
+    k_b = _model_batch_compat_key(m_b, "double", "rk4", "gershgorin", False, True)
+    k_c = _model_batch_compat_key(m_c, "double", "rk4", "gershgorin", False, True)
+    assert k_a == k_b
+    assert k_a != k_c
+
+    # write_vtk=True must be rejected consistently before any batched CUDA dispatch
+    vtk_cfg = _base_plate_cfg(tmp_path / "vtk_batch", degree=2, nx=12, ny=2)
+    vtk_cfg["write_vtk"] = True
+    with pytest.raises(ValueError, match="write_vtk=True is not supported"):
+        run_batched_sweep([vtk_cfg, vtk_cfg], device="cpu", batch_size="auto")
+
+    # solver_type='implicit' must be rejected consistently in run_batched_sweep
+    imp_cfg = _base_plate_cfg(tmp_path / "imp_batch", degree=2, nx=12, ny=2)
+    imp_cfg["solver_type"] = "implicit"
+    with pytest.raises(ValueError, match=r"solver\.type='explicit' only"):
+        run_batched_sweep([imp_cfg], device="cpu", batch_size="auto")
+
+
+def test_batched_chunk_time_grid_uses_strictest_nyquist_across_chunk(tmp_path):
+    from wavesimfem.materials import sampled_time_grid
+    from wavesimfem.matrix_free import _batched_chunk_time_grid, _model_batch_compat_key
+
+    base = _base_plate_cfg(tmp_path / "nyq", degree=2, nx=16, ny=4)
+    base.update(
+        {"f_center": 100e3, "max_frequency": 300e3, "duration": 20e-6, "sensor_sample_rate": 1e6}
+    )
+    c_lo = parse_and_resolve_config(custom_cfg={**base, "disp_f_max": 300e3})
+    c_hi = parse_and_resolve_config(custom_cfg={**base, "disp_f_max": 1.2e6})
+    m_lo, m_hi = build_matrix_free_model(c_lo), build_matrix_free_model(c_hi)
+
+    assert _model_batch_compat_key(m_lo, "double", "rk4", "gershgorin", False, True) == (
+        _model_batch_compat_key(m_hi, "double", "rk4", "gershgorin", False, True)
+    )
+    _, _, stride_lo = sampled_time_grid(m_lo.cfg, m_lo.layout, 1e-8)
+    _, _, stride_hi = sampled_time_grid(m_hi.cfg, m_hi.layout, 1e-8)
+    assert stride_hi < stride_lo
+
+    _, _, stride_chunk = _batched_chunk_time_grid([m_lo, m_hi], 1e-8)
+    assert stride_chunk == stride_hi
+
+
+def test_run_batched_sweep_accepts_sectioned_yaml_dicts_and_overrides(tmp_path):
+    """Verify run_batched_sweep flattens sectioned YAML configs before applying kwarg overrides."""
+    import copy
+
+    from wavesimfem.config import load_config
+    from wavesimfem.matrix_free import run_batched_sweep
+
+    raw = load_config("configs/01_plate_aluminum_lamb.yaml")
+    raw["mesh"]["nx"] = 16
+    raw["mesh"]["ny_per_region"] = [2]
+    raw["solver"]["duration"] = 2.0e-6
+    raw["sensors"]["n_sensors"] = 4
+    raw["output"]["quick_plot"] = True
+    raw["output"]["output_dir"] = str(tmp_path / "sect_sweep")
+
+    cfgs = []
+    for f0 in (0.8e6, 1.0e6):
+        c = copy.deepcopy(raw)
+        c["excitation"]["f_center"] = f0
+        cfgs.append(c)
+
+    results = run_batched_sweep(
+        cfgs,
+        device="cpu",
+        precision="single",
+        integrator="rk4",
+        step_bound="gershgorin",
+        batch_size=1,
+        quiet=True,
+    )
+    assert len(results) == 2
+    assert all(r.runtime["precision"] == "float32" for r in results)

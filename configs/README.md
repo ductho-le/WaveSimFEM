@@ -28,15 +28,16 @@ comparing with measurements. References in each file provide physical context.
 
 ## Quick start
 
-Activate the FEM environment described in the repository README and run commands
+Install WaveSimFEM (`pip install wavesimfem` or `pip install "wavesimfem[cuda]"`) and run commands
 from the repository root:
 
 ```sh
 # Inspect the configuration and estimate resources without running the solver.
 wavesim -c configs/template.yaml --dry-run
 
-# Run with four CPU processes.
-sh tools/run_cpu4.sh -c configs/template.yaml
+# Run on CPU or NVIDIA GPU.
+wavesim -c configs/template.yaml
+wavesim -c configs/template.yaml --device cuda
 
 # Create a separate configuration for a new study.
 cp configs/template.yaml my_case.yaml
@@ -48,27 +49,20 @@ contains receiver histories, resolved configuration, and runtime metadata.
 Use the saved metadata to identify the actual mesh, integration step, and
 recording times used for a result.
 
-### Four-CPU execution
+### GPU and CPU execution
 
-`tools/run_cpu4.sh` launches four MPI ranks, sets numerical-library thread pools
-to one thread per rank, and selects CPU/double precision. It uses the active
-environment's Python and MPI. Rank count is a launch parameter; it is not a YAML
-input. A direct `wavesim -c ...` invocation uses a single process unless
-started under MPI.
+Pass `--device cuda` to run on an NVIDIA GPU using the structured matrix-free CUDA
+engine (defaulting to CUDA Graphs; add `--step-bound lanczos` and/or
+`--precision single` for higher throughput). On CPU, `wavesim -c ...` runs cleanly
+with NumPy and SciPy with no MPI launcher required.
 
 ```sh
-sh tools/run_cpu4.sh -c configs/03_halfspace_steel_rayleigh.yaml
+wavesim -c configs/03_halfspace_steel_rayleigh.yaml --device cuda
 
 # Run without figure generation.
-sh tools/run_cpu4.sh -c configs/06_plate_in_halfspaces_immersed_water.yaml \
-    --no-postprocess --output results_immersed_cpu4
+wavesim -c configs/06_plate_in_halfspaces_immersed_water.yaml \
+    --device cuda --no-postprocess --output results_immersed_gpu
 ```
-
-On a cluster, request four CPU slots and use the scheduler's supported MPI
-placement policy. The launcher sets process and thread counts; affinity is
-managed by MPI or the scheduler. Measure scaling on the target hardware, since
-MPI communication and per-process memory can outweigh parallel gains for small
-models.
 
 ## File structure and conventions
 
@@ -353,7 +347,7 @@ recording intervals are quantised to solver steps. Stored sampling controls hist
 size rather than integration accuracy, and recording does not apply an anti-alias
 filter.
 
-Full-field VTX output is disabled in the examples. PNG figures and uncompressed
+Full-field VTK snapshot output (`output.write_vtk`) is disabled in the examples. PNG figures and uncompressed
 receiver archives provide a lightweight output path. Select `history_storage: disk`
 when receiver buffers exceed available RAM; allow scratch and archive space.
 Postprocessing can still require substantial memory.
@@ -384,7 +378,7 @@ free-plate Lamb references, halfspace Rayleigh/polarization comparisons,
 layered-ground wavelength/thickness, viscoelastic spatial-decay fits, or
 solid–fluid sound-line comparisons. Qualified measurements, exclusion reasons
 and physical references accompany the figures in CSV, JSON and NPZ files.
-The [main output artifacts guide](../README.md#output-artifacts)
+The [main output artifacts guide](../README.md#-output-artifacts)
 describes the sampling checks and limits of each measurement.
 
 Examples 03–06 enable the receiver report in `postprocess`. Example 01 uses the
@@ -471,19 +465,17 @@ history size, and memory. Explicit estimates use a conservative element-level
 certificate; the assembled operator determines the final integration limit.
 
 Treat preflight memory as an estimate rather than a reservation limit. Sparse
-factorization fill, MPI imbalance, per-process runtime overhead, operating-system
+factorization fill, per-process runtime overhead, operating-system
 page cache, and FFT allocations affect actual usage. Measure wall time and peak
 memory on the intended hardware with the benchmark utility:
 
 ```sh
-env OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 \
-    VECLIB_MAXIMUM_THREADS=1 NUMEXPR_NUM_THREADS=1 \
-    mpiexec -n 4 python tools/benchmark.py \
+python tools/benchmark.py \
     -c configs/template.yaml --output results_template_benchmark
 ```
 
 Use a fresh output directory. Benchmark measurements include setup, integration,
-collection, and archive writing, excluding plots and VTX snapshots. Repeat runs
+collection, and archive writing, excluding plots and VTK snapshots. Repeat runs
 when comparing performance and distinguish cold compilation from warm-cache runs.
 
 ## Verification workflow

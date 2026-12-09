@@ -1,0 +1,612 @@
+"""Pure-SciPy consistent-mass symmetric implicit Newmark-beta time integrator.
+
+Supports pure elastic solids, pure acoustic fluids, and coupled fluid-solid
+layered stacks built from :class:`wavesimfem.sparse_ops.SparseWaveOperators`
+in pure NumPy and SciPy.
+
+For coupled systems, the fluid row is scaled by ``-1 / a0`` and both fields are
+diagonally equilibrated to form a symmetric indefinite block matrix:
+
+.. math::
+    \\begin{bmatrix}
+      D_s K_{\\text{eff},s} D_s & D_s C D_p \\\\
+      D_p C^T D_s & -\\frac{1}{a_0} D_p K_{\\text{eff},p} D_p
+    \\end{bmatrix}
+
+which is factored once via :func:`scipy.sparse.linalg.splu` (SuperLU) with an
+automatic ``gmres`` + ``spilu`` iterative fallback if direct factorization
+raises :class:`MemoryError`.
+"""
+
+from __future__ import annotations
+
+import math
+import time as pytime
+from collections.abc import Callable, Mapping
+from typing import Any
+
+import numpy as np
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
+
+from wavesimfem._publishing import MatrixFreeAcousticResult, MatrixFreeSolveResult
+from wavesimfem.materials import implicit_time_step, sampled_time_grid
+from wavesimfem.matrix_free.model import StructuredWaveModel, _acoustic_waveform_vec
+from wavesimfem.reporting import log
+from wavesimfem.sources import compile_source
+from wavesimfem.sparse_ops import SparseWaveOperators, assemble_sparse_operators
+from wavesimfem.storage import HistoryStore, all_finite_history
+from wavesimfem.units import fmt_time
+
+__all__ = [
+    "ImplicitNewmarkStepper",
+    "solve_implicit",
+]
+
+
+def _make_source_coeffs(cfg: Mapping[str, Any]) -> Callable[[float], tuple[float, float, float]]:
+    """Return ``t -> (c0, c1, c2)`` matching ``(amp*g, -amp*g'', -amp*g')``."""
+    if cfg.get("source_kind", "traction") == "traction":
+        eval_s = compile_source(
+            cfg["source_type"], cfg["f_center"], cfg["traction_max"], cfg.get("n_cycles")
+        )
+        return lambda t: (float(eval_s(t)), 0.0, 0.0)
+    amp = float(cfg["source_amplitude"])
+    if amp == 0.0:
+        return lambda _t: (0.0, 0.0, 0.0)
+
+    def _eval(t: float) -> tuple[float, float, float]:
+        g, dg, ddg = _acoustic_waveform_vec(np.array([float(t)], dtype=np.float64), cfg)
+        return float(amp * g[0]), float(-amp * ddg[0]), float(-amp * dg[0])
+
+    return _eval
+
+
+def _solve_spd_scaled(mat: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
+    """Solve ``mat @ x = rhs`` with diagonal ``1/sqrt(diag)`` equilibration."""
+    diag = mat.diagonal()
+    if np.any(~np.isfinite(diag) | (diag <= 0.0)):
+        raise ValueError("Consistent mass matrix has non-positive diagonal entries")
+    scale = 1.0 / np.sqrt(diag)
+    scaled = (sp.diags(scale) @ mat @ sp.diags(scale)).tocsc()
+    solve_fn, _ = _factor_or_iterative(scaled, label_prefix="mass")
+    return scale * solve_fn(scale * rhs)
+
+
+def _factor_or_iterative(
+    A_csc: sp.csc_matrix, *, label_prefix: str
+) -> tuple[Callable[[np.ndarray], np.ndarray], str]:
+    """Factor once via SuperLU ``splu``; fall back to ``gmres`` + ``spilu`` on ``MemoryError``."""
+    ndofs = A_csc.shape[0]
+    try:
+        lu = spla.splu(A_csc)
+        return lu.solve, f"SuperLU ({label_prefix} direct, {ndofs} DOFs)"
+    except MemoryError:
+        try:
+            ilu = spla.spilu(A_csc, drop_tol=1e-4, fill_factor=10.0)
+            precond: spla.LinearOperator | None = spla.LinearOperator(
+                A_csc.shape, matvec=ilu.solve, dtype=np.float64
+            )
+            desc = f"GMRES + ILU ({label_prefix} iterative fallback, {ndofs} DOFs)"
+        except (MemoryError, RuntimeError):
+            diag = A_csc.diagonal()
+            inv_d = np.where(np.abs(diag) > 0.0, 1.0 / diag, 1.0)
+            precond = spla.LinearOperator(A_csc.shape, matvec=lambda x: inv_d * x, dtype=np.float64)
+            desc = f"GMRES + Jacobi ({label_prefix} iterative fallback, {ndofs} DOFs)"
+
+        def _iter_solve(b: np.ndarray) -> np.ndarray:
+            sol, info = spla.gmres(
+                A_csc, b, M=precond, rtol=1e-13, atol=0.0, restart=100, maxiter=2000
+            )
+            if info != 0:
+                raise RuntimeError(f"Implicit Newmark GMRES failed to converge (info={info})")
+            return np.asarray(sol, dtype=np.float64)
+
+        return _iter_solve, desc
+
+
+class ImplicitNewmarkStepper:
+    """Reusable pure-SciPy consistent-mass Newmark-beta time stepper.
+
+    Handles pure solid, pure fluid, and coupled fluid-solid models identically.
+    Default ``beta=0.25, gamma=0.5`` is the unconditionally stable, second-order,
+    energy-conserving average-acceleration scheme.
+    """
+
+    def __init__(
+        self,
+        ops: SparseWaveOperators,
+        dt: float,
+        *,
+        forcing: Callable[[float], tuple[np.ndarray | None, np.ndarray | None]] | None = None,
+        use_model_forcing: bool = True,
+        initial: Mapping[str, np.ndarray] | None = None,
+        beta: float = 0.25,
+        gamma: float = 0.5,
+    ) -> None:
+        if isinstance(dt, (bool, np.bool_)) or not np.isfinite(dt) or dt <= 0.0:
+            raise ValueError("Implicit Newmark time step must be finite and positive")
+        if (
+            isinstance(beta, (bool, np.bool_))
+            or isinstance(gamma, (bool, np.bool_))
+            or not np.isfinite(beta)
+            or not np.isfinite(gamma)
+            or gamma < 0.5
+            or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12
+        ):
+            raise ValueError(
+                "Implicit Newmark requires finite gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
+                f"(got beta={beta!r}, gamma={gamma!r})"
+            )
+
+        self.ops = ops
+        self.dt = float(dt)
+        self.beta = float(beta)
+        self.gamma = float(gamma)
+        self._a0 = 1.0 / (self.beta * self.dt * self.dt)
+        self._a1 = self.gamma / (self.beta * self.dt)
+
+        self._ns = ops.n_solid_dofs
+        self._np = ops.n_fluid_dofs
+        if self._ns + self._np == 0:
+            raise ValueError("The wave system has no active unknowns")
+        self._has_ds = bool(self._ns > 0 and ops.D_s.nnz > 0)
+        self._has_dp = bool(self._np > 0 and ops.D_p.nnz > 0)
+        self._has_c = bool(self._ns > 0 and self._np > 0 and ops.C.nnz > 0)
+
+        self._custom_forcing = forcing
+        self._source_coeffs = (
+            _make_source_coeffs(ops.model.cfg) if (forcing is None and use_model_forcing) else None
+        )
+
+        # State vectors
+        self.u = np.zeros(self._ns, dtype=np.float64)
+        self.v = np.zeros(self._ns, dtype=np.float64)
+        self.a = np.zeros(self._ns, dtype=np.float64)
+        self.p = np.zeros(self._np, dtype=np.float64)
+        self.pdot = np.zeros(self._np, dtype=np.float64)
+        self.pddot = np.zeros(self._np, dtype=np.float64)
+        self.pressure_integral = np.zeros(self._np, dtype=np.float64)
+
+        if initial is not None:
+            allowed = {"u", "v", "p", "pdot", "pressure_integral"}
+            unknown = set(initial) - allowed
+            if unknown:
+                raise ValueError(f"Unknown initial fields: {sorted(unknown)}")
+            for name, val in initial.items():
+                arr = np.asarray(val, dtype=np.float64)
+                target = getattr(self, name)
+                if arr.shape != target.shape:
+                    raise ValueError(
+                        f"Initial {name} shape {arr.shape} does not match expected {target.shape}"
+                    )
+                if not np.all(np.isfinite(arr)):
+                    raise ValueError(f"Initial {name} contains non-finite values")
+                target[:] = arr
+
+        self._compute_initial_acceleration()
+        self._setup_effective_solver()
+
+    def _eval_forcing(self, t: float) -> tuple[np.ndarray, np.ndarray]:
+        fs = np.zeros(self._ns, dtype=np.float64)
+        fp = np.zeros(self._np, dtype=np.float64)
+        if self._custom_forcing is not None:
+            fs_c, fp_c = self._custom_forcing(float(t))
+            if fs_c is not None:
+                fs[:] = fs_c
+            if fp_c is not None:
+                fp[:] = fp_c
+            return fs, fp
+        if self._source_coeffs is None:
+            return fs, fp
+        c0, c1, c2 = self._source_coeffs(float(t))
+        ops = self.ops
+        if c0 != 0.0 and ops.F_s_vec is not None:
+            fs += c0 * ops.F_s_vec
+        if c0 != 0.0 and ops.F_p0_vec is not None:
+            fp += c0 * ops.F_p0_vec
+        if c1 != 0.0 and ops.F_p_ddp_vec is not None:
+            fp += c1 * ops.F_p_ddp_vec
+        if c2 != 0.0 and ops.F_p_dp_vec is not None:
+            fp += c2 * ops.F_p_dp_vec
+        return fs, fp
+
+    def _compute_initial_acceleration(self) -> None:
+        ops = self.ops
+        fs, fp = self._eval_forcing(0.0)
+        if self._ns > 0:
+            rs = fs - ops.K_s @ self.u
+            if self._has_ds:
+                rs -= ops.D_s @ self.v
+            if self._has_c:
+                rs -= ops.C @ self.p
+            if np.any(rs != 0.0):
+                self.a[:] = _solve_spd_scaled(ops.M_s, rs)
+                if self._has_c:
+                    fp = fp + ops.C.T @ self.a
+        if self._np > 0:
+            rp = fp - ops.K_p @ self.p
+            if self._has_dp:
+                rp -= ops.D_p @ self.pdot
+            if np.any(rp != 0.0):
+                self.pddot[:] = _solve_spd_scaled(ops.M_p, rp)
+
+    def _setup_effective_solver(self) -> None:
+        ops = self.ops
+        a0, a1 = self._a0, self._a1
+
+        k_eff_s: sp.csr_matrix | None = None
+        k_eff_p: sp.csr_matrix | None = None
+        if self._ns > 0:
+            k_eff_s = (ops.K_s + a0 * ops.M_s).tocsr()
+            if self._has_ds:
+                k_eff_s = (k_eff_s + a1 * ops.D_s).tocsr()
+            diag_s = k_eff_s.diagonal()
+            if np.any(~np.isfinite(diag_s) | (diag_s <= 0.0)):
+                raise ValueError("Solid effective Newmark operator has non-positive diagonal")
+            self._scale_s = 1.0 / np.sqrt(diag_s)
+        else:
+            self._scale_s = np.empty(0, dtype=np.float64)
+
+        if self._np > 0:
+            k_eff_p = (ops.K_p + a0 * ops.M_p).tocsr()
+            if self._has_dp:
+                k_eff_p = (k_eff_p + a1 * ops.D_p).tocsr()
+            diag_p = k_eff_p.diagonal()
+            if np.any(~np.isfinite(diag_p) | (diag_p <= 0.0)):
+                raise ValueError("Fluid effective Newmark operator has non-positive diagonal")
+            self._scale_p = 1.0 / np.sqrt(diag_p)
+        else:
+            self._scale_p = np.empty(0, dtype=np.float64)
+
+        if self._ns > 0 and self._np > 0:
+            assert k_eff_s is not None and k_eff_p is not None
+            # Symmetrize & diagonally equilibrate the coupled saddle-point block matrix
+            self._scale_p = self._scale_p * math.sqrt(a0)
+            self._neg_inv_a0_scale_p = (-1.0 / a0) * self._scale_p
+            ds_mat = sp.diags(self._scale_s)
+            dp_mat = sp.diags(self._scale_p)
+            As = ds_mat @ k_eff_s @ ds_mat
+            Ap = (-1.0 / a0) * (dp_mat @ k_eff_p @ dp_mat)
+            C_eq = ds_mat @ ops.C @ dp_mat
+            A_monolithic = sp.bmat([[As, C_eq], [C_eq.T, Ap]], format="csc")
+            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
+                A_monolithic, label_prefix="coupled"
+            )
+            self._rhs_buf = np.empty(self._ns + self._np, dtype=np.float64)
+        elif self._ns > 0:
+            assert k_eff_s is not None
+            ds_mat = sp.diags(self._scale_s)
+            A_s = (ds_mat @ k_eff_s @ ds_mat).tocsc()
+            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
+                A_s, label_prefix="solid"
+            )
+            self._rhs_buf = np.empty(self._ns, dtype=np.float64)
+        else:
+            assert k_eff_p is not None
+            dp_mat = sp.diags(self._scale_p)
+            A_p = (dp_mat @ k_eff_p @ dp_mat).tocsc()
+            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
+                A_p, label_prefix="fluid"
+            )
+            self._rhs_buf = np.empty(self._np, dtype=np.float64)
+
+    def step(self, t: float, dt: float | None = None) -> None:
+        """Advance state from ``t`` to ``t + dt`` by one consistent-mass Newmark-beta step."""
+        step_dt = self.dt if dt is None else float(dt)
+        if not np.isclose(step_dt, self.dt, rtol=1e-12, atol=0.0):
+            raise ValueError("ImplicitNewmarkStepper has a fixed dt; rebuild to change dt")
+        dt = step_dt
+        ops = self.ops
+        a0, a1 = self._a0, self._a1
+        c_acc = dt * dt * (0.5 - self.beta)
+        c_vel = dt * (1.0 - self.gamma)
+
+        p_old = self.p.copy() if self._np > 0 else None
+        fs, fp = self._eval_forcing(t + dt)
+
+        if self._ns > 0:
+            u_pred = self.u + dt * self.v + c_acc * self.a
+            v_pred = self.v + c_vel * self.a
+            rs = fs + a0 * (ops.M_s @ u_pred)
+            if self._has_ds:
+                rs += ops.D_s @ (a1 * u_pred - v_pred)
+        else:
+            u_pred = v_pred = rs = None
+
+        if self._np > 0:
+            p_pred = self.p + dt * self.pdot + c_acc * self.pddot
+            pdot_pred = self.pdot + c_vel * self.pddot
+            rp = fp + a0 * (ops.M_p @ p_pred)
+            if self._has_dp:
+                rp += ops.D_p @ (a1 * p_pred - pdot_pred)
+            if self._has_c:
+                assert u_pred is not None
+                rp -= a0 * (ops.C.T @ u_pred)
+        else:
+            p_pred = pdot_pred = rp = None
+
+        if self._ns > 0 and self._np > 0:
+            assert rs is not None and rp is not None
+            self._rhs_buf[: self._ns] = rs * self._scale_s
+            self._rhs_buf[self._ns :] = rp * self._neg_inv_a0_scale_p
+            sol = self._solve_fn(self._rhs_buf)
+            self.u[:] = sol[: self._ns] * self._scale_s
+            self.p[:] = sol[self._ns :] * self._scale_p
+        elif self._ns > 0:
+            assert rs is not None
+            self._rhs_buf[:] = rs * self._scale_s
+            sol = self._solve_fn(self._rhs_buf)
+            self.u[:] = sol * self._scale_s
+        else:
+            assert rp is not None
+            self._rhs_buf[:] = rp * self._scale_p
+            sol = self._solve_fn(self._rhs_buf)
+            self.p[:] = sol * self._scale_p
+
+        if self._ns > 0:
+            assert u_pred is not None and v_pred is not None
+            self.a[:] = a0 * (self.u - u_pred)
+            self.v[:] = v_pred + self.gamma * dt * self.a
+
+        if self._np > 0:
+            assert p_pred is not None and pdot_pred is not None and p_old is not None
+            self.pddot[:] = a0 * (self.p - p_pred)
+            self.pdot[:] = pdot_pred + self.gamma * dt * self.pddot
+            self.pressure_integral += 0.5 * dt * (p_old + self.p)
+
+    def all_finite(self) -> bool:
+        return all(
+            bool(np.isfinite(arr).all())
+            for arr in (
+                self.u,
+                self.v,
+                self.a,
+                self.p,
+                self.pdot,
+                self.pddot,
+                self.pressure_integral,
+            )
+        )
+
+    def full_fluid_fields(
+        self, p_pres_scale: float = 0.0, i_pres_scale: float = 0.0
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Reconstruct full-grid physical ``(p_full, Z_full)`` including prescribed pressure."""
+        ops = self.ops
+        n_all = ops.model.n_fluid_all_dofs
+        if n_all == 0:
+            empty = np.empty(0, dtype=np.float64)
+            return empty, empty.copy()
+        p_full = np.zeros(n_all, dtype=np.float64)
+        z_full = np.zeros(n_all, dtype=np.float64)
+        p_full[ops.free_p_idx] = self.p
+        z_full[ops.free_p_idx] = self.pressure_integral
+        if ops.pres_vec is not None:
+            if p_pres_scale != 0.0:
+                p_full += p_pres_scale * ops.pres_vec
+            if i_pres_scale != 0.0:
+                z_full += i_pres_scale * ops.pres_vec
+        return p_full, z_full
+
+    def fluid_energy(
+        self, p_pres_scale: float = 0.0, i_pres_scale: float = 0.0
+    ) -> tuple[float, float]:
+        """Exact consistent fluid energy ``(0.5 p^T M_p p, 0.5 Z^T K_p Z)`` [J/m]."""
+        ops = self.ops
+        if ops.model.n_fluid_all_dofs == 0:
+            return 0.0, 0.0
+        p_full, z_full = self.full_fluid_fields(p_pres_scale, i_pres_scale)
+        ep = 0.5 * float(np.dot(p_full, ops.M_p_full @ p_full))
+        ek = 0.5 * float(np.dot(z_full, ops.K_p_full @ z_full))
+        return ep, ek
+
+    def solid_energy(self) -> tuple[float, float]:
+        """Exact consistent solid energy ``(0.5 v^T M_s v, 0.5 u^T K_s u)`` [J/m]."""
+        ops = self.ops
+        if self._ns == 0:
+            return 0.0, 0.0
+        ek = 0.5 * float(np.dot(self.v, ops.M_s @ self.v))
+        ep = 0.5 * float(np.dot(self.u, ops.K_s @ self.u))
+        return ek, ep
+
+
+def _sample_sensors_implicit(
+    ops: SparseWaveOperators,
+    stepper: ImplicitNewmarkStepper,
+    p_pres_scale: float,
+    i_pres_scale: float,
+) -> list[np.ndarray]:
+    """Evaluate configured sensor observable from ``stepper``."""
+    obs = ops.model.observable
+    n_sensors = len(ops.model.sensor_x)
+    if obs == "pressure":
+        if n_sensors == 0:
+            return [np.empty(0, dtype=np.float64)]
+        assert ops.S_pres is not None
+        vals = np.asarray(ops.S_pres @ stepper.p, dtype=np.float64)
+        if ops.sens_pres_val is not None and p_pres_scale != 0.0:
+            vals = vals + p_pres_scale * ops.sens_pres_val
+        return [vals]
+    if obs == "particle_velocity":
+        if n_sensors == 0:
+            return [np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)]
+        assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
+        vx = np.asarray(ops.S_pvel_x @ stepper.pressure_integral, dtype=np.float64)
+        vy = np.asarray(ops.S_pvel_y @ stepper.pressure_integral, dtype=np.float64)
+        if ops.sens_pres_grad_x is not None and i_pres_scale != 0.0:
+            assert ops.sens_pres_grad_y is not None
+            vx = vx + i_pres_scale * ops.sens_pres_grad_x
+            vy = vy + i_pres_scale * ops.sens_pres_grad_y
+        return [vx, vy]
+    # displacement or velocity
+    if n_sensors == 0:
+        return [np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)]
+    S_op = ops.S_disp if obs == "displacement" else ops.S_vel
+    assert S_op is not None
+    vec = stepper.u if obs == "displacement" else stepper.v
+    vals = np.asarray(S_op @ vec, dtype=np.float64)
+    return [vals[0::2], vals[1::2]]
+
+
+def solve_implicit(
+    model: StructuredWaveModel,
+    ops: SparseWaveOperators | None = None,
+    *,
+    history_store: HistoryStore | None = None,
+    quiet: bool = False,
+    vtk_writer: Any | None = None,
+) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
+    """Solve a :class:`StructuredWaveModel` using pure-SciPy consistent-mass Newmark-beta."""
+    cfg = model.cfg
+    beta_val = float(cfg["beta_val"])
+    gamma_val = float(cfg["gamma_val"])
+    dt_req = float(
+        cfg["dt"] or implicit_time_step(model.layout.mesh_frequency, float(cfg["steps_per_period"]))
+    )
+    dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, dt_req)
+
+    t_setup = pytime.perf_counter()
+    sparse_ops = ops if ops is not None else assemble_sparse_operators(model)
+    stepper = ImplicitNewmarkStepper(sparse_ops, dt_val, beta=beta_val, gamma=gamma_val)
+    setup_seconds = pytime.perf_counter() - t_setup
+
+    record_energy = bool(cfg.get("record_energy", True))
+    n_samples = n_steps // stride + 1
+    times = np.arange(n_samples, dtype=np.float64) * (stride * dt_val)
+    ncomp = 1 if model.observable == "pressure" else 2
+    n_sensors = len(model.sensor_x)
+    alloc = history_store.zeros if history_store is not None else np.zeros
+    histories = [alloc((n_samples, n_sensors), dtype=np.float64) for _ in range(ncomp)]
+    fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
+
+    is_prescribed = cfg.get("source_kind", "traction") == "acoustic_pressure"
+    amplitude = float(cfg["source_amplitude"]) if is_prescribed else 0.0
+    g_prev = float(_acoustic_waveform_vec(np.array([0.0]), cfg)[0][0]) if is_prescribed else 0.0
+    boundary_integral = 0.0
+
+    # Initial sample t = 0
+    init_vals = _sample_sensors_implicit(sparse_ops, stepper, amplitude * g_prev, 0.0)
+    for c_i in range(ncomp):
+        histories[c_i][0] = init_vals[c_i]
+    if record_energy and model.Ny_f > 0:
+        fluid_energy[0] = stepper.fluid_energy(amplitude * g_prev, 0.0)
+
+    def _emit_vtk(step_idx: int, t_now: float, p_scale: float) -> None:
+        if vtk_writer is None:
+            return
+        u1 = stepper.u[0::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
+        u2 = stepper.u[1::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
+        v1 = stepper.v[0::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
+        v2 = stepper.v[1::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
+        p_grid = (
+            stepper.full_fluid_fields(p_scale, 0.0)[0].reshape(model.Ny_f, model.Nx)
+            if model.Ny_f > 0
+            else None
+        )
+        vtk_writer.write_step(step_idx, t_now, u1=u1, u2=u2, v1=v1, v2=v2, p=p_grid)
+
+    if not quiet:
+        periods = 1.0 / (dt_val * model.layout.mesh_frequency)
+        log(f"  Solver: {stepper.linear_solver_description}")
+        log(f"  Matrix assembled & factorised in {setup_seconds:.2f} s")
+        log(
+            f"  Time step Δt   = {fmt_time(dt_val)} ({periods:.1f} steps per mesh-frequency period)"
+        )
+        log(f"  Total time T   = {fmt_time(model.layout.duration)}")
+        log(f"  Number of steps: {n_steps}; record stride: {stride}")
+        log(
+            f"\n{'═' * 58}\n  Starting IMPLICIT Newmark-β time-stepping ({n_steps} steps)\n{'═' * 58}"
+        )
+
+    save_every = max(1, n_steps // int(cfg["target_snapshots"]))
+    report_every = max(1, n_steps // (10 if model.field_layout else 20))
+
+    _emit_vtk(0, 0.0, amplitude * g_prev)
+    t_loop = pytime.perf_counter()
+    for i in range(n_steps):
+        t = i * dt_val
+        stepper.step(t, dt_val)
+        step = i + 1
+        t_now = step * dt_val
+        if is_prescribed:
+            g_next = float(_acoustic_waveform_vec(np.array([t_now]), cfg)[0][0])
+            boundary_integral += amplitude * 0.5 * dt_val * (g_prev + g_next)
+            g_prev = g_next
+        p_scale = amplitude * g_prev if is_prescribed else 0.0
+
+        if step % stride == 0:
+            row = step // stride
+            vals = _sample_sensors_implicit(sparse_ops, stepper, p_scale, boundary_integral)
+            for c_i in range(ncomp):
+                histories[c_i][row] = vals[c_i]
+            if record_energy and model.Ny_f > 0:
+                fluid_energy[row] = stepper.fluid_energy(p_scale, boundary_integral)
+
+        if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
+            _emit_vtk(step, t_now, p_scale)
+
+        if step % report_every == 0 or step == n_steps:
+            if not stepper.all_finite():
+                raise FloatingPointError(
+                    f"Non-finite implicit Newmark state at step {step}/{n_steps}"
+                )
+            if not quiet and step % report_every == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                eta = elapsed / step * (n_steps - step)
+                log(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                    f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                )
+    loop_seconds = pytime.perf_counter() - t_loop
+
+    if not all(all_finite_history(h) for h in histories) or not np.isfinite(fluid_energy).all():
+        raise FloatingPointError("Non-finite implicit Newmark sensor histories")
+
+    runtime: dict[str, Any] = {
+        "integrator": "Newmark",
+        "engine": "scipy",
+        "device": "cpu",
+        "precision": "float64",
+        "linear_solver": stepper.linear_solver_description,
+        "sample_stride": stride,
+        "record_energy": record_energy,
+        "dt_limit": None,
+    }
+    if not model.field_layout:
+        return MatrixFreeSolveResult(
+            times=times,
+            sensor_data_x=histories[0],
+            sensor_data_y=histories[1],
+            dt=dt_val,
+            n_steps=n_steps,
+            setup_seconds=setup_seconds,
+            loop_seconds=loop_seconds,
+            runtime=runtime,
+        )
+
+    keys = {
+        "pressure": ("sensor_data_pressure",),
+        "displacement": ("sensor_data_x", "sensor_data_y"),
+        "velocity": ("sensor_data_vx", "sensor_data_vy"),
+        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
+    }[model.observable]
+    runtime.update(
+        fluid_formulation=(
+            "acoustic"
+            if model.summary.get("has_acoustic")
+            else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
+        ),
+        solid_dofs=model.n_solid_dofs,
+        pressure_dofs=model.n_fluid_dofs,
+    )
+    return MatrixFreeAcousticResult(
+        times=times,
+        histories=dict(zip(keys, histories, strict=True)),
+        dt=dt_val,
+        n_steps=n_steps,
+        setup_seconds=setup_seconds,
+        loop_seconds=loop_seconds,
+        runtime=runtime,
+        fluid_energy=fluid_energy,
+    )

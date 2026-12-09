@@ -1,4 +1,4 @@
-# WaveSimFEM: A GPU-accelerated finite element framework for acoustic and elastic wave propagation in layered media
+# WaveSimFEM: A standalone matrix-free GPU finite element framework for coupled acoustic and elastic wave propagation in layered media
 # Parameter reference and runnable starting configuration
 #
 # Application
@@ -8,9 +8,9 @@
 #   Q2 element spacing is 0.219 mm by 0.167 mm. Establish mesh, time-step,
 #   recording-window, and sponge convergence for the selected observables.
 # Usage
-#   sh tools/run_cpu4.sh -c configs/template.yaml
-#   Add --dry-run to inspect resource estimates. Run from the repository root.
-#   The launcher uses four MPI ranks with one library thread per rank.
+#   wavesim -c configs/template.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU
+#   acceleration. Run from the repository root.
 #   Copy this file and select the structure, material, source, and receiver array.
 #   Commented material/structure examples replace the corresponding active blocks.
 # Conventions
@@ -70,23 +70,23 @@ solver:
   duration: null
 
   # auto (default), cpu, cuda, or cuda:N (e.g. cuda:1).
-  # Accelerators apply to single-process explicit integration. MPI and implicit
-  # runs use CPU/PETSc. Choose cpu for reproducible backend comparisons;
-  # explicit accelerator requests require a working supported backend.
+  # Accelerators apply to explicit integration. Implicit runs use CPU/SciPy.
+  # Choose cpu for reproducible backend comparisons; explicit accelerator
+  # requests require a working CuPy/CUDA backend.
   device: cpu                  # CPU execution for the reference configuration
 
-  # double (default) or single for the single-process explicit engine.
+  # double (default) or single for explicit integration.
   # Start with double; compare single against it before saving memory/runtime.
-  # Implicit and MPI/PETSc use float64.
+  # Implicit Newmark uses float64.
   precision: double
 
-  # Explicit operator engine: auto (default), matrix_free, csr, or petsc.
+  # Explicit operator engine: auto (default), matrix_free, or csr.
   # auto selects structured Q1/Q2 matrix-free kernels on CUDA GPUs (and when
-  # step_bound is lanczos or integrator is central_diff) and CSR on single-process CPU.
+  # step_bound is lanczos or integrator is central_diff) and pure-SciPy CSR on CPU.
   engine: auto
 
   # Explicit time integrator: rk4 (default, 4th-order classical RK4, exact parity
-  # with CSR/PETSc) or central_diff (2nd-order leapfrog / velocity-Verlet, 1 RHS
+  # with CSR) or central_diff (2nd-order leapfrog / velocity-Verlet, 1 RHS
   # evaluation per step, ~2.5-6x faster and ~2.5x lower VRAM on matrix_free).
   integrator: rk4
 
@@ -279,7 +279,7 @@ mesh:
   # the heuristic is not an accuracy guarantee for every mode or material.
   nx: 640                      # Active case: 140 mm total length / 640
   ny_per_region: [6]            # Six Q2 rows across the 1 mm plate
-  # Lagrange degree, integer >= 1, default 2 (Q2 quadrilaterals).
+  # Lagrange degree, 1 (Q1) or 2 (Q2, default).
   # Start at 2. Higher degree adds DOFs and tightens explicit stability limits;
   # changing degree does not change element counts.
   degree: 2
@@ -368,10 +368,11 @@ output:
   # Directory path; null = results_wavesim_{solver}. Choose a unique path
   # per case/resolution so runs do not replace one another's outputs.
   output_dir: results_template
-  # Default false. Enable full-field ADIOS2 VTX (.bp) snapshots for ParaView;
-  # they can be much larger than the receiver histories.
-  write_vtx: false
-  # Positive integer, default 200; target snapshot count when write_vtx=true.
+  # Default false. Enable full-field binary VTK XML RectilinearGrid (.vtr) +
+  # ParaView collection (.pvd) snapshots; they can be much larger than receiver histories.
+  # Deprecated alias: write_vtx (still accepted for backward compatibility).
+  write_vtk: false
+  # Positive integer, default 200; target snapshot count when write_vtk=true.
   # Increase for smooth wavefield animations; decrease to reduce output volume.
   target_snapshots: 200
   # Default true: overview figure. --no-postprocess also disables this figure.

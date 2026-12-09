@@ -14,9 +14,8 @@
 #   subsonic quasi-Scholte branches without spatial aliasing. Each 10 mm water region
 #   provides 6 mm clear water plus a 4 mm quintic sponge backed by a radiation impedance.
 # Usage
-#   sh tools/run_cpu4.sh -c configs/06_plate_in_halfspaces_immersed_water.yaml
-#   Add --dry-run to inspect resource estimates. Run from the repository root.
-#   The launcher uses four MPI ranks with one library thread per rank.
+#   wavesim -c configs/06_plate_in_halfspaces_immersed_water.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
 # Conventions
 #   Numeric inputs use SI units; null selects automatic sizing. Mesh region counts
 #   run bottom-to-top. See template.yaml and README.md for parameter guidance.
@@ -127,7 +126,7 @@ postprocess:
 # Receiver histories and figures; full-field output is optional.
 output:
   output_dir: "results_06_plate_in_halfspaces_immersed_water"
-  write_vtx: false
+  write_vtk: false
   quick_plot: true
   compress_output: false
   history_storage: memory

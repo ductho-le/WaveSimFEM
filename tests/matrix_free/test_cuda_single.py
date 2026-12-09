@@ -1,0 +1,676 @@
+"""Live CUDA single-run matrix-free RK4, central_diff, CUDA Graph, and thin-tile tests."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+
+import numpy as np
+import pytest
+
+from wavesimfem import (
+    build_matrix_free_model,
+    load_config,
+    matrix_free_gershgorin_bounds,
+    matrix_free_lanczos_bounds,
+    parse_and_resolve_config,
+    run_simulation,
+    solve_matrix_free,
+)
+from wavesimfem.device import is_cupy_available
+from wavesimfem.matrix_free import bounds as mf_bounds
+
+from ._helpers import _base_plate_cfg, _pure_fluid_prescribed_cfg, _trilayer_coupled_cfg
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+@pytest.mark.parametrize("cuda_graphs", [True, False])
+@pytest.mark.parametrize("precision", ["double", "single"])
+def test_cuda_matrix_free_matches_cpu_reference_on_gpu(tmp_path, cuda_graphs, precision):
+    cfg_cpu = _trilayer_coupled_cfg(tmp_path / "cpu", degree=2)
+    cfg_cpu.update(engine="matrix_free", device="cpu", precision="double")
+    p_cpu, _ = run_simulation(cfg=cfg_cpu)
+
+    cfg_gpu = _trilayer_coupled_cfg(tmp_path / "gpu", degree=2)
+    cfg_gpu.update(
+        engine="matrix_free",
+        device="cuda",
+        precision=precision,
+        cuda_graphs=cuda_graphs,
+    )
+    p_gpu, _ = run_simulation(cfg=cfg_gpu)
+
+    saved = load_config(str(tmp_path / "gpu" / "simulation_config.yaml"))
+    assert saved["runtime"]["engine"] == "matrix_free_cuda"
+    assert saved["runtime"]["cuda_graphs"] is cuda_graphs
+
+    tol = 1e-11 if precision == "double" else 5e-4
+    with np.load(p_cpu) as d_cpu, np.load(p_gpu) as d_gpu:
+        for key in ("sensor_data_vx", "sensor_data_vy"):
+            peak = max(float(np.max(np.abs(d_cpu[key]))), 1e-20)
+            np.testing.assert_allclose(d_gpu[key], d_cpu[key], rtol=tol, atol=tol * peak)
+        for ekey in ("fluid_pressure_energy", "fluid_kinetic_energy"):
+            epeak = max(float(np.max(np.abs(d_cpu[ekey]))), 1e-30)
+            np.testing.assert_allclose(d_gpu[ekey], d_cpu[ekey], rtol=tol, atol=tol * epeak)
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_auto_engine_and_lanczos_on_gpu(tmp_path):
+    cfg_gpu = _pure_fluid_prescribed_cfg(tmp_path / "gpu", degree=2, observable="particle_velocity")
+    cfg_gpu.update(device="cuda", engine="auto", step_bound="lanczos")
+    p_gpu, _ = run_simulation(cfg=cfg_gpu)
+    saved = load_config(str(tmp_path / "gpu" / "simulation_config.yaml"))
+    assert saved["runtime"]["engine"] == "matrix_free_cuda"
+    assert saved["runtime"]["step_bound"] == "lanczos"
+    assert saved["runtime"]["cuda_graphs"] is True
+    with np.load(p_gpu) as data:
+        assert np.isfinite(data["sensor_data_vy"]).all()
+        assert float(np.max(np.abs(data["sensor_data_vy"]))) > 0.0
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_graph_strides_tail_steps_and_ring_multiflush_exact(tmp_path, monkeypatch):
+    import wavesimfem.matrix_free.cuda as mf_cuda
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+    model = build_matrix_free_model(_trilayer_coupled_cfg(tmp_path, degree=2))
+    dt = 0.7 * matrix_free_gershgorin_bounds(model)["dt_limit"]
+
+    # stride == 1, stride == 7 (non-divisor of 64), stride == 80 (> 64), and tail steps (145 % 7 != 0)
+    for stride, n_steps in ((1, 100), (7, 140), (80, 160), (7, 145)):
+        ex_g = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
+        ex_ng = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=False)
+        tg, hg, eg, _ = ex_g.run(dt, n_steps, stride, record_energy=True)
+        tng, hng, eng, _ = ex_ng.run(dt, n_steps, stride, record_energy=True)
+        assert ex_g.used_cuda_graphs is True
+        assert ex_ng.used_cuda_graphs is False
+        np.testing.assert_array_equal(tg, tng)
+        for a, b in zip(hg, hng, strict=True):
+            peak = max(float(np.max(np.abs(b))), 1e-20)
+            np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13 * peak)
+        epeak = max(float(np.max(np.abs(eng))), 1e-30)
+        np.testing.assert_allclose(eg, eng, rtol=1e-13, atol=1e-13 * epeak)
+
+    # Tiny ring buffer forcing multiple _flush_ring() + d_row resets mid-graph-loop,
+    # including prescribed-pressure sensors on the driven top boundary (d_sample_idx tracking).
+    pres_cfg = _pure_fluid_prescribed_cfg(tmp_path / "pres", degree=2, observable="pressure")
+    pres_cfg["sensor_y"] = 0.0025  # on driven top boundary so sens_pres_val != 0
+    m_pres = build_matrix_free_model(pres_cfg)
+    assert m_pres.sens_pres_val is not None
+    dt_p = 0.75 * matrix_free_gershgorin_bounds(m_pres)["dt_limit"]
+    monkeypatch.setattr(
+        mf_cuda, "HISTORY_CHUNK_BYTES", 168
+    )  # chunk_rows = 3 for 5 sensors + energy
+    ex_pg = MatrixFreeCUDAExecutor(m_pres, dev, precision="double", cuda_graphs=True)
+    ex_pc = MatrixFreeCPUExecutor(m_pres, precision="double")
+    _, hpg, epg, _ = ex_pg.run(dt_p, 120, 3, record_energy=True)
+    _, hpc, epc, _ = ex_pc.run(dt_p, 120, 3, record_energy=True)
+    assert ex_pg.used_cuda_graphs is True
+    np.testing.assert_allclose(
+        hpg[0], hpc[0], rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(hpc[0]))), 1e-20)
+    )
+    np.testing.assert_allclose(
+        epg, epc, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(epc))), 1e-30)
+    )
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_disk_history_and_record_energy_toggle(tmp_path):
+    cfg_on = _trilayer_coupled_cfg(tmp_path / "on", degree=2)
+    cfg_on.update(device="cuda", engine="matrix_free", record_energy=True, history_storage="memory")
+    p_on, _ = run_simulation(cfg=cfg_on)
+
+    cfg_off = _trilayer_coupled_cfg(tmp_path / "off", degree=2)
+    cfg_off.update(device="cuda", engine="matrix_free", record_energy=False, history_storage="disk")
+    p_off, _ = run_simulation(cfg=cfg_off)
+
+    with np.load(p_on) as d_on, np.load(p_off) as d_off:
+        np.testing.assert_array_equal(d_off["sensor_data_vx"], d_on["sensor_data_vx"])
+        np.testing.assert_array_equal(d_off["sensor_data_vy"], d_on["sensor_data_vy"])
+        assert float(np.max(np.abs(d_on["fluid_pressure_energy"]))) > 0.0
+        assert float(np.max(np.abs(d_off["fluid_pressure_energy"]))) == 0.0
+        assert float(np.max(np.abs(d_off["fluid_kinetic_energy"]))) == 0.0
+    assert not list((tmp_path / "off").glob(".wavesim-history-*"))
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_fp32_lanczos_runs_on_gpu_and_matches_fp64_bounds(tmp_path, monkeypatch):
+    import wavesimfem.matrix_free.bounds as mf_bounds
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+    model = build_matrix_free_model(_trilayer_coupled_cfg(tmp_path, degree=2))
+    ex64 = MatrixFreeCUDAExecutor(model, dev, precision="double")
+    ex32 = MatrixFreeCUDAExecutor(model, dev, precision="single")
+
+    b_g = matrix_free_gershgorin_bounds(model)
+    b_64 = matrix_free_lanczos_bounds(model, cuda_executor=ex64)
+
+    # Ensure FP32 GPU Lanczos does NOT fall back to CPU operator evaluation
+    def _forbid_cpu(*_args, **_kwargs):
+        raise AssertionError("FP32 GPU Lanczos unexpectedly fell back to CPU operator!")
+
+    monkeypatch.setattr(mf_bounds, "_apply_solid_phys_op", _forbid_cpu)
+    monkeypatch.setattr(mf_bounds, "_apply_fluid_phys_op", _forbid_cpu)
+    b_32 = matrix_free_lanczos_bounds(model, cuda_executor=ex32)
+
+    assert b_32["dt_limit"] > 1.25 * b_g["dt_limit"]
+    assert b_32["stiffness"] <= b_g["stiffness"] * (1.0 + 1e-12)
+    assert b_32["damping"] <= b_g["damping"] * (1.0 + 1e-12)
+    assert b_32["dt_limit"] == pytest.approx(b_64["dt_limit"], rel=1e-4)
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_cli_matrix_free_fast_path(tmp_path):
+    from wavesimfem.config import dump_config
+
+    cfg_path = tmp_path / "plate.yaml"
+    out_dir = tmp_path / "out"
+    raw = _base_plate_cfg(out_dir, degree=2, nx=12, ny=2)
+    dump_config(raw, cfg_path)
+
+    code = (
+        "from wavesimfem.cli import main\n"
+        f"main(['-c', {str(cfg_path)!r}, '--device', 'cuda', '--engine', 'matrix_free', "
+        f"'--step-bound', 'lanczos', '--no-postprocess', '--output', {str(out_dir)!r}, '-q'])\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    saved = load_config(str(out_dir / "simulation_config.yaml"))
+    assert saved["runtime"]["engine"] == "matrix_free_cuda"
+    assert saved["runtime"]["step_bound"] == "lanczos"
+    assert saved["runtime"]["cuda_graphs"] is True
+    assert (out_dir / "sensor_data.npz").is_file()
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_compact_row_band_forcing_horizontal_and_vertical(tmp_path):
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+
+    # 1. Single-row horizontal traction on solid plate: compact band collapses to 1 row
+    cfg_h = _base_plate_cfg(tmp_path / "horiz", degree=2, nx=12, ny=4)
+    m_h = build_matrix_free_model(cfg_h)
+    ex_h = MatrixFreeCUDAExecutor(m_h, dev, precision="double", cuda_graphs=True)
+    assert ex_h._s_load_row_lo == ex_h._s_load_row_hi == m_h.Ny_s - 1
+    assert ex_h._d_load_u2 is not None and ex_h._d_load_u2.size == m_h.Nx
+
+    # 2. Full-height vertical traction on right edge: band spans full height, matches CPU
+    cfg_v = _base_plate_cfg(tmp_path / "vert", degree=2, nx=10, ny=3)
+    cfg_v["source_boundary"] = "right"
+    cfg_v["source_x"] = None
+    cfg_v["sensor_offset"] = None
+    cfg_v["source_fx"] = 0.4
+    cfg_v["source_fy"] = -0.6
+    m_v = build_matrix_free_model(cfg_v)
+    ex_vg = MatrixFreeCUDAExecutor(m_v, dev, precision="double", cuda_graphs=True)
+    ex_vc = MatrixFreeCPUExecutor(m_v, precision="double")
+    assert ex_vg._s_load_row_lo == 0 and ex_vg._s_load_row_hi == m_v.Ny_s - 1
+    dt_v = 0.7 * matrix_free_gershgorin_bounds(m_v)["dt_limit"]
+    _, h_vg, _, _ = ex_vg.run(dt_v, 60, 2, record_energy=False)
+    _, h_vc, _, _ = ex_vc.run(dt_v, 60, 2, record_energy=False)
+    for a, b in zip(h_vg, h_vc, strict=True):
+        peak = max(float(np.max(np.abs(b))), 1e-20)
+        assert peak > 0.0
+        np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12 * peak)
+
+    # 3. Fluid left-wall normal acceleration (vertical fluid band) matches CPU
+    cfg_f = _pure_fluid_prescribed_cfg(tmp_path / "fluid_left", degree=2, observable="pressure")
+    cfg_f["source_kind"] = "acoustic_normal_acceleration"
+    cfg_f["source_boundary"] = "left"
+    cfg_f["source_x"] = None
+    cfg_f["sensor_offset"] = None
+    cfg_f["acoustic_boundaries"] = {
+        "top": "radiation",
+        "bottom": "radiation",
+        "left": "rigid",
+        "right": "radiation",
+    }
+    m_f = build_matrix_free_model(cfg_f)
+    ex_fg = MatrixFreeCUDAExecutor(m_f, dev, precision="double", cuda_graphs=True)
+    ex_fc = MatrixFreeCPUExecutor(m_f, precision="double")
+    assert ex_fg._f_load_row_lo == 0 and ex_fg._f_load_row_hi == m_f.Ny_f - 1
+    dt_f = 0.7 * matrix_free_gershgorin_bounds(m_f)["dt_limit"]
+    _, h_fg, e_fg, _ = ex_fg.run(dt_f, 60, 2, record_energy=True)
+    _, h_fc, e_fc, _ = ex_fc.run(dt_f, 60, 2, record_energy=True)
+    peak = max(float(np.max(np.abs(h_fc[0]))), 1e-20)
+    assert peak > 0.0
+    np.testing.assert_allclose(h_fg[0], h_fc[0], rtol=1e-12, atol=1e-12 * peak)
+    epeak = max(float(np.max(np.abs(e_fc))), 1e-30)
+    np.testing.assert_allclose(e_fg, e_fc, rtol=1e-12, atol=1e-12 * epeak)
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_central_diff_graphs_strides_flush_observables_and_cli(tmp_path, monkeypatch):
+    import wavesimfem.matrix_free.cuda as mf_cuda
+    from wavesimfem.config import dump_config
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+
+    # 1. All 4 observables, even/odd/large strides, tail steps, minimal runs, graph == no-graph == CPU
+    for obs, sy, sreg in (
+        ("displacement", 0.0005, "plate"),
+        ("velocity", 0.001, "plate"),
+        ("pressure", -0.0006, "water_bot"),
+        ("particle_velocity", 0.0016, "oil_top"),
+    ):
+        cfg = _trilayer_coupled_cfg(tmp_path / obs, degree=2)
+        cfg["sensor_observable"] = obs
+        cfg["sensor_y"] = sy
+        cfg["sensor_region"] = sreg
+        m = build_matrix_free_model(cfg)
+        dt = 0.7 * mf_bounds._central_diff_dt_limit(matrix_free_gershgorin_bounds(m), coupled=True)
+        ex_g = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=True)
+        ex_ng = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=False)
+        ex_c = MatrixFreeCPUExecutor(m, precision="double")
+        cases = (
+            ((1, 40), (2, 40), (7, 145), (80, 160), (1, 1), (10, 5))
+            if obs == "velocity"
+            else ((1, 40), (7, 145))
+        )
+        for stride, n_steps in cases:
+            tg, hg, eg, _ = ex_g.run(
+                dt, n_steps, stride, integrator="central_diff", record_energy=True
+            )
+            tng, hng, eng, _ = ex_ng.run(
+                dt, n_steps, stride, integrator="central_diff", record_energy=True
+            )
+            _, hc, ec, _ = ex_c.run(
+                dt, n_steps, stride, integrator="central_diff", record_energy=True
+            )
+            np.testing.assert_array_equal(tg, tng)
+            for a, b, c in zip(hg, hng, hc, strict=True):
+                peak = max(float(np.max(np.abs(c))), 1e-20)
+                np.testing.assert_allclose(a, b, rtol=1e-13, atol=1e-13 * peak)
+                np.testing.assert_allclose(a, c, rtol=1e-12, atol=1e-12 * peak)
+            epeak = max(float(np.max(np.abs(ec))), 1e-30)
+            np.testing.assert_allclose(eg, eng, rtol=1e-13, atol=1e-13 * epeak)
+            np.testing.assert_allclose(eg, ec, rtol=1e-12, atol=1e-12 * epeak)
+
+    # 2. Dead-P_int skip (record_energy=False on pressure observable) matches record_energy=True bit-identically
+    cfg_p = _trilayer_coupled_cfg(tmp_path / "no_pint", degree=2)
+    cfg_p["sensor_observable"] = "pressure"
+    cfg_p["sensor_y"] = -0.0006
+    cfg_p["sensor_region"] = "water_bot"
+    mp = build_matrix_free_model(cfg_p)
+    dtp = 0.7 * mf_bounds._central_diff_dt_limit(matrix_free_gershgorin_bounds(mp), coupled=True)
+    ex_p = MatrixFreeCUDAExecutor(mp, dev, precision="double", cuda_graphs=True)
+    _, h_on, e_on, _ = ex_p.run(dtp, 60, 3, integrator="central_diff", record_energy=True)
+    _, h_off, e_off, _ = ex_p.run(dtp, 60, 3, integrator="central_diff", record_energy=False)
+    np.testing.assert_array_equal(h_on[0], h_off[0])
+    assert float(np.max(np.abs(e_on))) > 0.0
+    assert float(np.max(np.abs(e_off))) == 0.0
+
+    # 3. Ring-buffer multi-flush (chunk_rows=1, 2, 3) with prescribed boundary pressure
+    pres_cfg = _pure_fluid_prescribed_cfg(tmp_path / "pres_cd2", degree=2, observable="pressure")
+    pres_cfg["sensor_y"] = 0.0025
+    m_pres = build_matrix_free_model(pres_cfg)
+    dt_pr = 0.75 * mf_bounds._central_diff_dt_limit(
+        matrix_free_gershgorin_bounds(m_pres), coupled=True
+    )
+    for cr in (1, 2, 3):
+        monkeypatch.setattr(mf_cuda, "HISTORY_CHUNK_BYTES", cr * (5 * 8 + 16))
+        ex_pg = MatrixFreeCUDAExecutor(m_pres, dev, precision="double", cuda_graphs=True)
+        ex_pc = MatrixFreeCPUExecutor(m_pres, precision="double")
+        _, hpg, epg, _ = ex_pg.run(dt_pr, 91, 3, integrator="central_diff", record_energy=True)
+        _, hpc, epc, _ = ex_pc.run(dt_pr, 91, 3, integrator="central_diff", record_energy=True)
+        np.testing.assert_allclose(
+            hpg[0], hpc[0], rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(hpc[0]))), 1e-20)
+        )
+        np.testing.assert_allclose(
+            epg, epc, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(epc))), 1e-30)
+        )
+
+    # 4. CLI --integrator central_diff --step-bound lanczos fast path
+    cfg_path = tmp_path / "cd2_cli.yaml"
+    out_dir = tmp_path / "cd2_cli_out"
+    dump_config(_base_plate_cfg(out_dir, degree=2, nx=12, ny=2), cfg_path)
+    code = (
+        "from wavesimfem.cli import main\n"
+        f"main(['-c', {str(cfg_path)!r}, '--device', 'cuda', '--integrator', 'central_diff', "
+        f"'--step-bound', 'lanczos', '--no-postprocess', '--output', {str(out_dir)!r}, '-q'])\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    saved = load_config(str(out_dir / "simulation_config.yaml"))
+    assert saved["runtime"]["integrator"] == "central_diff"
+    assert saved["runtime"]["engine"] == "matrix_free_cuda"
+    assert saved["runtime"]["cuda_graphs"] is True
+    assert (out_dir / "sensor_data.npz").is_file()
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_tile_thin_parity_q1_q2_odd_even_and_physics(tmp_path):
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+
+    def _assert_rel_l2(a: np.ndarray, b: np.ndarray, tol: float = 1e-13) -> None:
+        denom = max(float(np.linalg.norm(b)), 1e-20)
+        assert float(np.linalg.norm(a - b)) / denom < tol
+
+    # 1. Q1 & Q2 odd/even nx/ny monoclinic viscoelastic solid with sponges (RK4 + CD2 + Lanczos)
+    for deg, nx, ny in ((1, 33, 5), (2, 33, 5), (2, 32, 4)):
+        cfg = _base_plate_cfg(tmp_path / f"visco_q{deg}_{nx}_{ny}", degree=deg, nx=nx, ny=ny)
+        cfg["structure_mode"] = "1_layer"
+        cfg["single_layer"] = {
+            "name": "mono_visco",
+            "thickness": 0.002,
+            "material_model": "viscoelastic",
+            "rho": 1600.0,
+            "C": [42e9, 10e9, 3.5e9, 14e9, -1.8e9, 6.5e9],
+            "Cv": [60.0, 10.0, 4.0, 18.0, -2.5e0, 8.0],
+        }
+        m = build_matrix_free_model(cfg)
+        ex_std = MatrixFreeCUDAExecutor(
+            m, dev, precision="double", cuda_graphs=True, tile_thin=False
+        )
+        ex_thin = MatrixFreeCUDAExecutor(
+            m, dev, precision="double", cuda_graphs=True, tile_thin=True
+        )
+        ex_cpu = MatrixFreeCPUExecutor(m, precision="double")
+
+        b_std = matrix_free_lanczos_bounds(m, cuda_executor=ex_std)
+        b_thin = matrix_free_lanczos_bounds(m, cuda_executor=ex_thin)
+        assert b_thin["dt_limit"] == pytest.approx(b_std["dt_limit"], rel=1e-12)
+
+        for integ in ("rk4", "central_diff"):
+            dt_lim = (
+                mf_bounds._central_diff_dt_limit(b_std, coupled=False)
+                if integ == "central_diff"
+                else b_std["dt_limit"]
+            )
+            dt = 0.7 * dt_lim
+            _, h_std, _, _ = ex_std.run(dt, 45, 3, integrator=integ, record_energy=False)
+            _, h_thin, _, _ = ex_thin.run(dt, 45, 3, integrator=integ, record_energy=False)
+            _, h_cpu, _, _ = ex_cpu.run(dt, 45, 3, integrator=integ, record_energy=False)
+            for a, b, c in zip(h_thin, h_std, h_cpu, strict=True):
+                assert float(np.linalg.norm(c)) > 0.0
+                _assert_rel_l2(a, b, 1e-13)
+                _assert_rel_l2(a, c, 1e-12)
+
+    # 2. Pure fluid with Dirichlet + radiation BCs (Q1 & Q2)
+    for deg in (1, 2):
+        cfg_f = _pure_fluid_prescribed_cfg(
+            tmp_path / f"fluid_q{deg}", degree=deg, observable="pressure"
+        )
+        cfg_f["nx"] = 33
+        cfg_f["ny_per_region"] = [5]
+        m_f = build_matrix_free_model(cfg_f)
+        dt_f = 0.7 * matrix_free_gershgorin_bounds(m_f)["dt_limit"]
+        ex_std = MatrixFreeCUDAExecutor(
+            m_f, dev, precision="double", cuda_graphs=True, tile_thin=False
+        )
+        ex_thin = MatrixFreeCUDAExecutor(
+            m_f, dev, precision="double", cuda_graphs=True, tile_thin=True
+        )
+        _, h_s, e_s, _ = ex_std.run(dt_f, 40, 2, record_energy=True)
+        _, h_t, e_t, _ = ex_thin.run(dt_f, 40, 2, record_energy=True)
+        _assert_rel_l2(h_t[0], h_s[0], 1e-13)
+        _assert_rel_l2(e_t, e_s, 1e-13)
+
+    # 3. Coupled trilayer with mixed independent tiles (solid=thin, fluid=std) and (thin, thin)
+    cfg_c = _trilayer_coupled_cfg(tmp_path / "coupled_mixed", degree=2)
+    cfg_c["nx"] = 33
+    cfg_c["ny_per_region"] = [5, 3, 5]
+    m_c = build_matrix_free_model(cfg_c)
+    dt_c = 0.7 * matrix_free_gershgorin_bounds(m_c)["dt_limit"]
+    ex_00 = MatrixFreeCUDAExecutor(
+        m_c, dev, precision="double", cuda_graphs=True, tile_thin=(False, False)
+    )
+    ex_10 = MatrixFreeCUDAExecutor(
+        m_c, dev, precision="double", cuda_graphs=True, tile_thin=(True, False)
+    )
+    ex_11 = MatrixFreeCUDAExecutor(
+        m_c, dev, precision="double", cuda_graphs=True, tile_thin=(True, True)
+    )
+    assert ex_10._tile_thin_s is True and ex_10._tile_thin_f is False
+    _, h00, e00, _ = ex_00.run(dt_c, 42, 3, record_energy=True)
+    for ex_x in (ex_10, ex_11):
+        _, hx, ex_e, _ = ex_x.run(dt_c, 42, 3, record_energy=True)
+        for a, b in zip(hx, h00, strict=True):
+            _assert_rel_l2(a, b, 1e-13)
+        _assert_rel_l2(ex_e, e00, 1e-13)
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_zero_steps_and_batched_invalid_integrator(tmp_path):
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import BatchedMatrixFreeCUDAExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+    cfg = parse_and_resolve_config(
+        custom_cfg=_base_plate_cfg(tmp_path / "zstep", degree=2, nx=12, ny=2)
+    )
+    m = build_matrix_free_model(cfg)
+    ex = MatrixFreeCUDAExecutor(m, dev, precision="double")
+    for integ in ("rk4", "central_diff"):
+        t, h, fe, ls = ex.run(1e-8, 0, 1, integrator=integ)
+        assert len(t) == 1 and ls == 0.0 and fe.shape == (1, 2)
+        assert all(arr.shape == (1, len(m.sensor_x)) and np.all(arr == 0.0) for arr in h)
+
+    bex = BatchedMatrixFreeCUDAExecutor([m, m], dev, precision="double")
+    for integ in ("rk4", "central_diff"):
+        t, hl, fel, ls = bex.run(1e-8, 0, 1, integrator=integ)
+        assert len(t) == 1 and ls == 0.0 and len(hl) == 2 and len(fel) == 2
+    with pytest.raises(ValueError, match="Unknown integrator"):
+        bex.run(1e-8, 2, 1, integrator="invalid_scheme")
+
+
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_audit_regressions_has_f_dir_masked_rad_batched_validation_and_graph_recovery(
+    tmp_path, monkeypatch
+):
+    """Live-CUDA regression suite for HAS_F_DIR, masked rad matvec, batched validation, Lanczos, and graph fallback."""
+    import copy
+
+    import cupy as cp
+
+    import wavesimfem.matrix_free.kernels as mf_kern
+    from wavesimfem.config import load_config
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import (
+        BatchedMatrixFreeCUDAExecutor,
+        MatrixFreeCUDAExecutor,
+        _batched_lanczos_max_eig,
+        run_batched_sweep,
+    )
+
+    dev = select_device("cuda")
+
+    # 1. HAS_F_DIR must be False on pure-rigid/radiation fluid (previously ~int8(1) == -2 made it always True)
+    cfg_rad = parse_and_resolve_config(
+        custom_cfg={
+            **_pure_fluid_prescribed_cfg(tmp_path / "rad_nodir", degree=2),
+            "source_kind": "acoustic_volume",
+            "source_boundary": "auto",
+            "source_region": "water",
+            "acoustic_boundaries": {
+                "left": "rigid",
+                "right": "rigid",
+                "top": "radiation",
+                "bottom": "radiation",
+            },
+        }
+    )
+    m_rad = build_matrix_free_model(cfg_rad)
+    assert np.all(m_rad.free_p_mask == 1)
+    seen_has_f_dir: list[bool] = []
+    orig_compile = mf_kern.compile_cuda_module
+
+    def _spy_compile(*a, **kw):
+        seen_has_f_dir.append(bool(kw.get("has_f_dir", True)))
+        return orig_compile(*a, **kw)
+
+    monkeypatch.setattr(mf_kern, "compile_cuda_module", _spy_compile)
+    ex_rad = MatrixFreeCUDAExecutor(m_rad, dev, precision="double")
+    assert ex_rad._mod_f is not None
+    assert seen_has_f_dir == [False]
+    monkeypatch.setattr(mf_kern, "compile_cuda_module", orig_compile)
+    # Verify exact parity with CPU reference on radiation-only fluid with HAS_F_DIR=0
+    res_gpu_rad = solve_matrix_free(m_rad, device=dev, quiet=True)
+    res_cpu_rad = solve_matrix_free(m_rad, device="cpu", quiet=True)
+    p_gpu = res_gpu_rad.histories["sensor_data_pressure"]
+    p_cpu = res_cpu_rad.histories["sensor_data_pressure"]
+    assert float(np.linalg.norm(p_gpu - p_cpu) / np.linalg.norm(p_cpu)) < 1e-13
+
+    # 2. Masked horizontal radiation in fluid_scaled_matvec (mode==1) with non-zero Dirichlet garbage
+    cfg_dir = parse_and_resolve_config(
+        custom_cfg={
+            **_pure_fluid_prescribed_cfg(tmp_path / "rad_dir", degree=2),
+            "source_kind": "acoustic_volume",
+            "source_boundary": "auto",
+            "source_region": "water",
+            "acoustic_boundaries": {
+                "left": "pressure_release",
+                "right": "rigid",
+                "top": "radiation",
+                "bottom": "rigid",
+            },
+        }
+    )
+    m_dir = build_matrix_free_model(cfg_dir)
+    assert np.any(m_dir.free_p_mask == 0)
+    ex_dir = MatrixFreeCUDAExecutor(m_dir, dev, precision="double")
+    rng = np.random.default_rng(77)
+    x_clean = rng.standard_normal((m_dir.Ny_f, m_dir.Nx)) * m_dir.free_p_mask.astype(np.float64)
+    x_dirty = x_clean.copy()
+    x_dirty[m_dir.free_p_mask == 0] = 1e6  # huge non-zero values on constrained nodes
+    y_clean = cp.asnumpy(ex_dir._scaled_fluid_matvec(cp.asarray(x_clean.ravel()), mode=1))
+    y_dirty = cp.asnumpy(ex_dir._scaled_fluid_matvec(cp.asarray(x_dirty.ravel()), mode=1))
+    assert np.max(np.abs(y_clean - y_dirty)) < 1e-14
+
+    # 3. BatchedMatrixFreeCUDAExecutor rejects mismatched topology/observable and invalid precision
+    m_plate_a = build_matrix_free_model(
+        parse_and_resolve_config(custom_cfg=_base_plate_cfg(tmp_path / "ba", degree=2, nx=12, ny=2))
+    )
+    m_plate_b = build_matrix_free_model(
+        parse_and_resolve_config(custom_cfg=_base_plate_cfg(tmp_path / "bb", degree=2, nx=14, ny=2))
+    )
+    with pytest.raises(ValueError, match="does not share topology"):
+        BatchedMatrixFreeCUDAExecutor([m_plate_a, m_plate_b], dev, precision="double")
+    with pytest.raises(ValueError, match="precision must be 'double' or 'single'"):
+        BatchedMatrixFreeCUDAExecutor([m_plate_a, m_plate_a], dev, precision="bfloat16")
+
+    # 4. _batched_lanczos_max_eig with zero-cap lane + tiny-eigenvalue lane (no Inf/NaN overflow)
+    diag_small = cp.linspace(1e-7, 1e-6, 32, dtype=cp.float64)
+    diag_big = cp.linspace(1e2, 1e4, 32, dtype=cp.float64)
+    diag_batch = cp.stack([cp.zeros(32, dtype=cp.float64), diag_small, diag_big], axis=0)
+    v0_b = cp.asarray(rng.standard_normal((3, 32)), dtype=cp.float64)
+    ests = _batched_lanczos_max_eig(
+        lambda x: diag_batch * x,
+        v0_b,
+        cp,
+        [0.0, 2e-6, 2e4],
+    )
+    assert ests[0] == 0.0
+    assert 0.999e-6 <= ests[1] <= 1.02e-6
+    assert 0.999e4 <= ests[2] <= 1.02e4
+
+    # 5. CUDA Graph capture failure recovery leaves stream usable and matches non-graph exactly
+    ex_rec = MatrixFreeCUDAExecutor(m_plate_a, dev, precision="double", cuda_graphs=True)
+    ex_ref = MatrixFreeCUDAExecutor(m_plate_a, dev, precision="double", cuda_graphs=False)
+    dt_test = 1e-8
+    _, h_ref, _, _ = ex_ref.run(dt_test, 10, 2, integrator="rk4")
+
+    class _TrackedCaptureStream:
+        def __init__(self, inner):
+            self._inner = inner
+            self._in_cap = False
+            self._end_calls = 0
+
+        def __enter__(self):
+            return self._inner.__enter__()
+
+        def __exit__(self, *a):
+            return self._inner.__exit__(*a)
+
+        def begin_capture(self):
+            self._inner.begin_capture()
+            self._in_cap = True
+
+        def end_capture(self):
+            self._end_calls += 1
+            self._in_cap = False
+            return self._inner.end_capture()
+
+        def synchronize(self):
+            return self._inner.synchronize()
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    raw_stream = cp.cuda.Stream(non_blocking=True)
+    wrapped_stream = _TrackedCaptureStream(raw_stream)
+    orig_bump = ex_rec._k_bump_all
+    failed_once = {"flag": False}
+
+    def _fail_mid_capture(*a, **kw):
+        if wrapped_stream._in_cap and not failed_once["flag"]:
+            failed_once["flag"] = True
+            raise RuntimeError("injected mid-capture kernel launch failure")
+        return orig_bump(*a, **kw)
+
+    ex_rec._k_bump_all = _fail_mid_capture
+    try:
+        _, h_rec, _, _ = ex_rec.run(dt_test, 10, 2, integrator="rk4", stream=wrapped_stream)
+    finally:
+        ex_rec._k_bump_all = orig_bump
+    assert failed_once["flag"] is True
+    assert ex_rec.used_cuda_graphs is False
+    assert wrapped_stream._in_cap is False
+    assert wrapped_stream._end_calls >= 1
+    assert float(np.linalg.norm(h_rec[1] - h_ref[1]) / max(np.linalg.norm(h_ref[1]), 1e-30)) < 1e-14
+
+    # 6. run_batched_sweep on GPU with raw sectioned YAML dicts executes concurrently
+    raw_yaml = load_config("configs/01_plate_aluminum_lamb.yaml")
+    raw_yaml["mesh"]["nx"] = 24
+    raw_yaml["mesh"]["ny_per_region"] = [2]
+    raw_yaml["solver"]["duration"] = 2.0e-6
+    raw_yaml["sensors"]["n_sensors"] = 4
+    raw_yaml["output"]["output_dir"] = str(tmp_path / "gpu_sect")
+    y_cfgs = []
+    for f0 in (0.9e6, 1.0e6, 1.1e6):
+        c = copy.deepcopy(raw_yaml)
+        c["excitation"]["f_center"] = f0
+        y_cfgs.append(c)
+    res_gpu_sect = run_batched_sweep(
+        y_cfgs,
+        device=dev,
+        precision="double",
+        integrator="rk4",
+        step_bound="lanczos",
+        batch_size="auto",
+    )
+    assert len(res_gpu_sect) == 3
+    assert all(r.runtime["batched"] is True and r.runtime["batch_size"] == 3 for r in res_gpu_sect)
