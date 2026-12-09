@@ -5,6 +5,21 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+### Added
+
+- **Structured Q1/Q2 matrix-free CUDA/CPU explicit engine** (`wavesimfem.matrix_free`, `wavesimfem._mf_cuda_kernels`): zero-assembly tensor-product explicit time marching for all structured layered isotropic, anisotropic, Kelvin–Voigt viscoelastic, acoustic fluid, and coupled fluid–solid models on NVIDIA GPUs (CuPy `RawModule` + CUDA Graphs) and CPU (NumPy). Single-process explicit matrix-free runs bypass DOLFINx/PETSc imports entirely (`~1.5–2 s` startup savings) and match assembled DOLFINx CSR waveforms to `< 1e-13` (FP64) / `< 1e-4` (FP32).
+- **Tight Lanczos step bounds, opt-in `central_diff` leapfrog, and solver controls**: added `solver.engine` (`auto` | `matrix_free` | `csr` | `petsc`), `solver.integrator` (`rk4` | `central_diff`), `solver.step_bound` (`gershgorin` | `lanczos` with GPU-native FP64/FP32 Lanczos and non-finite guard), `solver.record_energy`, and `solver.cuda_graphs`, together with matching CLI flags (`--engine`, `--integrator`, `--step-bound`, `--record-energy`/`--no-record-energy`, `--cuda-graphs`/`--no-cuda-graphs`).
+- **Batched GPU/CPU sweeps & reproducible paper benchmark kit**: exported `build_matrix_free_model`, `solve_matrix_free`, `run_matrix_free_simulation`, `run_batched_sweep`, `matrix_free_gershgorin_bounds`, and `matrix_free_lanczos_bounds` from top-level `wavesimfem`; `run_batched_sweep(..., batch_size="auto")` packs topology-compatible configurations onto 3D CUDA grids (`blockIdx.z`) with batched GPU Lanczos bounds, VRAM-aware chunking, $\Delta t$-bucketing, and transparent single-run fallback; added `tools/benchmark_matrix_free.py` for isolated-subprocess CPU/GPU benchmarking, `central_diff` convergence checks, and publication-ready CSV/Markdown/PNG/PDF figure generation.
+
+### Performance
+
+- **Zero-spill fused CUDA matrix-free kernels**: sum-factorized even–odd Q1/Q2 basis contractions, 9-register Kronecker factoring, warp-shuffle (`__shfl_up_sync`) 2-color scatter, adaptive standard (256-thread) and thin-slab (`TILE_THIN=1`, 64-thread) tiles, single-bump CUDA Graphs with capture-time step/row offsets, compile-time physics specialization (`HAS_S_VISCO`/`GX`/`GY`/`MONO`, `HAS_F_DIR`/`RAD`, `HAS_IFACE`), stage-0 base-read deduplication, compact row-band forcing, dead-`P_int` skipping, and shared-memory warp-reduced consistent fluid energy — compiling with 0 NVRTC warnings and 0 B local-memory spills across all Q1/Q2 × FP64/FP32 variants.
+- **Measured GPU acceleration & VRAM savings (RTX 3060 Ti, 144k–2.72M DOFs)**: `19×–157×` faster setup than DOLFINx/PETSc assembly; `2.5×–5.9×` faster wall time for exact RK4 FP64 (`17.1×–28.6×` for exact RK4 FP32; `11.1×–21.8×` vs matched GPU CSR FP32) and `44.0×–74.3×` faster wall time for `central_diff` FP32 (`941×–1,471×` loop vs CPU CSR FP64); `3.1×–9.3×` lower peak GPU VRAM for RK4 FP64 (`216 MB` vs `2,004 MB` at 2.72M DOFs) and up to `38.2×` lower (`52.4 MB`) for `central_diff` FP32.
+
+### Changed
+
+- **Matrix-free & `central_diff` preflight estimates**: updated `explicit_time_step_estimate` and `preflight_estimate` (`--dry-run`) to compute Jury stability bounds for `integrator: central_diff`, report resolved `engine_est`/`integrator`/`step_bound`/`precision` metadata, and model realistic matrix-free RAM/VRAM budgets while preserving default CSR/PETSc sizing estimates.
+
 ## [1.0.0] — 2026-12-05 — first major release
 
 ### Added

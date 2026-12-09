@@ -579,6 +579,18 @@ def solve_implicit(
 
         return solve_acoustic(problem, solver_type="implicit", history_store=history_store)
     cfg = problem.cfg
+    integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    if integrator == "central_diff":
+        raise ValueError(
+            "solve_explicit() supports RK4 only; use solve_matrix_free() or run_simulation() "
+            "with engine='matrix_free' for integrator='central_diff'."
+        )
+    if step_bound == "lanczos":
+        raise ValueError(
+            "solve_explicit() uses Gershgorin bounds only; use solve_matrix_free() or "
+            "run_simulation() with engine='matrix_free' for step_bound='lanczos'."
+        )
     p_comm = problem.domain.comm
     p_rank = p_comm.rank
     p_size = p_comm.size
@@ -796,6 +808,18 @@ def solve_explicit(
             problem, solver_type="explicit", device=device, history_store=history_store
         )
     cfg = problem.cfg
+    integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    if integrator == "central_diff":
+        raise ValueError(
+            "solve_explicit() supports RK4 only; use solve_matrix_free() or run_simulation() "
+            "with engine='matrix_free' for integrator='central_diff'."
+        )
+    if step_bound == "lanczos":
+        raise ValueError(
+            "solve_explicit() uses Gershgorin bounds only; use solve_matrix_free() or "
+            "run_simulation() with engine='matrix_free' for step_bound='lanczos'."
+        )
     p_comm = problem.domain.comm
     p_rank = p_comm.rank
     p_size = p_comm.size
@@ -1181,6 +1205,80 @@ def _runtime_record(
     }
 
 
+def _resolve_explicit_engine(
+    cfg: dict[str, Any], stype: str, device: DeviceInfo | None, *, size: int | None = None
+) -> str:
+    """Resolve the execution engine (``'matrix_free'``, ``'csr'``, or ``'petsc'``)."""
+    active_size = nprocs if size is None else size
+    requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
+    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    if stype == "implicit":
+        if requested in ("matrix_free", "csr"):
+            raise ValueError(
+                f"engine '{requested}' applies to explicit runs only; implicit runs use PETSc."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+            )
+        if step_bound == "lanczos":
+            raise ValueError(
+                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+            )
+        return "petsc"
+    if active_size > 1:
+        if requested in ("matrix_free", "csr"):
+            raise ValueError(
+                f"engine '{requested}' requires a single-process run; distributed explicit runs "
+                "use the PETSc CPU engine."
+            )
+        if step_bound == "lanczos":
+            raise ValueError("step_bound='lanczos' requires the single-process matrix-free engine.")
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' requires the single-process matrix-free engine."
+            )
+        return "petsc"
+    if requested == "petsc":
+        dev_req = str(cfg.get("device", "auto")).lower().strip()
+        if (device is not None and device.is_gpu) or dev_req.startswith("cuda"):
+            bad = device.device if (device is not None and device.is_gpu) else dev_req
+            raise ValueError(
+                f"engine='petsc' runs on CPU only and cannot be combined with device='{bad}'."
+            )
+        if step_bound == "lanczos":
+            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if integrator == "central_diff":
+            raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
+        return "petsc"
+    if requested == "csr":
+        if step_bound == "lanczos":
+            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if integrator == "central_diff":
+            raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
+        return "csr"
+    if requested == "matrix_free":
+        return "matrix_free"
+    # requested == "auto": prefer matrix-free on CUDA GPUs, Lanczos, or central_diff
+    mf_eligible = int(cfg["degree"]) in (1, 2) and not cfg.get("write_vtx", False)
+    if (
+        device is not None
+        and mf_eligible
+        and (device.is_gpu or step_bound == "lanczos" or integrator == "central_diff")
+    ):
+        return "matrix_free"
+    if step_bound == "lanczos":
+        raise ValueError(
+            "step_bound='lanczos' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
+        )
+    if integrator == "central_diff":
+        raise ValueError(
+            "integrator='central_diff' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
+        )
+    return "csr"
+
+
 def _resolve_device(
     cfg: dict[str, Any], stype: str, *, size: int | None = None, quiet: bool = False
 ) -> DeviceInfo | None:
@@ -1193,6 +1291,7 @@ def _resolve_device(
     them; invalid requests always raise.
     """
     requested, precision = cfg["device"], cfg["precision"]
+    engine_req = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     size = nprocs if size is None else size
     loud = rank == 0 and not quiet
     if stype == "implicit":
@@ -1209,6 +1308,14 @@ def _resolve_device(
             )
         if precision != "double" and loud:
             warn("precision 'single' is ignored by the distributed PETSc engine (float64).")
+        return None
+    if engine_req == "petsc":
+        if str(requested).startswith("cuda"):
+            raise ValueError(
+                f"engine='petsc' runs on CPU only and cannot be combined with device='{requested}'."
+            )
+        if precision != "double" and loud:
+            warn("precision 'single' is ignored by the PETSc CPU engine (float64).")
         return None
     if requested == "cpu":
         return CPU_DEVICE
@@ -1250,6 +1357,13 @@ def run_simulation(
 
         return run_acoustic_simulation(cfg, summary)
     device = _resolve_device(cfg, stype)
+    engine = _resolve_explicit_engine(cfg, stype, device, size=nprocs)
+    if engine == "matrix_free":
+        from wavesimfem.matrix_free import run_matrix_free_simulation
+
+        return run_matrix_free_simulation(cfg, summary, device=device)
+    if engine == "petsc":
+        device = None
     wall_t0 = pytime.perf_counter()
 
     if rank == 0:
@@ -1265,7 +1379,10 @@ def run_simulation(
             )
         )
         print_structure_table(summary, rank=rank, f0=cfg["f_center"])
-    preflight_estimate(cfg, rank=rank)
+    preflight_estimate(
+        {**cfg, "engine": engine, "device": "cpu" if device is None else device.device},
+        rank=rank,
+    )
 
     problem = build_problem(cfg, summary)
     layout = problem.layout

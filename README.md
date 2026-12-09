@@ -29,7 +29,7 @@
 
 **WaveSimFEM** lets you simulate how acoustic, ultrasonic, and seismic waves propagate, reflect, attenuate, and couple across layered media — **from Hz-scale earth structures to MHz-scale plates and tissues — without writing finite element code**.
 
-Describe your layers, material properties, wave source, and virtual sensors in a plain YAML file, run one command, and obtain waveforms, B-scans, frequency–wavenumber ($f$–$k$) dispersion spectra, and optional 2D wavefield animations. Under the hood, it runs on [DOLFINx](https://fenicsproject.org/), [PETSc](https://petsc.org/), and optional [CuPy](https://cupy.dev/) GPU acceleration.
+Describe your layers, material properties, wave source, and virtual sensors in a plain YAML file, run one command, and obtain waveforms, B-scans, frequency–wavenumber ($f$–$k$) dispersion spectra, and optional 2D wavefield animations. Under the hood, it combines [DOLFINx](https://fenicsproject.org/) / [PETSc](https://petsc.org/) with a **structured Q1/Q2 matrix-free CUDA/CPU explicit engine** ([CuPy](https://cupy.dev/) + CUDA Graphs, zero assembled matrices, and zero-DOLFINx fast startup).
 
 ```text
 1. YAML Config  ──▶  2. Run `wavesim`  ──▶  3. Data (.npz) + Plots + 2D Wave Animations
@@ -40,7 +40,7 @@ Describe your layers, material properties, wave source, and virtual sensors in a
 
 - **No FEM boilerplate**: Define geometry, materials, sources, and sensors in readable YAML files.
 - **Multi-physics layered media**: Model isotropic metals, anisotropic composites, viscoelastic tissues, acoustic fluids, and coupled fluid–solid systems.
-- **Fast on any hardware**: Run on a single laptop CPU, scale across CPU cores with MPI, or accelerate on NVIDIA GPUs with CUDA.
+- **Fast on any hardware**: Run on a single laptop CPU, scale across CPU cores with MPI, or accelerate on NVIDIA GPUs with a zero-assembly Q1/Q2 matrix-free CUDA engine (CUDA Graphs, tight Lanczos step bounds, FP32/FP64 precision, and opt-in 2nd-order `central_diff` leapfrog).
 - **Safe defaults & preflight checks**: Preview mesh size, time step, and RAM usage (`--dry-run`) before running, with automatic stability checks so explicit runs do not blow up.
 - **Built-in signal analysis & wave animations**: Record virtual sensor arrays for waveforms, B-scans, and $f$–$k$ dispersion plots, and optionally export full 2D wavefield snapshots (`.bp`) for smooth animations in ParaView.
 
@@ -170,7 +170,10 @@ When it finishes, open `results_01_plate_aluminum_lamb/full_analysis.png` to ins
 > [!TIP]
 > Want to run faster on a multi-core CPU or NVIDIA GPU?
 > - **4 CPU cores (MPI)**: `sh tools/run_cpu4.sh -c configs/01_plate_aluminum_lamb.yaml --no-usetex`
-> - **NVIDIA GPU**: `wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --no-usetex`
+> - **NVIDIA GPU (exact RK4, FP64/FP32 + Lanczos)**:
+>   `wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --step-bound lanczos --precision single --no-usetex`
+> - **Maximum-throughput GPU sweeps (2nd-order leapfrog)**:
+>   `wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --integrator central_diff --step-bound lanczos --precision single --no-usetex`
 
 ### Step 3 — Replot or Load Results in Python
 
@@ -301,6 +304,24 @@ To visualize the full 2D propagating wavefield (and export `.mp4` / `.gif` anima
 
 ---
 
+## ⚡ Matrix-Free GPU Engine
+
+Single-process explicit Q1/Q2 runs automatically dispatch to the structured **matrix-free CUDA engine** (`engine: auto` on GPU, or `engine: matrix_free` on CPU/GPU) when `write_vtx: false`. It evaluates exact tensor-product finite-element contractions on the fly—skipping DOLFINx/PETSc imports and CSR matrix assembly altogether (`19×–157×` faster setup)—while matching assembled DOLFINx CSR waveforms to `< 1e-13` in FP64 (`< 1e-4` in FP32).
+
+Measured across Examples `01`, `02`, `06`, `08`, and a `2.72M`-DOF coupled stress mesh on a consumer **NVIDIA RTX 3060 Ti** (8 GB GDDR6, 1:64 throttled FP64):
+
+| Mode (`engine: matrix_free`, CUDA Graphs, Lanczos) | Wall Speedup vs GPU CSR FP64 | Loop Speedup vs CPU CSR FP64 | Peak VRAM @ 2.72M DOFs | Waveform Parity vs RK4 FP64 |
+| :--- | :---: | :---: | :---: | :---: |
+| **Exact RK4 · FP64** *(default accuracy)* | **2.5× – 5.9×** | **43× – 57×** | **216 MB** *(9.3× less)* | `< 1e-13` *(exact)* |
+| **Exact RK4 · FP32** *(matched CSR FP32: 11×–22×)* | **17.1× – 28.6×** | **263× – 380×** | **94 MB** *(21.3× less)* | `< 1e-4` |
+| **`central_diff` · FP64** *(opt-in 2nd-order)* | **7.2× – 17.8×** | **131× – 195×** | **104 MB** *(19.2× less)* | $O(\Delta t^2)$ *(0.1%–0.5% $f$–$k$)* |
+| **`central_diff` · FP32** *(high-throughput sweeps)* | **44.0× – 74.3×** | **941× – 1,471×** | **52 MB** *(38.2× less)* | $O(\Delta t^2)$ |
+
+> [!NOTE]
+> Consumer GeForce cards throttle FP64 to 1:64 of FP32 throughput; datacenter GPUs with full-rate 1:2 FP64 (A100/H100) shift FP64 matrix-free into the memory-bandwidth-bound regime for substantially larger FP64-vs-FP64 speedups over CSR. Reproduce these benchmarks and generate publication figures on any GPU or CPU with `python tools/benchmark_matrix_free.py`.
+
+---
+
 ## ⚙️ Advanced Guides
 
 <details>
@@ -308,7 +329,11 @@ To visualize the full 2D propagating wavefield (and export `.mp4` / `.gif` anima
 
 ```bash
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cpu              # Single CPU core
-wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda             # NVIDIA GPU (CuPy)
+wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda             # NVIDIA GPU (matrix-free CUDA)
+wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda \
+  --step-bound lanczos --precision single --no-record-energy             # Fast FP32 exact RK4
+wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda \
+  --integrator central_diff --step-bound lanczos --precision single      # Maximum-throughput leapfrog
 mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cpu # Multi-core MPI
 mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit
 ```
@@ -318,7 +343,12 @@ mpiexec -n 4 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit
 | `-c`, `--config PATH` | YAML, TOML, or JSON configuration file |
 | `--generate-config PATH` | Create a commented starter YAML file (`--force` to overwrite) |
 | `--dry-run` | Print mesh, DOF, $\Delta t$, and memory estimates without running |
-| `--solver {explicit,implicit}` | Explicit RK4 (default) or implicit Newmark-β |
+| `--solver {explicit,implicit}` | Explicit lumped-mass solver (default) or implicit Newmark-β |
+| `--engine {auto,matrix_free,csr,petsc}` | Explicit backend (`auto` uses `matrix_free` on CUDA, Lanczos, or `central_diff`) |
+| `--integrator {rk4,central_diff}` | Explicit integrator: 4th-order RK4 (default) or opt-in 2nd-order leapfrog |
+| `--step-bound {gershgorin,lanczos}` | Explicit stability bound (`lanczos` gives tighter ~1.4×–2.0× larger $\Delta t$) |
+| `--record-energy` / `--no-record-energy` | Toggle acoustic fluid energy diagnostic recording (default: enabled) |
+| `--cuda-graphs` / `--no-cuda-graphs` | Toggle CUDA Graph capture on GPU matrix-free runs (default: enabled) |
 | `--structure-mode MODE` | Override structure layout (`1_layer`, `N_layers`, `halfspace`, `plate_on_halfspace`, `plate_in_halfspaces`) |
 | `--device DEV` | `auto`, `cpu`, `cuda`, or `cuda:N` |
 | `--precision {double,single}` | Precision for the single-process explicit solver |
@@ -390,6 +420,20 @@ archive_path, out_dir = ws.run_simulation(cfg=cfg)
 # 3. Generate figures and reports
 ws.plot_full_analysis(archive_path, output_dir=out_dir, f_max=2.0e6, k_max=3000.0, usetex=False)
 ws.write_structure_report(archive_path, output_dir=out_dir, usetex=False)
+
+# 4. High-throughput concurrent 3D-grid GPU parameter sweep (auto-batches compatible meshes)
+sweep_cfgs = [
+    ws.parse_and_resolve_config(custom_cfg={**cfg, "f_center": f, "duration": 1.25e-4})
+    for f in (0.5e6, 1.0e6, 1.5e6)
+]
+results = ws.run_batched_sweep(
+    sweep_cfgs,
+    device="cuda",
+    precision="single",
+    step_bound="lanczos",
+    integrator="rk4",
+    batch_size="auto",
+)
 ```
 
 </details>
@@ -412,6 +456,7 @@ WaveSimFEM is verified against analytical dispersion relations (Lamb, Rayleigh, 
 python -m pytest                     # Full local test suite
 python -m pytest -m "not slow"       # Fast subset
 python tools/verify_acoustics.py --case all
+python tools/benchmark_matrix_free.py --output bench_out  # Reproducible GPU/CPU benchmark + figures
 ```
 
 Pushes and PRs run lightweight CI ([`tests.yml`](https://github.com/ductho-le/WaveSimFEM/blob/main/.github/workflows/tests.yml): lint, pure-Python/array tests, and distribution smoke checks). The full Python 3.11/3.12 DOLFINx + MPI + LaTeX matrix runs weekly, on release tags, and on demand via `gh workflow run tests.yml -f full_tests=true`.

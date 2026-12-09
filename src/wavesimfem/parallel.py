@@ -37,6 +37,7 @@ _LOCAL_SIZE_VARS: tuple[str, ...] = (
     "OMPI_COMM_WORLD_LOCAL_SIZE",  # Open MPI
     "MPI_LOCALNRANKS",  # MPICH / Hydra, Intel MPI
     "MV2_COMM_WORLD_LOCAL_SIZE",  # MVAPICH2
+    "PALS_LOCAL_SIZE",  # Cray / HPE PALS
     "SLURM_STEP_TASKS_PER_NODE",  # srun step, e.g. "4(x2)" or "4,3"
     "SLURM_TASKS_PER_NODE",
 )
@@ -47,6 +48,8 @@ _WORLD_SIZE_VARS: tuple[str, ...] = (
     "PMIX_SIZE",
     "MV2_COMM_WORLD_SIZE",
     "SLURM_STEP_NUM_TASKS",
+    "FLUX_JOB_SIZE",
+    "LSB_DJOB_NUMPROC",
 )
 
 _LEADING_INT = re.compile(r"\s*(\d+)\s*")
@@ -105,6 +108,10 @@ def world_size(environ: Mapping[str, str] | None = None) -> int:
     env = os.environ if environ is None else environ
     for name in _WORLD_SIZE_VARS:
         count = _leading_int(env.get(name))
+        if count is not None and count > 0:
+            return count
+    if "SLURM_PROCID" in env:
+        count = _leading_int(env.get("SLURM_NTASKS"))
         if count is not None and count > 0:
             return count
     return ranks_per_node(env)

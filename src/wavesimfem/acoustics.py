@@ -1061,8 +1061,9 @@ class _DeviceAcousticRecorder:
             self._energy_ring: Any = None
             self._energy_dd: np.ndarray | None = None
             self._energy_ready = True
+            want_energy = bool(problem.cfg.get("record_energy", True)) and sampler._has_energy
 
-            if sampler._has_energy:
+            if want_energy:
                 np_ = stepper._np
                 if np_ > 0:
                     inv_mp = sp.diags(stepper._inv_sqrt_mp, shape=(np_, np_))
@@ -1099,7 +1100,7 @@ class _DeviceAcousticRecorder:
                             if not backend.all_finite(self._k_cross):
                                 self._energy_ready = False
 
-            energy_cols = 2 if (sampler._has_energy and self._energy_ready) else 0
+            energy_cols = 2 if (want_energy and self._energy_ready) else 0
             sample_bytes = max(1, (self._n_sensor_rows + energy_cols) * backend.dtype.itemsize)
             chunk_rows = int(min(max(1, n_samples - 1), max(1, chunk_bytes // sample_bytes)))
             self._ring = backend.zeros((chunk_rows, self._n_sensor_rows))
@@ -1248,6 +1249,18 @@ def solve_acoustic(
     started = time.perf_counter()
     with contextlib.ExitStack() as stack:
         if solver_type == "explicit":
+            integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+            step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+            if integrator == "central_diff":
+                raise ValueError(
+                    "solve_acoustic() supports RK4 only for explicit runs; use solve_matrix_free() "
+                    "or run_simulation() with engine='matrix_free' for integrator='central_diff'."
+                )
+            if step_bound == "lanczos":
+                raise ValueError(
+                    "solve_acoustic() uses Gershgorin bounds only; use solve_matrix_free() or "
+                    "run_simulation() with engine='matrix_free' for step_bound='lanczos'."
+                )
             stepper = (
                 CoupledArrayRK4(
                     problem.operators,
@@ -1290,9 +1303,13 @@ def solve_acoustic(
             histories.zeros((len(times), len(problem.probes.indices)), dtype=history_dtype)
             for _ in range(ncomp)
         ]
-        initial = sampler.update(stepper, 0.0, 0.0, need_vtx=bool(cfg["write_vtx"]))
+        record_energy = bool(cfg.get("record_energy", True))
+        initial = sampler.update(
+            stepper, 0.0, 0.0, need_energy=record_energy, need_vtx=bool(cfg["write_vtx"])
+        )
         fluid_energy = np.zeros((len(times), 2))
-        fluid_energy[0] = sampler.fluid_energy()
+        if record_energy:
+            fluid_energy[0] = sampler.fluid_energy()
         for j, h in enumerate(local):
             h[0] = initial[:, j]
         writers = []
@@ -1400,11 +1417,12 @@ def solve_acoustic(
                     (i + 1) * dt,
                     boundary_integral,
                     need_sensors=record,
-                    need_energy=record,
+                    need_energy=record and record_energy,
                     need_vtx=snapshot,
                 )
                 if record:
-                    fluid_energy[(i + 1) // stride] = sampler.fluid_energy()
+                    if record_energy:
+                        fluid_energy[(i + 1) // stride] = sampler.fluid_energy()
                     for j, h in enumerate(local):
                         h[(i + 1) // stride] = values[:, j]
                 if snapshot:
@@ -1437,6 +1455,7 @@ def solve_acoustic(
             "engine": engine,
             "device": stepper.device_info.device if array_path else "cpu",
             "precision": stepper.backend.dtype.name if array_path else "float64",
+            "record_energy": record_energy,
             "dt_limit": dt_limit,
             "fluid_formulation": "acoustic"
             if summary.get("has_acoustic")
@@ -1488,6 +1507,7 @@ def _run_acoustic_simulation_impl(
         _archive_fields,
         _publish_results,
         _resolve_device,
+        _resolve_explicit_engine,
         _runtime_record,
     )
     from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore
@@ -1500,6 +1520,13 @@ def _run_acoustic_simulation_impl(
     wall_started = time.perf_counter()
     # Same policy as the elastic solver, resolved before the costly assembly.
     device = _resolve_device(cfg, cfg["solver_type"], size=comm.size)
+    engine = _resolve_explicit_engine(cfg, cfg["solver_type"], device, size=comm.size)
+    if engine == "matrix_free":
+        from wavesimfem.matrix_free import run_matrix_free_simulation
+
+        return run_matrix_free_simulation(cfg, summary, device=device)
+    if engine == "petsc":
+        device = None
     if comm.rank == 0:
         log(
             f"WaveSimFEM: solid displacement / acoustic pressure ({cfg['solver_type']}, {comm.size} ranks)"
@@ -1511,7 +1538,10 @@ def _run_acoustic_simulation_impl(
             )
         os.makedirs(cfg["output_dir"], exist_ok=True)
     comm.Barrier()
-    preflight_estimate(cfg, rank=comm.rank)
+    preflight_estimate(
+        {**cfg, "engine": engine, "device": "cpu" if device is None else device.device},
+        rank=comm.rank,
+    )
     started = time.perf_counter()
     problem = build_acoustic_problem(cfg, summary)
     assembly_seconds = time.perf_counter() - started
@@ -1578,7 +1608,13 @@ def _run_acoustic_simulation_impl(
                 "fluid_pressure_energy": result.fluid_energy[:, 0],
                 "fluid_kinetic_energy": result.fluid_energy[:, 1],
                 "energy_units": "J/m",
-                "energy_description": "Physical acoustic pressure and particle-velocity energy per unit out-of-plane length; velocity integrated from rest. Sponge-domain energy is affected by numerical truncation.",
+                "energy_description": (
+                    "Physical acoustic pressure and particle-velocity energy per unit out-of-plane "
+                    "length; velocity integrated from rest. Sponge-domain energy is affected by "
+                    "numerical truncation."
+                    if cfg.get("record_energy", True)
+                    else "Fluid energy diagnostics disabled (solver.record_energy: false); arrays are zero."
+                ),
             }
             _publish_results(cfg, archive, cfg["output_dir"])
             if cfg["quick_plot"] and cfg["run_postprocess"]:

@@ -156,6 +156,11 @@ def _frequency_arg(text: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _normalized_choice(text: str) -> str:
+    """Normalize hyphenated/mixed-case CLI choice values (e.g. ``matrix-free``)."""
+    return text.lower().strip().replace("-", "_")
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the ``wavesim`` argument parser."""
     parser = _RankAwareArgumentParser(
@@ -198,9 +203,43 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--precision",
+        type=_normalized_choice,
         choices=["double", "single"],
         default=None,
         help="Floating point precision for the single-process explicit engine",
+    )
+    parser.add_argument(
+        "--engine",
+        type=_normalized_choice,
+        choices=["auto", "matrix_free", "csr", "petsc"],
+        default=None,
+        help="Explicit operator engine override (auto | matrix_free | csr | petsc)",
+    )
+    parser.add_argument(
+        "--integrator",
+        type=_normalized_choice,
+        choices=["rk4", "central_diff"],
+        default=None,
+        help="Explicit time integrator override (rk4 | central_diff)",
+    )
+    parser.add_argument(
+        "--step-bound",
+        type=_normalized_choice,
+        choices=["gershgorin", "lanczos"],
+        default=None,
+        help="Explicit stability bound method (gershgorin | lanczos)",
+    )
+    parser.add_argument(
+        "--record-energy",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable fluid energy diagnostics (overrides solver.record_energy)",
+    )
+    parser.add_argument(
+        "--cuda-graphs",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Enable or disable CUDA Graph capture on GPU matrix-free runs",
     )
     parser.add_argument(
         "--structure-mode",
@@ -386,7 +425,43 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             runner = globals().get("run_simulation")
             if runner is None:
-                from wavesimfem.solvers import run_simulation as runner
+                # Fast-path single-rank explicit matrix-free runs without importing
+                # DOLFINx, PETSc, or MPI (~1.5-2 s startup savings).
+                use_fast_mf = False
+                fast_device = None
+                if (
+                    active_comm.size == 1
+                    and cfg["solver_type"] == "explicit"
+                    and cfg["engine"] in ("auto", "matrix_free")
+                ):
+                    if cfg["engine"] == "matrix_free":
+                        use_fast_mf = True
+                    elif int(cfg["degree"]) in (1, 2) and not cfg.get("write_vtx", False):
+                        from wavesimfem.device import CPU_DEVICE, select_device
+
+                        try:
+                            fast_device = (
+                                CPU_DEVICE
+                                if cfg["device"] == "cpu"
+                                else select_device(cfg["device"])
+                            )
+                        except DeviceUnavailableError as exc:
+                            _exit_with_error(
+                                str(exc), EXIT_DEVICE_UNAVAILABLE, exc=exc, verbose=args.verbose
+                            )
+                        if (
+                            fast_device.is_gpu
+                            or cfg["step_bound"] == "lanczos"
+                            or cfg["integrator"] == "central_diff"
+                        ):
+                            use_fast_mf = True
+                if use_fast_mf:
+                    from wavesimfem.matrix_free import run_matrix_free_simulation
+
+                    def runner(_args: Any, cfg: dict[str, Any]) -> tuple[str, str]:
+                        return run_matrix_free_simulation(cfg, device=fast_device)
+                else:
+                    from wavesimfem.solvers import run_simulation as runner
             try:
                 sensor_data_file, out_dir = runner(args, cfg=cfg)
             except DeviceUnavailableError as exc:

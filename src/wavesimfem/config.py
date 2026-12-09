@@ -51,6 +51,11 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         "duration": "duration",
         "device": "device",
         "precision": "precision",
+        "engine": "engine",
+        "integrator": "integrator",
+        "step_bound": "step_bound",
+        "record_energy": "record_energy",
+        "cuda_graphs": "cuda_graphs",
         "min_group_velocity": "min_group_velocity",
     },
     "geometry": {"sensing_length": "sensing_length", "absorb_length": "absorb_length"},
@@ -146,6 +151,11 @@ DEFAULTS: dict[str, Any] = {
     "solver_type": "explicit",
     "device": "auto",
     "precision": "double",
+    "engine": "auto",  # auto | matrix_free | csr | petsc
+    "integrator": "rk4",  # rk4 (4th-order exact) | central_diff (2nd-order leapfrog)
+    "step_bound": "gershgorin",  # gershgorin (certified) | lanczos (tight matrix-free spectral norm)
+    "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
+    "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
     "CFL": None,  # required for explicit: user-selected fraction of the stability certificate
     "steps_per_period": DEFAULT_STEPS_PER_PERIOD,  # implicit: steps per max_frequency period
     "time_factor": 1.2,
@@ -891,7 +901,7 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     if cfg["solver_type"] == "explicit" and cfg.get("CFL") is None:
         raise ValueError(f"Configuration '{source}' must specify 'solver.CFL' for explicit runs.")
     if cfg.get("CFL") is not None and _float(cfg, "CFL", positive=True) > 1:
-        raise ValueError("CFL must be in (0, 1] (fraction of the RK4 stability limit)")
+        raise ValueError("CFL must be in (0, 1] (fraction of the explicit stability limit)")
 
     for key in ("sensing_length", "f_center", "time_factor"):
         _float(cfg, key, positive=True)
@@ -946,6 +956,66 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
             _float(cfg, key, nonneg=True)
 
     solver = cfg["solver_type"]
+    engine = cfg["engine"]
+    integrator = cfg["integrator"]
+    step_bound = cfg["step_bound"]
+    dev_req = str(cfg["device"])
+    if solver == "implicit":
+        if engine in ("matrix_free", "csr"):
+            raise ValueError(
+                f"engine '{engine}' applies to explicit runs only; implicit runs use PETSc."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+            )
+        if step_bound == "lanczos":
+            raise ValueError(
+                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+            )
+    else:
+        if engine == "petsc":
+            if dev_req.startswith("cuda"):
+                raise ValueError(
+                    f"engine='petsc' runs on CPU only and cannot be combined with device='{dev_req}'."
+                )
+            if step_bound == "lanczos":
+                raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+            if integrator == "central_diff":
+                raise ValueError(
+                    "integrator='central_diff' requires engine='matrix_free' (or 'auto')."
+                )
+        elif engine == "csr":
+            if step_bound == "lanczos":
+                raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+            if integrator == "central_diff":
+                raise ValueError(
+                    "integrator='central_diff' requires engine='matrix_free' (or 'auto')."
+                )
+        elif engine == "matrix_free":
+            if int(cfg["degree"]) not in (1, 2):
+                raise ValueError(
+                    f"engine='matrix_free' supports Q1 and Q2 elements (degree 1 or 2); "
+                    f"got degree={int(cfg['degree'])}"
+                )
+            if cfg.get("write_vtx", False):
+                raise ValueError(
+                    "write_vtx=True is not supported by engine='matrix_free'; "
+                    "use engine='csr' or engine='auto' for ParaView VTX export."
+                )
+        else:  # engine == "auto"
+            if step_bound == "lanczos" and (
+                int(cfg["degree"]) not in (1, 2) or cfg.get("write_vtx", False)
+            ):
+                raise ValueError(
+                    "step_bound='lanczos' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
+                )
+            if integrator == "central_diff" and (
+                int(cfg["degree"]) not in (1, 2) or cfg.get("write_vtx", False)
+            ):
+                raise ValueError(
+                    "integrator='central_diff' requires Q1/Q2 elements and write_vtx=False with the matrix-free engine."
+                )
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
     if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
@@ -998,6 +1068,11 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         "cfl": "CFL",
         "device": "device",
         "precision": "precision",
+        "engine": "engine",
+        "integrator": "integrator",
+        "step_bound": "step_bound",
+        "record_energy": "record_energy",
+        "cuda_graphs": "cuda_graphs",
         "usetex": "usetex",
     }
     legacy_for = {key: legacy for legacy, (key, _) in LEGACY_DISPERSION_KEYS.items()}
@@ -1082,6 +1157,23 @@ def parse_and_resolve_config(
     resolved["precision"] = str(resolved["precision"]).lower().strip()
     if resolved["precision"] not in ("double", "single"):
         raise ValueError(f"precision must be 'double' or 'single', got '{resolved['precision']}'")
+    resolved["engine"] = str(resolved["engine"]).lower().strip().replace("-", "_")
+    if resolved["engine"] not in ("auto", "matrix_free", "csr", "petsc"):
+        raise ValueError(
+            f"engine must be one of ('auto', 'matrix_free', 'csr', 'petsc'), got '{resolved['engine']}'"
+        )
+    resolved["integrator"] = str(resolved["integrator"]).lower().strip().replace("-", "_")
+    if resolved["integrator"] not in ("rk4", "central_diff"):
+        raise ValueError(
+            f"integrator must be 'rk4' or 'central_diff', got '{resolved['integrator']}'"
+        )
+    resolved["step_bound"] = str(resolved["step_bound"]).lower().strip()
+    if resolved["step_bound"] not in ("gershgorin", "lanczos"):
+        raise ValueError(
+            f"step_bound must be 'gershgorin' or 'lanczos', got '{resolved['step_bound']}'"
+        )
+    _bool(resolved, "record_energy")
+    _bool(resolved, "cuda_graphs")
     resolved["structure_mode"] = canonicalize_mode(resolved["structure_mode"])
 
     _validate_output_options(resolved)
@@ -1143,6 +1235,11 @@ solver:
   duration: null                # Optional duration [s]; overrides time_factor
   device: "auto"                # Explicit, single-process only: auto | cpu | cuda | cuda:N
   precision: "double"           # Explicit device engine: "double" or "single"
+  engine: "auto"                # Explicit engine: auto | matrix_free | csr | petsc
+  integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd-order leapfrog)
+  step_bound: "gershgorin"      # Explicit bound: gershgorin (certified) | lanczos (tight)
+  record_energy: true           # Record fluid pressure/kinetic energy diagnostics
+  cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
 
 geometry:
   sensing_length: 0.08          # [m] Pristine observation region length

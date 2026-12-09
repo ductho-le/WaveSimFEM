@@ -93,7 +93,7 @@ def _check_cli(version: str, *, require_fem: bool) -> None:
             # Running an actual simulation without conda-forge DOLFINx/MPI must
             # fail with clear installation guidance (not an unhandled traceback).
             result = subprocess.run(
-                ["wavesim", "-c", str(out_yaml)],
+                ["wavesim", "-c", str(out_yaml), "--engine", "csr"],
                 check=False,
                 capture_output=True,
                 text=True,

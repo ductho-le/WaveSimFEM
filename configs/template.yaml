@@ -29,7 +29,7 @@ solver:
   type: explicit
 
   # Required for explicit, even when dt is supplied; no framework default.
-  # Fraction of the assembled stiffness/damping RK4 stability certificate, (0, 1].
+  # Fraction of the assembled stiffness/damping explicit stability certificate, (0, 1].
   # Start at 0.5-0.8; reduce and compare waveforms to test time convergence.
   # This is not simply c*dt/dx: degree, anisotropy and damping affect the limit.
   CFL: 0.8
@@ -79,6 +79,27 @@ solver:
   # Start with double; compare single against it before saving memory/runtime.
   # Implicit and MPI/PETSc use float64.
   precision: double
+
+  # Explicit operator engine: auto (default), matrix_free, csr, or petsc.
+  # auto selects structured Q1/Q2 matrix-free kernels on CUDA GPUs (and when
+  # step_bound is lanczos or integrator is central_diff) and CSR on single-process CPU.
+  engine: auto
+
+  # Explicit time integrator: rk4 (default, 4th-order classical RK4, exact parity
+  # with CSR/PETSc) or central_diff (2nd-order leapfrog / velocity-Verlet, 1 RHS
+  # evaluation per step, ~2.5-6x faster and ~2.5x lower VRAM on matrix_free).
+  integrator: rk4
+
+  # Explicit spectral-bound method: gershgorin (default, certified) or
+  # lanczos (tight matrix-free spectral norm capped by Gershgorin).
+  step_bound: gershgorin
+
+  # Record physical fluid pressure and kinetic energy diagnostics at every
+  # sensor sample (true by default). Set false to skip energy evaluation.
+  record_energy: true
+
+  # Capture multi-step CUDA Graphs on the GPU matrix-free engine (true by default).
+  cuda_graphs: true
 
 geometry:
   # Required positive observation-region length [m], excluding lateral sponges.

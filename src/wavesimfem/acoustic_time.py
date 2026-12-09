@@ -668,7 +668,9 @@ class CoupledArrayRK4(_CoupledState):
                 host.eliminate_zeros()
                 if host.nnz == 0 and matrix in (ops.Ds, ops.Dp):
                     return None
-                host = (sparse.diags(left) @ host @ sparse.diags(right)).tocsr()
+                if host.nnz > 0:
+                    rows = np.repeat(np.arange(host.shape[0], dtype=np.intp), np.diff(host.indptr))
+                    host.data *= left[rows] * right[host.indices]
                 if not np.isfinite(host.data).all():
                     raise ValueError("Mass-normalized acoustic operator contains non-finite values")
                 return host

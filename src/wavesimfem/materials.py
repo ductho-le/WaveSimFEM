@@ -1048,12 +1048,21 @@ def element_operator_bounds(
 def explicit_time_step_estimate(
     cfg: Mapping[str, Any], summary: Mapping[str, Any], layout: MeshLayout
 ) -> float:
-    """Pre-assembly explicit step ``CFL · R / max(√B_K, B_C)`` from element bounds.
+    """Pre-assembly explicit step from element bounds.
+
+    Uses ``CFL · R_RK4 / max(√B_K, B_C)`` for ``integrator="rk4"`` and the
+    Jury bound ``CFL · 2 / (hypot(√B_K, B_C / 2) + B_C / 2)`` for
+    ``integrator="central_diff"``.
 
     For elastic-only models this is a conservative certificate. Acoustic models
     require a coupled assembled check; this estimate has no stability guarantee.
     """
     bound_k, bound_c = element_operator_bounds(cfg, summary, layout)
+    integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    if integrator == "central_diff":
+        w0 = float(np.sqrt(max(0.0, bound_k)))
+        denom = float(np.hypot(w0, 0.5 * bound_c) + 0.5 * bound_c)
+        return float(cfg["CFL"]) * (2.0 / denom) if denom > 0.0 else float("inf")
     return float(cfg["CFL"]) * RK4_STABILITY_RADIUS / max(np.sqrt(bound_k), bound_c)
 
 
@@ -1131,6 +1140,32 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
 
     stype = str(cfg.get("solver_type", "explicit")).lower()
     requested_dt = float(cfg["dt"]) if cfg.get("dt") is not None else None
+    requested_engine = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
+    requested_device = str(cfg.get("device", "auto")).lower().strip()
+    precision = str(cfg.get("precision", "double")).lower().strip()
+    mf_eligible = degree in (1, 2) and not bool(cfg.get("write_vtx", False))
+    if stype == "implicit":
+        engine_est = "petsc"
+        integrator = "newmark"
+        step_bound = "not_applicable"
+        effective_precision = "double"
+    else:
+        integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+        effective_precision = precision if precision in ("single", "double") else "double"
+        if requested_engine in ("petsc", "csr", "matrix_free"):
+            engine_est = requested_engine
+        elif mf_eligible and (
+            requested_device.startswith("cuda")
+            or step_bound == "lanczos"
+            or integrator == "central_diff"
+        ):
+            engine_est = "matrix_free"
+        else:
+            engine_est = "csr"
+        if engine_est == "petsc":
+            effective_precision = "double"
+
     duration_basis, warnings = duration_sizing_notes(cfg, summary)
     element_dt_limit = None
     dt_status = "not_applicable"
@@ -1144,10 +1179,17 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
     else:
         cfl = float(cfg["CFL"])
         conservative_dt = explicit_time_step_estimate(cfg, summary, layout)
+        integ_tag = (
+            "central_diff element bound" if integrator == "central_diff" else "element bound"
+        )
         if summary["has_acoustic"]:
             dt_status = "advisory_uncoupled_requires_assembled_check"
             dt_est = requested_dt or conservative_dt
-            dt_note = "advisory uncoupled estimate; coupled assembly required"
+            dt_note = (
+                "advisory uncoupled central_diff estimate; coupled check required"
+                if integrator == "central_diff"
+                else "advisory uncoupled estimate; coupled assembly required"
+            )
             warnings.append(
                 "Acoustic preflight omits interface coupling and does not certify explicit "
                 "stability or a conservative step count. The assembled coupled operator "
@@ -1159,7 +1201,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             if requested_dt is not None and requested_dt > element_dt_limit * (1 + 1e-12):
                 dt_status = "requires_assembled_check"
                 dt_est = conservative_dt
-                dt_note = f"conservative resource estimate, element bound, CFL={cfl}"
+                dt_note = f"conservative resource estimate, {integ_tag}, CFL={cfl}"
                 warnings.append(
                     f"Requested explicit dt={fmt_time(requested_dt)} exceeds the conservative "
                     f"element stability certificate ({fmt_time(element_dt_limit)}). Preflight "
@@ -1168,20 +1210,11 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                     "Exceeding the conservative certificate alone does not prove instability."
                 )
             elif requested_dt is not None:
-                dt_est, dt_note = requested_dt, "user maximum, certified by element bound"
+                dt_est, dt_note = requested_dt, f"user maximum, certified by {integ_tag}"
             else:
-                dt_est, dt_note = conservative_dt, f"element bound, CFL={cfl}"
+                dt_est, dt_note = conservative_dt, f"{integ_tag}, CFL={cfl}"
     dt_val, nsteps_est, stride = sampled_time_grid(cfg, layout, dt_est)
 
-    vec_mem_mb = ndofs_est * 8 / 1024**2
-    nnz_per_row = ((2 * degree + 1) ** 2) * dim
-    mat_mem_mb = ndofs_est * nnz_per_row * (8 + 4) / 1024**2
-    n_mats = (
-        (5 if stype == "implicit" else 6)
-        if summary["has_acoustic"]
-        else (1 if stype == "implicit" else 2)
-    )
-    total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)
     n_samples = nsteps_est // stride + 1
     # Float64 is conservative for single precision and matches PETSc histories.
     observable = cfg.get("sensor_observable", "auto")
@@ -1193,6 +1226,28 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             else "displacement"
         )
     n_components = 1 if observable == "pressure" else 2
+    if engine_est == "matrix_free":
+        bytes_per_scalar = 4 if effective_precision == "single" else 8
+        vec_mem_mb = ndofs_est * bytes_per_scalar / 1024**2
+        mat_mem_mb = 0.0
+        if integrator == "central_diff":
+            n_state_vecs = 5.5 if observable == "particle_velocity" else 5.0
+        else:
+            n_state_vecs = 11.0 if observable == "particle_velocity" else 10.0
+        total_mem_est_mb = vec_mem_mb * n_state_vecs
+        lanczos_ws_mb = (3.0 * ndofs_est * 8 / 1024**2) if step_bound == "lanczos" else 0.0
+        solver_overhead_mb = max(0.5 * vec_mem_mb, lanczos_ws_mb)
+    else:
+        vec_mem_mb = ndofs_est * 8 / 1024**2
+        nnz_per_row = ((2 * degree + 1) ** 2) * dim
+        mat_mem_mb = ndofs_est * nnz_per_row * (8 + 4) / 1024**2
+        n_mats = (
+            (5 if stype == "implicit" else 6)
+            if summary["has_acoustic"]
+            else (1 if stype == "implicit" else 2)
+        )
+        total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)
+        solver_overhead_mb = 2 * mat_mem_mb  # workspace; LU/GAMG fill is problem-dependent
     history_size_mb = n_components * int(cfg["n_sensors"]) * n_samples * 8 / 1024**2
     timestamp_mem_mb = n_samples * 8 / 1024**2
     history_storage = str(cfg.get("history_storage", "memory"))
@@ -1210,7 +1265,6 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         history_mem_mb = history_size_mb
         transfer_mem_mb = min(history_mem_mb, 64.0)
         collection_mem_mb = 2 * history_mem_mb  # component splitting and root gathering
-    solver_overhead_mb = 2 * mat_mem_mb  # workspace; LU/GAMG fill is problem-dependent
     total_mem_est_mb += (
         history_mem_mb
         + transfer_mem_mb
@@ -1230,6 +1284,10 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         "ndofs_est": ndofs_est,
         "field_dofs_est": field_dofs,
         "sensor_components_est": n_components,
+        "engine_est": engine_est,
+        "integrator": integrator,
+        "step_bound": step_bound,
+        "precision": effective_precision,
         "duration": layout.duration,
         "duration_basis": duration_basis,
         "warnings": warnings,
@@ -1261,8 +1319,31 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             else f"{total_mem_est_mb:.1f} MB"
         )
         source_type = str(cfg.get("source_type") or "ricker")
+        if stype == "implicit":
+            engine_desc = "petsc (Newmark-β, double)"
+        elif engine_est == "matrix_free":
+            engine_desc = (
+                f"matrix_free ({integrator}, {step_bound}, {effective_precision}; "
+                "zero assembled matrices)"
+            )
+        elif requested_engine == "auto" and requested_device == "auto" and mf_eligible:
+            engine_desc = (
+                f"csr ({integrator}, {step_bound}, {effective_precision}; "
+                "auto uses matrix_free on CUDA)"
+            )
+        else:
+            engine_desc = f"{engine_est} ({integrator}, {step_bound}, {effective_precision})"
+        mem_label = (
+            "Estimated RAM/VRAM:   " if engine_est == "matrix_free" else "Estimated memory RAM: "
+        )
+        mem_note = (
+            "Estimate covers matrix-free state buffers, histories, timestamps, and workspace."
+            if engine_est == "matrix_free"
+            else "RAM includes history buffers, timestamps and workspace; factorization fill may exceed it."
+        )
         lines = [
             f"PREFLIGHT NUMERICAL ESTIMATE ({stype.upper()})",
+            f"Engine / integrator:   {engine_desc}",
             f"Excitation:            {describe_source(source_type, cfg.get('n_cycles'))}, "
             f"f₀ = {fmt_frequency(float(cfg['f_center']))}",
             f"Analysis max frequency: {fmt_frequency(layout.mesh_frequency)}",
@@ -1275,9 +1356,9 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             f"Duration basis:        {duration_basis}",
             f"Time step:             ~{fmt_time(dt_val)} ({dt_note})",
             f"Estimated step count:  ~{nsteps_est:,} steps",
-            f"Estimated memory RAM:  ~{mem_str} (single state vector: {vec_mem_mb:.1f} MB)",
+            f"{mem_label} ~{mem_str} (single state vector: {vec_mem_mb:.1f} MB)",
             f"Recorded histories:   ~{history_size_mb:.1f} MB ({n_samples:,} samples, {history_storage})",
-            "RAM includes history buffers, timestamps and workspace; factorization fill may exceed it.",
+            mem_note,
         ]
         if history_storage == "disk":
             lines.extend(
@@ -1287,7 +1368,15 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                 ]
             )
         if stype == "explicit":
-            lines.append("Explicit Δt is finalized from the assembled operator bound.")
+            if engine_est == "matrix_free" and step_bound == "lanczos":
+                lines.append(
+                    "Explicit Δt is finalized from the matrix-free Lanczos spectral bound "
+                    "(typically larger than element/Gershgorin)."
+                )
+            elif engine_est == "matrix_free":
+                lines.append("Explicit Δt is finalized from the matrix-free operator bound.")
+            else:
+                lines.append("Explicit Δt is finalized from the assembled operator bound.")
         if _free_isotropic_plate(summary) is None and summary["structure_mode"] != "halfspace":
             lines.append(
                 "Validate mesh convergence and arrival coverage for the guided modes of interest."
