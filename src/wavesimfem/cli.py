@@ -202,6 +202,13 @@ def build_parser() -> argparse.ArgumentParser:
             help=f"Dispersion plot {what}; SI number (Hz, rad/m) or with a unit, e.g. {example}",
         )
     parser.add_argument(
+        "--inspect-mesh",
+        type=str,
+        default=None,
+        metavar="PATH",
+        help="Inspect a 2D Gmsh .msh or CAD (.step/.iges/.brep) file and exit",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print preflight mesh, DOF, time-step, and memory estimates, then exit "
@@ -281,6 +288,20 @@ def main(argv: Sequence[str] | None = None) -> None:
             log(f"Template configuration file created: {args.generate_config}")
             return
 
+        # Fast mesh/CAD inspection path
+        if args.inspect_mesh:
+            try:
+                from wavesimfem.meshing import inspect_mesh
+
+                info = inspect_mesh(args.inspect_mesh)
+            except (ImportError, OSError, ValueError, RuntimeError) as exc:
+                _exit_with_error(
+                    f"cannot inspect mesh: {exc}", EXIT_USAGE, exc=exc, verbose=args.verbose
+                )
+            for k, v in info.items():
+                log(f"  {k}: {v}")
+            return
+
         # A configuration file is mandatory for simulation and dry runs
         if not args.config and (args.dry_run or not args.postprocess):
             if args.dry_run:
@@ -349,6 +370,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                 _exit_with_error(str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose)
 
         # Step 2: Signal Processing
+        if will_postprocess and str(cfg.get("mesh_source", "layered")) != "layered":
+            log(
+                "  Skipping layered 1D dispersion/Lamb post-processing for unstructured mesh; "
+                "use wavesimfem.scattering for scattered-field and polar analysis."
+            )
+            will_postprocess = False
+
         if will_postprocess:
             try:
                 from wavesimfem.analysis import plot_full_analysis

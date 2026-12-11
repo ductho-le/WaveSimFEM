@@ -29,14 +29,20 @@ python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 
 # Install WaveSimFEM in editable mode with dev & test tooling
-pip install -e ".[dev]"
+python -m pip install -e ".[gmsh,dev]"
 
 # Optional: NVIDIA CUDA GPU support
-pip install -e ".[cuda,dev]"
+python -m pip install -e ".[cuda,gmsh,dev]"
 
 # Install pre-commit hooks (recommended for all contributors)
 pre-commit install
 ```
+
+Conda users may use `conda create -n wavesim python=3.11 pip -y` and
+`conda activate wavesim` instead of the virtual-environment commands.
+The optional Gmsh extra enables CAD/irregular-domain tests. On Ubuntu/Debian,
+install `libglu1-mesa` if the Gmsh library requires it. Without Gmsh or an NVIDIA
+GPU, relevant tests skip; inspect the skip summary before claiming full validation.
 
 ### Verify Installation
 
@@ -126,7 +132,7 @@ rm -rf "$SMOKE_DIR"
 
 - **Every push to `main`, Pull Request, weekly schedule, and release tag** runs
   the pure-`pip` workflow in [`tests.yml`](workflows/tests.yml): Ruff lint &
-  format checks, full CPU pytest matrix on Python 3.11 & 3.12 with coverage,
+   format checks, full CPU pytest matrix on Python 3.11 & 3.12 with coverage and Gmsh,
   CLI `--dry-run` checks across bundled configs, wheel/sdist build, `twine
   check --strict`, and isolated `smoke_installed.py` verification from outside
   the checkout.
@@ -145,8 +151,9 @@ rm -rf "$SMOKE_DIR"
 
 When contributing a new configuration under [`configs/`](../configs/):
 
-- Follow the header, unit, and explicit-mesh (`mesh.nx`, `mesh.ny_per_region`)
-  conventions documented in [`configs/README.md`](../configs/README.md).
+- Follow the header, unit, and mesh conventions documented in
+  [`configs/README.md`](../configs/README.md). Layered models use `mesh.nx` and
+  `mesh.ny_per_region`; custom models specify their source, geometry, and sizing.
 - Verify dry-run sizing with `wavesim -c configs/<your_file>.yaml --dry-run`.
 - Ensure the configuration passes `tests/solvers/test_examples.py` and uses
   `output.usetex: false` unless testing external LaTeX output explicitly.

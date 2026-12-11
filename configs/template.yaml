@@ -91,7 +91,9 @@ solver:
   integrator: rk4
 
   # Explicit spectral-bound method: gershgorin (default, certified) or
-  # lanczos (tight matrix-free spectral norm capped by Gershgorin).
+  # lanczos (spectral estimate capped by Gershgorin). On the CSR engine,
+  # independent sparse norm bounds certify any tightening; excessive sparse
+  # product fill falls back to Gershgorin rather than trusting a Ritz estimate.
   step_bound: gershgorin
 
   # Record physical fluid pressure and kinetic energy diagnostics at every
@@ -118,6 +120,7 @@ structure:
   #   halfspace: halfspace (surface y=0, material extends downward)
   #   plate_on_halfspace: layers + substrate
   #   plate_in_halfspaces: layers + substrate + superstrate
+  #   custom_mesh: regions (for mesh.source: msh | cad | parametric_defect; optional cracks, parametric)
   # The framework default mode is N_layers; this template explicitly chooses 1_layer.
   # Plates start at y=0; their loaded surface is y=sum(layer thicknesses).
   # With a superstrate, the load remains at the upper plate/halfspace interface.
@@ -220,6 +223,8 @@ absorbing_boundaries:
   # Stiffness damping beta disproportionately damps high frequencies and can cap
   # explicit dt. Reduce it if preflight identifies a damping-limited step.
   # Zero disables the corresponding term, not material viscosity Cv.
+  # Optional irregular-mesh absorbing boundary settings (used when mesh.source != layered):
+  # type: radial | box | regions | none; radial / box / regions dicts; solid_boundaries mapping.
   alpha: null
   beta: null
 
@@ -241,6 +246,9 @@ excitation:
   source_boundary: auto        # auto | top | bottom | left | right | interface
   source_y: null               # [m] Required for interface traction
   source_region: null          # Required acoustic_volume region or selected interface side
+  # Optional irregular-mesh source settings (used when mesh.source != layered):
+  # source_physical_group: "top"; source_orientation: global|normal|inward_normal|tangent
+  # source_center: [0.0, 0.0]; spatial_profile: gaussian|uniform
   # ricker (default): broadband dispersion maps; tone_burst: Hann-windowed sine
   # for selective excitation and individual packet tracking.
   source_type: ricker
@@ -277,6 +285,20 @@ mesh:
   # nx = ceil(Lx/dx_target); ny_i = ceil(thickness_i/dy_target_i).
   # Confirm by increasing ALL relevant counts and comparing phase/dispersion;
   # the heuristic is not an accuracy guarantee for every mode or material.
+  # Optional irregular/CAD/Gmsh mesh settings (default source: layered):
+  # source: layered | msh | cad | parametric_defect; file: path/to/mesh.msh|.step
+  # element_type: quad | triangle; lumping: auto | gll | row_sum | hrz
+  # cad_units: M; unit_scale: 1.0; mesh_size: 1.0e-3; defect_mesh_size: 0.5e-3; save_mesh: false
+  # CAD entity tags from --inspect-mesh (before fragmentation), mapped to physical names:
+  # region_surfaces: {solid: [1]}; boundary_curves: {loaded: [2], clamped: [4]}
+  # structure.regions[].physical_tag is a physical group tag, NOT a CAD surface tag.
+  # region_surfaces must cover all CAD surfaces exactly once, without material overlaps.
+  # Cracks: auto opens exterior endpoints and preserves shared internal tips.
+  # MSH cracks require an unsplit embedded curve physical_group. Do not request
+  # splitting again when loading an already cracked mesh; omit structure.cracks.
+  # fluid_bc: pressure_release eliminates pressure on both split crack faces.
+  # For curved boundary sources, source_center is optional: defaults project onto the selected edge.
+  # Interior Gaussian sources require source_center (or both source_x and source_y).
   nx: 640                      # Active case: 140 mm total length / 640
   ny_per_region: [6]            # Six Q2 rows across the 1 mm plate
   # Lagrange degree, 1 (Q1) or 2 (Q2, default).
@@ -302,6 +324,7 @@ sensors:
   # interfaces to select a side, especially for discontinuous particle velocity.
   observable: auto             # auto | displacement | velocity | pressure | particle_velocity
   region: null                 # Material region name
+  # Optional 2D unstructured receiver settings: points: [[x0, y0], ...]; layout: {type: circle|arc|line, ...}
   # lambda_ref below is the centre-frequency sizing wavelength; lambda_band is
   # its counterpart at max_frequency. Both include min_wavelength when supplied;
   # the free isotropic plate estimate also accounts for A0.

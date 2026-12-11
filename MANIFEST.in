@@ -1,6 +1,6 @@
 include LICENSE README.md CHANGELOG.md CITATION.cff pyproject.toml
 include .pre-commit-config.yaml
-recursive-include .github *.md
+recursive-include .github *.md *.yml
 recursive-include assets *.svg
 recursive-include configs *.yaml *.md
 recursive-include notebooks *.ipynb

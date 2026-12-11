@@ -8,19 +8,21 @@ abstract: >-
   elastic wave propagation in layered media, including guided and surface waves
   (Lamb, Rayleigh, leaky and Scholte/interface waves) in layered plates and
   halfspaces with isotropic, anisotropic and Kelvin-Voigt viscoelastic solids
-  coupled to inviscid acoustic (pressure) fluids. It provides fused Q1/Q2
+  coupled to inviscid acoustic (pressure) fluids. It also supports standalone
+  Gmsh/CAD and parametric irregular 2D domains with curved elements and cracks.
+  It provides fused Q1/Q2
   matrix-free CUDA/CPU explicit RK4 and central-difference solvers with CUDA
   Graphs and batched 3D-grid sweeps, coupling-inclusive Gershgorin and Lanczos
   stability bounds, pure-SciPy consistent-mass implicit Newmark-beta solvers,
-  absorbing sponge layers, exact point sensors, native binary VTK (.vtr/.pvd)
+  absorbing sponge layers, exact point sensors, native binary VTK (.vtr/.vtu/.pvd)
   export, and 2D FFT dispersion analysis from seismic to ultrasonic scales.
 authors:
   - family-names: "Le"
     given-names: "Ductho"
     orcid: "https://orcid.org/0000-0002-3073-1416"
     affiliation: "School of Biomedical Engineering, International University, Viet Nam National University Ho Chi Minh City"
-version: 1.1.0
-date-released: 2026-12-09
+version: 1.1.1
+date-released: 2026-12-11
 doi: "10.5281/zenodo.24423592"
 license: MIT
 repository-code: "https://github.com/ductho-le/WaveSimFEM"

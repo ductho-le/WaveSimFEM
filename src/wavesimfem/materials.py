@@ -30,6 +30,7 @@ STRUCTURE_MODES = (
     "halfspace",
     "plate_on_halfspace",
     "plate_in_halfspaces",
+    "custom_mesh",
 )
 MATERIAL_MODELS = ("isotropic", "anisotropic", "viscoelastic", "fluid")
 FLUID_SHEAR_RATIO = 0.01
@@ -49,6 +50,8 @@ REGION_KEYS = frozenset(
         "fluid_shear_reg",
         "fluid_formulation",
         "absorb_depth",
+        "physical_tag",
+        "is_sponge_region",
         *_FLUID_SPEED_KEYS,
         *_FLUID_BULK_KEYS,
     }
@@ -154,6 +157,8 @@ def canonicalize_mode(mode_str: str | None) -> str:
         k in s for k in ("between_2_halfspaces", "between_halfspaces", "in_halfspaces", "embedded")
     ):
         return "plate_in_halfspaces"
+    if s in ("custom_mesh", "custom", "unstructured", "cad", "gmsh"):
+        return "custom_mesh"
     raise ValueError(
         f"Unknown structure_mode '{mode_str}'. Choose from: {', '.join(STRUCTURE_MODES)}."
     )
@@ -215,6 +220,8 @@ def _normalize_region(
     is_halfspace: bool,
     halfspace_type: str | None,
     y_bot: float,
+    *,
+    require_thickness: bool = True,
 ) -> dict[str, Any]:
     """Validate one subdomain region and precompute its material constants."""
     if not isinstance(item, Mapping):
@@ -234,9 +241,12 @@ def _normalize_region(
     if "absorb_depth" in item and not is_halfspace:
         raise ValueError(f"Region '{name}': 'absorb_depth' is only valid for halfspaces")
 
-    h = _region_float(item, "thickness", name)
-    if h <= 0:
-        raise ValueError(f"Region '{name}' thickness must be positive, got {h}")
+    if require_thickness or item.get("thickness") is not None:
+        h = _region_float(item, "thickness", name)
+        if h <= 0:
+            raise ValueError(f"Region '{name}' thickness must be positive, got {h}")
+    else:
+        h = 0.0
     rho = _region_float(item, "rho", name)
     if rho <= 0:
         raise ValueError(f"Region '{name}' density rho must be positive, got {rho}")
@@ -274,6 +284,10 @@ def _normalize_region(
         "is_acoustic": False,
         "is_legacy_fluid": False,
     }
+    if item.get("physical_tag") is not None:
+        entry["physical_tag"] = int(item["physical_tag"])
+    if item.get("is_sponge_region"):
+        entry["is_sponge_region"] = True
 
     if model == "fluid":
         speed_keys = [k for k in _FLUID_SPEED_KEYS if k in item]
@@ -424,13 +438,78 @@ def normalize_structure(
     halfspace_input: dict[str, Any] | None = None,
     bottom_hs_input: dict[str, Any] | None = None,
     top_hs_input: dict[str, Any] | None = None,
+    regions_input: list[dict[str, Any]] | None = None,
+    parametric_input: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Normalize plates, a pristine halfspace, or plate-halfspace systems.
+    """Normalize plates, a pristine halfspace, plate-halfspace, or custom-mesh systems.
 
     Returns a summary dictionary with all regions ordered bottom-to-top, the
     domain extents, and wave-speed bounds used for mesh and time-step sizing.
     """
     mode = canonicalize_mode(mode or "N_layers")
+
+    if mode == "custom_mesh":
+        if not regions_input or not isinstance(regions_input, list):
+            raise ValueError(
+                "structure.mode is 'custom_mesh', so structure.regions must be a non-empty list."
+            )
+        norm_regions: list[dict[str, Any]] = []
+        for idx, reg in enumerate(regions_input):
+            entry = _normalize_region(
+                reg,
+                f"Region {idx + 1}",
+                "Custom Region",
+                False,
+                None,
+                0.0,
+                require_thickness=False,
+            )
+            entry["tag"] = int(entry.get("physical_tag", idx + 1))
+            norm_regions.append(entry)
+        first = norm_regions[0]
+        # Characteristic vertical extent before external mesh loading
+        y_min_est, y_max_est = 0.0, 1.0
+        if isinstance(parametric_input, Mapping):
+            geom = str(parametric_input.get("geometry", "")).strip().lower()
+            if geom == "cylinder_in_fluid" and "radius_outer" in parametric_input:
+                r_out = float(parametric_input["radius_outer"])
+                center = parametric_input.get("center", (0.0, 0.0))
+                cy = (
+                    float(center[1])
+                    if isinstance(center, (list, tuple)) and len(center) == 2
+                    else 0.0
+                )
+                y_min_est, y_max_est = cy - r_out, cy + r_out
+            elif geom == "plate_with_defect" and "thickness" in parametric_input:
+                y_min_est, y_max_est = 0.0, float(parametric_input["thickness"])
+            elif geom == "irregular_cavity":
+                y_min_est, y_max_est = 0.0, float(parametric_input.get("height", 1.0))
+        elif sum(r["thickness"] for r in norm_regions) > 0.0:
+            y_min_est, y_max_est = 0.0, float(sum(r["thickness"] for r in norm_regions))
+        h_domain_est = max(y_max_est - y_min_est, 1e-12)
+        return {
+            "structure_mode": mode,
+            "all_regions": norm_regions,
+            "plate_layers": norm_regions,
+            "bottom_halfspace": None,
+            "top_halfspace": None,
+            "has_bottom_halfspace": False,
+            "has_top_halfspace": False,
+            "H_plate": 0.0,
+            "y_min": y_min_est,
+            "y_max": y_max_est,
+            "H_domain": h_domain_est,
+            **_speed_summary(norm_regions, ""),
+            "c_wave_min": min(r["c_physical_min"] for r in norm_regions),
+            "has_fluid": any(r["is_fluid"] for r in norm_regions),
+            "has_acoustic": any(r["is_acoustic"] for r in norm_regions),
+            "has_legacy_fluid": any(r["is_legacy_fluid"] for r in norm_regions),
+            "c_fluid_min": min((r["c_fluid"] for r in norm_regions if r["is_fluid"]), default=None),
+            **_speed_summary(norm_regions, "plate_"),
+            "c_L_plate_top": first["c_L"],
+            "c_T_plate_top": first.get("c_T"),
+            "rho_plate_top": first["rho"],
+        }
 
     if mode == "halfspace":
         if halfspace_input is not None and bottom_hs_input is not None:
@@ -602,6 +681,8 @@ def structure_from_config(cfg: Mapping[str, Any], mode: str | None = None) -> di
         halfspace_input=cfg.get("halfspace"),
         bottom_hs_input=cfg.get("bottom_halfspace"),
         top_hs_input=cfg.get("top_halfspace"),
+        regions_input=cfg.get("regions"),
+        parametric_input=cfg.get("parametric"),
     )
 
 
@@ -1132,6 +1213,30 @@ def restricted_field_dof_counts(
 def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
     """Report the configured mesh and estimate time steps, DOFs, and memory."""
     summary = structure_from_config(cfg)
+    if str(cfg.get("mesh_source", "layered")) != "layered":
+        stype = str(cfg.get("solver_type", "explicit")).upper()
+        source_type = str(cfg.get("source_type") or "ricker")
+        source_kind = str(cfg.get("source_kind") or "traction")
+        if rank == 0:
+            log(
+                format_banner_box(
+                    [
+                        f"PREFLIGHT NUMERICAL ESTIMATE ({stype} — unstructured {cfg.get('mesh_source')})",
+                        f"Excitation:    {source_kind} ({describe_source(source_type, cfg.get('n_cycles'))}, "
+                        f"f₀ = {fmt_frequency(float(cfg['f_center']))})",
+                        f"Element type:  {cfg.get('element_type', 'quad')} (degree={cfg.get('degree', 2)})",
+                        f"Regions:       {', '.join(r['name'] for r in summary['all_regions'])}",
+                        "Exact DOFs and stability limit are computed from assembled operators.",
+                    ]
+                )
+            )
+        return {
+            "geometry_mode": "unstructured",
+            "mesh_source": str(cfg.get("mesh_source")),
+            "degree": int(cfg.get("degree", 2)),
+            "dt_stability_status": "advisory_unstructured_requires_assembled_check",
+            "warnings": [],
+        }
     layout = compute_mesh_layout(cfg, summary)
     degree = int(cfg.get("degree", 2))
     dim = 2

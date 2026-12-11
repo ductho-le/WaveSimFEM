@@ -55,6 +55,7 @@ from wavesimfem.sparse_ops import (
     SparseWaveOperators,
     assemble_sparse_operators,
     coupled_bounds_from_sparse,
+    coupled_lanczos_bounds_from_sparse,
 )
 from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore, all_finite_history
 from wavesimfem.units import fmt_length, fmt_time
@@ -79,10 +80,18 @@ __all__ = [
 ]
 
 
-def build_problem(
-    cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
-) -> StructuredWaveModel:
-    """Build a standalone :class:`StructuredWaveModel` from a resolved configuration."""
+def build_problem(cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None) -> Any:
+    """Build a standalone :class:`StructuredWaveModel` or :class:`UnstructuredWaveModel`."""
+    mesh_source = str(cfg.get("mesh_source", "layered")).strip().lower()
+    if mesh_source != "layered":
+        from wavesimfem.geometry_spec import parse_irregular_spec
+        from wavesimfem.meshing import build_mesh_from_spec
+        from wavesimfem.unstructured_ops import build_unstructured_model
+
+        resolved_summary = summary if summary is not None else structure_from_config(cfg)
+        spec = parse_irregular_spec(cfg, list(resolved_summary["all_regions"]))
+        mesh = build_mesh_from_spec(spec, output_dir=cfg.get("output_dir"))
+        return build_unstructured_model(cfg, resolved_summary, spec, mesh)
     return build_matrix_free_model(cfg, summary)
 
 
@@ -105,6 +114,7 @@ def _resolve_device(
 
 def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceInfo | None) -> str:
     """Resolve the execution engine (``'matrix_free'``, ``'csr'``, or ``'scipy'`` for implicit)."""
+    is_unstructured = str(cfg.get("mesh_source", "layered")).strip().lower() != "layered"
     requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
@@ -122,6 +132,18 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
                 "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
             )
         return "scipy"
+    if is_unstructured:
+        if requested == "matrix_free":
+            raise ValueError(
+                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or "
+                "'csr' for unstructured/CAD/Gmsh meshes."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' is currently supported on layered matrix_free runs; "
+                "use integrator='rk4' for unstructured meshes."
+            )
+        return "csr"
     if requested == "csr":
         if step_bound == "lanczos":
             raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
@@ -144,23 +166,28 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
 
 
 def solve_implicit(
-    problem: StructuredWaveModel,
+    problem: Any,
     ops: SparseWaveOperators | None = None,
     *,
     history_store: HistoryStore | None = None,
     quiet: bool = False,
     vtk_writer: Any | None = None,
 ) -> SolveResult | AcousticSolveResult:
-    """Solve a :class:`StructuredWaveModel` using pure-SciPy consistent-mass Newmark-beta."""
+    """Solve a structured or unstructured wave model via consistent-mass Newmark-beta."""
     cfg = problem.cfg
     want_vtk = bool(cfg.get("write_vtk", False) or cfg.get("write_vtx", False))
     with contextlib.ExitStack() as stack:
         active_vtk = vtk_writer
         if active_vtk is None and want_vtk:
-            from wavesimfem.vtk_export import StructuredVTKWriter
+            from wavesimfem.vtk_export import StructuredVTKWriter, UnstructuredVTKWriter
 
             out_dir = cfg.get("output_dir") or "results_wavesim_implicit"
-            active_vtk = stack.enter_context(StructuredVTKWriter(out_dir, problem))
+            writer_cls = (
+                UnstructuredVTKWriter
+                if getattr(problem, "is_unstructured", False)
+                else StructuredVTKWriter
+            )
+            active_vtk = stack.enter_context(writer_cls(out_dir, problem))
         return _solve_implicit_native(
             problem,
             ops,
@@ -171,7 +198,7 @@ def solve_implicit(
 
 
 def solve_explicit_csr(
-    model: StructuredWaveModel,
+    model: Any,
     ops: SparseWaveOperators | None = None,
     *,
     device: DeviceInfo | str | None = None,
@@ -179,15 +206,16 @@ def solve_explicit_csr(
     quiet: bool = False,
     vtk_writer: Any | None = None,
 ) -> SolveResult | AcousticSolveResult:
-    """Solve a :class:`StructuredWaveModel` using pure-SciPy/CuPy explicit CSR RK4."""
+    """Solve a structured or unstructured model using pure-SciPy/CuPy explicit CSR RK4."""
     cfg = model.cfg
+    is_unstruct = bool(getattr(model, "is_unstructured", False))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
     step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
     if integrator == "central_diff":
         raise ValueError(
             "engine='csr' supports RK4 only; use engine='matrix_free' or 'auto' for integrator='central_diff'."
         )
-    if step_bound == "lanczos":
+    if step_bound == "lanczos" and not is_unstruct:
         raise ValueError(
             "engine='csr' uses Gershgorin bounds only; use engine='matrix_free' or 'auto' for step_bound='lanczos'."
         )
@@ -201,8 +229,19 @@ def solve_explicit_csr(
         )
 
     t_setup = pytime.perf_counter()
-    sparse_ops = ops if ops is not None else assemble_sparse_operators(model)
-    bounds = coupled_bounds_from_sparse(sparse_ops)
+    if ops is not None:
+        sparse_ops = ops
+    elif is_unstruct:
+        from wavesimfem.unstructured_ops import assemble_unstructured_operators
+
+        sparse_ops = assemble_unstructured_operators(model)
+    else:
+        sparse_ops = assemble_sparse_operators(model)
+    backend = make_backend(dev, cfg["precision"], None if quiet else log)
+    if step_bound == "lanczos":
+        bounds = coupled_lanczos_bounds_from_sparse(sparse_ops, backend=backend)
+    else:
+        bounds = coupled_bounds_from_sparse(sparse_ops)
     dt_limit = float(bounds["dt_limit"])
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
@@ -210,7 +249,6 @@ def solve_explicit_csr(
             f"Requested dt={requested_dt:g} exceeds the RK4 stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
-    backend = make_backend(dev, cfg["precision"], None if quiet else log)
     setup_seconds = pytime.perf_counter() - t_setup
 
     omega_max = math.sqrt(bounds["stiffness"])
@@ -255,10 +293,11 @@ def solve_explicit_csr(
     with contextlib.ExitStack() as vtk_stack:
         active_vtk = vtk_writer
         if active_vtk is None and want_vtk:
-            from wavesimfem.vtk_export import StructuredVTKWriter
+            from wavesimfem.vtk_export import StructuredVTKWriter, UnstructuredVTKWriter
 
             out_dir = cfg.get("output_dir") or "results_wavesim_explicit"
-            active_vtk = vtk_stack.enter_context(StructuredVTKWriter(out_dir, model))
+            writer_cls = UnstructuredVTKWriter if is_unstruct else StructuredVTKWriter
+            active_vtk = vtk_stack.enter_context(writer_cls(out_dir, model))
 
         if not model.field_layout:
             source_fn = compile_source(
@@ -304,7 +343,9 @@ def solve_explicit_csr(
                 history_callback=_record_disk if disk_history else None,
                 retain_history=not disk_history,
                 vtk_writer=active_vtk,
-                solid_grid_shape=(model.Ny_s, model.Nx),
+                solid_grid_shape=None if is_unstruct else (model.Ny_s, model.Nx),
+                solid_free_idx=model.free_s_idx if is_unstruct else None,
+                n_solid_all_dofs=model.n_solid_all_dofs if is_unstruct else None,
             )
             sx_out = sensor_x if disk_history else res.sensor_data_x
             sy_out = sensor_y if disk_history else res.sensor_data_y
@@ -323,7 +364,7 @@ def solve_explicit_csr(
                     "engine": backend.name,
                     "device": dev.device,
                     "precision": backend.dtype.name,
-                    "step_bound": "gershgorin",
+                    "step_bound": step_bound,
                     "cuda_graphs": False,
                     "record_energy": record_energy,
                     "stiffness_bound": float(bounds["stiffness"]),
@@ -372,7 +413,7 @@ def solve_explicit_csr(
             "engine": backend.name,
             "device": dev.device,
             "precision": backend.dtype.name,
-            "step_bound": "gershgorin",
+            "step_bound": step_bound,
             "cuda_graphs": False,
             "record_energy": record_energy,
             "stiffness_bound": float(bounds["stiffness"]),
@@ -478,20 +519,37 @@ def run_simulation(
     preflight_estimate({**resolved, "engine": engine, "device": dev_label}, rank=0)
 
     t_build = pytime.perf_counter()
-    model = build_matrix_free_model(resolved, summary)
+    model = build_problem(resolved, summary)
+    if getattr(model, "is_unstructured", False):
+        # Publish the same resolved source used for elimination and assembly so
+        # archived configs reproduce inferred boundary positions exactly.
+        for key in ("source_center", "source_x", "source_y", "source_physical_group"):
+            resolved[key] = model.cfg.get(key)
     build_seconds = pytime.perf_counter() - t_build
     layout = model.layout
     log(f"  Excitation: {describe_source(resolved['source_type'], resolved.get('n_cycles'))}")
-    log(f"  Element size dx = {fmt_length(layout.h_x)}")
-    log(f"  Element sizes dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}")
-    log(f"  Mesh: {layout.nx} × {layout.ny} elements, ny_per_region = {layout.ny_per_region}")
-    log(f"  DOFs: {model.ndofs_global} global (model build {build_seconds * 1e3:.1f} ms)")
-    if len(model.sensor_x) > 0:
+    if getattr(model, "is_unstructured", False):
+        q = model.mesh.quality
         log(
-            f"  Sensors: {len(model.sensor_x)} at y = {fmt_length(model.sensor_y)}, "
-            f"x = {fmt_length(model.sensor_x[0])} … {fmt_length(model.sensor_x[-1])}; "
-            f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(resolved['source_x'])}"
+            f"  Unstructured mesh: {q.cell_type}, {q.n_cells} cells, {q.n_nodes} nodes, "
+            f"h in [{fmt_length(q.h_min)}, {fmt_length(q.h_max)}]"
         )
+        log(f"  DOFs: {model.ndofs_global} global (mesh build {build_seconds * 1e3:.1f} ms)")
+        if len(model.sensor_coords) > 0:
+            log(f"  Sensors: {len(model.sensor_coords)} ({model.spec.sensors.layout} layout)")
+    else:
+        log(f"  Element size dx = {fmt_length(layout.h_x)}")
+        log(
+            f"  Element sizes dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}"
+        )
+        log(f"  Mesh: {layout.nx} × {layout.ny} elements, ny_per_region = {layout.ny_per_region}")
+        log(f"  DOFs: {model.ndofs_global} global (model build {build_seconds * 1e3:.1f} ms)")
+        if len(model.sensor_x) > 0:
+            log(
+                f"  Sensors: {len(model.sensor_x)} at y = {fmt_length(model.sensor_y)}, "
+                f"x = {fmt_length(model.sensor_x[0])} … {fmt_length(model.sensor_x[-1])}; "
+                f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(resolved['source_x'])}"
+            )
     os.makedirs(out_dir, exist_ok=True)
 
     with HistoryStore(resolved["history_storage"], directory=out_dir) as histories:

@@ -252,7 +252,7 @@ def _precompute_source_table(
     t_stages = (steps[:, None] + c_stage[None, :]) * dt  # (n_steps, n_stages)
     source_kind = cfg.get("source_kind", "traction")
 
-    if not field_layout or source_kind == "traction":
+    if not field_layout or source_kind in ("traction", "body_force"):
         amp = float(cfg["traction_max"])
         if amp == 0.0:
             g = np.zeros_like(t_stages)

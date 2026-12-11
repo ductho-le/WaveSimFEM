@@ -617,7 +617,7 @@ def test_anisotropic_layer_bounds_match_isotropic_equivalent():
 
 
 def test_readme_yaml_example_is_valid_config():
-    """The 'Configuration at a Glance' YAML snippet in README.md must parse and validate."""
+    """Complete README examples validate; labeled configuration fragments are not models."""
     import re
     from pathlib import Path
 
@@ -626,10 +626,12 @@ def test_readme_yaml_example_is_valid_config():
     readme = (Path(__file__).resolve().parents[2] / "README.md").read_text(encoding="utf-8")
     blocks = re.findall(r"```yaml\n(.*?)```", readme, flags=re.DOTALL)
     assert blocks, "Expected at least one ```yaml block in README.md"
-    for block in blocks:
-        resolved = parse_and_resolve_config(custom_cfg=yaml.safe_load(block))
-        assert resolved["structure_mode"] == "1_layer"
-        assert resolved["n_sensors"] == 64
+    complete = [cfg for block in blocks if "solver" in (cfg := yaml.safe_load(block))]
+    assert complete, "Expected at least one complete simulation configuration"
+    for cfg in complete:
+        resolved = parse_and_resolve_config(custom_cfg=cfg)
+        assert resolved["structure_mode"] == cfg["structure"]["mode"]
+        assert resolved["sensor_observable"] == cfg["sensors"]["observable"]
 
 
 def test_sensor_placement_and_observable_compatibility_checked_at_config_time():

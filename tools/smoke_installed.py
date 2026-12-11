@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -174,7 +175,43 @@ def _check_python_api() -> str:
             if res.sensor_data_y is None or not np.all(np.isfinite(res.sensor_data_y)):
                 raise RuntimeError("Batched sweep produced invalid sensor output")
 
+        # Optional Gmsh installation must exercise the packaged irregular path,
+        # not merely import its modules. The base wheel remains Gmsh-free.
+        if importlib.util.find_spec("gmsh") is not None:
+            _check_irregular(tmp_path / "irregular")
+
     return wavesimfem.__version__
+
+
+def _check_irregular(out_dir: Path) -> None:
+    import wavesimfem as ws
+
+    cfg = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+            "parametric": {
+                "geometry": "plate_with_defect",
+                "length": 0.02,
+                "thickness": 0.004,
+                "h_mesh": 0.003,
+            },
+        },
+        "mesh": {"source": "parametric_defect", "degree": 1, "save_mesh": True},
+        "excitation": {"f_center": 250e3},
+        "sensors": {"observable": "displacement", "points": [[0.01, 0.002]]},
+        "postprocess": {"run_postprocess": False},
+        "output": {"output_dir": str(out_dir), "write_vtk": True, "quick_plot": False},
+    }
+    archive, _ = ws.run_simulation(cfg=cfg)
+    with np.load(archive, allow_pickle=False) as data:
+        if data["sensor_coords"].shape != (1, 2) or not np.isfinite(data["sensor_data_y"]).all():
+            raise RuntimeError(
+                "Installed irregular-domain simulation produced invalid receiver data"
+            )
+    if not (out_dir / "mesh.msh").is_file() or not list(out_dir.rglob("*.vtu")):
+        raise RuntimeError("Installed irregular-domain simulation did not save mesh/VTU output")
 
 
 def _check_cli(version: str) -> None:

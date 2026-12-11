@@ -1,0 +1,78 @@
+# WaveSimFEM irregular-domain benchmark: elastic aluminum cylinder in water (Faran 1951)
+# Demonstrates curved isoparametric Q2 fluid-solid coupling, frictionless curved slip,
+# radial quintic absorbing layer, sparse Lanczos explicit RK4, and circular polar receivers.
+#
+# Run:
+#   wavesim -c configs/10_cylinder_faran_scattering.yaml --device auto
+
+solver:
+  type: explicit
+  CFL: 0.8
+  step_bound: lanczos
+  duration: 30.0e-6
+  device: auto
+  precision: double
+  record_energy: true
+
+structure:
+  mode: custom_mesh
+  regions:
+    - name: cylinder
+      material_model: isotropic
+      rho: 2700.0
+      E: 70.0e9
+      nu: 0.33
+    - name: fluid
+      material_model: fluid
+      rho: 1000.0
+      c: 1500.0
+  parametric:
+    geometry: cylinder_in_fluid
+    radius_cylinder: 5.0e-3
+    radius_outer: 42.0e-3
+    radius_inner_sponge: 24.0e-3
+    h_cylinder: 0.8e-3
+    h_fluid: 0.8e-3
+    h_outer: 1.6e-3
+
+mesh:
+  source: parametric_defect
+  element_type: quad
+  degree: 2
+  lumping: gll
+  save_mesh: false
+
+absorbing_boundaries:
+  type: radial
+  radial:
+    center: [0.0, 0.0]
+    r_in: 24.0e-3
+    r_out: 42.0e-3
+
+excitation:
+  source_kind: acoustic_volume
+  source_type: ricker
+  f_center: 250.0e3
+  source_amplitude: 1.0
+  source_center: [-16.0e-3, 0.0]
+  excitation_width: 3.0e-3
+  source_region: fluid
+
+sensors:
+  observable: pressure
+  region: fluid
+  layout:
+    type: circle
+    center: [0.0, 0.0]
+    radius: 10.0e-3
+    n_sensors: 36
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_10_cylinder_faran
+  write_vtk: false
+  target_snapshots: 40
+  quick_plot: false
+
+postprocess:
+  run_postprocess: false

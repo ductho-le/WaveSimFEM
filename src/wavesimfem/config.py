@@ -70,8 +70,18 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         "superstrate": "superstrate",
         "bottom_halfspace": "bottom_halfspace",
         "top_halfspace": "top_halfspace",
+        "regions": "regions",
+        "cracks": "cracks",
+        "parametric": "parametric",
     },
-    "absorbing_boundaries": {"alpha": "absorb_alpha", "beta": "absorb_beta"},
+    "absorbing_boundaries": {
+        "alpha": "absorb_alpha",
+        "beta": "absorb_beta",
+        "type": "absorb_type",
+        "box": "absorb_box",
+        "radial": "absorb_radial",
+        "regions": "absorb_regions",
+    },
     "excitation": {
         k: k
         for k in (
@@ -88,24 +98,43 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
             "source_boundary",
             "source_y",
             "source_region",
+            "source_physical_group",
+            "source_orientation",
+            "source_center",
+            "spatial_profile",
         )
     },
     "mesh": {
-        k: k
-        for k in (
-            "nx",
-            "ny_per_region",
-            "degree",
-            "max_frequency",
-            "min_frequency",
-            "min_wavelength",
-        )
+        **{
+            k: k
+            for k in (
+                "nx",
+                "ny_per_region",
+                "degree",
+                "max_frequency",
+                "min_frequency",
+                "min_wavelength",
+                "element_type",
+                "lumping",
+                "cad_units",
+                "unit_scale",
+                "mesh_size",
+                "defect_mesh_size",
+                "save_mesh",
+                "region_surfaces",
+                "boundary_curves",
+            )
+        },
+        "source": "mesh_source",
+        "file": "mesh_file",
     },
     "sensors": {
         **{k: k for k in ("n_sensors", "sensor_offset", "sensor_pitch", "sensor_y")},
         "sample_rate": "sensor_sample_rate",
         "observable": "sensor_observable",
         "region": "sensor_region",
+        "points": "sensor_points",
+        "layout": "sensor_layout",
     },
     "postprocess": {
         "wave_characterisation": "wave_characterisation",
@@ -144,7 +173,7 @@ PROVENANCE_KEYS = frozenset({"runtime", "load_y", "source_units"})
 FLAT_KEYS = (
     frozenset({flat for section in SECTION_KEYS.values() for flat in section.values()})
     | PROVENANCE_KEYS
-    | {"acoustic_boundaries"}
+    | {"acoustic_boundaries", "solid_boundaries"}
 )
 
 FIGURE_FORMATS = ("png", "pdf", "svg", "eps")
@@ -175,7 +204,32 @@ DEFAULTS: dict[str, Any] = {
     "source_boundary": "auto",
     "source_y": None,
     "source_region": None,
+    "source_physical_group": None,
+    "source_orientation": "global",
+    "source_center": None,
+    "spatial_profile": "gaussian",
     "acoustic_boundaries": {side: "rigid" for side in ("top", "bottom", "left", "right")},
+    "solid_boundaries": None,
+    "mesh_source": "layered",
+    "mesh_file": None,
+    "element_type": "quad",
+    "lumping": "auto",
+    "cad_units": "M",
+    "unit_scale": 1.0,
+    "mesh_size": None,
+    "defect_mesh_size": None,
+    "save_mesh": False,
+    "region_surfaces": None,
+    "boundary_curves": None,
+    "absorb_type": None,
+    "absorb_box": None,
+    "absorb_radial": None,
+    "absorb_regions": None,
+    "regions": None,
+    "cracks": None,
+    "parametric": None,
+    "sensor_points": None,
+    "sensor_layout": None,
     "n_cycles": None,  # tone_burst only (default DEFAULT_N_CYCLES)
     "traction_max": 1.0e6,
     # λ_ref is the center-frequency sizing wavelength, including A0 for free isotropic
@@ -893,7 +947,136 @@ def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) ->
         cfg["n_sensors"] = count
 
 
+def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
+    """Validate an unstructured/CAD/Gmsh/parametric configuration without layered assumptions."""
+    from wavesimfem.geometry_spec import parse_irregular_spec
+
+    if cfg.get("f_center") is None:
+        raise ValueError(f"Configuration '{source}' must specify 'f_center'.")
+    _float(cfg, "f_center", positive=True)
+    if cfg["solver_type"] == "explicit" and cfg.get("CFL") is None:
+        raise ValueError(f"Configuration '{source}' must specify 'solver.CFL' for explicit runs.")
+    if cfg.get("CFL") is not None and _float(cfg, "CFL", positive=True) > 1:
+        raise ValueError("CFL must be in (0, 1] (fraction of the explicit stability limit)")
+    if _float(cfg, "steps_per_period", positive=True) < MIN_STEPS_PER_PERIOD:
+        raise ValueError(
+            f"'steps_per_period' must be >= {MIN_STEPS_PER_PERIOD:g}, got {cfg['steps_per_period']}"
+        )
+    for key in ("dt", "duration", "excitation_width"):
+        if cfg.get(key) is not None:
+            _float(cfg, key, positive=True)
+    for key in ("max_frequency", "min_frequency"):
+        if cfg.get(key) is None:
+            continue
+        freq = parse_quantity(cfg[key], "frequency")
+        if not freq > 0:
+            raise ValueError(f"'mesh.{key}' must be positive, got {freq}")
+        cfg[key] = freq
+    if cfg.get("sensor_sample_rate") is not None:
+        rate = parse_quantity(cfg["sensor_sample_rate"], "frequency")
+        if not rate > 0:
+            raise ValueError(f"'sensors.sample_rate' must be positive, got {rate}")
+        cfg["sensor_sample_rate"] = rate
+    _int(cfg, "target_snapshots", 1)
+    _int(cfg, "degree", 1)
+    if cfg["degree"] not in (1, 2):
+        raise ValueError(f"'degree' must be 1 or 2 for unstructured meshes, got {cfg['degree']!r}")
+    for key in ("source_fx", "source_fy", "traction_max"):
+        _float(cfg, key)
+    for key in ("source_x", "source_y"):
+        if cfg.get(key) is not None:
+            _float(cfg, key)
+    _resolve_source(cfg)
+
+    kind = str(cfg.get("source_kind", "traction")).strip().lower()
+    valid_kinds = (
+        "traction",
+        "body_force",
+        "acoustic_pressure",
+        "acoustic_normal_acceleration",
+        "acoustic_volume",
+    )
+    if kind not in valid_kinds:
+        raise ValueError(f"source_kind must be one of {valid_kinds}, got {kind!r}")
+    cfg["source_kind"] = kind
+    if kind in ("traction", "body_force"):
+        if cfg.get("source_amplitude") is not None:
+            raise ValueError("Use traction_max for traction/body_force, not source_amplitude")
+        if (
+            (cfg.get("source_orientation", "global") == "global" or kind == "body_force")
+            and cfg["source_fx"] == 0.0
+            and cfg["source_fy"] == 0.0
+        ):
+            raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
+    if cfg.get("spatial_profile") not in ("gaussian", "uniform"):
+        raise ValueError("spatial_profile must be gaussian or uniform")
+    if cfg.get("source_orientation") not in ("global", "normal", "inward_normal", "tangent"):
+        raise ValueError("source_orientation must be global|normal|inward_normal|tangent")
+    if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
+        if cfg.get("source_amplitude") is None:
+            raise ValueError(f"source_kind '{kind}' requires excitation.source_amplitude")
+        _float(cfg, "source_amplitude")
+
+    if cfg.get("structure_mode") == "N_layers" and cfg.get("regions") is not None:
+        cfg["structure_mode"] = "custom_mesh"
+    summary = structure_from_config(cfg)
+
+    # Clear default layered acoustic_boundaries dict if user did not specify custom fluid BCs
+    # on a custom mesh (layered defaults use 'top'/'bottom'/'left'/'right' which may not exist).
+    raw_ab = cfg.get("acoustic_boundaries")
+    if raw_ab == {side: "rigid" for side in ("top", "bottom", "left", "right")}:
+        cfg["acoustic_boundaries"] = {}
+
+    parse_irregular_spec(cfg, list(summary["all_regions"]))
+
+    solver = cfg["solver_type"]
+    engine = cfg["engine"]
+    integrator = cfg["integrator"]
+    step_bound = cfg["step_bound"]
+    if solver == "implicit":
+        if engine in ("matrix_free", "csr"):
+            raise ValueError(
+                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+            )
+        if step_bound == "lanczos":
+            raise ValueError(
+                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+            )
+    else:
+        if engine == "matrix_free":
+            raise ValueError(
+                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or 'csr'."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4'."
+            )
+    beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
+    if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2):
+        raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
+
+    # Fill frequency-scaled sponge weights if omitted
+    f0 = cfg["f_center"]
+    scale = f0 / ABSORB_REFERENCE_FREQUENCY
+    if cfg["absorb_alpha"] is None:
+        cfg["absorb_alpha"] = ABSORB_ALPHA_REF * scale
+    if cfg["absorb_beta"] is None:
+        cfg["absorb_beta"] = ABSORB_BETA_REF / scale
+    for key in ("absorb_alpha", "absorb_beta"):
+        _float(cfg, key, nonneg=True)
+    return summary
+
+
 def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
+    mesh_source = str(cfg.get("mesh_source") or "layered").strip().lower().replace("-", "_")
+    cfg["mesh_source"] = mesh_source
+    if mesh_source != "layered":
+        return _validate_unstructured_simulation(cfg, source)
+
     for key in ("sensing_length", "absorb_length", "f_center"):
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify '{key}'.")

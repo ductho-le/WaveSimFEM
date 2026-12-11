@@ -46,7 +46,7 @@ __all__ = [
 
 def _make_source_coeffs(cfg: Mapping[str, Any]) -> Callable[[float], tuple[float, float, float]]:
     """Return ``t -> (c0, c1, c2)`` matching ``(amp*g, -amp*g'', -amp*g')``."""
-    if cfg.get("source_kind", "traction") == "traction":
+    if cfg.get("source_kind", "traction") in ("traction", "body_force"):
         eval_s = compile_source(
             cfg["source_type"], cfg["f_center"], cfg["traction_max"], cfg.get("n_cycles")
         )
@@ -467,7 +467,14 @@ def solve_implicit(
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, dt_req)
 
     t_setup = pytime.perf_counter()
-    sparse_ops = ops if ops is not None else assemble_sparse_operators(model)
+    if ops is not None:
+        sparse_ops = ops
+    elif getattr(model, "is_unstructured", False):
+        from wavesimfem.unstructured_ops import assemble_unstructured_operators
+
+        sparse_ops = assemble_unstructured_operators(model)  # type: ignore[arg-type]
+    else:
+        sparse_ops = assemble_sparse_operators(model)
     stepper = ImplicitNewmarkStepper(sparse_ops, dt_val, beta=beta_val, gamma=gamma_val)
     setup_seconds = pytime.perf_counter() - t_setup
 
@@ -495,15 +502,25 @@ def solve_implicit(
     def _emit_vtk(step_idx: int, t_now: float, p_scale: float) -> None:
         if vtk_writer is None:
             return
-        u1 = stepper.u[0::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
-        u2 = stepper.u[1::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
-        v1 = stepper.v[0::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
-        v2 = stepper.v[1::2].reshape(model.Ny_s, model.Nx) if model.Ny_s > 0 else None
-        p_grid = (
-            stepper.full_fluid_fields(p_scale, 0.0)[0].reshape(model.Ny_f, model.Nx)
-            if model.Ny_f > 0
-            else None
-        )
+        is_unstruct = bool(getattr(model, "is_unstructured", False))
+        u1 = u2 = v1 = v2 = None
+        if model.Ny_s > 0:
+            if is_unstruct:
+                u_full = np.zeros(model.n_solid_all_dofs, dtype=np.float64)
+                v_full = np.zeros(model.n_solid_all_dofs, dtype=np.float64)
+                u_full[model.free_s_idx] = stepper.u
+                v_full[model.free_s_idx] = stepper.v
+                u1, u2 = u_full[0::2], u_full[1::2]
+                v1, v2 = v_full[0::2], v_full[1::2]
+            else:
+                u1 = stepper.u[0::2].reshape(model.Ny_s, model.Nx)
+                u2 = stepper.u[1::2].reshape(model.Ny_s, model.Nx)
+                v1 = stepper.v[0::2].reshape(model.Ny_s, model.Nx)
+                v2 = stepper.v[1::2].reshape(model.Ny_s, model.Nx)
+        p_grid = None
+        if model.Ny_f > 0:
+            p_raw = stepper.full_fluid_fields(p_scale, 0.0)[0]
+            p_grid = p_raw if is_unstruct else p_raw.reshape(model.Ny_f, model.Nx)
         vtk_writer.write_step(step_idx, t_now, u1=u1, u2=u2, v1=v1, v2=v2, p=p_grid)
 
     if not quiet:

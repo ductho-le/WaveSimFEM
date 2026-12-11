@@ -15,13 +15,98 @@ Explicit accelerator requests that cannot be honored raise
 
 from __future__ import annotations
 
+import contextlib
+import ctypes
 import importlib.util
 import logging
+import os
 import re
+import sys
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
+
+_CUDA_DLL_DIRS: tuple[str, ...] | None = None
+_CUDA_DLL_DIR_HANDLES: list[Any] = []
+
+
+def _get_win32_path() -> str:
+    k32 = ctypes.windll.kernel32
+    n = int(k32.GetEnvironmentVariableW("PATH", None, 0))
+    if n <= 0:
+        return ""
+    buf = ctypes.create_unicode_buffer(n)
+    k32.GetEnvironmentVariableW("PATH", buf, n)
+    return buf.value
+
+
+def ensure_cuda_dll_directories() -> None:
+    """Register pip-installed NVIDIA CUDA wheel ``bin`` directories on Windows.
+
+    ``cupy-cuda12x[ctk]`` loads ``nvrtc64_*.dll`` via ``cuda-pathfinder``, but
+    NVRTC itself subsequently loads ``nvrtc-builtins64_*.dll`` via standard
+    Win32 ``LoadLibrary`` (which searches the native Win32 ``PATH``). Native
+    extensions such as ``gmsh`` can also truncate the Win32 ``PATH`` without
+    updating Python's ``os.environ``. Registering ``site-packages/nvidia/*/bin``
+    via :func:`os.add_dll_directory` and verifying/restoring the live Win32
+    ``PATH`` keeps standalone ``pip install wavesimfem[cuda]`` working reliably
+    on Windows hosts without a system-wide CUDA Toolkit.
+    """
+    global _CUDA_DLL_DIRS
+    if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
+        return
+
+    if _CUDA_DLL_DIRS is None:
+        discovered: list[str] = []
+        spec = importlib.util.find_spec("nvidia")
+        if spec is not None and spec.submodule_search_locations:
+            seen: set[str] = set()
+            for loc in spec.submodule_search_locations:
+                root = Path(loc)
+                for pattern in ("*/bin", "*/bin/x64"):
+                    for bin_dir in sorted(root.glob(pattern)):
+                        if not bin_dir.is_dir():
+                            continue
+                        resolved = str(bin_dir.resolve())
+                        norm = os.path.normcase(os.path.normpath(resolved))
+                        if norm in seen:
+                            continue
+                        seen.add(norm)
+                        discovered.append(resolved)
+                        try:
+                            _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
+                        except OSError:
+                            logger.debug("Could not register CUDA DLL directory: %s", resolved)
+        _CUDA_DLL_DIRS = tuple(discovered)
+
+    if not _CUDA_DLL_DIRS:
+        return
+
+    # Verify live Win32 PEB PATH (not just Python's cached os.environ dict).
+    win_path = _get_win32_path()
+    win_entries = [p for p in win_path.split(os.pathsep) if p]
+    win_norm = {os.path.normcase(os.path.normpath(p)) for p in win_entries}
+    missing = [d for d in _CUDA_DLL_DIRS if os.path.normcase(os.path.normpath(d)) not in win_norm]
+    if not missing:
+        return
+
+    # Merge any entries lost from Win32 PATH (e.g. after external gmsh.initialize())
+    # back from Python's os.environ['PATH'] and prepend missing CUDA wheel dirs.
+    py_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    merged: list[str] = []
+    merged_norm: set[str] = set()
+    for p in (*missing, *win_entries, *py_entries):
+        norm = os.path.normcase(os.path.normpath(p))
+        if norm not in merged_norm:
+            merged_norm.add(norm)
+            merged.append(p)
+    new_path = os.pathsep.join(merged)
+    ctypes.windll.kernel32.SetEnvironmentVariableW("PATH", new_path)
+    os.environ["PATH"] = new_path
+
 
 DEVICE_CHOICES_HELP = "auto, cpu, cuda, cuda:N"
 _DEVICE_RE = re.compile(r"^(auto|cpu|cuda(:\d+)?)$")
@@ -86,10 +171,19 @@ def normalize_device_request(requested: object) -> str:
 
 def is_cupy_available() -> bool:
     """Return True if CuPy is installed and sees at least one CUDA device."""
+    ensure_cuda_dll_directories()
     try:
         import cupy as cp
 
-        return bool(cp.cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0)
+        avail = bool(cp.cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0)
+        if avail:
+            # Preload cupyx on an empty GPU stack: CuPy's first ufunc lazily imports
+            # cupyx.optimizing -> optuna, whose module-level try_import() retains
+            # deferred ImportError tracebacks and would otherwise pin the first
+            # GPU executor/arrays on the call stack in VRAM.
+            with contextlib.suppress(ImportError):
+                import cupyx  # noqa: F401
+        return avail
     except ImportError:
         return False
     except Exception as exc:  # driver/runtime errors

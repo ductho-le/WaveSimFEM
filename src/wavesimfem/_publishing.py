@@ -96,9 +96,46 @@ def _material_fields(region: Mapping[str, Any]) -> dict[str, Any]:
     return fields
 
 
-def archive_fields(model: StructuredWaveModel) -> dict[str, Any]:
+def archive_fields(model: Any) -> dict[str, Any]:
     """Build standard physical/geometry metadata fields for ``sensor_data.npz``."""
     cfg, s = model.cfg, model.summary
+    if getattr(model, "is_unstructured", False):
+        mesh = model.mesh
+        q = mesh.quality
+        regions = s["all_regions"]
+        fields: dict[str, Any] = {
+            "geometry_mode": "unstructured",
+            "mesh_source": model.spec.mesh_source,
+            "mesh_cell_type": q.cell_type,
+            "mesh_n_nodes": q.n_nodes,
+            "mesh_n_cells": q.n_cells,
+            "mesh_h_min": q.h_min,
+            "mesh_h_max": q.h_max,
+            "mesh_bbox": np.array(q.bbox, dtype=np.float64),
+            "sensor_x": model.sensor_x,
+            "sensor_y": model.sensor_y,
+            "sensor_coords": model.sensor_coords,
+            "sensor_layout": model.spec.sensors.layout,
+            "load_y": model.load_y,
+            "f_center": cfg["f_center"],
+            "f_centers": np.array([cfg["f_center"]]),
+            "plate_length": model.layout.plate_length,
+            "has_fluid": s.get("has_fluid", False),
+            "has_acoustic": s.get("has_acoustic", False),
+            "structure_mode": s["structure_mode"],
+            "all_regions_names": np.array([r["name"] for r in regions], dtype="U"),
+            "all_regions_models": np.array([r["material_model"] for r in regions], dtype="U"),
+            "source_type": cfg["source_type"],
+            "n_cycles": int(cfg.get("n_cycles") or 0),
+            "config_source": str(cfg.get("_config_source", "")),
+        }
+        if model.spec.sensors.angles is not None:
+            fields["sensor_angles"] = model.spec.sensors.angles
+        if model.spec.sensors.radius is not None:
+            fields["sensor_radius"] = float(model.spec.sensors.radius)
+        if model.spec.sensors.center is not None:
+            fields["sensor_center"] = np.array(model.spec.sensors.center, dtype=np.float64)
+        return fields
     plate, regions = s["plate_layers"], s["all_regions"]
     mode = s["structure_mode"]
     top = plate[-1] if plate else s["bottom_halfspace"]
@@ -330,7 +367,12 @@ def publish_simulation_result(
         ),
     }
     saved_npz = publish_archive(cfg, archive, out_dir)
-    if cfg["quick_plot"] and cfg["run_postprocess"]:
+    if (
+        cfg["quick_plot"]
+        and cfg["run_postprocess"]
+        and not getattr(model, "is_unstructured", False)
+        and len(model.sensor_x) > 1
+    ):
         from wavesimfem.analysis import plot_quick_overview
 
         plot_quick_overview(

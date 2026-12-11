@@ -128,6 +128,9 @@ def compile_cuda_module(
     batched: bool = False,
 ) -> Any:
     """Compile and cache the CuPy RawModule for ``(degree, dtype_name, device_id, physics_flags, tile_thin, batched)``."""
+    from wavesimfem.device import ensure_cuda_dll_directories
+
+    ensure_cuda_dll_directories()
     import cupy as cp
 
     src = get_cuda_source(

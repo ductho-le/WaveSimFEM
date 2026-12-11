@@ -18,6 +18,7 @@ then establish convergence for the quantities required by your study.
 | [`06_plate_in_halfspaces_immersed_water.yaml`](06_plate_in_halfspaces_immersed_water.yaml) | 1.5 mm aluminium plate between water half-spaces; immersion loading | Ricker, 1 MHz | 2 MHz |
 | [`07_fluid_acoustic.yaml`](07_fluid_acoustic.yaml) | Water channel; scalar pressure and outgoing radiation | Ricker, 1 MHz | 2 MHz |
 | [`08_fluid_solid_acoustic.yaml`](08_fluid_solid_acoustic.yaml) | Aluminium on a sponge-terminated water half-space; interface traction and an 801-receiver fluid pressure array | Ricker, 1 MHz | 2 MHz |
+| [`10_cylinder_faran_scattering.yaml`](10_cylinder_faran_scattering.yaml) | Curved Q2 aluminium cylinder in water, radial sponge, and circular pressure receivers; requires the `gmsh` extra | Ricker, 250 kHz | Set by explicit mesh sizes; establish convergence |
 
 The examples cover all supported structure modes and the isotropic, anisotropic,
 viscoelastic, and fluid material models. The examples use explicit RK4 integration;
@@ -25,6 +26,38 @@ implicit Newmark integration is available through the solver setting or CLI.
 Material properties are
 representative application inputs; calibrate them to the specimen or site when
 comparing with measurements. References in each file provide physical context.
+
+### Irregular-domain workflow (1.1.1)
+
+Examples 01–08 use structured layered meshes. Example 10 uses a standalone
+unstructured mesh; install `python -m pip install "wavesimfem[gmsh]"` or, for
+an editable NVIDIA checkout, `python -m pip install -e ".[cuda,gmsh,dev]"`.
+
+```sh
+wavesim -c configs/10_cylinder_faran_scattering.yaml --device cpu --write-vtk
+```
+
+Custom models set `structure.mode: custom_mesh` and select `mesh.source`:
+`parametric_defect` (built-in geometry), `msh` (a conforming tagged mesh), or
+`cad` (planar STEP/IGES/BREP). Use `wavesim --inspect-mesh FILE` to inspect
+Physical Groups or CAD entity tags. CAD `mesh.region_surfaces` and
+`mesh.boundary_curves` map original entity tags to material/boundary names;
+`physical_tag` is a Physical Group identifier, not a CAD entity tag.
+
+Unstructured explicit runs use CPU/CuPy CSR RK4; implicit runs use CPU Newmark.
+Matrix-free integration, central differences, and concurrent matrix-free batched
+sweeps are structured-grid features. Use degree 1 or 2 with homogeneous Tri3/Tri6
+or Quad4/Quad9 cells. Do not use row-sum mass lumping for Tri6.
+
+Use point/line/circle/arc receivers and analyze their `.npz` histories in Python;
+layered dispersion/Lamb plotting is skipped for custom domains. VTK snapshots
+use `.vtu` + `.pvd` rather than `.vtr`. Example 10 does not automatically produce
+an analytical Faran comparison: background subtraction and analytical helpers
+in `wavesimfem.scattering` are separate analysis steps.
+
+See the root [README](../README.md#irregular-domains-cad-and-cracks) for a complete
+plate-with-crack configuration, CAD mappings, source placement, crack-tip rules,
+and output interpretation. The remaining guide primarily describes layered models.
 
 ## Quick start
 

@@ -129,11 +129,17 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
             f"N layers between 2 halfspaces ({n_plate} plate layers between "
             "substrate & superstrate)"
         ),
+        "custom_mesh": f"Custom unstructured 2D mesh ({len(summary['all_regions'])} regions)",
     }
     log(
         "  Configuration mode: "
         + mode_labels.get(summary["structure_mode"], summary["structure_mode"])
     )
+    if summary["structure_mode"] == "custom_mesh":
+        log(f"  Wave speeds: c_L = [{summary['c_L_min']:.1f}, {summary['c_L_max']:.1f}] m/s")
+        if summary.get("c_T_min") is not None:
+            log(f"  Shear speeds: c_T = [{summary['c_T_min']:.1f}, {summary['c_T_max']:.1f}] m/s")
+        return
 
     def _span(lo: float, hi: float) -> str:
         unit = length_unit(max(abs(lo), abs(hi)) or 1.0)

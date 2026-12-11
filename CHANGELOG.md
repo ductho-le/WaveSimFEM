@@ -5,6 +5,47 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.1.1] — 2026-12-11 — irregular domains and release hardening
+
+### Added
+
+- Standalone irregular 2D domains through the optional `gmsh` extra: Gmsh `.msh`
+  loading, OpenCASCADE STEP/IGES/BREP import, and parametric plate defects,
+  cylinder-in-fluid, and curved-interface cavity builders. No FEniCSx/PETSc/MPI is required.
+- Isoparametric Tri3/Tri6 and Quad4/Quad9 sparse assembly for elastic, acoustic,
+  and coupled models, with explicit CPU/CuPy RK4 and CPU implicit Newmark integration.
+- Physical Group material and boundary mapping, solid constraints, embedded
+  zero-thickness cracks, radial/box/region sponges, and point/line/circle/arc sensors.
+- Binary compressed unstructured `.vtu` snapshots with ParaView `.pvd` collections,
+  irregular mesh archive metadata, mesh inspection (`--inspect-mesh`), analytical
+  cylinder-scattering helpers, and Example 10 (elastic cylinder in water).
+- Regression tests for spectral certificates, crack topology, CAD/MSH import,
+  boundary/source resolution, mesh saving, and CPU/GPU parity.
+
+### Fixed
+
+- Guard CSR Lanczos estimates with independent sparse norm certificates, falling
+  back to Gershgorin when product fill would exceed the certification budget.
+- Keep internal crack tips shared under `open_tips: auto`, open exterior endpoints,
+  apply cracks to CAD/MSH inputs, and reject nonconforming or already-split requests.
+- Apply pressure-release crack conditions and preserve CAD material/boundary
+  mappings through fragmentation using explicit surface/curve mappings.
+- Resolve omitted boundary-source centers on the selected edge, preserve explicit
+  coordinates, require interior Gaussian source locations, and resolve `auto`
+  consistently for prescribed acoustic pressure and forcing.
+- Create mesh-save destination directories on first use; reject empty/wrong-phase
+  boundary requests and zero global solid-source directions.
+- Improve Windows discovery of CUDA DLL directories for pip-provided NVIDIA libraries.
+
+### Documentation and verification
+
+- Rewrite the README with environment setup, a first simulation, layered and
+  irregular examples, mesh tagging, output interpretation, and troubleshooting.
+- Add Gmsh-backed tests to CPU CI while keeping the base installation Gmsh-free.
+- Verified locally: macOS CPU (988 passed, 39 GPU-related
+  skips) and user-reported Windows/NVIDIA (1,021 passed, four expected platform/TeX
+  skips). Windows validation used `py311`; local verification used `wavesim`.
+
 ## [1.1.0] — 2026-12-09 — standalone pure-pip matrix-free GPU framework
 
 ### Breaking changes

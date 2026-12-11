@@ -112,6 +112,9 @@ class _CupyBackend(_NumpyLikeBackend):
 
     def __init__(self, dtype: np.dtype, device_id: int = 0) -> None:
         super().__init__(dtype)
+        from wavesimfem.device import ensure_cuda_dll_directories
+
+        ensure_cuda_dll_directories()
         import cupy as cp
         import cupyx.scipy.sparse as cpsp
 
@@ -254,6 +257,8 @@ def integrate_explicit_rk4(
     retain_history: bool = True,
     vtk_writer: Any | None = None,
     solid_grid_shape: tuple[int, int] | None = None,
+    solid_free_idx: np.ndarray | None = None,
+    n_solid_all_dofs: int | None = None,
 ) -> ExplicitRK4Result:
     """Integrate ``M_L ü + C u̇ + K u = s(t) f`` from rest with classical RK4."""
     n_steps = _integer_parameter(n_steps, "n_steps", 1)
@@ -354,11 +359,27 @@ def integrate_explicit_rk4(
                     history_callback(times[first : last_row + 1].copy(), values)
 
         def emit_vtk(step_idx: int, t_snap: float) -> None:
-            if vtk_writer is None or solid_grid_shape is None:
+            if vtk_writer is None:
                 return
-            ny_s, nx_s = solid_grid_shape
             u_h = backend.to_host(u)
             v_h = backend.to_host(v)
+            if solid_free_idx is not None and n_solid_all_dofs is not None:
+                u_full = np.zeros(n_solid_all_dofs, dtype=np.float64)
+                v_full = np.zeros(n_solid_all_dofs, dtype=np.float64)
+                u_full[solid_free_idx] = u_h
+                v_full[solid_free_idx] = v_h
+                vtk_writer.write_step(
+                    step_idx,
+                    t_snap,
+                    u1=u_full[0::2],
+                    u2=u_full[1::2],
+                    v1=v_full[0::2],
+                    v2=v_full[1::2],
+                )
+                return
+            if solid_grid_shape is None:
+                return
+            ny_s, nx_s = solid_grid_shape
             vtk_writer.write_step(
                 step_idx,
                 t_snap,
@@ -811,14 +832,23 @@ def integrate_coupled_explicit_rk4(
         def _emit_vtk(step_idx: int, gk: float) -> None:
             if vtk_writer is None:
                 return
+            is_unstruct = bool(getattr(m, "is_unstructured", False))
             u1_h = u2_h = v1_h = v2_h = p_h = None
             if ns > 0:
                 u_ph = backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms
                 v_ph = backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
-                u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
-                u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
-                v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
-                v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
+                if is_unstruct:
+                    u_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
+                    v_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
+                    u_full[m.free_s_idx] = u_ph
+                    v_full[m.free_s_idx] = v_ph
+                    u1_h, u2_h = u_full[0::2], u_full[1::2]
+                    v1_h, v2_h = v_full[0::2], v_full[1::2]
+                else:
+                    u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
+                    u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
+                    v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
+                    v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
             if m.Ny_f > 0:
                 p_full = np.zeros(m.n_fluid_all_dofs, dtype=np.float64)
                 if np_ > 0:
@@ -829,7 +859,7 @@ def integrate_coupled_explicit_rk4(
                     p_full[ops.free_p_idx] = p_free
                 if ops.pres_vec is not None and gk != 0.0:
                     p_full += gk * ops.pres_vec
-                p_h = p_full.reshape(m.Ny_f, m.Nx)
+                p_h = p_full if is_unstruct else p_full.reshape(m.Ny_f, m.Nx)
             vtk_writer.write_step(
                 step_idx, step_idx * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
             )
