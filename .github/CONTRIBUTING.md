@@ -16,8 +16,7 @@ release workflow.
 
 ## Development Setup
 
-WaveSimFEM is a 100% standalone pure-`pip` package with no Conda, Docker, or
-system FEM dependencies:
+WaveSimFEM installs directly via `pip` in any Python 3.11+ environment:
 
 ```bash
 # Clone the repository

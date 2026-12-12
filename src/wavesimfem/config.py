@@ -1407,8 +1407,8 @@ resolve_and_apply_config = parse_and_resolve_config
 
 
 TEMPLATE_CONFIG = """# ==============================================================================
-# WaveSimFEM: Standalone matrix-free GPU finite element framework for coupled
-# acoustic and elastic wave propagation in layered media
+# WaveSimFEM: A GPU-accelerated finite element framework for coupled
+# acoustic-elastic wave propagation and scattering
 # ==============================================================================
 
 solver:

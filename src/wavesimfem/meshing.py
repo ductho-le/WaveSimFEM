@@ -1,7 +1,7 @@
 """Standalone Gmsh 2D mesh loader, CAD importer, and parametric scatterer/defect mesher.
 
-Zero DOLFINx, PETSc, or MPI dependencies. ``gmsh`` is imported lazily inside
-functions so users running standard layered simulations need no Gmsh runtime.
+``gmsh`` is imported lazily inside functions so users running standard layered
+simulations need no Gmsh runtime.
 """
 
 from __future__ import annotations

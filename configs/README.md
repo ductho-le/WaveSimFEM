@@ -86,8 +86,8 @@ recording times used for a result.
 
 Pass `--device cuda` to run on an NVIDIA GPU using the structured matrix-free CUDA
 engine (defaulting to CUDA Graphs; add `--step-bound lanczos` and/or
-`--precision single` for higher throughput). On CPU, `wavesim -c ...` runs cleanly
-with NumPy and SciPy with no MPI launcher required.
+`--precision single` for higher throughput). On CPU, `wavesim -c ...` runs directly
+with NumPy and SciPy.
 
 ```sh
 wavesim -c configs/03_halfspace_steel_rayleigh.yaml --device cuda

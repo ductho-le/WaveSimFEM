@@ -1,21 +1,22 @@
 cff-version: 1.2.0
 message: "If you use WaveSimFEM in academic research or industrial applications, please cite it as below."
-title: "WaveSimFEM: A standalone matrix-free GPU finite element framework for coupled acoustic and elastic wave propagation in layered media"
+title: "WaveSimFEM: A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering"
 type: software
 abstract: >-
-  WaveSimFEM is a standalone, pure-pip matrix-free GPU and CPU finite element
-  framework built directly on NumPy, SciPy, and CuPy for coupled acoustic and
-  elastic wave propagation in layered media, including guided and surface waves
-  (Lamb, Rayleigh, leaky and Scholte/interface waves) in layered plates and
-  halfspaces with isotropic, anisotropic and Kelvin-Voigt viscoelastic solids
-  coupled to inviscid acoustic (pressure) fluids. It also supports standalone
-  Gmsh/CAD and parametric irregular 2D domains with curved elements and cracks.
-  It provides fused Q1/Q2
-  matrix-free CUDA/CPU explicit RK4 and central-difference solvers with CUDA
-  Graphs and batched 3D-grid sweeps, coupling-inclusive Gershgorin and Lanczos
-  stability bounds, pure-SciPy consistent-mass implicit Newmark-beta solvers,
-  absorbing sponge layers, exact point sensors, native binary VTK (.vtr/.vtu/.pvd)
-  export, and 2D FFT dispersion analysis from seismic to ultrasonic scales.
+  WaveSimFEM is a pip-installable Python finite element framework built on
+  NumPy, SciPy, and optional CuPy and Gmsh for linear 2D coupled
+  acoustic-elastic wave propagation and scattering. It models isotropic,
+  anisotropic, and Kelvin-Voigt viscoelastic solids coupled to inviscid
+  pressure fluids across general planar geometries, from flat layered
+  waveguides to curved Gmsh, planar CAD, and zero-thickness crack meshes.
+  Structured layered models use a specialized matrix-free Q1/Q2 CPU/CUDA fast
+  path with multi-step CUDA Graphs and concurrent batched sweeps, while general
+  unstructured meshes use Tri3/Tri6/Quad4/Quad9 isoparametric sparse-matrix
+  operators for GPU explicit RK4 alongside CPU explicit and implicit
+  consistent-mass Newmark-beta integration. The package includes a pressure-impulse coupled
+  RK4 stability bound, norm-certified sparse Lanczos tightening, absorbing
+  sponges, exact point sensors, native ParaView (.vtr/.vtu/.pvd) export,
+  layered 2D f-k dispersion analysis, and analytical scattering helpers.
 authors:
   - family-names: "Le"
     given-names: "Ductho"
@@ -35,6 +36,8 @@ keywords:
   - "cuda"
   - "ultrasonics"
   - "acoustics"
+  - "scattering"
+  - "acoustic-structure-interaction"
   - "rayleigh-waves"
   - "lamb-waves"
   - "dispersion-analysis"

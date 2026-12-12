@@ -2,9 +2,9 @@
 
 <img alt="WaveSimFEM" src="https://raw.githubusercontent.com/ductho-le/WaveSimFEM/main/assets/logo-banner.svg" width="580">
 
-### A GPU-Accelerated Finite Element Framework for Acoustic and Elastic Wave Propagation in Layered Media
+### A GPU-Accelerated Finite Element Framework for Coupled Acoustic–Elastic Wave Propagation and Scattering
 
-**Layered media · Irregular 2D domains · Fluid–solid coupling**
+**General 2D FEM · Fluid–solid coupling · Matrix-free CUDA · CAD & cracks**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg?style=plastic&logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![NumPy / SciPy](https://img.shields.io/badge/CPU-NumPy%20%2F%20SciPy-013243.svg?style=plastic&logo=numpy&logoColor=white)](https://scipy.org/)
@@ -20,10 +20,11 @@
 
 ## What is WaveSimFEM?
 
-WaveSimFEM simulates how **acoustic and elastic waves propagate, reflect, and
-interact in layered and irregular two-dimensional media**. Describe your geometry,
-materials, wave source, and virtual sensors in a YAML file, then run `wavesim`—no
-finite element programming required.
+WaveSimFEM simulates how **coupled acoustic and elastic waves propagate, scatter,
+and interact across general two-dimensional geometries**—from flat layered
+waveguides to curved inclusions, planar CAD parts, and cracks. Describe your
+geometry, materials, wave source, and virtual sensors in a YAML file, then run
+`wavesim`—no finite element programming required.
 
 Each simulation saves receiver waveforms and model settings. Layered models also
 support built-in B-scans and frequency–wavenumber dispersion plots, while optional
@@ -41,7 +42,7 @@ Geometry + materials + source + sensors (YAML)
            Receiver data + settings + optional plots/VTK
 ```
 
-**No FEniCSx, PETSc, MPI, or Docker is required.** The core uses NumPy, SciPy,
+The core installs via `pip` using NumPy, SciPy,
 Matplotlib, and PyYAML. NVIDIA acceleration uses optional CuPy; CAD and irregular
 meshing use optional Gmsh.
 
@@ -59,8 +60,7 @@ This is not a 3D solver, a nonlinear fracture solver, or a model of transducer m
 ## Installation
 
 Python **3.11 or newer** is required. WaveSimFEM runs on Linux, macOS, and
-Windows. Install it with `pip` in your preferred Python environment; Conda and
-Docker are not required.
+Windows. Install it with `pip` in your preferred Python environment.
 
 Choose the installation that matches your model and hardware:
 
@@ -552,7 +552,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 ```bibtex
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
-  title     = {{WaveSimFEM}: A standalone matrix-free {GPU} finite element framework for coupled acoustic and elastic wave propagation in layered media},
+  title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
   version   = {1.1.1},
   year      = {2026},
   publisher = {Zenodo},

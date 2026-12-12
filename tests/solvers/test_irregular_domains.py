@@ -1,4 +1,4 @@
-"""Standalone irregular-domain 2D FEM verification tests (zero DOLFINx/PETSc).
+"""Standalone irregular-domain 2D FEM verification tests.
 
 Covers:
   1. Exact machine-precision parity on flat coupled Q2 meshes vs StructuredWaveModel.

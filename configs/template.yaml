@@ -1,4 +1,4 @@
-# WaveSimFEM: A standalone matrix-free GPU finite element framework for coupled acoustic and elastic wave propagation in layered media
+# WaveSimFEM: A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering
 # Parameter reference and runnable starting configuration
 #
 # Application

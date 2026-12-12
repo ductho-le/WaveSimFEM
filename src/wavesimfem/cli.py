@@ -78,8 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wavesim",
         description=(
-            "WaveSimFEM: A standalone matrix-free GPU finite element framework for "
-            "coupled acoustic and elastic wave propagation in layered media"
+            "WaveSimFEM: A GPU-accelerated finite element framework for "
+            "coupled acoustic-elastic wave propagation and scattering"
         ),
         epilog="Options left unset fall back to the configuration file, then built-in defaults.",
     )
