@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import math
-import os
 import time as pytime
 from collections.abc import Mapping
 from typing import Any
@@ -17,18 +16,11 @@ from wavesimfem._publishing import (
     PACKAGE_DIR,
     MatrixFreeAcousticResult,
     MatrixFreeSolveResult,
-    archive_fields,
-    publish_archive,
-    publish_simulation_result,
-    runtime_record,
+    package_solve_result,
 )
 from wavesimfem.config import parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
-from wavesimfem.materials import (
-    preflight_estimate,
-    sampled_time_grid,
-    structure_from_config,
-)
+from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.bounds import (
     _central_diff_dt_limit,
     matrix_free_gershgorin_bounds,
@@ -36,20 +28,10 @@ from wavesimfem.matrix_free.bounds import (
 )
 from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
 from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
-from wavesimfem.matrix_free.model import (
-    StructuredWaveModel,
-    _normalize_precision,
-    build_matrix_free_model,
-)
-from wavesimfem.reporting import format_banner_box, log, print_structure_table, warn
-from wavesimfem.sources import describe_source
+from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
+from wavesimfem.reporting import log, warn
 from wavesimfem.storage import HistoryStore, all_finite_history
-from wavesimfem.units import fmt_length, fmt_time
-
-# Backward-compatible aliases retained for internal/test imports
-_archive_fields_mf = archive_fields
-_runtime_record_mf = runtime_record
-_publish_results_mf = publish_archive
+from wavesimfem.units import fmt_time
 
 __all__ = [
     "DAMPING_LIMITED_RATIO",
@@ -209,43 +191,17 @@ def solve_matrix_free(
         "sample_stride": stride,
     }
 
-    if not model.field_layout:
-        return MatrixFreeSolveResult(
-            times=times,
-            sensor_data_x=raw_histories[0],
-            sensor_data_y=raw_histories[1],
-            dt=dt_val,
-            n_steps=n_steps,
-            setup_seconds=setup_seconds,
-            loop_seconds=loop_seconds,
-            runtime=runtime,
-        )
-
-    keys = {
-        "pressure": ("sensor_data_pressure",),
-        "displacement": ("sensor_data_x", "sensor_data_y"),
-        "velocity": ("sensor_data_vx", "sensor_data_vy"),
-        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
-    }[model.observable]
-    runtime.update(
-        coupling_bound=float(bounds["coupling"]),
-        fluid_formulation=(
-            "acoustic"
-            if model.summary.get("has_acoustic")
-            else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
-        ),
-        solid_dofs=model.n_solid_dofs,
-        pressure_dofs=model.n_fluid_dofs,
-    )
-    return MatrixFreeAcousticResult(
+    return package_solve_result(
+        model,
         times=times,
-        histories=dict(zip(keys, raw_histories, strict=True)),
+        histories=raw_histories,
         dt=dt_val,
         n_steps=n_steps,
         setup_seconds=setup_seconds,
         loop_seconds=loop_seconds,
         runtime=runtime,
         fluid_energy=fluid_energy,
+        coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
     )
 
 
@@ -256,7 +212,10 @@ def run_matrix_free_simulation(
     device: DeviceInfo | str | None = None,
 ) -> tuple[str, str]:
     """Run one complete simulation on the standalone matrix-free engine."""
+    del summary  # run_simulation resolves structure consistently from cfg
     cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
+        raise ValueError("engine='matrix_free' supports structured layered meshes only")
     if cfg_dict["solver_type"] != "explicit":
         raise ValueError("engine='matrix_free' supports solver.type='explicit' only")
     if int(cfg_dict["degree"]) not in (1, 2):
@@ -264,51 +223,7 @@ def run_matrix_free_simulation(
             f"engine='matrix_free' supports Q1 and Q2 elements (degree 1 or 2); "
             f"got degree={int(cfg_dict['degree'])}"
         )
-    out_dir = cfg_dict.get("output_dir") or f"results_wavesim_{cfg_dict['solver_type']}"
-    cfg_dict["output_dir"] = out_dir
-    summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
     dev = _resolve_mf_device(cfg_dict, device)
+    from wavesimfem.solvers import run_simulation
 
-    wall_t0 = pytime.perf_counter()
-    log(
-        format_banner_box(
-            [
-                f"WaveSimFEM solver: EXPLICIT (matrix-free, {dev.device})",
-                f"Mode: {summary_dict['structure_mode']}",
-                f"Config: {cfg_dict.get('_config_source', 'Defaults')}",
-            ]
-        )
-    )
-    print_structure_table(summary_dict, rank=0, f0=cfg_dict["f_center"])
-    preflight_estimate({**cfg_dict, "engine": "matrix_free", "device": dev.device}, rank=0)
-
-    t_build = pytime.perf_counter()
-    model = build_matrix_free_model(cfg_dict, summary_dict)
-    build_seconds = pytime.perf_counter() - t_build
-    layout = model.layout
-    log(f"  Excitation: {describe_source(cfg_dict['source_type'], cfg_dict.get('n_cycles'))}")
-    log(f"  Element size dx = {fmt_length(layout.h_x)}")
-    log(f"  Element sizes dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}")
-    log(f"  Mesh: {layout.nx} × {layout.ny} elements, ny_per_region = {layout.ny_per_region}")
-    log(f"  DOFs: {model.ndofs_global} global (matrix-free build {build_seconds * 1e3:.1f} ms)")
-    if len(model.sensor_x) > 0:
-        log(
-            f"  Sensors: {len(model.sensor_x)} at y = {fmt_length(model.sensor_y)}, "
-            f"x = {fmt_length(model.sensor_x[0])} … {fmt_length(model.sensor_x[-1])}; "
-            f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(cfg_dict['source_x'])}"
-        )
-    os.makedirs(out_dir, exist_ok=True)
-
-    with HistoryStore(cfg_dict["history_storage"], directory=out_dir) as histories:
-        result = solve_matrix_free(model, device=dev, history_store=histories)
-        result.setup_seconds += build_seconds
-        tag = "EXPLICIT, matrix-free" + (", acoustic" if model.field_layout else "")
-        return publish_simulation_result(
-            cfg_dict,
-            model,
-            result,
-            out_dir,
-            wall_t0,
-            tag,
-            setup_label="Setup / bounds   ",
-        )
+    return run_simulation(cfg={**cfg_dict, "engine": "matrix_free", "device": dev.device})

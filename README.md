@@ -480,14 +480,21 @@ import numpy as np
 with np.load("results_01_plate_aluminum_lamb/sensor_data.npz", allow_pickle=False) as data:
     times = data["times"]
     coordinates = data["sensor_coords"]  # (n_sensors, 2), in meters
-    key = "sensor_data_pressure" if "sensor_data_pressure" in data else "sensor_data_y"
+    key = (
+        "sensor_data_pressure"
+        if "sensor_data_pressure" in data
+        else "sensor_data_vy"
+        if "sensor_data_vy" in data
+        else "sensor_data_y"
+    )
     waveforms = data[key]  # Pa for pressure; motion depends on observable
 
 print(times.shape, coordinates.shape, waveforms.shape)
 ```
 
-Solid and fluid particle-velocity vector archives use `sensor_data_x` and
-`sensor_data_y`; pressure archives use `sensor_data_pressure`.
+Solid displacement archives use `sensor_data_x` and `sensor_data_y`; solid velocity
+and fluid particle-velocity archives use `sensor_data_vx` and `sensor_data_vy`;
+pressure archives use `sensor_data_pressure`.
 
 ### ParaView animation
 
@@ -553,7 +560,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.1.1},
+  version   = {1.1.2},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

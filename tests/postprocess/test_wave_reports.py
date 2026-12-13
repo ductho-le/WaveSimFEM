@@ -424,3 +424,14 @@ def test_write_structure_report_decodes_bytes_provenance(tmp_path, captured_figu
     np.savez(archive, **fields)
     report = _run(archive)
     assert report["data_provenance"] == "Verified synthetic archive"
+
+
+def test_array_spectra_excludes_ulp_rounded_nyquist_bin():
+    # nt=38 with dt=1e-7 produces rfftfreq[-1] = 4_999_999.999999999 < 0.5 / dt due to IEEE-754 ULP
+    nt, dt = 38, 1e-7
+    t = np.arange(nt, dtype=float) * dt
+    x = np.arange(8, dtype=float) * 1e-3
+    u = np.sin(2.0 * np.pi * 1e6 * t[:, None] - 500.0 * x[None, :])
+    spec = wave_reports._array_spectra(t, x, u, u, band=(0.0, 0.5 / dt))
+    nyquist = 0.5 / dt
+    assert np.all(spec["frequency"] < nyquist * (1.0 - 1e-12))

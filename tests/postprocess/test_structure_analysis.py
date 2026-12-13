@@ -283,3 +283,20 @@ def test_legacy_empty_fluid_formulation_and_single_layer_plate_classification():
         }
     )
     assert prof_plate["family"] == "single_plate"
+
+
+@pytest.mark.parametrize(
+    "regions",
+    [
+        [{"name": "water", "material_model": "fluid", "rho": 1000.0, "c": 1500.0}],
+        [
+            {"name": "water", "material_model": "fluid", "rho": 1000.0, "c": 1500.0},
+            {"name": "cyl", "material_model": "isotropic", "rho": 7800.0, "E": 200e9, "nu": 0.3},
+        ],
+    ],
+)
+def test_custom_mesh_fluid_is_not_misclassified_as_layered_waveguide(regions):
+    profile = _profile({"structure_mode": "custom_mesh", "regions": regions})
+    assert profile["family"] == "custom_mesh"
+    assert profile["title"] == "Unstructured 2D domain"
+    assert not profile["lamb_applicable"]

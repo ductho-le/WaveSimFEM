@@ -21,7 +21,8 @@ from wavesimfem.materials import (
     resolve_sensor_region,
     structure_from_config,
 )
-from wavesimfem.sources import _resolve_n_cycles, source_signal
+from wavesimfem.sources import acoustic_waveform_vec as _acoustic_waveform_vec
+from wavesimfem.sources import source_signal
 
 __all__ = [
     "RegionSlice",
@@ -163,85 +164,17 @@ def _build_1d_gaussian_load(
 
 
 # ---------------------------------------------------------------------------
-# Pure-NumPy Source Waveforms
+# Pure-NumPy Source Waveforms (vectorized implementation lives in sources.py)
 # ---------------------------------------------------------------------------
-def _acoustic_waveform_vec(
-    t: np.ndarray, cfg: Mapping[str, Any]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Vectorized unit waveform and exact first/second derivatives ``(g, g', g'')``."""
-    f = float(cfg["f_center"])
-    t_arr = np.asarray(t, dtype=np.float64)
-    source_type = cfg["source_type"]
-
-    if source_type == "tone_burst":
-        n = _resolve_n_cycles(cfg.get("n_cycles"))
-        t_end = n / f
-        inside = (t_arr >= 0.0) & (t_arr <= t_end)
-        ts = np.where(inside, t_arr, 0.0)
-        w = 2.0 * math.pi * f
-        a = w / n
-        cos_at = np.cos(a * ts)
-        sin_at = np.sin(a * ts)
-        env = 0.5 * (1.0 - cos_at)
-        de = 0.5 * a * sin_at
-        dde = 0.5 * a * a * cos_at
-        s = np.sin(w * ts)
-        c = np.cos(w * ts)
-        g = np.where(inside, env * s, 0.0)
-        dg = np.where(inside, de * s + env * w * c, 0.0)
-        ddg = np.where(inside, dde * s + 2.0 * de * w * c - env * w * w * s, 0.0)
-        return g, dg, ddg
-
-    if source_type != "ricker":
-        raise ValueError(
-            f"Unknown source_type {source_type!r}. Choose from: ('ricker', 'tone_burst')"
-        )
-    nonneg = t_arr >= 0.0
-    ts = np.where(nonneg, t_arr, 0.0)
-    a = math.pi * f
-    a2 = a * a
-    x = a * (ts - 1.5 / f)
-    x2 = x * x
-    e = np.exp(-x2)
-    g = (1.0 - 2.0 * x2) * e
-    dg = a * (4.0 * x2 - 6.0) * x * e
-    ddg = a2 * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
-
-    ramp = 0.25 / f
-    in_ramp = nonneg & (ts < ramp)
-    if np.any(in_ramp):
-        z = np.where(in_ramp, ts / ramp, 0.0)
-        z2 = z * z
-        r = z2 * z * (10.0 - 15.0 * z + 6.0 * z2)
-        dr = z2 * (30.0 - 60.0 * z + 30.0 * z2) / ramp
-        ddr = z * (60.0 - 180.0 * z + 120.0 * z2) / (ramp * ramp)
-        g_r = r * g
-        dg_r = dr * g + r * dg
-        ddg_r = ddr * g + 2.0 * dr * dg + r * ddg
-        g = np.where(in_ramp, g_r, g)
-        dg = np.where(in_ramp, dg_r, dg)
-        ddg = np.where(in_ramp, ddg_r, ddg)
-
-    g = np.where(nonneg, g, 0.0)
-    dg = np.where(nonneg, dg, 0.0)
-    ddg = np.where(nonneg, ddg, 0.0)
-    return g, dg, ddg
-
-
 def _precompute_source_table(
     cfg: Mapping[str, Any], dt: float, n_steps: int, field_layout: bool, *, n_stages: int = 4
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Precompute ``(src_table, pres_g_steps, pres_I_steps)`` for explicit stepping.
 
-    When ``n_stages == 4`` (RK4), ``src_table`` has shape ``(n_steps, 4, 3)``
-    (or ``(n_steps, 4, 1)`` for pure elastic runs) evaluated at
-    ``(step + c_s) * dt`` for ``c_s = (0, 0.5, 0.5, 1.0)``.
-    When ``n_stages == 1`` (central difference / leapfrog), ``src_table`` has
-    shape ``(n_steps, 1, 3)`` (or ``(n_steps, 1, 1)``) evaluated at ``step * dt``.
-
-    For ``source_kind == 'acoustic_pressure'``, ``pres_g_steps`` and
-    ``pres_I_steps`` (length ``n_steps + 1``) store ``amp * g(k*dt)`` and its
-    exact Simpson time integral matching :func:`wavesimfem.solvers.solve_explicit_csr`.
+    Stores only active forcing terms: shape ``(n_steps, n_stages, 2)`` holding
+    ``(amp * g, -amp * g')`` for ``acoustic_pressure`` (where explicit diagonal
+    lumping omits ``M_{p,fD} * g''``), and ``(n_steps, n_stages, 1)`` holding
+    ``(amp * g,)`` for all other source kinds.
     """
     steps = np.arange(n_steps, dtype=np.float64)
     c_stage = (
@@ -261,24 +194,23 @@ def _precompute_source_table(
                 source_signal(t_stages, cfg["source_type"], cfg["f_center"], cfg.get("n_cycles")),
                 dtype=np.float64,
             )
-        if not field_layout:
-            return g[:, :, None], None, None
-        table = np.zeros((n_steps, n_stages, 3), dtype=np.float64)
-        table[:, :, 0] = g
-        return table, None, None
+        return g[:, :, None], None, None
 
     amp = float(cfg["source_amplitude"])
-    table = np.zeros((n_steps, n_stages, 3), dtype=np.float64)
-    if amp != 0.0:
-        g, dg, ddg = _acoustic_waveform_vec(t_stages, cfg)
-        table[:, :, 0] = amp * g
-        table[:, :, 1] = -amp * ddg
-        table[:, :, 2] = -amp * dg
-
     if source_kind != "acoustic_pressure":
+        table = np.zeros((n_steps, n_stages, 1), dtype=np.float64)
+        if amp != 0.0:
+            g, _, _ = _acoustic_waveform_vec(t_stages, cfg)
+            table[:, :, 0] = amp * g
         return table, None, None
 
-    # Exact Simpson boundary integral matching acoustics.py:1374-1381:
+    table = np.zeros((n_steps, n_stages, 2), dtype=np.float64)
+    if amp != 0.0:
+        g, dg, _ = _acoustic_waveform_vec(t_stages, cfg)
+        table[:, :, 0] = amp * g
+        table[:, :, 1] = -amp * dg
+
+    # Exact Simpson boundary integral matching acoustics.py:
     #   I[k+1] = I[k] + amp * dt/6 * (g(k*dt) + 4*g((k+0.5)*dt) + g((k+1)*dt))
     t_nodes = np.arange(n_steps + 1, dtype=np.float64) * dt
     g_nodes = amp * _acoustic_waveform_vec(t_nodes, cfg)[0] if amp != 0.0 else np.zeros(n_steps + 1)
@@ -847,6 +779,8 @@ def build_matrix_free_model(
 ) -> StructuredWaveModel:
     """Construct a :class:`StructuredWaveModel` directly from resolved config in pure NumPy."""
     cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
+        raise ValueError("engine='matrix_free' supports structured layered meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
     degree = int(cfg_dict["degree"])
     if degree not in (1, 2):

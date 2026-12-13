@@ -51,7 +51,6 @@ REGION_KEYS = frozenset(
         "fluid_formulation",
         "absorb_depth",
         "physical_tag",
-        "is_sponge_region",
         *_FLUID_SPEED_KEYS,
         *_FLUID_BULK_KEYS,
     }
@@ -285,9 +284,13 @@ def _normalize_region(
         "is_legacy_fluid": False,
     }
     if item.get("physical_tag") is not None:
-        entry["physical_tag"] = int(item["physical_tag"])
-    if item.get("is_sponge_region"):
-        entry["is_sponge_region"] = True
+        raw_tag = item["physical_tag"]
+        if isinstance(raw_tag, (bool, np.bool_)) or not isinstance(raw_tag, (int, np.integer)):
+            raise ValueError(f"Region '{name}': physical_tag must be a positive integer")
+        tag_int = int(raw_tag)
+        if tag_int <= 0:
+            raise ValueError(f"Region '{name}': physical_tag must be positive, got {tag_int}")
+        entry["physical_tag"] = tag_int
 
     if model == "fluid":
         speed_keys = [k for k in _FLUID_SPEED_KEYS if k in item]

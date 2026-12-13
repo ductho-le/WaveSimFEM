@@ -320,7 +320,7 @@ __global__ void fluid_scaled_matvec(
         for (int lx = tx; lx < load_nx; lx += TILE_NX) {
             const int off = roff + lx;
 #if HAS_F_DIR
-            if (mode == 2 || free_mask[off]) {
+            if (free_mask[off]) {
                 sh_f[ly][lx] = X[off] * (inv_sqrt_wx[x_min + lx] * inv_y);
             } else {
                 sh_f[ly][lx] = (REAL)0.0;
@@ -355,12 +355,10 @@ __global__ void fluid_scaled_matvec(
             if (mode == 0) {
                 active = 1;
                 cell_fluid_ref_set(sh_f, ly0, lx0, (hy / hx) * inv_rho, (hx / hy) * inv_rho, loc_r);
-            } else if (mode == 2) {
-                active = 1;
-                cell_fluid_mass_set(sh_f, ly0, lx0, cell_inv_K[ey] * hx * hy, loc_r);
             } else {
-                const int h_gx = (int)col_has_gx[ex];
-                const int h_gy = (int)cell_has_gy[ey];
+                const int sp_active = (alpha_sp != (REAL)0.0 || beta_sp != (REAL)0.0);
+                const int h_gx = sp_active ? (int)col_has_gx[ex] : 0;
+                const int h_gy = sp_active ? (int)cell_has_gy[ey] : 0;
 #if HAS_F_RAD
                 const int h_rl = (ex == 0 && rad_left[ey] != (REAL)0.0);
                 const int h_rr = (ex == nx - 1 && rad_right[ey] != (REAL)0.0);
@@ -433,7 +431,7 @@ __global__ void fluid_scaled_matvec(
             if (gi >= Nx) continue;
             const int goff = gj * Nx + gi;
 #if HAS_F_DIR
-            if (mode != 2 && !free_mask[goff]) {
+            if (!free_mask[goff]) {
                 Y[goff] = (REAL)0.0;
                 continue;
             }
@@ -755,12 +753,6 @@ __global__ void fluid_energy_cells_kernel(
         const int row = d_row[0] + row_offset;
         atomicAdd(&energy_ring[row * 2 + 0], sep);
         atomicAdd(&energy_ring[row * 2 + 1], sek);
-    }
-}
-
-__global__ void bump_int_kernel(int* __restrict__ counter, int delta) {
-    if (threadIdx.x == 0 && blockIdx.x == 0) {
-        counter[0] += delta;
     }
 }
 

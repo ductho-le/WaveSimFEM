@@ -24,11 +24,13 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem import storage as _storage
 from wavesimfem._publishing import (
     DAMPING_LIMITED_RATIO,
     ELASTIC_ARCHIVE_SCHEMA_VERSION,
     MatrixFreeAcousticResult,
     MatrixFreeSolveResult,
+    package_solve_result,
     publish_archive,
     publish_simulation_result,
 )
@@ -43,7 +45,7 @@ from wavesimfem.materials import (
     structure_from_config,
 )
 from wavesimfem.matrix_free.model import StructuredWaveModel, build_matrix_free_model
-from wavesimfem.matrix_free.runner import run_matrix_free_simulation, solve_matrix_free
+from wavesimfem.matrix_free.runner import solve_matrix_free
 from wavesimfem.reporting import format_banner_box, log, print_structure_table, warn
 from wavesimfem.solvers_gpu import (
     integrate_coupled_explicit_rk4,
@@ -57,7 +59,7 @@ from wavesimfem.sparse_ops import (
     coupled_bounds_from_sparse,
     coupled_lanczos_bounds_from_sparse,
 )
-from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore, all_finite_history
+from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_length, fmt_time
 
 SolveResult = MatrixFreeSolveResult
@@ -339,13 +341,11 @@ def solve_explicit_csr(
                 sample_every=stride,
                 report_interval=report_every,
                 log_func=None if quiet else log,
-                history_chunk_bytes=HISTORY_CHUNK_BYTES,
+                history_chunk_bytes=_storage.HISTORY_CHUNK_BYTES,
                 history_callback=_record_disk if disk_history else None,
                 retain_history=not disk_history,
                 vtk_writer=active_vtk,
                 solid_grid_shape=None if is_unstruct else (model.Ny_s, model.Nx),
-                solid_free_idx=model.free_s_idx if is_unstruct else None,
-                n_solid_all_dofs=model.n_solid_all_dofs if is_unstruct else None,
             )
             sx_out = sensor_x if disk_history else res.sensor_data_x
             sy_out = sensor_y if disk_history else res.sensor_data_y
@@ -386,7 +386,7 @@ def solve_explicit_csr(
             vtk_writer=active_vtk,
             report_interval=report_every,
             log_func=None if quiet else log,
-            history_chunk_bytes=HISTORY_CHUNK_BYTES,
+            history_chunk_bytes=_storage.HISTORY_CHUNK_BYTES,
         )
 
     if (
@@ -395,15 +395,10 @@ def solve_explicit_csr(
     ):
         raise FloatingPointError("Non-finite coupled CSR explicit sensor histories")
 
-    keys = {
-        "pressure": ("sensor_data_pressure",),
-        "displacement": ("sensor_data_x", "sensor_data_y"),
-        "velocity": ("sensor_data_vx", "sensor_data_vy"),
-        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
-    }[model.observable]
-    return AcousticSolveResult(
+    return package_solve_result(
+        model,
         times=res_c.times,
-        histories=dict(zip(keys, res_c.histories, strict=True)),
+        histories=res_c.histories,
         dt=dt_val,
         n_steps=n_steps,
         setup_seconds=setup_seconds,
@@ -418,18 +413,11 @@ def solve_explicit_csr(
             "record_energy": record_energy,
             "stiffness_bound": float(bounds["stiffness"]),
             "damping_bound": float(bounds["damping"]),
-            "coupling_bound": float(bounds["coupling"]),
             "dt_limit": dt_limit,
             "sample_stride": stride,
-            "fluid_formulation": (
-                "acoustic"
-                if model.summary.get("has_acoustic")
-                else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
-            ),
-            "solid_dofs": model.n_solid_dofs,
-            "pressure_dofs": model.n_fluid_dofs,
         },
         fluid_energy=res_c.fluid_energy,
+        coupling_bound=float(bounds["coupling"]),
     )
 
 
@@ -496,9 +484,6 @@ def run_simulation(
     device = _resolve_device(resolved, stype)
     engine = _resolve_explicit_engine(resolved, stype, device)
 
-    if stype == "explicit" and engine == "matrix_free":
-        return run_matrix_free_simulation(resolved, summary, device=device)
-
     wall_t0 = pytime.perf_counter()
     dev_label = "cpu" if device is None else device.device
     log(
@@ -556,8 +541,16 @@ def run_simulation(
         if stype == "implicit":
             result = solve_implicit(model, history_store=histories)
             label = "IMPLICIT, SciPy Newmark" + (", acoustic" if model.field_layout else "")
+            setup_label = "Assembly / setup "
+        elif engine == "matrix_free":
+            result = solve_matrix_free(model, device=device, history_store=histories)
+            label = "EXPLICIT, matrix-free" + (", acoustic" if model.field_layout else "")
+            setup_label = "Setup / bounds   "
         else:
             result = solve_explicit_csr(model, device=device, history_store=histories)
             label = f"EXPLICIT, CSR ({dev_label})" + (", acoustic" if model.field_layout else "")
+            setup_label = "Assembly / setup "
         result.setup_seconds += build_seconds
-        return publish_simulation_result(resolved, model, result, out_dir, wall_t0, label)
+        return publish_simulation_result(
+            resolved, model, result, out_dir, wall_t0, label, setup_label=setup_label
+        )

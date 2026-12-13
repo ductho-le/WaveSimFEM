@@ -257,8 +257,6 @@ def integrate_explicit_rk4(
     retain_history: bool = True,
     vtk_writer: Any | None = None,
     solid_grid_shape: tuple[int, int] | None = None,
-    solid_free_idx: np.ndarray | None = None,
-    n_solid_all_dofs: int | None = None,
 ) -> ExplicitRK4Result:
     """Integrate ``M_L ü + C u̇ + K u = s(t) f`` from rest with classical RK4."""
     n_steps = _integer_parameter(n_steps, "n_steps", 1)
@@ -359,26 +357,10 @@ def integrate_explicit_rk4(
                     history_callback(times[first : last_row + 1].copy(), values)
 
         def emit_vtk(step_idx: int, t_snap: float) -> None:
-            if vtk_writer is None:
+            if vtk_writer is None or solid_grid_shape is None:
                 return
             u_h = backend.to_host(u)
             v_h = backend.to_host(v)
-            if solid_free_idx is not None and n_solid_all_dofs is not None:
-                u_full = np.zeros(n_solid_all_dofs, dtype=np.float64)
-                v_full = np.zeros(n_solid_all_dofs, dtype=np.float64)
-                u_full[solid_free_idx] = u_h
-                v_full[solid_free_idx] = v_h
-                vtk_writer.write_step(
-                    step_idx,
-                    t_snap,
-                    u1=u_full[0::2],
-                    u2=u_full[1::2],
-                    v1=v_full[0::2],
-                    v2=v_full[1::2],
-                )
-                return
-            if solid_grid_shape is None:
-                return
             ny_s, nx_s = solid_grid_shape
             vtk_writer.write_step(
                 step_idx,
@@ -548,8 +530,20 @@ def integrate_coupled_explicit_rk4(
     """
     from wavesimfem.matrix_free.model import _precompute_source_table
 
+    n_steps = _integer_parameter(n_steps, "n_steps", 1)
+    sample_every = _integer_parameter(sample_every, "sample_every", 1)
+    save_every = _integer_parameter(save_every, "save_every", 1)
+    report_interval = _integer_parameter(report_interval, "report_interval", 0)
+    history_chunk_bytes = _integer_parameter(history_chunk_bytes, "history_chunk_bytes", 1)
+    if isinstance(dt, (bool, np.bool_)) or not np.isscalar(dt) or not (np.isfinite(dt) and dt > 0):
+        raise ValueError("dt must be finite and positive")
+
     m = ops.model
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
+    if ns > 0 and (not np.isfinite(ops.M_s_lump).all() or np.any(np.asarray(ops.M_s_lump) <= 0.0)):
+        raise ValueError("M_s_lump must be finite and strictly positive")
+    if np_ > 0 and (not np.isfinite(ops.M_p_lump).all() or np.any(np.asarray(ops.M_p_lump) <= 0.0)):
+        raise ValueError("M_p_lump must be finite and strictly positive")
     n_total = 2 * ns + 2 * np_
     n_samples = n_steps // sample_every + 1
     times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt)
@@ -695,8 +689,9 @@ def integrate_coupled_explicit_rk4(
         z_total = backend.zeros(n_total)
         z_deriv = backend.zeros(n_total)
         z_scratch = backend.zeros(n_total) if getattr(backend, "needs_scratch", True) else None
-        p_int = backend.zeros(np_)
-        p_int_total = backend.zeros(np_)
+        need_p_int = bool(np_ > 0 and (obs == "particle_velocity" or want_energy))
+        p_int = backend.zeros(np_) if need_p_int else None
+        p_int_total = backend.zeros(np_) if need_p_int else None
 
         du_d = z_deriv[:ns]
         dv_d = z_deriv[ns : 2 * ns]
@@ -711,7 +706,7 @@ def integrate_coupled_explicit_rk4(
         elif obs == "pressure":
             sens_state = z[2 * ns : 2 * ns + np_]
         else:
-            sens_state = p_int
+            sens_state = p_int if p_int is not None else backend.zeros(0)
 
         energy_cols = 2 if want_energy else 0
         sample_bytes = max(1, (n_sensor_rows + energy_cols) * backend.dtype.itemsize)
@@ -726,7 +721,7 @@ def integrate_coupled_explicit_rk4(
 
         def _accel(state_z: Any, s_row: np.ndarray, out_au: Any, out_ap: Any) -> None:
             c0 = float(s_row[0])
-            c2 = float(s_row[2])
+            c2 = float(s_row[1]) if len(s_row) > 1 else 0.0
             if ns > 0:
                 res_s = backend.spmv(solid_op, state_z[: 2 * ns + np_])
                 if fs_dev is not None and c0 != 0.0:
@@ -887,22 +882,22 @@ def integrate_coupled_explicit_rk4(
                 stage_p = stage[2 * ns : 2 * ns + np_]
                 if s_i == 0:
                     z_total[...] = z_deriv
-                    if np_ > 0:
+                    if p_int_total is not None:
                         p_int_total[...] = stage_p
                 elif weight == 1.0:
                     backend.add_inplace(z_total, z_deriv)
-                    if np_ > 0:
+                    if p_int_total is not None:
                         backend.add_inplace(p_int_total, stage_p)
                 else:
                     backend.add_scaled(z_total, weight, z_deriv, z_scratch)
-                    if np_ > 0:
+                    if p_int_total is not None:
                         backend.add_scaled(p_int_total, weight, stage_p, scr_p)
                 if s_i < 3:
                     h = (0.5 if s_i < 2 else 1.0) * dt
                     backend.axpy(z_stage, z, h, z_deriv)
                     stage = z_stage
             backend.add_scaled(z, dt / 6.0, z_total, z_scratch)
-            if np_ > 0:
+            if p_int is not None and p_int_total is not None:
                 backend.add_scaled(p_int, dt / 6.0, p_int_total, scr_p)
 
             step = step_idx + 1
@@ -913,7 +908,9 @@ def integrate_coupled_explicit_rk4(
             if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
                 _emit_vtk(step, gk)
             if step % check_every == 0 or step == n_steps:
-                if not backend.all_finite(z) or not backend.all_finite(p_int):
+                if not backend.all_finite(z) or (
+                    p_int is not None and not backend.all_finite(p_int)
+                ):
                     raise FloatingPointError(
                         f"Non-finite coupled CSR state at step {step}/{n_steps}"
                     )

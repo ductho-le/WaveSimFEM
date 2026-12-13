@@ -667,14 +667,100 @@ def _resolve_source(cfg: dict[str, Any]) -> None:
         raise ValueError("'n_cycles' only applies to source_type 'tone_burst'")
 
 
+_SOURCE_UNITS: dict[str, str] = {
+    "traction": "Pa",
+    "body_force": "N/m",
+    "acoustic_pressure": "Pa",
+    "acoustic_normal_acceleration": "m/s^2",
+    "acoustic_volume": "s^-2",
+}
+
+
+def _validate_common_numerics(cfg: dict[str, Any], source: str, *, degree_msg: str) -> None:
+    """Validate frequency, time-stepping, and polynomial degree shared by all meshes."""
+    if cfg.get("f_center") is None:
+        raise ValueError(f"Configuration '{source}' must specify 'f_center'.")
+    _float(cfg, "f_center", positive=True)
+    _float(cfg, "time_factor", positive=True)
+    if cfg["solver_type"] == "explicit" and cfg.get("CFL") is None:
+        raise ValueError(f"Configuration '{source}' must specify 'solver.CFL' for explicit runs.")
+    if cfg.get("CFL") is not None and _float(cfg, "CFL", positive=True) > 1:
+        raise ValueError("CFL must be in (0, 1] (fraction of the explicit stability limit)")
+    if _float(cfg, "steps_per_period", positive=True) < MIN_STEPS_PER_PERIOD:
+        raise ValueError(
+            f"'steps_per_period' must be >= {MIN_STEPS_PER_PERIOD:g}, got {cfg['steps_per_period']}"
+        )
+    for key in ("max_frequency", "min_frequency"):
+        if cfg.get(key) is None:
+            continue
+        try:
+            freq = parse_quantity(cfg[key], "frequency")
+        except ValueError as exc:
+            raise ValueError(f"'mesh.{key}': {exc}") from None
+        if not freq > 0:
+            raise ValueError(f"'mesh.{key}' must be positive, got {freq}")
+        cfg[key] = freq
+    max_freq = cfg.get("max_frequency") or 3 * cfg["f_center"]
+    min_freq = cfg.get("min_frequency") or min(cfg["f_center"] / 5, 0.5 * max_freq)
+    if min_freq >= max_freq:
+        raise ValueError("min_frequency must be less than max_frequency")
+    if cfg.get("sensor_sample_rate") is not None:
+        try:
+            rate = parse_quantity(cfg["sensor_sample_rate"], "frequency")
+        except ValueError as exc:
+            raise ValueError(f"'sensors.sample_rate': {exc}") from None
+        if not rate > 0:
+            raise ValueError(f"'sensors.sample_rate' must be positive, got {rate}")
+        cfg["sensor_sample_rate"] = rate
+    _int(cfg, "target_snapshots", 1)
+    _int(cfg, "degree", 1)
+    if cfg["degree"] not in (1, 2):
+        raise ValueError(degree_msg.format(cfg["degree"]))
+
+
+def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> None:
+    """Validate explicit/implicit engine, integrator, step-bound, and Newmark stability."""
+    solver = cfg["solver_type"]
+    engine = cfg["engine"]
+    integrator = cfg["integrator"]
+    step_bound = cfg["step_bound"]
+    if solver == "implicit":
+        if engine in ("matrix_free", "csr"):
+            raise ValueError(
+                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+            )
+        if step_bound == "lanczos":
+            raise ValueError(
+                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+            )
+    elif is_unstructured:
+        if engine == "matrix_free":
+            raise ValueError(
+                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or 'csr'."
+            )
+        if integrator == "central_diff":
+            raise ValueError(
+                "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4'."
+            )
+    elif engine == "csr":
+        if step_bound == "lanczos":
+            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if integrator == "central_diff":
+            raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
+    beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
+    if solver == "implicit" and (
+        gamma < 0.5 - 1e-12 or beta < 0.25 * (gamma + 0.5) ** 2 * (1.0 - 1e-12)
+    ):
+        raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
+
+
 def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> None:
     """Validate source and observable semantics before assembly."""
-    kinds = {
-        "traction": "Pa",
-        "acoustic_pressure": "Pa",
-        "acoustic_normal_acceleration": "m/s^2",
-        "acoustic_volume": "s^-2",
-    }
+    kinds = {k: v for k, v in _SOURCE_UNITS.items() if k != "body_force"}
     kind = str(cfg["source_kind"]).strip().lower()
     if kind not in kinds:
         raise ValueError(f"source_kind must be one of {tuple(kinds)}, got {kind!r}")
@@ -951,36 +1037,12 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
     """Validate an unstructured/CAD/Gmsh/parametric configuration without layered assumptions."""
     from wavesimfem.geometry_spec import parse_irregular_spec
 
-    if cfg.get("f_center") is None:
-        raise ValueError(f"Configuration '{source}' must specify 'f_center'.")
-    _float(cfg, "f_center", positive=True)
-    if cfg["solver_type"] == "explicit" and cfg.get("CFL") is None:
-        raise ValueError(f"Configuration '{source}' must specify 'solver.CFL' for explicit runs.")
-    if cfg.get("CFL") is not None and _float(cfg, "CFL", positive=True) > 1:
-        raise ValueError("CFL must be in (0, 1] (fraction of the explicit stability limit)")
-    if _float(cfg, "steps_per_period", positive=True) < MIN_STEPS_PER_PERIOD:
-        raise ValueError(
-            f"'steps_per_period' must be >= {MIN_STEPS_PER_PERIOD:g}, got {cfg['steps_per_period']}"
-        )
+    _validate_common_numerics(
+        cfg, source, degree_msg="'degree' must be 1 or 2 for unstructured meshes, got {!r}"
+    )
     for key in ("dt", "duration", "excitation_width"):
         if cfg.get(key) is not None:
             _float(cfg, key, positive=True)
-    for key in ("max_frequency", "min_frequency"):
-        if cfg.get(key) is None:
-            continue
-        freq = parse_quantity(cfg[key], "frequency")
-        if not freq > 0:
-            raise ValueError(f"'mesh.{key}' must be positive, got {freq}")
-        cfg[key] = freq
-    if cfg.get("sensor_sample_rate") is not None:
-        rate = parse_quantity(cfg["sensor_sample_rate"], "frequency")
-        if not rate > 0:
-            raise ValueError(f"'sensors.sample_rate' must be positive, got {rate}")
-        cfg["sensor_sample_rate"] = rate
-    _int(cfg, "target_snapshots", 1)
-    _int(cfg, "degree", 1)
-    if cfg["degree"] not in (1, 2):
-        raise ValueError(f"'degree' must be 1 or 2 for unstructured meshes, got {cfg['degree']!r}")
     for key in ("source_fx", "source_fy", "traction_max"):
         _float(cfg, key)
     for key in ("source_x", "source_y"):
@@ -989,16 +1051,10 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
     _resolve_source(cfg)
 
     kind = str(cfg.get("source_kind", "traction")).strip().lower()
-    valid_kinds = (
-        "traction",
-        "body_force",
-        "acoustic_pressure",
-        "acoustic_normal_acceleration",
-        "acoustic_volume",
-    )
-    if kind not in valid_kinds:
-        raise ValueError(f"source_kind must be one of {valid_kinds}, got {kind!r}")
+    if kind not in _SOURCE_UNITS:
+        raise ValueError(f"source_kind must be one of {tuple(_SOURCE_UNITS)}, got {kind!r}")
     cfg["source_kind"] = kind
+    cfg["source_units"] = _SOURCE_UNITS[kind]
     if kind in ("traction", "body_force"):
         if cfg.get("source_amplitude") is not None:
             raise ValueError("Use traction_max for traction/body_force, not source_amplitude")
@@ -1021,43 +1077,62 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
         cfg["structure_mode"] = "custom_mesh"
     summary = structure_from_config(cfg)
 
+    has_solid = any(not r["is_acoustic"] for r in summary["all_regions"])
+    has_acoustic = bool(summary["has_acoustic"])
+    region_by_name = {str(r["name"]): r for r in summary["all_regions"]}
+    if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
+        if not has_acoustic:
+            raise ValueError(f"source_kind '{kind}' requires an acoustic fluid region")
+    elif not has_solid:
+        raise ValueError(f"source_kind '{kind}' requires a solid region")
+
+    src_reg = cfg.get("source_region")
+    if src_reg is not None:
+        reg_obj = region_by_name.get(str(src_reg))
+        if reg_obj is None:
+            raise ValueError(
+                f"Unknown excitation.source_region {src_reg!r}; available: {sorted(region_by_name)}"
+            )
+        if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
+            if not reg_obj["is_acoustic"]:
+                raise ValueError(
+                    f"source_kind '{kind}' requires an acoustic fluid source_region, got {src_reg!r}"
+                )
+        elif reg_obj["is_acoustic"]:
+            raise ValueError(
+                f"source_kind '{kind}' requires a solid source_region, got {src_reg!r}"
+            )
+
+    sens_reg = cfg.get("sensor_region")
+    if sens_reg is not None and str(sens_reg) not in region_by_name:
+        raise ValueError(
+            f"Unknown sensors.region {sens_reg!r}; available: {sorted(region_by_name)}"
+        )
+
     # Clear default layered acoustic_boundaries dict if user did not specify custom fluid BCs
     # on a custom mesh (layered defaults use 'top'/'bottom'/'left'/'right' which may not exist).
     raw_ab = cfg.get("acoustic_boundaries")
     if raw_ab == {side: "rigid" for side in ("top", "bottom", "left", "right")}:
         cfg["acoustic_boundaries"] = {}
 
-    parse_irregular_spec(cfg, list(summary["all_regions"]))
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    obs = spec.sensors.observable
+    if obs in ("pressure", "particle_velocity") and not has_acoustic:
+        raise ValueError(f"sensors.observable='{obs}' requires an acoustic fluid region")
+    if obs in ("displacement", "velocity") and not has_solid:
+        raise ValueError(f"sensors.observable='{obs}' requires a solid region")
+    if sens_reg is not None and obs != "auto":
+        s_is_fluid = bool(region_by_name[str(sens_reg)]["is_acoustic"])
+        if s_is_fluid and obs in ("displacement", "velocity"):
+            raise ValueError(
+                f"sensors.observable='{obs}' is incompatible with fluid region {sens_reg!r}"
+            )
+        if not s_is_fluid and obs in ("pressure", "particle_velocity"):
+            raise ValueError(
+                f"sensors.observable='{obs}' is incompatible with solid region {sens_reg!r}"
+            )
 
-    solver = cfg["solver_type"]
-    engine = cfg["engine"]
-    integrator = cfg["integrator"]
-    step_bound = cfg["step_bound"]
-    if solver == "implicit":
-        if engine in ("matrix_free", "csr"):
-            raise ValueError(
-                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
-            )
-        if integrator == "central_diff":
-            raise ValueError(
-                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
-            )
-        if step_bound == "lanczos":
-            raise ValueError(
-                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
-            )
-    else:
-        if engine == "matrix_free":
-            raise ValueError(
-                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or 'csr'."
-            )
-        if integrator == "central_diff":
-            raise ValueError(
-                "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4'."
-            )
-    beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
-    if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2):
-        raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
+    _validate_solver_options(cfg, is_unstructured=True)
 
     # Fill frequency-scaled sponge weights if omitted
     f0 = cfg["f_center"]
@@ -1084,52 +1159,17 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     for key in ("nx", "ny_per_region"):
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify 'mesh.{key}'.")
-    if cfg["solver_type"] == "explicit" and cfg.get("CFL") is None:
-        raise ValueError(f"Configuration '{source}' must specify 'solver.CFL' for explicit runs.")
-    if cfg.get("CFL") is not None and _float(cfg, "CFL", positive=True) > 1:
-        raise ValueError("CFL must be in (0, 1] (fraction of the explicit stability limit)")
+    _validate_common_numerics(
+        cfg,
+        source,
+        degree_msg="'degree' must be 1 or 2 (structured Q1/Q2 elements), got {!r}",
+    )
 
-    for key in ("sensing_length", "f_center", "time_factor"):
-        _float(cfg, key, positive=True)
+    _float(cfg, "sensing_length", positive=True)
     _float(cfg, "absorb_length", nonneg=True)
-    if _float(cfg, "steps_per_period", positive=True) < MIN_STEPS_PER_PERIOD:
-        raise ValueError(
-            f"'steps_per_period' must be >= {MIN_STEPS_PER_PERIOD:g}, got {cfg['steps_per_period']}"
-        )
     for key in ("dt", "duration", "min_wavelength", "min_group_velocity"):
         if cfg.get(key) is not None:
             _float(cfg, key, positive=True)
-    for key in ("max_frequency", "min_frequency"):
-        if cfg.get(key) is None:
-            continue
-        try:
-            freq = parse_quantity(cfg[key], "frequency")
-        except ValueError as exc:
-            raise ValueError(f"'mesh.{key}': {exc}") from None
-        if not freq > 0:
-            raise ValueError(f"'mesh.{key}' must be positive, got {freq}")
-        cfg[key] = freq
-    max_freq = cfg.get("max_frequency") or 3 * cfg["f_center"]
-    min_freq = cfg.get("min_frequency") or min(cfg["f_center"] / 5, 0.5 * max_freq)
-    if min_freq >= max_freq:
-        raise ValueError("min_frequency must be less than max_frequency")
-    if cfg.get("sensor_sample_rate") is not None:
-        try:
-            rate = parse_quantity(cfg["sensor_sample_rate"], "frequency")
-        except ValueError as exc:
-            raise ValueError(f"'sensors.sample_rate': {exc}") from None
-        if not rate > 0:
-            raise ValueError(f"'sensors.sample_rate' must be positive, got {rate}")
-        cfg["sensor_sample_rate"] = rate
-    for key, minimum in (
-        ("target_snapshots", 1),
-        ("degree", 1),
-    ):
-        _int(cfg, key, minimum)
-    if cfg["degree"] not in (1, 2):
-        raise ValueError(
-            f"'degree' must be 1 or 2 (structured Q1/Q2 elements), got {cfg['degree']!r}"
-        )
 
     summary = structure_from_config(cfg)
     if not summary["has_acoustic"] and cfg["absorb_length"] == 0:
@@ -1145,31 +1185,7 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
         if cfg[key] is not None:
             _float(cfg, key, nonneg=True)
 
-    solver = cfg["solver_type"]
-    engine = cfg["engine"]
-    integrator = cfg["integrator"]
-    step_bound = cfg["step_bound"]
-    if solver == "implicit":
-        if engine in ("matrix_free", "csr"):
-            raise ValueError(
-                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
-            )
-        if integrator == "central_diff":
-            raise ValueError(
-                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
-            )
-        if step_bound == "lanczos":
-            raise ValueError(
-                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
-            )
-    elif engine == "csr":
-        if step_bound == "lanczos":
-            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
-        if integrator == "central_diff":
-            raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
-    beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
-    if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2):
-        raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
+    _validate_solver_options(cfg, is_unstructured=False)
 
     length = 2 * cfg["absorb_length"] + cfg["sensing_length"]
     sensor_start = cfg["source_x"] + cfg["sensor_offset"]
@@ -1374,7 +1390,7 @@ def parse_and_resolve_config(
     resolved["lamb_modes"] = bool(resolved["lamb_modes"])
     if validate_simulation:
         summary = _validate_simulation(resolved, config_source)
-        if resolved["run_postprocess"]:
+        if resolved["run_postprocess"] and resolved["mesh_source"] == "layered":
             if resolved["lamb_modes"]:
                 # Fail before the solve rather than after hours of compute.
                 from wavesimfem.lamb import lamb_eligibility_error

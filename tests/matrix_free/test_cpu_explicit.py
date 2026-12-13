@@ -558,3 +558,36 @@ def test_solve_explicit_csr_rejects_central_diff_and_lanczos(tmp_path):
     prob_s.cfg["step_bound"] = "lanczos"
     with pytest.raises(ValueError, match="Gershgorin bounds only"):
         solve_explicit_csr(prob_s, device=CPU_DEVICE)
+
+
+def test_central_diff_cpu_vtk_synchronizes_velocity_and_handles_zero_steps(tmp_path):
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor
+
+    cfg = parse_and_resolve_config(
+        custom_cfg=_base_plate_cfg(tmp_path / "cd_vtk", degree=1, nx=10, ny=2)
+    )
+    m = build_matrix_free_model(cfg)
+    ex = MatrixFreeCPUExecutor(m, precision="double")
+    dt = 0.25 * matrix_free_gershgorin_bounds(m)["dt_limit"]
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.frames: list[tuple[int, np.ndarray]] = []
+
+        def write_step(self, step, _time, *, u1=None, u2=None, v1=None, v2=None, p=None):
+            self.frames.append((int(step), np.asarray(v2, dtype=np.float64).copy()))
+
+    rec_rk4 = _Recorder()
+    rec_cd2 = _Recorder()
+    ex.run(dt, 10, 2, integrator="rk4", vtk_writer=rec_rk4, save_every=5)
+    ex.run(dt, 10, 2, integrator="central_diff", vtk_writer=rec_cd2, save_every=5)
+    assert [s for s, _ in rec_cd2.frames] == [0, 5, 10]
+    # Synchronized integer-time velocity matches RK4 to O(dt^2) (not half-step O(dt) lag)
+    v_rk4 = rec_rk4.frames[-1][1]
+    v_cd2 = rec_cd2.frames[-1][1]
+    assert float(np.linalg.norm(v_rk4)) > 0.0
+    assert float(np.linalg.norm(v_cd2 - v_rk4) / np.linalg.norm(v_rk4)) < 5e-2
+
+    rec_zero = _Recorder()
+    ex.run(dt, 0, 1, integrator="central_diff", vtk_writer=rec_zero, save_every=1)
+    assert [s for s, _ in rec_zero.frames] == [0]

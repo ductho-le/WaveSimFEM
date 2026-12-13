@@ -529,3 +529,23 @@ def test_latex_text_escapes_typographic_punctuation_and_subscripts():
     assert "--" in escaped and "---" in escaped
     assert r"\ensuremath{\cdot}" in escaped
     assert r"\%" in escaped
+
+
+@pytest.mark.parametrize("gs_name", ["gswin64c", "gswin32c", "mgs"])
+def test_latex_available_detects_windows_ghostscript_names(monkeypatch, gs_name):
+    import sys
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        analysis.shutil,
+        "which",
+        lambda tool: f"C:/bin/{tool}.exe" if tool in ("latex", "dvipng", gs_name) else None,
+    )
+    assert analysis.latex_available() is True
+
+    monkeypatch.setattr(
+        analysis.shutil,
+        "which",
+        lambda tool: f"C:/bin/{tool}.exe" if tool in ("latex", "dvipng") else None,
+    )
+    assert analysis.latex_available() is False

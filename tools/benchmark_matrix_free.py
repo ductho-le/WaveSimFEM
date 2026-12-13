@@ -391,8 +391,10 @@ def collect_metadata() -> dict[str, Any]:
             meta["vram_gb"] = round(float(props["totalGlobalMem"]) / (1024**3), 2)
             rt = int(cp.cuda.runtime.runtimeGetVersion())
             meta["cuda_runtime"] = f"{rt // 1000}.{(rt % 1000) // 10}"
-    except Exception:
+    except ImportError:
         pass
+    except RuntimeError as exc:
+        print(f"Warning: CUDA metadata query failed ({exc})", file=sys.stderr)
     return meta
 
 
@@ -436,7 +438,10 @@ def _gpu_vram_snapshot() -> tuple[float, float]:
         free_b, total_b = cp.cuda.runtime.memGetInfo()
         used_mb = (total_b - free_b) / (1024**2)
         return float(pool_mb), float(used_mb)
-    except Exception:
+    except ImportError:
+        return 0.0, 0.0
+    except RuntimeError as exc:
+        print(f"Warning: GPU VRAM query failed ({exc})", file=sys.stderr)
         return 0.0, 0.0
 
 
@@ -596,7 +601,9 @@ def _fk_spectrum_mag(arr: np.ndarray) -> np.ndarray:
 def _relative_l2(a: np.ndarray, b: np.ndarray) -> float:
     denom = float(np.linalg.norm(b))
     if denom == 0.0:
-        return 0.0
+        raise ValueError(
+            "Reference signal has zero norm; increase benchmark duration so the wave reaches the sensors"
+        )
     return float(np.linalg.norm(a - b) / denom)
 
 
@@ -693,16 +700,54 @@ def _safe_ratio(num: float | None, den: float | None) -> float | None:
     return float(num / den)
 
 
-def _cpu_full_loop_s(by_key: dict[tuple[str, str], dict[str, Any]], case_key: str) -> float | None:
-    """Full-window CPU CSR FP64 loop seconds (extrapolated by Gershgorin step count if windowed)."""
+def _record_duration(rec: dict[str, Any]) -> float | None:
+    """Return physical simulated duration for a benchmark record (explicit window or n_steps*dt)."""
+    wd = rec.get("window_duration")
+    if wd is not None:
+        val = float(wd)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    w = rec.get("warm", {})
+    dt = w.get("dt")
+    n_steps = w.get("n_steps")
+    if dt is not None and n_steps is not None:
+        val = float(dt) * int(n_steps)
+        if math.isfinite(val) and val > 0.0:
+            return val
+    return None
+
+
+def _same_window(rec: dict[str, Any], base: dict[str, Any]) -> bool:
+    """True when two records simulated the same physical time window."""
+    if rec.get("window_duration") == base.get("window_duration"):
+        return True
+    d_rec = _record_duration(rec)
+    d_base = _record_duration(base)
+    if d_rec is not None and d_base is not None:
+        return math.isclose(d_rec, d_base, rel_tol=1e-3, abs_tol=0.0)
+    return False
+
+
+def _cpu_equiv_loop_s(
+    by_key: dict[tuple[str, str], dict[str, Any]],
+    case_key: str,
+    rec: dict[str, Any],
+) -> float | None:
+    """Equivalent CPU CSR FP64 loop seconds for ``rec``'s simulated time window."""
     cpu = by_key.get((case_key, "csr_cpu_fp64"))
     if cpu is None:
         return None
+    cpu_loop = float(cpu["warm"]["loop_s"])
+    d_rec = _record_duration(rec)
+    d_cpu = _record_duration(cpu)
+    if d_rec is not None and d_cpu is not None and d_cpu > 0.0:
+        return cpu_loop * (d_rec / d_cpu)
     csr64 = by_key.get((case_key, "csr_gpu_fp64"))
-    cpu_ms = float(cpu["warm"]["ms_per_step"])
-    if csr64 is not None:
-        return cpu_ms * int(csr64["warm"]["n_steps"]) / 1000.0
-    return float(cpu["warm"]["loop_s"])
+    if csr64 is not None and _same_window(rec, csr64):
+        return float(cpu["warm"]["ms_per_step"]) * int(csr64["warm"]["n_steps"]) / 1000.0
+    if _same_window(rec, cpu):
+        return cpu_loop
+    return None
 
 
 def build_summary_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
@@ -718,13 +763,23 @@ def build_summary_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
     for ckey in cases_present:
         csr64 = by_key.get((ckey, "csr_gpu_fp64"))
         csr32 = by_key.get((ckey, "csr_gpu_fp32_noE")) or by_key.get((ckey, "csr_gpu_fp32_E"))
-        cpu_loop = _cpu_full_loop_s(by_key, ckey)
         case_recs = [r for r in records if r["case"] == ckey]
         for rec in case_recs:
             w = rec["warm"]
             mkey = rec["mode"]
             csr64_w = csr64["warm"] if csr64 is not None else None
             csr32_w = csr32["warm"] if csr32 is not None else None
+            csr64_wall = (
+                csr64_w["wall_s"]
+                if (csr64 is not None and csr64_w is not None and _same_window(rec, csr64))
+                else None
+            )
+            csr32_wall = (
+                csr32_w["wall_s"]
+                if (csr32 is not None and csr32_w is not None and _same_window(rec, csr32))
+                else None
+            )
+            cpu_loop = _cpu_equiv_loop_s(by_key, ckey, rec)
             rows.append(
                 {
                     "case": ckey,
@@ -740,15 +795,11 @@ def build_summary_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
                     "steps_per_s": float(w["steps_per_s"]),
                     "pool_vram_mb": float(w.get("pool_vram_mb", 0.0)),
                     "dev_vram_mb": float(w.get("dev_vram_mb", 0.0)),
-                    "wall_speedup_vs_csr64": _safe_ratio(
-                        csr64_w["wall_s"] if csr64_w else None, w["wall_s"]
-                    ),
+                    "wall_speedup_vs_csr64": _safe_ratio(csr64_wall, w["wall_s"]),
                     "step_speedup_vs_csr64": _safe_ratio(
                         csr64_w["ms_per_step"] if csr64_w else None, w["ms_per_step"]
                     ),
-                    "wall_speedup_vs_csr32": _safe_ratio(
-                        csr32_w["wall_s"] if csr32_w else None, w["wall_s"]
-                    ),
+                    "wall_speedup_vs_csr32": _safe_ratio(csr32_wall, w["wall_s"]),
                     "step_speedup_vs_csr32": _safe_ratio(
                         csr32_w["ms_per_step"] if csr32_w else None, w["ms_per_step"]
                     ),
@@ -894,35 +945,27 @@ _C_VERMILION = "#D55E00"
 _C_PURPLE = "#CC79A7"
 
 
-def _apply_pub_style() -> None:
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    plt.rcParams.update(
-        {
-            "font.family": "sans-serif",
-            "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
-            "font.size": 9.0,
-            "axes.titlesize": 9.8,
-            "axes.titleweight": "bold",
-            "axes.labelsize": 9.0,
-            "axes.linewidth": 0.8,
-            "axes.spines.top": False,
-            "axes.spines.right": False,
-            "xtick.labelsize": 8.0,
-            "ytick.labelsize": 8.0,
-            "legend.fontsize": 7.6,
-            "legend.frameon": True,
-            "legend.framealpha": 0.92,
-            "legend.edgecolor": "#D0D0D0",
-            "savefig.dpi": 300,
-            "pdf.fonttype": 42,
-            "ps.fonttype": 42,
-            "text.usetex": False,
-        }
-    )
+_PUB_RC_PARAMS: dict[str, Any] = {
+    "font.family": "sans-serif",
+    "font.sans-serif": ["DejaVu Sans", "Arial", "Helvetica"],
+    "font.size": 9.0,
+    "axes.titlesize": 9.8,
+    "axes.titleweight": "bold",
+    "axes.labelsize": 9.0,
+    "axes.linewidth": 0.8,
+    "axes.spines.top": False,
+    "axes.spines.right": False,
+    "xtick.labelsize": 8.0,
+    "ytick.labelsize": 8.0,
+    "legend.fontsize": 7.6,
+    "legend.frameon": True,
+    "legend.framealpha": 0.92,
+    "legend.edgecolor": "#D0D0D0",
+    "savefig.dpi": 300,
+    "pdf.fonttype": 42,
+    "ps.fonttype": 42,
+    "text.usetex": False,
+}
 
 
 def _save_fig(fig: Any, out_dir: Path, stem: str, formats: tuple[str, ...]) -> list[Path]:
@@ -951,128 +994,143 @@ def _plot_fig1_speedup(
     import matplotlib.pyplot as plt
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
-    x = np.arange(len(cases), dtype=float)
-    labels = [
-        _short_case_label(
-            c, int(next(r["warm"]["ndofs"] for (ck, _), r in by_key.items() if ck == c))
-        )
-        for c in cases
-    ]
-
-    # Panel (a): Total wall-time speedup over GPU CSR FP64
-    series_a = [
-        ("mf_gpu_fp64_lanczos_noE", "MF RK4 FP64 (Lanczos)", _C_BLUE),
-        ("cd2_gpu_fp64_lanczos_noE", "MF CD2 FP64 (Lanczos)", _C_CYAN),
-        ("mf_gpu_fp32_lanczos_noE", "MF RK4 FP32 (Lanczos)", _C_TEAL),
-        ("cd2_gpu_fp32_lanczos_noE", "MF CD2 FP32 (Lanczos)", _C_VERMILION),
-    ]
-    has_csr64 = any((c, "csr_gpu_fp64") in by_key for c in cases)
-    if not has_csr64:
-        plt.close(fig)
-        return []
-    avail_a = [s for s in series_a if any((c, s[0]) in by_key for c in cases)]
-    if not avail_a:
-        plt.close(fig)
-        return []
-    n_s = len(avail_a)
-    width = 0.78 / n_s
-    max_a = 1.0
-    for idx, (mkey, lab, col) in enumerate(avail_a):
-        vals = []
-        for c in cases:
-            b = by_key.get((c, "csr_gpu_fp64"))
-            r = by_key.get((c, mkey))
-            sp = _safe_ratio(b["warm"]["wall_s"] if b else None, r["warm"]["wall_s"] if r else None)
-            vals.append(sp or 0.0)
-        offs = x + (idx - (n_s - 1) / 2.0) * width
-        bars = ax1.bar(
-            offs, vals, width=width * 0.92, color=col, edgecolor="white", linewidth=0.5, label=lab
-        )
-        for bar, v in zip(bars, vals, strict=True):
-            if v > 0:
-                max_a = max(max_a, v)
-                txt = f"{v:.0f}×" if v >= 10 else f"{v:.1f}×"
-                ax1.text(
-                    bar.get_x() + bar.get_width() / 2.0,
-                    v * 1.08,
-                    txt,
-                    ha="center",
-                    va="bottom",
-                    fontsize=6.5,
-                    color="#222222",
-                    fontweight="bold" if idx == n_s - 1 else "normal",
-                )
-    ax1.axhline(1.0, color=_C_GRAY, linestyle="--", linewidth=0.8, zorder=0)
-    ax1.set_yscale("log")
-    ax1.set_ylim(0.8, max(12.0, max_a * 4.2))
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(labels, fontsize=7.6)
-    ax1.set_ylabel("Wall-time speedup vs GPU CSR FP64")
-    ax1.set_title(f"(a) Wall Speedup vs GPU CSR FP64 ({gpu_tag})")
-    ax1.grid(axis="y", linestyle=":", alpha=0.35)
-    ax1.legend(loc="upper left", ncol=2, fontsize=7.2, handlelength=1.1, columnspacing=0.8)
-
-    # Panel (b): Matched-precision FP32 speedup over GPU CSR FP32 (E=off)
-    series_b = [
-        ("mf_gpu_fp32_gersh_noE", "MF RK4 FP32 (Gersh, per-step)", _C_ORANGE, "step"),
-        ("mf_gpu_fp32_lanczos_noE", "MF RK4 FP32 (Lanczos, wall)", _C_TEAL, "wall"),
-        ("cd2_gpu_fp32_lanczos_noE", "MF CD2 FP32 (Lanczos, wall)", _C_VERMILION, "wall"),
-    ]
-    avail_b = [
-        s
-        for s in series_b
-        if any(
-            (c, s[0]) in by_key
-            and ((c, "csr_gpu_fp32_noE") in by_key or (c, "csr_gpu_fp32_E") in by_key)
+    try:
+        x = np.arange(len(cases), dtype=float)
+        labels = [
+            _short_case_label(
+                c, int(next(r["warm"]["ndofs"] for (ck, _), r in by_key.items() if ck == c))
+            )
             for c in cases
-        )
-    ]
-    n_b = max(1, len(avail_b))
-    width_b = 0.74 / n_b
-    max_b = 1.0
-    for idx, (mkey, lab, col, metric) in enumerate(avail_b):
-        vals = []
-        for c in cases:
-            b = by_key.get((c, "csr_gpu_fp32_noE")) or by_key.get((c, "csr_gpu_fp32_E"))
-            r = by_key.get((c, mkey))
-            if b and r:
-                key_m = "ms_per_step" if metric == "step" else "wall_s"
-                sp = _safe_ratio(b["warm"][key_m], r["warm"][key_m])
-            else:
-                sp = None
-            vals.append(sp or 0.0)
-        offs = x + (idx - (n_b - 1) / 2.0) * width_b
-        bars = ax2.bar(
-            offs, vals, width=width_b * 0.92, color=col, edgecolor="white", linewidth=0.5, label=lab
-        )
-        for bar, v in zip(bars, vals, strict=True):
-            if v > 0:
-                max_b = max(max_b, v)
-                txt = f"{v:.0f}×" if v >= 10 else f"{v:.1f}×"
-                ax2.text(
-                    bar.get_x() + bar.get_width() / 2.0,
-                    v * 1.08,
-                    txt,
-                    ha="center",
-                    va="bottom",
-                    fontsize=6.8,
-                    color="#222222",
-                    fontweight="bold" if idx == n_b - 1 else "normal",
-                )
-    ax2.axhline(1.0, color=_C_GRAY, linestyle="--", linewidth=0.8, zorder=0)
-    ax2.set_yscale("log")
-    ax2.set_ylim(0.8, max(12.0, max_b * 4.4))
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(labels, fontsize=7.6)
-    ax2.set_ylabel("Speedup vs matched GPU CSR FP32")
-    ax2.set_title("(b) Matched-Precision FP32 Speedup")
-    ax2.grid(axis="y", linestyle=":", alpha=0.35)
-    if avail_b:
-        ax2.legend(loc="upper left", ncol=1, fontsize=7.3, handlelength=1.2)
+        ]
 
-    paths = _save_fig(fig, out_dir, "fig1_speedup_vs_dofs", formats)
-    plt.close(fig)
-    return paths
+        # Panel (a): Total wall-time speedup over GPU CSR FP64
+        series_a = [
+            ("mf_gpu_fp64_lanczos_noE", "MF RK4 FP64 (Lanczos)", _C_BLUE),
+            ("cd2_gpu_fp64_lanczos_noE", "MF CD2 FP64 (Lanczos)", _C_CYAN),
+            ("mf_gpu_fp32_lanczos_noE", "MF RK4 FP32 (Lanczos)", _C_TEAL),
+            ("cd2_gpu_fp32_lanczos_noE", "MF CD2 FP32 (Lanczos)", _C_VERMILION),
+        ]
+        has_csr64 = any((c, "csr_gpu_fp64") in by_key for c in cases)
+        if not has_csr64:
+            return []
+        avail_a = [s for s in series_a if any((c, s[0]) in by_key for c in cases)]
+        if not avail_a:
+            return []
+        n_s = len(avail_a)
+        width = 0.78 / n_s
+        max_a = 1.0
+        for idx, (mkey, lab, col) in enumerate(avail_a):
+            vals = []
+            for c in cases:
+                b = by_key.get((c, "csr_gpu_fp64"))
+                r = by_key.get((c, mkey))
+                sp = (
+                    _safe_ratio(b["warm"]["wall_s"], r["warm"]["wall_s"])
+                    if (b and r and _same_window(r, b))
+                    else None
+                )
+                vals.append(sp or 0.0)
+            offs = x + (idx - (n_s - 1) / 2.0) * width
+            bars = ax1.bar(
+                offs,
+                vals,
+                width=width * 0.92,
+                color=col,
+                edgecolor="white",
+                linewidth=0.5,
+                label=lab,
+            )
+            for bar, v in zip(bars, vals, strict=True):
+                if v > 0:
+                    max_a = max(max_a, v)
+                    txt = f"{v:.0f}×" if v >= 10 else f"{v:.1f}×"
+                    ax1.text(
+                        bar.get_x() + bar.get_width() / 2.0,
+                        v * 1.08,
+                        txt,
+                        ha="center",
+                        va="bottom",
+                        fontsize=6.5,
+                        color="#222222",
+                        fontweight="bold" if idx == n_s - 1 else "normal",
+                    )
+        ax1.axhline(1.0, color=_C_GRAY, linestyle="--", linewidth=0.8, zorder=0)
+        ax1.set_yscale("log")
+        ax1.set_ylim(0.8, max(12.0, max_a * 4.2))
+        ax1.set_xticks(x)
+        ax1.set_xticklabels(labels, fontsize=7.6)
+        ax1.set_ylabel("Wall-time speedup vs GPU CSR FP64")
+        ax1.set_title(f"(a) Wall Speedup vs GPU CSR FP64 ({gpu_tag})")
+        ax1.grid(axis="y", linestyle=":", alpha=0.35)
+        ax1.legend(loc="upper left", ncol=2, fontsize=7.2, handlelength=1.1, columnspacing=0.8)
+
+        # Panel (b): Matched-precision FP32 speedup over GPU CSR FP32 (E=off)
+        series_b = [
+            ("mf_gpu_fp32_gersh_noE", "MF RK4 FP32 (Gersh, per-step)", _C_ORANGE, "step"),
+            ("mf_gpu_fp32_lanczos_noE", "MF RK4 FP32 (Lanczos, wall)", _C_TEAL, "wall"),
+            ("cd2_gpu_fp32_lanczos_noE", "MF CD2 FP32 (Lanczos, wall)", _C_VERMILION, "wall"),
+        ]
+        avail_b = [
+            s
+            for s in series_b
+            if any(
+                (c, s[0]) in by_key
+                and ((c, "csr_gpu_fp32_noE") in by_key or (c, "csr_gpu_fp32_E") in by_key)
+                for c in cases
+            )
+        ]
+        n_b = max(1, len(avail_b))
+        width_b = 0.74 / n_b
+        max_b = 1.0
+        for idx, (mkey, lab, col, metric) in enumerate(avail_b):
+            vals = []
+            for c in cases:
+                b = by_key.get((c, "csr_gpu_fp32_noE")) or by_key.get((c, "csr_gpu_fp32_E"))
+                r = by_key.get((c, mkey))
+                if b and r and (metric == "step" or _same_window(r, b)):
+                    key_m = "ms_per_step" if metric == "step" else "wall_s"
+                    sp = _safe_ratio(b["warm"][key_m], r["warm"][key_m])
+                else:
+                    sp = None
+                vals.append(sp or 0.0)
+            offs = x + (idx - (n_b - 1) / 2.0) * width_b
+            bars = ax2.bar(
+                offs,
+                vals,
+                width=width_b * 0.92,
+                color=col,
+                edgecolor="white",
+                linewidth=0.5,
+                label=lab,
+            )
+            for bar, v in zip(bars, vals, strict=True):
+                if v > 0:
+                    max_b = max(max_b, v)
+                    txt = f"{v:.0f}×" if v >= 10 else f"{v:.1f}×"
+                    ax2.text(
+                        bar.get_x() + bar.get_width() / 2.0,
+                        v * 1.08,
+                        txt,
+                        ha="center",
+                        va="bottom",
+                        fontsize=6.8,
+                        color="#222222",
+                        fontweight="bold" if idx == n_b - 1 else "normal",
+                    )
+        ax2.axhline(1.0, color=_C_GRAY, linestyle="--", linewidth=0.8, zorder=0)
+        ax2.set_yscale("log")
+        ax2.set_ylim(0.8, max(12.0, max_b * 4.4))
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(labels, fontsize=7.6)
+        ax2.set_ylabel("Speedup vs matched GPU CSR FP32")
+        ax2.set_title("(b) Matched-Precision FP32 Speedup")
+        ax2.grid(axis="y", linestyle=":", alpha=0.35)
+        if avail_b:
+            ax2.legend(loc="upper left", ncol=1, fontsize=7.3, handlelength=1.2)
+
+        return _save_fig(fig, out_dir, "fig1_speedup_vs_dofs", formats)
+    finally:
+        plt.close(fig)
 
 
 def _plot_fig2_vram_and_setup(
@@ -1085,204 +1143,169 @@ def _plot_fig2_vram_and_setup(
     import matplotlib.pyplot as plt
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
-
-    # Sort cases by DOF count for Panel (a) line scaling
-    dof_map = {
-        c: int(next(r["warm"]["ndofs"] for (ck, _), r in by_key.items() if ck == c)) for c in cases
-    }
-    cases_sorted = sorted(cases, key=lambda c: dof_map[c])
-    dofs_m = np.array([dof_map[c] / 1e6 for c in cases_sorted], dtype=float)
-
-    vram_series = [
-        ("csr_gpu_fp64", "CSR FP64 (GPU)", _C_CHARCOAL, "o", "-"),
-        ("csr_gpu_fp32_E", "CSR FP32 (GPU, E=on)", _C_GRAY, "s", "--"),
-        ("mf_gpu_fp64_graph", "MF RK4 FP64", _C_BLUE, "^", "-"),
-        ("mf_gpu_fp32_gersh_noE", "MF RK4 FP32 (E=off)", _C_TEAL, "D", "-"),
-        ("cd2_gpu_fp64_gersh", "MF CD2 FP64", _C_CYAN, "v", "--"),
-        ("cd2_gpu_fp32_gersh_noE", "MF CD2 FP32 (E=off)", _C_VERMILION, "P", "-"),
-    ]
-    y_max = 0.0
-    for mkey, lab, col, mk, ls in vram_series:
-        xs, ys = [], []
-        for c, dm in zip(cases_sorted, dofs_m, strict=True):
-            rec = by_key.get((c, mkey))
-            if rec and rec["warm"].get("pool_vram_mb", 0.0) > 0:
-                xs.append(dm)
-                ys.append(float(rec["warm"]["pool_vram_mb"]))
-        if xs:
-            y_max = max(y_max, max(ys))
-            ax1.plot(
-                xs, ys, marker=mk, linestyle=ls, color=col, linewidth=1.6, markersize=5.2, label=lab
-            )
-    if y_max <= 0.0:
-        plt.close(fig)
-        return []
-
-    # Annotate largest-mesh VRAM reduction callouts cleanly
-    top_case = cases_sorted[-1]
-    top_x = dofs_m[-1]
-    csr64_top = by_key.get((top_case, "csr_gpu_fp64"))
-    if csr64_top:
-        c64_v = float(csr64_top["warm"]["pool_vram_mb"])
-        ax1.annotate(
-            f"{c64_v:,.0f} MB",
-            xy=(top_x, c64_v),
-            xytext=(-44, 6),
-            textcoords="offset points",
-            fontsize=7.3,
-            fontweight="bold",
-            color=_C_CHARCOAL,
-        )
-        for mkey, col, dx, dy in (
-            ("mf_gpu_fp64_graph", _C_BLUE, -92, 9),
-            ("mf_gpu_fp32_gersh_noE", _C_TEAL, -108, -17),
-            ("cd2_gpu_fp32_gersh_noE", _C_VERMILION, -92, -16),
-        ):
-            rec = by_key.get((top_case, mkey))
-            if rec and rec["warm"].get("pool_vram_mb", 0.0) > 0:
-                v = float(rec["warm"]["pool_vram_mb"])
-                ax1.annotate(
-                    f"{v:.0f} MB ({c64_v / v:.1f}× less)",
-                    xy=(top_x, v),
-                    xytext=(dx, dy),
-                    textcoords="offset points",
-                    fontsize=6.8,
-                    fontweight="bold",
-                    color=col,
-                    bbox={"boxstyle": "round,pad=0.14", "fc": "white", "ec": "none", "alpha": 0.85},
-                )
-
-    ax1.set_xscale("log")
-    ax1.set_yscale("log")
-    ax1.set_ylim(10.0, y_max * 2.6)
-    ax1.set_xlim(min(dofs_m) * 0.82, max(dofs_m) * 1.28)
-    major_ticks = [
-        t for t in (0.15, 0.3, 0.5, 1.0, 2.0, 3.0) if min(dofs_m) * 0.8 <= t <= max(dofs_m) * 1.3
-    ]
-    if major_ticks:
-        ax1.set_xticks(major_ticks)
-        ax1.set_xticklabels([f"{t:g}" for t in major_ticks])
-    ax1.xaxis.set_minor_formatter(plt.NullFormatter())
-    ax1.set_xlabel("Degrees of freedom (millions)")
-    ax1.set_ylabel("Peak GPU VRAM pool (MB)")
-    ax1.set_title("(a) Peak GPU VRAM Scaling")
-    ax1.grid(True, which="major", linestyle=":", alpha=0.35)
-    ax1.legend(loc="upper left", ncol=1, fontsize=7.1, handlelength=1.6)
-
-    # Panel (b): Warm setup time (CSR assembly vs Matrix-Free Gershgorin / Lanczos)
-    x = np.arange(len(cases), dtype=float)
-    labels = [_short_case_label(c, dof_map[c]) for c in cases]
-    setup_series = [
-        ("csr_gpu_fp64", "Sparse CSR assembly", _C_CHARCOAL),
-        ("mf_gpu_fp64_graph", "Matrix-Free (Gershgorin)", _C_BLUE),
-        ("mf_gpu_fp32_lanczos_noE", "Matrix-Free (GPU Lanczos)", _C_TEAL),
-    ]
-    avail_s = [s for s in setup_series if any((c, s[0]) in by_key for c in cases)]
-    n_s = max(1, len(avail_s))
-    w_s = 0.74 / n_s
-    max_s = 1.0
-    for idx, (mkey, lab, col) in enumerate(avail_s):
-        vals = [
-            float(by_key[(c, mkey)]["warm"]["setup_s"]) if (c, mkey) in by_key else 0.0
+    try:
+        # Sort cases by DOF count for Panel (a) line scaling
+        dof_map = {
+            c: int(next(r["warm"]["ndofs"] for (ck, _), r in by_key.items() if ck == c))
             for c in cases
+        }
+        cases_sorted = sorted(cases, key=lambda c: dof_map[c])
+        dofs_m = np.array([dof_map[c] / 1e6 for c in cases_sorted], dtype=float)
+
+        vram_series = [
+            ("csr_gpu_fp64", "CSR FP64 (GPU)", _C_CHARCOAL, "o", "-"),
+            ("csr_gpu_fp32_E", "CSR FP32 (GPU, E=on)", _C_GRAY, "s", "--"),
+            ("mf_gpu_fp64_graph", "MF RK4 FP64", _C_BLUE, "^", "-"),
+            ("mf_gpu_fp32_gersh_noE", "MF RK4 FP32 (E=off)", _C_TEAL, "D", "-"),
+            ("cd2_gpu_fp64_gersh", "MF CD2 FP64", _C_CYAN, "v", "--"),
+            ("cd2_gpu_fp32_gersh_noE", "MF CD2 FP32 (E=off)", _C_VERMILION, "P", "-"),
         ]
-        offs = x + (idx - (n_s - 1) / 2.0) * w_s
-        bars = ax2.bar(
-            offs, vals, width=w_s * 0.92, color=col, edgecolor="white", linewidth=0.5, label=lab
-        )
-        for bar, v in zip(bars, vals, strict=True):
-            if v > 0:
-                max_s = max(max_s, v)
-                txt = f"{v:.1f}s" if v >= 1.0 else f"{v * 1000:.0f}ms"
-                ax2.text(
-                    bar.get_x() + bar.get_width() / 2.0,
-                    v * 1.15,
-                    txt,
-                    ha="center",
-                    va="bottom",
-                    fontsize=6.2,
-                    color="#222222",
+        y_max = 0.0
+        for mkey, lab, col, mk, ls in vram_series:
+            xs, ys = [], []
+            for c, dm in zip(cases_sorted, dofs_m, strict=True):
+                rec = by_key.get((c, mkey))
+                if rec and rec["warm"].get("pool_vram_mb", 0.0) > 0:
+                    xs.append(dm)
+                    ys.append(float(rec["warm"]["pool_vram_mb"]))
+            if xs:
+                y_max = max(y_max, max(ys))
+                ax1.plot(
+                    xs,
+                    ys,
+                    marker=mk,
+                    linestyle=ls,
+                    color=col,
+                    linewidth=1.6,
+                    markersize=5.2,
+                    label=lab,
                 )
-    ax2.set_yscale("log")
-    ax2.set_ylim(0.008, max_s * 3.8)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(labels, fontsize=7.6)
-    ax2.set_ylabel("Warm setup time (s)")
-    ax2.set_title("(b) Setup Overhead: CSR vs Matrix-Free")
-    ax2.grid(axis="y", linestyle=":", alpha=0.35)
-    ax2.legend(loc="upper left", ncol=1, fontsize=7.3, handlelength=1.2)
+        if y_max <= 0.0:
+            return []
 
-    paths = _save_fig(fig, out_dir, "fig2_vram_and_setup", formats)
-    plt.close(fig)
-    return paths
+        # Annotate largest-mesh VRAM reduction callouts cleanly
+        top_case = cases_sorted[-1]
+        top_x = dofs_m[-1]
+        csr64_top = by_key.get((top_case, "csr_gpu_fp64"))
+        if csr64_top:
+            c64_v = float(csr64_top["warm"]["pool_vram_mb"])
+            ax1.annotate(
+                f"{c64_v:,.0f} MB",
+                xy=(top_x, c64_v),
+                xytext=(-44, 6),
+                textcoords="offset points",
+                fontsize=7.3,
+                fontweight="bold",
+                color=_C_CHARCOAL,
+            )
+            for mkey, col, dx, dy in (
+                ("mf_gpu_fp64_graph", _C_BLUE, -92, 9),
+                ("mf_gpu_fp32_gersh_noE", _C_TEAL, -108, -17),
+                ("cd2_gpu_fp32_gersh_noE", _C_VERMILION, -92, -16),
+            ):
+                rec = by_key.get((top_case, mkey))
+                if rec and rec["warm"].get("pool_vram_mb", 0.0) > 0:
+                    v = float(rec["warm"]["pool_vram_mb"])
+                    ax1.annotate(
+                        f"{v:.0f} MB ({c64_v / v:.1f}× less)",
+                        xy=(top_x, v),
+                        xytext=(dx, dy),
+                        textcoords="offset points",
+                        fontsize=6.8,
+                        fontweight="bold",
+                        color=col,
+                        bbox={
+                            "boxstyle": "round,pad=0.14",
+                            "fc": "white",
+                            "ec": "none",
+                            "alpha": 0.85,
+                        },
+                    )
+
+        ax1.set_xscale("log")
+        ax1.set_yscale("log")
+        ax1.set_ylim(10.0, y_max * 2.6)
+        ax1.set_xlim(min(dofs_m) * 0.82, max(dofs_m) * 1.28)
+        major_ticks = [
+            t
+            for t in (0.15, 0.3, 0.5, 1.0, 2.0, 3.0)
+            if min(dofs_m) * 0.8 <= t <= max(dofs_m) * 1.3
+        ]
+        if major_ticks:
+            ax1.set_xticks(major_ticks)
+            ax1.set_xticklabels([f"{t:g}" for t in major_ticks])
+        ax1.xaxis.set_minor_formatter(plt.NullFormatter())
+        ax1.set_xlabel("Degrees of freedom (millions)")
+        ax1.set_ylabel("Peak GPU VRAM pool (MB)")
+        ax1.set_title("(a) Peak GPU VRAM Scaling")
+        ax1.grid(True, which="major", linestyle=":", alpha=0.35)
+        ax1.legend(loc="upper left", ncol=1, fontsize=7.1, handlelength=1.6)
+
+        # Panel (b): Warm setup time (CSR assembly vs Matrix-Free Gershgorin / Lanczos)
+        x = np.arange(len(cases), dtype=float)
+        labels = [_short_case_label(c, dof_map[c]) for c in cases]
+        setup_series = [
+            ("csr_gpu_fp64", "Sparse CSR assembly", _C_CHARCOAL),
+            ("mf_gpu_fp64_graph", "Matrix-Free (Gershgorin)", _C_BLUE),
+            ("mf_gpu_fp32_lanczos_noE", "Matrix-Free (GPU Lanczos)", _C_TEAL),
+        ]
+        avail_s = [s for s in setup_series if any((c, s[0]) in by_key for c in cases)]
+        n_s = max(1, len(avail_s))
+        w_s = 0.74 / n_s
+        max_s = 1.0
+        for idx, (mkey, lab, col) in enumerate(avail_s):
+            vals = [
+                float(by_key[(c, mkey)]["warm"]["setup_s"]) if (c, mkey) in by_key else 0.0
+                for c in cases
+            ]
+            offs = x + (idx - (n_s - 1) / 2.0) * w_s
+            bars = ax2.bar(
+                offs,
+                vals,
+                width=w_s * 0.92,
+                color=col,
+                edgecolor="white",
+                linewidth=0.5,
+                label=lab,
+            )
+            for bar, v in zip(bars, vals, strict=True):
+                if v > 0:
+                    max_s = max(max_s, v)
+                    txt = f"{v:.1f}s" if v >= 1.0 else f"{v * 1000:.0f}ms"
+                    ax2.text(
+                        bar.get_x() + bar.get_width() / 2.0,
+                        v * 1.15,
+                        txt,
+                        ha="center",
+                        va="bottom",
+                        fontsize=6.2,
+                        color="#222222",
+                    )
+        ax2.set_yscale("log")
+        ax2.set_ylim(0.008, max_s * 3.8)
+        ax2.set_xticks(x)
+        ax2.set_xticklabels(labels, fontsize=7.6)
+        ax2.set_ylabel("Warm setup time (s)")
+        ax2.set_title("(b) Setup Overhead: CSR vs Matrix-Free")
+        ax2.grid(axis="y", linestyle=":", alpha=0.35)
+        ax2.legend(loc="upper left", ncol=1, fontsize=7.3, handlelength=1.2)
+
+        return _save_fig(fig, out_dir, "fig2_vram_and_setup", formats)
+    finally:
+        plt.close(fig)
 
 
-def _plot_fig3_progression_or_throughput(
-    data: dict[str, Any],
+def _plot_fig3_throughput(
     by_key: dict[tuple[str, str], dict[str, Any]],
     cases: list[str],
     out_dir: Path,
     formats: tuple[str, ...],
 ) -> list[Path]:
-    """Fig 3: Optimization progression (if present) else DOF throughput (MDOFs/s)."""
+    """Fig 3: Hardware-agnostic DOF throughput (GDOFs/s)."""
     import matplotlib.pyplot as plt
 
-    prog = data.get("progression")
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
-
-    if prog and prog.get("fp64") and prog.get("fp32"):
-        stages = prog["stages"]
-        x = np.arange(len(stages), dtype=float)
-        case_styles = [
-            ("01_alum_144k", "01 Alum (144k)", _C_BLUE, "o", 0),
-            ("02_cfrp_436k", "02 CFRP (436k)", _C_ORANGE, "s", 5),
-            ("06_immersed_432k", "06 Imm. (432k)", _C_TEAL, "^", -6),
-            ("08_acoustic_686k", "08 Coup. (686k)", _C_PURPLE, "D", 2),
-            ("08_stress_2.72M", "08 Stress (2.72M)", _C_VERMILION, "P", 0),
-        ]
-        for ax, pkey, title in (
-            (ax1, "fp64", "(a) FP64 Step-Time Progression"),
-            (ax2, "fp32", "(b) FP32 Step-Time Progression"),
-        ):
-            block = prog[pkey]
-            for ckey, lab, col, mk, dy_off in case_styles:
-                if ckey not in block:
-                    continue
-                vals = [v if v is not None else np.nan for v in block[ckey]]
-                ax.plot(x, vals, marker=mk, color=col, linewidth=1.6, markersize=5.2, label=lab)
-                # Connect across skipped points (e.g. Orig MF FP32 timeout on 2.72M) with a faint dotted line
-                valid_idx = [i for i, v in enumerate(vals) if np.isfinite(v)]
-                if len(valid_idx) < len(vals) and len(valid_idx) >= 2:
-                    ax.plot(
-                        [x[i] for i in valid_idx],
-                        [vals[i] for i in valid_idx],
-                        linestyle=":",
-                        color=col,
-                        linewidth=1.0,
-                        alpha=0.65,
-                    )
-                if len(valid_idx) >= 2:
-                    v0, v1 = vals[valid_idx[0]], vals[valid_idx[-1]]
-                    dy = dy_off if pkey == "fp64" else (0 if ckey != "06_immersed_432k" else -3)
-                    ax.annotate(
-                        f"{v0 / v1:.1f}×",
-                        xy=(valid_idx[-1], v1),
-                        xytext=(6, dy - 2),
-                        textcoords="offset points",
-                        fontsize=7.0,
-                        fontweight="bold",
-                        color=col,
-                    )
-            ax.set_yscale("log")
-            ax.set_xticks(x)
-            ax.set_xticklabels(stages, rotation=18, ha="right")
-            ax.set_xlim(-0.25, len(stages) - 0.1)
-            ax.set_ylabel("Time per step (ms/step)")
-            ax.set_title(title)
-            ax.grid(True, which="major", linestyle=":", alpha=0.35)
-        ax1.legend(loc="lower left", ncol=2, fontsize=6.9, handlelength=1.4, columnspacing=0.8)
-    else:
-        # Generic hardware-agnostic throughput view: GDOFs/s = (ndofs * steps_per_s) / 1e9
+    try:
         x = np.arange(len(cases), dtype=float)
         dof_map = {
             c: int(next(r["warm"]["ndofs"] for (ck, _), r in by_key.items() if ck == c))
@@ -1355,12 +1378,11 @@ def _plot_fig3_progression_or_throughput(
             ax.set_title(title)
             ax.grid(axis="y", linestyle=":", alpha=0.35)
         if not plotted_any:
-            plt.close(fig)
             return []
 
-    paths = _save_fig(fig, out_dir, "fig3_optimization_progression", formats)
-    plt.close(fig)
-    return paths
+        return _save_fig(fig, out_dir, "fig3_optimization_progression", formats)
+    finally:
+        plt.close(fig)
 
 
 def _plot_fig4_accuracy(
@@ -1377,107 +1399,124 @@ def _plot_fig4_accuracy(
         return []
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.48, 3.2), constrained_layout=True)
-
-    # Panel (a): Production configs at CFL=0.8
-    if cases_acc:
-        # Exclude long 125-cycle 01_alum or include all with clear annotation
-        x = np.arange(len(cases_acc), dtype=float)
-        w = 0.36
-        wf_pct = [max(100.0 * float(r["waveform_rel_l2"]), 1e-4) for r in cases_acc]
-        fk_pct = [max(100.0 * float(r["fk_rel_l2"]), 1e-4) for r in cases_acc]
-        short_labs = [
-            BENCHMARK_CASES[r["case"]].short_label.replace("\n", " ")
-            if r["case"] in BENCHMARK_CASES
-            else r["case"]
-            for r in cases_acc
-        ]
-        b1 = ax1.bar(
-            x - w / 2, fk_pct, width=w * 0.92, color=_C_TEAL, label="$f$–$k$ spectrum $L_2$ (%)"
-        )
-        b2 = ax1.bar(x + w / 2, wf_pct, width=w * 0.92, color=_C_BLUE, label="Waveform $L_2$ (%)")
-        for bar, v in list(zip(b1, fk_pct, strict=True)) + list(zip(b2, wf_pct, strict=True)):
-            ax1.text(
-                bar.get_x() + bar.get_width() / 2.0,
-                v * 1.12,
-                f"{v:.2f}%",
-                ha="center",
-                va="bottom",
-                fontsize=6.8,
-                color="#222222",
-            )
-        ax1.set_yscale("log")
-        ymin_a = min(0.05, min([*wf_pct, *fk_pct]) * 0.5)
-        ax1.set_ylim(max(1e-4, ymin_a), max([*wf_pct, *fk_pct, 1.0]) * 2.6)
-        ax1.set_xticks(x)
-        ax1.set_xticklabels(short_labs, rotation=14, ha="right")
-        ax1.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
-        ax1.set_title("(a) Central-Difference Accuracy (CFL = 0.8)")
-        ax1.grid(axis="y", linestyle=":", alpha=0.35)
-        ax1.legend(loc="upper left")
-
-    # Panel (b): O(dt^2) CFL convergence on 01_alum_144k
-    if conv:
-        conv_s = sorted(conv, key=lambda r: float(r["cfl"]))
-        cfls = np.array([float(r["cfl"]) for r in conv_s], dtype=float)
-        wf_e = np.array(
-            [max(100.0 * float(r["waveform_rel_l2"]), 1e-4) for r in conv_s], dtype=float
-        )
-        fk_e = np.array([max(100.0 * float(r["fk_rel_l2"]), 1e-4) for r in conv_s], dtype=float)
-        ax2.loglog(
-            cfls, wf_e, "o-", color=_C_BLUE, linewidth=1.8, markersize=6, label="Waveform $L_2$ (%)"
-        )
-        ax2.loglog(
-            cfls,
-            fk_e,
-            "s-",
-            color=_C_TEAL,
-            linewidth=1.8,
-            markersize=6,
-            label="$f$–$k$ spectrum $L_2$ (%)",
-        )
-        # Exact O(dt^2) reference slope anchored cleanly above waveform curve
-        ref_x = np.array([cfls[0] * 0.9, cfls[-1] * 1.1])
-        ref_y = wf_e[-1] * (ref_x / cfls[-1]) ** 2 * 1.65
-        ax2.loglog(
-            ref_x, ref_y, "--", color=_C_GRAY, linewidth=1.2, label="Exact $O(\\Delta t^2)$ slope"
-        )
-        for cfl, we, fe in zip(cfls, wf_e, fk_e, strict=True):
-            ax2.annotate(
-                f"{we:.2f}%",
-                (cfl, we),
-                xytext=(0, 6),
-                textcoords="offset points",
-                ha="center",
-                fontsize=7.0,
-                color=_C_BLUE,
-            )
-            ax2.annotate(
-                f"{fe:.2f}%",
-                (cfl, fe),
-                xytext=(0, -12),
-                textcoords="offset points",
-                ha="center",
-                fontsize=7.0,
+    try:
+        # Panel (a): Production configs at CFL=0.8
+        if cases_acc:
+            # Exclude long 125-cycle 01_alum or include all with clear annotation
+            x = np.arange(len(cases_acc), dtype=float)
+            w = 0.36
+            wf_pct = [max(100.0 * float(r["waveform_rel_l2"]), 1e-4) for r in cases_acc]
+            fk_pct = [max(100.0 * float(r["fk_rel_l2"]), 1e-4) for r in cases_acc]
+            short_labs = [
+                BENCHMARK_CASES[r["case"]].short_label.replace("\n", " ")
+                if r["case"] in BENCHMARK_CASES
+                else r["case"]
+                for r in cases_acc
+            ]
+            b1 = ax1.bar(
+                x - w / 2,
+                fk_pct,
+                width=w * 0.92,
                 color=_C_TEAL,
+                label="$f$–$k$ spectrum $L_2$ (%)",
             )
-        ax2.set_xticks(cfls)
-        ax2.set_xticklabels([f"{c:g}" for c in cfls])
-        ax2.minorticks_off()
-        ax2.set_xlim(cfls[0] * 0.78, cfls[-1] * 1.25)
-        ax2.set_ylim(
-            max(1e-4, min(float(min(fk_e)), float(min(wf_e))) * 0.4),
-            max(float(max(wf_e)), float(max(fk_e))) * 3.0,
-        )
-        dur_us = float(conv_s[0].get("duration_us", 125.0))
-        ax2.set_xlabel(f"CFL factor ({dur_us:.0f} µs window)")
-        ax2.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
-        ax2.set_title(r"(b) $\mathcal{O}(\Delta t^2)$ Convergence (01 Alum)")
-        ax2.grid(True, which="major", linestyle=":", alpha=0.35)
-        ax2.legend(loc="upper left")
+            b2 = ax1.bar(
+                x + w / 2, wf_pct, width=w * 0.92, color=_C_BLUE, label="Waveform $L_2$ (%)"
+            )
+            for bar, v in list(zip(b1, fk_pct, strict=True)) + list(zip(b2, wf_pct, strict=True)):
+                ax1.text(
+                    bar.get_x() + bar.get_width() / 2.0,
+                    v * 1.12,
+                    f"{v:.2f}%",
+                    ha="center",
+                    va="bottom",
+                    fontsize=6.8,
+                    color="#222222",
+                )
+            ax1.set_yscale("log")
+            ymin_a = min(0.05, min([*wf_pct, *fk_pct]) * 0.5)
+            ax1.set_ylim(max(1e-4, ymin_a), max([*wf_pct, *fk_pct, 1.0]) * 2.6)
+            ax1.set_xticks(x)
+            ax1.set_xticklabels(short_labs, rotation=14, ha="right")
+            ax1.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
+            ax1.set_title("(a) Central-Difference Accuracy (CFL = 0.8)")
+            ax1.grid(axis="y", linestyle=":", alpha=0.35)
+            ax1.legend(loc="upper left")
 
-    paths = _save_fig(fig, out_dir, "fig4_cd2_accuracy_convergence", formats)
-    plt.close(fig)
-    return paths
+        # Panel (b): O(dt^2) CFL convergence on 01_alum_144k
+        if conv:
+            conv_s = sorted(conv, key=lambda r: float(r["cfl"]))
+            cfls = np.array([float(r["cfl"]) for r in conv_s], dtype=float)
+            wf_e = np.array(
+                [max(100.0 * float(r["waveform_rel_l2"]), 1e-4) for r in conv_s], dtype=float
+            )
+            fk_e = np.array([max(100.0 * float(r["fk_rel_l2"]), 1e-4) for r in conv_s], dtype=float)
+            ax2.loglog(
+                cfls,
+                wf_e,
+                "o-",
+                color=_C_BLUE,
+                linewidth=1.8,
+                markersize=6,
+                label="Waveform $L_2$ (%)",
+            )
+            ax2.loglog(
+                cfls,
+                fk_e,
+                "s-",
+                color=_C_TEAL,
+                linewidth=1.8,
+                markersize=6,
+                label="$f$–$k$ spectrum $L_2$ (%)",
+            )
+            # Exact O(dt^2) reference slope anchored cleanly above waveform curve
+            ref_x = np.array([cfls[0] * 0.9, cfls[-1] * 1.1])
+            ref_y = wf_e[-1] * (ref_x / cfls[-1]) ** 2 * 1.65
+            ax2.loglog(
+                ref_x,
+                ref_y,
+                "--",
+                color=_C_GRAY,
+                linewidth=1.2,
+                label="Exact $O(\\Delta t^2)$ slope",
+            )
+            for cfl, we, fe in zip(cfls, wf_e, fk_e, strict=True):
+                ax2.annotate(
+                    f"{we:.2f}%",
+                    (cfl, we),
+                    xytext=(0, 6),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=7.0,
+                    color=_C_BLUE,
+                )
+                ax2.annotate(
+                    f"{fe:.2f}%",
+                    (cfl, fe),
+                    xytext=(0, -12),
+                    textcoords="offset points",
+                    ha="center",
+                    fontsize=7.0,
+                    color=_C_TEAL,
+                )
+            ax2.set_xticks(cfls)
+            ax2.set_xticklabels([f"{c:g}" for c in cfls])
+            ax2.minorticks_off()
+            ax2.set_xlim(cfls[0] * 0.78, cfls[-1] * 1.25)
+            ax2.set_ylim(
+                max(1e-4, min(float(min(fk_e)), float(min(wf_e))) * 0.4),
+                max(float(max(wf_e)), float(max(fk_e))) * 3.0,
+            )
+            dur_us = float(conv_s[0].get("duration_us", 125.0))
+            ax2.set_xlabel(f"CFL factor ({dur_us:.0f} µs window)")
+            ax2.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
+            ax2.set_title(r"(b) $\mathcal{O}(\Delta t^2)$ Convergence (01 Alum)")
+            ax2.grid(True, which="major", linestyle=":", alpha=0.35)
+            ax2.legend(loc="upper left")
+
+        return _save_fig(fig, out_dir, "fig4_cd2_accuracy_convergence", formats)
+    finally:
+        plt.close(fig)
 
 
 def generate_artifacts(
@@ -1501,7 +1540,9 @@ def generate_artifacts(
     if not records:
         return written
 
-    _apply_pub_style()
+    import matplotlib
+
+    matplotlib.use("Agg")
     by_key = _index_records(records)
     cases = [c for c in CASE_ORDER if any(r["case"] == c for r in records)]
     for r in records:
@@ -1510,11 +1551,12 @@ def generate_artifacts(
     gpu_name = str(data.get("metadata", {}).get("gpu_name", "GPU"))
     gpu_tag = gpu_name.replace("NVIDIA GeForce ", "").replace("NVIDIA ", "")
 
-    written.extend(_plot_fig1_speedup(by_key, cases, gpu_tag, out_dir, formats))
-    written.extend(_plot_fig2_vram_and_setup(by_key, cases, out_dir, formats))
-    written.extend(_plot_fig3_progression_or_throughput(data, by_key, cases, out_dir, formats))
-    if data.get("accuracy"):
-        written.extend(_plot_fig4_accuracy(data["accuracy"], out_dir, formats))
+    with matplotlib.rc_context(_PUB_RC_PARAMS):
+        written.extend(_plot_fig1_speedup(by_key, cases, gpu_tag, out_dir, formats))
+        written.extend(_plot_fig2_vram_and_setup(by_key, cases, out_dir, formats))
+        written.extend(_plot_fig3_throughput(by_key, cases, out_dir, formats))
+        if data.get("accuracy"):
+            written.extend(_plot_fig4_accuracy(data["accuracy"], out_dir, formats))
     return written
 
 
@@ -1604,8 +1646,22 @@ def main(argv: list[str] | None = None) -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
     formats = tuple(args.formats)
 
+    ext_records: list[dict[str, Any]] = []
+    if args.external_baseline is not None:
+        ext_data = json.loads(args.external_baseline.read_text(encoding="utf-8"))
+        raw_ext = ext_data.get("records", [])
+        if not isinstance(raw_ext, list):
+            raise ValueError("--external-baseline JSON must contain a 'records' list")
+        ext_records = list(raw_ext)
+
     if args.plot_only is not None:
         data = json.loads(args.plot_only.read_text(encoding="utf-8"))
+        if ext_records:
+            data = {**data, "records": [*data.get("records", []), *ext_records]}
+            data["metadata"] = {
+                **data.get("metadata", {}),
+                "external_baseline": args.external_baseline.name,
+            }
         written = generate_artifacts(data, out_dir, formats=formats)
         print(f"Rendered {len(written)} artifact(s) into {out_dir}")
         return 0
@@ -1646,11 +1702,8 @@ def main(argv: list[str] | None = None) -> int:
         )
         accuracy = run_accuracy_suite(list(args.cases), device=dev, quick=args.quick)
 
-    if args.external_baseline is not None:
-        ext_data = json.loads(args.external_baseline.read_text(encoding="utf-8"))
-        ext_records = ext_data.get("records", [])
-        if isinstance(ext_records, list):
-            records.extend(ext_records)
+    if ext_records:
+        records.extend(ext_records)
         meta["external_baseline"] = args.external_baseline.name
 
     data: dict[str, Any] = {

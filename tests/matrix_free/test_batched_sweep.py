@@ -13,7 +13,7 @@ from wavesimfem import (
 )
 from wavesimfem.device import is_cupy_available
 
-from ._helpers import _base_plate_cfg, _trilayer_coupled_cfg
+from ._helpers import _base_plate_cfg, _pure_fluid_prescribed_cfg, _trilayer_coupled_cfg
 
 
 def test_run_batched_sweep_matches_individual_runs(tmp_path):
@@ -38,7 +38,7 @@ def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
 
     import cupy as cp
 
-    from wavesimfem._mf_cuda_kernels import compile_cuda_module
+    from wavesimfem.matrix_free.kernels import compile_cuda_module
 
     gc.collect()
     pool = cp.get_default_memory_pool()
@@ -355,3 +355,133 @@ def test_run_batched_sweep_accepts_sectioned_yaml_dicts_and_overrides(tmp_path):
     )
     assert len(results) == 2
     assert all(r.runtime["precision"] == "float32" for r in results)
+
+
+def test_run_batched_sweep_overrides_csr_engine_and_rejects_unstructured(tmp_path):
+    from wavesimfem.matrix_free import run_batched_sweep
+
+    # Explicit engine='csr' config overridden with integrator='central_diff' succeeds
+    cfg = _base_plate_cfg(tmp_path / "csr_cd2", degree=2, nx=12, ny=2)
+    cfg["engine"] = "csr"
+    res = run_batched_sweep([cfg], device="cpu", integrator="central_diff", batch_size=1)
+    assert len(res) == 1 and res[0].runtime["integrator"] == "central_diff"
+
+    # Non-layered custom_mesh rejected cleanly
+    unstruct = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+            "parametric": {
+                "geometry": "plate_with_defect",
+                "length": 0.02,
+                "thickness": 0.004,
+                "h_mesh": 0.003,
+            },
+        },
+        "mesh": {"source": "parametric_defect", "degree": 1},
+        "excitation": {"f_center": 250e3},
+        "sensors": {"observable": "displacement", "points": [[0.01, 0.002]]},
+    }
+    with pytest.raises(ValueError, match="layered"):
+        run_batched_sweep([unstruct], device="cpu")
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_batched_heterogeneous_sources_bcs_visco_and_remainder_lanczos(tmp_path):
+    """Heterogeneous 3-model batch with batch_size=2 exercises mixed physics and remainder-1 Lanczos."""
+    from wavesimfem.matrix_free import run_batched_sweep
+
+    # 3 topology-compatible pure-fluid models: mixed source_kind, mixed BCs, mixed hx (sensing_length)
+    base_f = _pure_fluid_prescribed_cfg(tmp_path / "het_f", degree=2, observable="pressure")
+    base_f["duration"] = 3.0e-6
+    f_pres = {
+        **base_f,
+        "source_kind": "acoustic_pressure",
+        "source_boundary": "left",
+        "source_x": 0.0,
+        "acoustic_boundaries": {
+            "left": "rigid",
+            "right": "pressure_release",
+            "top": "rigid",
+            "bottom": "rigid",
+        },
+    }
+    f_vol = {
+        **base_f,
+        "source_kind": "acoustic_volume",
+        "source_boundary": "auto",
+        "source_region": "water",
+        "source_x": 0.006,
+        "source_y": None,
+        "acoustic_boundaries": {
+            "left": "rigid",
+            "right": "radiation",
+            "top": "rigid",
+            "bottom": "rigid",
+        },
+    }
+    f_hx = {
+        **base_f,
+        "sensing_length": 0.014,
+        "acoustic_boundaries": {
+            "left": "rigid",
+            "right": "radiation",
+            "top": "rigid",
+            "bottom": "pressure_release",
+        },
+    }
+    batched_f = run_batched_sweep(
+        [f_pres, f_vol, f_hx],
+        device="cuda",
+        precision="double",
+        integrator="rk4",
+        step_bound="lanczos",
+        batch_size=2,
+    )
+    seq_f = run_batched_sweep(
+        [f_pres, f_vol, f_hx],
+        device="cuda",
+        precision="double",
+        integrator="rk4",
+        step_bound="lanczos",
+        batch_size=1,
+    )
+    for rb, rs in zip(batched_f, seq_f, strict=True):
+        pb = rb.histories["sensor_data_pressure"]
+        ps = np.column_stack(
+            [
+                np.interp(rb.times, rs.times, rs.histories["sensor_data_pressure"][:, j])
+                for j in range(pb.shape[1])
+            ]
+        )
+        assert float(np.linalg.norm(pb - ps) / max(float(np.linalg.norm(ps)), 1e-20)) < 1e-3
+
+    # Mixed isotropic + viscoelastic solid batch (tests heterogeneous damping + sp_active guard)
+    s_iso = _base_plate_cfg(tmp_path / "het_iso", degree=2, nx=14, ny=2)
+    s_iso["duration"] = 2.5e-6
+    s_visco = {
+        **s_iso,
+        "single_layer": {
+            "name": "visco",
+            "thickness": 0.002,
+            "material_model": "viscoelastic",
+            "rho": 1600.0,
+            "C": [42e9, 10e9, 2.0e9, 14e9, -1.0e9, 6.5e9],
+            "Cv": [40.0, 5.0, 1.0, 12.0, -0.5, 6.0],
+        },
+    }
+    s_nodamp = {**s_iso, "absorb_alpha": 0.0, "absorb_beta": 0.0}
+    batched_s = run_batched_sweep(
+        [s_iso, s_visco, s_nodamp],
+        device="cuda",
+        precision="single",
+        integrator="central_diff",
+        step_bound="lanczos",
+        batch_size=2,
+    )
+    assert len(batched_s) == 3
+    assert all(np.isfinite(r.sensor_data_y).all() for r in batched_s)

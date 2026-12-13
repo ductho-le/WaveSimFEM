@@ -37,8 +37,6 @@ from wavesimfem.matrix_free.kernels._rk4 import RK4_KERNELS
 # and thin-slab 64-thread (2 warps, 16x4 cells) for thin waveguides / high-SM GPUs.
 BLOCK_THREADS = 256
 BLOCK_THREADS_THIN = 64
-TILE_BX = 62
-TILE_BY = 14
 
 _COMMON_HEADER = HEADER_PRELUDE + CELL_OPS[1:] + SCATTER_AND_IFACE_OPS[1:]
 _KERNELS_BODY = (
@@ -52,8 +50,6 @@ _KERNELS_BODY = (
 __all__ = [
     "BLOCK_THREADS",
     "BLOCK_THREADS_THIN",
-    "TILE_BX",
-    "TILE_BY",
     "block_threads",
     "compile_cuda_module",
     "get_cuda_source",
@@ -92,6 +88,10 @@ def get_cuda_source(
     """Return specialized CUDA C source for polynomial ``degree``, scalar dtype, and physics flags."""
     if degree not in (1, 2):
         raise ValueError(f"Matrix-free CUDA kernels support Q1 and Q2 only, got degree={degree}")
+    if dtype_name not in ("float32", "float64"):
+        raise ValueError(
+            f"Unsupported CUDA kernel dtype_name={dtype_name!r}; expected 'float32' or 'float64'"
+        )
     real = "float" if dtype_name == "float32" else "double"
     is_fp32 = 1 if dtype_name == "float32" else 0
     macros = (
@@ -159,7 +159,6 @@ def compile_cuda_module(
             "sample_sensors_kernel",
             "sample_velocity_blend_kernel",
             "fluid_energy_cells_kernel",
-            "bump_int_kernel",
             "bump_counters_kernel",
             "zero_energy_row_kernel",
         ):

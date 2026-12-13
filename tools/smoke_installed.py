@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -219,18 +220,19 @@ def _check_cli(version: str) -> None:
     scripts_dir = sysconfig.get_path("scripts")
     if scripts_dir:
         env["PATH"] = f"{scripts_dir}{os.pathsep}{env.get('PATH', '')}"
+    wavesim = shutil.which("wavesim", path=env["PATH"]) or "wavesim"
 
-    for cmd in (["wavesim", "--version"], [sys.executable, "-m", "wavesimfem", "--version"]):
+    for cmd in ([wavesim, "--version"], [sys.executable, "-m", "wavesimfem", "--version"]):
         result = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
         if version not in result.stdout:
             raise RuntimeError(f"{cmd} did not report version {version}: {result.stdout!r}")
-    subprocess.run(["wavesim", "--help"], check=True, capture_output=True, text=True, env=env)
+    subprocess.run([wavesim, "--help"], check=True, capture_output=True, text=True, env=env)
 
     with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
         tmp_path = Path(tmp)
         out_yaml = tmp_path / "generated.yaml"
         subprocess.run(
-            ["wavesim", "--generate-config", str(out_yaml)],
+            [wavesim, "--generate-config", str(out_yaml)],
             check=True,
             capture_output=True,
             text=True,
@@ -241,7 +243,7 @@ def _check_cli(version: str) -> None:
 
         # Dry-run must work out-of-the-box with pure pip install
         subprocess.run(
-            ["wavesim", "-c", str(out_yaml), "--dry-run", "-q"],
+            [wavesim, "-c", str(out_yaml), "--dry-run", "-q"],
             check=True,
             capture_output=True,
             text=True,
@@ -256,7 +258,7 @@ def _check_cli(version: str) -> None:
         cli_yaml.write_text(yaml.safe_dump(cli_cfg), encoding="utf-8")
         subprocess.run(
             [
-                "wavesim",
+                wavesim,
                 "-c",
                 str(cli_yaml),
                 "--write-vtk",

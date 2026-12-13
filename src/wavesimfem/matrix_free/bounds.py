@@ -487,9 +487,9 @@ def matrix_free_gershgorin_bounds(model: StructuredWaveModel) -> dict[str, float
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if not model.field_layout:
-        # Dedicated elastic formula (Proposition 1 uncoupled: max(sqrt(B_K), B_D))
-        radius = max(math.sqrt(bk_s), bd_s)
+    if g_coupling == 0.0:
+        # Uncoupled formula (Proposition 1: max(sqrt(B_K), B_D))
+        radius = max(math.sqrt(k_max), d_max)
     else:
         radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
@@ -567,8 +567,12 @@ def _lanczos_max_eig(
             eigvals, eigvecs = np.linalg.eigh(T)
             theta_max = float(max(0.0, eigvals[-1]))
             res_bound = float(beta_k * abs(eigvecs[-1, -1]))
+            breakdown = beta_k <= 1e-14 * max(scale_floor, theta_max)
+            if breakdown and theta_max <= scale_floor:
+                # Starting vector fell into a zero invariant subspace; keep the safe Gershgorin cap.
+                return gershgorin_cap
             best_upper = min(gershgorin_cap, safety * (theta_max + res_bound))
-            if beta_k <= 1e-14 * max(scale_floor, theta_max):
+            if breakdown:
                 break
             if k >= 24 and res_bound <= tol * max(scale_floor, theta_max):
                 break
@@ -616,11 +620,11 @@ def matrix_free_lanczos_bounds(
     tol: float = 1e-6,
     safety: float = 1.01,
 ) -> dict[str, float]:
-    """Tight matrix-free symmetric Lanczos spectral bounds capped by exact Gershgorin.
+    """Tight matrix-free symmetric Lanczos spectral estimates capped by Gershgorin.
 
     Runs on GPU via ``cuda_executor`` when provided, otherwise on CPU in pure NumPy.
-    Always satisfies ``rho(A) <= lanczos_bound <= gershgorin_bound`` and plugs
-    into the exact half-disk stability formula.
+    Uses a safety-buffered Ritz residual estimate capped at the certified Gershgorin
+    bound and plugs into the half-disk stability formula.
     """
     gersh = matrix_free_gershgorin_bounds(model)
     rng = np.random.default_rng(20250101)
@@ -767,8 +771,8 @@ def matrix_free_lanczos_bounds(
     g_coupling = _exact_1d_coupling_spectral_norm(model, gersh["coupling"])
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if not model.field_layout:
-        radius = max(math.sqrt(bk_s), bd_s)
+    if g_coupling == 0.0:
+        radius = max(math.sqrt(k_max), d_max)
     else:
         radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
@@ -864,11 +868,14 @@ def _batched_lanczos_max_eig(
                 eigvals, eigvecs = np.linalg.eigh(T)
                 theta_max = float(max(0.0, eigvals[-1]))
                 res_bound = float(bk * abs(eigvecs[-1, -1]))
-                best_upper[b] = min(float(gersh_caps[b]), safety * (theta_max + res_bound))
-                if bk <= 1e-14 * max(scale_floor, theta_max) or (
-                    k >= 24 and res_bound <= tol * max(scale_floor, theta_max)
-                ):
+                breakdown = bk <= 1e-14 * max(scale_floor, theta_max)
+                if breakdown and theta_max <= scale_floor:
+                    best_upper[b] = float(gersh_caps[b])
                     done[b] = True
+                else:
+                    best_upper[b] = min(float(gersh_caps[b]), safety * (theta_max + res_bound))
+                    if breakdown or (k >= 24 and res_bound <= tol * max(scale_floor, theta_max)):
+                        done[b] = True
 
         if all(done):
             break

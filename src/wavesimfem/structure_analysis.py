@@ -61,6 +61,47 @@ def _number(data: Mapping[str, Any], key: str, *, positive: bool = False) -> flo
     return result if np.isfinite(result) and (not positive or result > 0) else None
 
 
+def axial_christoffel_speeds(
+    c11: float, c16: float, c66: float, rho: float
+) -> tuple[float, float] | None:
+    """Return axial ``(c_qP, c_qSV)`` Christoffel speeds along x, or ``None`` if invalid."""
+    if not (np.isfinite(rho) and rho > 0.0):
+        return None
+    vals, vecs = np.linalg.eigh([[float(c11), float(c16)], [float(c16), float(c66)]])
+    if not np.all(vals > 0.0):
+        return None
+    # Assign qP/qSV by polarization along propagation axis x, not eigenvalue
+    # order, so materials with C66 > C11 do not swap longitudinal and shear.
+    p_idx = int(np.argmax(np.abs(vecs[0])))
+    s_idx = 1 - p_idx
+    return float(np.sqrt(vals[p_idx] / rho)), float(np.sqrt(vals[s_idx] / rho))
+
+
+_ARCHIVE_OBSERVABLE_SPEC: dict[str, tuple[str | None, str, str]] = {
+    "displacement": ("sensor_data_x", "sensor_data_y", "m"),
+    "pressure": (None, "sensor_data_pressure", "Pa"),
+    "velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
+    "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
+}
+
+
+def resolve_archive_observable(data: Mapping[str, Any]) -> tuple[str, str | None, str, str]:
+    """Return ``(observable, key_x, key_y, si_unit)`` for a sensor archive mapping."""
+    raw_obs = _scalar(data, "sensor_observable", None)
+    if raw_obs is None:
+        observable = (
+            "pressure"
+            if "sensor_data_pressure" in data and "sensor_data_y" not in data
+            else "displacement"
+        )
+    else:
+        observable = str(raw_obs)
+    if observable not in _ARCHIVE_OBSERVABLE_SPEC:
+        raise ValueError(f"Unsupported sensor observable {observable!r}")
+    key_x, key_y, unit = _ARCHIVE_OBSERVABLE_SPEC[observable]
+    return observable, key_x, key_y, unit
+
+
 def _configuration(data: Mapping[str, Any]) -> dict[str, Any] | None:
     """Read only structure fields, accepting resolved and original sectioned YAML.
 
@@ -120,13 +161,9 @@ def _region(region: Mapping[str, Any]) -> dict[str, Any]:
         result["sizing_c_L_m_s"] = float(region["c_L"])
         result["sizing_c_T_m_s"] = float(region["c_T"])
         c11, _, c16, _, _, c66 = region["C"]
-        vals, vecs = np.linalg.eigh([[c11, c16], [c16, c66]])
-        # Assign qP/qSV by polarization along propagation axis x, not eigenvalue
-        # order, so materials with C66 > C11 do not swap longitudinal and shear.
-        p_idx = int(np.argmax(np.abs(vecs[0])))
-        s_idx = 1 - p_idx
-        result["axial_qP_m_s"] = float(np.sqrt(vals[p_idx] / region["rho"]))
-        result["axial_qSV_m_s"] = float(np.sqrt(vals[s_idx] / region["rho"]))
+        speeds = axial_christoffel_speeds(c11, c16, c66, region["rho"])
+        if speeds is not None:
+            result["axial_qP_m_s"], result["axial_qSV_m_s"] = speeds
     return result
 
 
@@ -221,6 +258,16 @@ def _legacy_regions(data: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
 
 
 def _identity(mode: str, regions: list[dict[str, Any]], exact: bool) -> tuple[str, str, list[str]]:
+    if mode == "custom_mesh":
+        return "custom_mesh", "Unstructured 2D domain", ["Unclassified measured waves"]
+    if mode not in (
+        "1_layer",
+        "N_layers",
+        "halfspace",
+        "plate_on_halfspace",
+        "plate_in_halfspaces",
+    ):
+        return "unknown", "Structure not established by archive", ["Unclassified measured waves"]
     models = {r["material_model"] for r in regions}
     fluids = any(r["is_fluid"] for r in regions)
     if models == {"fluid"}:
@@ -275,8 +322,6 @@ def _identity(mode: str, regions: list[dict[str, Any]], exact: bool) -> tuple[st
             "Embedded solid layers · guided and radiating waves",
             ["Guided P-SV candidates", "Bulk radiation", "Interface-wave candidates"],
         )
-    if mode not in ("1_layer", "N_layers"):
-        return "unknown", "Structure not established by archive", ["Unclassified measured waves"]
     if exact:
         return (
             "free_isotropic_plate",
@@ -399,6 +444,10 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             "Interpret longitudinal acoustic propagation using the physical sound speed and the archived pressure or motion observable."
         ]
         exclusions.append("An inviscid acoustic fluid has no physical shear or Rayleigh branch.")
+    elif family == "custom_mesh":
+        interpretations += [
+            "Unstructured 2D domain; interpret scattered, diffracted, and guided arrivals against the modeled geometry rather than 1D layered waveguide theory."
+        ]
     else:
         interpretations += [
             "Track coupled guided branches and dispersion without assigning homogeneous-plate A/S symmetry labels."

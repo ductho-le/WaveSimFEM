@@ -18,6 +18,7 @@ from scipy.optimize import brentq
 from scipy.signal.windows import tukey
 
 from wavesimfem.materials import a0_wavenumber, compute_rayleigh_speed, structure_from_config
+from wavesimfem.numerics import validate_uniform_axis
 from wavesimfem.storage import atomic_output
 
 
@@ -172,13 +173,9 @@ def separate_fundamentals(
             f"Lamb separation requires >=32 samples and >={LAMB_MIN_RECEIVERS} receivers"
         )
     for axis in (t, x):
-        steps = np.diff(axis)
-        if (
-            not np.isfinite(axis).all()
-            or np.any(steps <= 0)
-            or not np.allclose(steps, steps[0], rtol=1e-7, atol=0)
-        ):
-            raise ValueError("Lamb separation requires uniform increasing coordinates")
+        validate_uniform_axis(
+            axis, message="Lamb separation requires uniform increasing coordinates"
+        )
     if u.shape != (len(t), len(x)) or not np.isfinite(u).all():
         raise ValueError("Invalid Lamb displacement history")
     if not np.isfinite(width_bins) or width_bins < 1:
@@ -374,9 +371,13 @@ def lamb_eligibility_error(
 
     Shared by configuration validation (before any solve) and the report itself.
     """
-    regions = (summary or structure_from_config(cfg))["all_regions"]
+    resolved_summary = summary or structure_from_config(cfg)
+    mode = resolved_summary.get("structure_mode") or cfg.get("structure_mode")
+    regions = resolved_summary["all_regions"]
     if (
-        len(regions) != 1
+        cfg.get("mesh_source", "layered") != "layered"
+        or mode not in ("1_layer", "N_layers")
+        or len(regions) != 1
         or regions[0]["is_halfspace"]
         or regions[0]["material_model"] != "isotropic"
     ):
@@ -417,6 +418,9 @@ def write_lamb_report(
     )
     from wavesimfem._plotting import (
         rc_style as _rc,
+    )
+    from wavesimfem._plotting import (
+        robust_limit as _robust_limit,
     )
     from wavesimfem._plotting import (
         save_figure as _save,
@@ -593,8 +597,7 @@ def write_lamb_report(
         fig = _figure(140, layout="constrained")
         fig.get_layout_engine().set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
         axes = fig.subplots(2, 2, sharex=True, sharey=True)
-        peak = float(np.max(np.abs(result["tapered"])))
-        display_limit = float(np.percentile(np.abs(result["tapered"]), 99)) or peak or 1
+        display_limit = _robust_limit(result["tapered"])
         for ax, name, label in zip(
             axes.flat, ("tapered", "A0", "S0", "residual"), ("a", "b", "c", "d"), strict=True
         ):

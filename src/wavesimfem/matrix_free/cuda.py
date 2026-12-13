@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem import storage as _storage
 from wavesimfem.device import DeviceInfo
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
@@ -17,6 +18,17 @@ from wavesimfem.matrix_free.model import (
 )
 from wavesimfem.reporting import warn
 from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore
+
+_DEFAULT_HISTORY_CHUNK_BYTES = HISTORY_CHUNK_BYTES
+
+
+def _effective_chunk_bytes() -> int:
+    return (
+        HISTORY_CHUNK_BYTES
+        if HISTORY_CHUNK_BYTES != _DEFAULT_HISTORY_CHUNK_BYTES
+        else _storage.HISTORY_CHUNK_BYTES
+    )
+
 
 __all__ = ["MatrixFreeCUDAExecutor"]
 
@@ -27,6 +39,61 @@ __all__ = ["MatrixFreeCUDAExecutor"]
 def _null_or_arr(arr: Any) -> Any:
     """Return CuPy array or 64-bit NULL pointer scalar (never Python ``None``)."""
     return arr if arr is not None else np.uint64(0)
+
+
+@contextlib.contextmanager
+def _synced_stream(stream: Any) -> Any:
+    """Enter a CUDA stream and always synchronize before exiting (even on error)."""
+    with stream:
+        try:
+            yield stream
+        finally:
+            stream.synchronize()
+
+
+def _to_device_checked(
+    cp: Any,
+    arr: np.ndarray | None,
+    target: Any,
+    precision: str,
+    *,
+    label: str = "Matrix-free",
+) -> Any:
+    """Validate finiteness on host after casting, then upload contiguously to GPU."""
+    if arr is None:
+        return None
+    host = np.ascontiguousarray(arr, dtype=target)
+    if np.issubdtype(host.dtype, np.floating) and not np.isfinite(host).all():
+        raise ValueError(
+            f"{label} device array exceeds requested floating-point precision ({precision})"
+        )
+    return cp.asarray(host)
+
+
+def _compile_executor_modules(
+    degree: int,
+    dtype_name: str,
+    device_id: int,
+    ny_s: int,
+    ny_f: int,
+    tile_thin_s: bool,
+    tile_thin_f: bool,
+    mod_kwargs: dict[str, Any],
+) -> tuple[Any, Any, Any]:
+    """Compile solid/fluid CUDA modules, reusing a single module when tile modes match."""
+    from wavesimfem.matrix_free.kernels import compile_cuda_module
+
+    if ny_s > 0 and ny_f > 0 and tile_thin_s != tile_thin_f:
+        mod_s = compile_cuda_module(
+            degree, dtype_name, device_id, tile_thin=tile_thin_s, **mod_kwargs
+        )
+        mod_f = compile_cuda_module(
+            degree, dtype_name, device_id, tile_thin=tile_thin_f, **mod_kwargs
+        )
+        return mod_f, mod_s, mod_f
+    active_thin = tile_thin_s if ny_s > 0 else tile_thin_f
+    mod = compile_cuda_module(degree, dtype_name, device_id, tile_thin=active_thin, **mod_kwargs)
+    return mod, mod, mod
 
 
 class MatrixFreeCUDAExecutor:
@@ -46,7 +113,6 @@ class MatrixFreeCUDAExecutor:
         from wavesimfem.matrix_free.kernels import (
             BLOCK_THREADS,
             block_threads,
-            compile_cuda_module,
             tile_dims,
         )
 
@@ -85,7 +151,6 @@ class MatrixFreeCUDAExecutor:
 
         self._tile_bx_s, self._tile_by_s = tile_dims(model.degree, tile_thin=self._tile_thin_s)
         self._tile_bx_f, self._tile_by_f = tile_dims(model.degree, tile_thin=self._tile_thin_f)
-        self._tile_bx, self._tile_by = self._tile_bx_s, self._tile_by_s
         self._block_s = (block_threads(tile_thin=self._tile_thin_s),)
         self._block_f = (block_threads(tile_thin=self._tile_thin_f),)
 
@@ -121,29 +186,16 @@ class MatrixFreeCUDAExecutor:
             "has_f_rad": has_f_rad,
             "has_iface": bool(model.n_ifaces > 0),
         }
-        if model.Ny_s > 0 and model.Ny_f > 0 and self._tile_thin_s != self._tile_thin_f:
-            self._mod_s = compile_cuda_module(
-                model.degree,
-                self.dtype.name,
-                self.device_id,
-                tile_thin=self._tile_thin_s,
-                **mod_kwargs,
-            )
-            self._mod_f = compile_cuda_module(
-                model.degree,
-                self.dtype.name,
-                self.device_id,
-                tile_thin=self._tile_thin_f,
-                **mod_kwargs,
-            )
-            self._mod = self._mod_f
-        else:
-            active_thin = self._tile_thin_s if model.Ny_s > 0 else self._tile_thin_f
-            self._mod = compile_cuda_module(
-                model.degree, self.dtype.name, self.device_id, tile_thin=active_thin, **mod_kwargs
-            )
-            self._mod_s = self._mod
-            self._mod_f = self._mod
+        self._mod, self._mod_s, self._mod_f = _compile_executor_modules(
+            model.degree,
+            self.dtype.name,
+            self.device_id,
+            model.Ny_s,
+            model.Ny_f,
+            self._tile_thin_s,
+            self._tile_thin_f,
+            mod_kwargs,
+        )
 
         self._k_solid = self._mod_s.get_function("solid_rk4_stage")
         self._k_fluid = self._mod_f.get_function("fluid_rk4_stage")
@@ -154,7 +206,6 @@ class MatrixFreeCUDAExecutor:
         self._k_sample = self._mod.get_function("sample_sensors_kernel")
         self._k_sample_vel = self._mod.get_function("sample_velocity_blend_kernel")
         self._k_energy = self._mod.get_function("fluid_energy_cells_kernel")
-        self._k_bump = self._mod.get_function("bump_int_kernel")
         self._k_bump_all = self._mod.get_function("bump_counters_kernel")
         self._k_zero_e = self._mod.get_function("zero_energy_row_kernel")
 
@@ -167,15 +218,9 @@ class MatrixFreeCUDAExecutor:
         return cp.cuda.Device(self.device_id)
 
     def _to_dev(self, cp: Any, arr: np.ndarray | None, dtype: Any | None = None) -> Any:
-        if arr is None:
-            return None
-        target = self.dtype if dtype is None else dtype
-        out = cp.asarray(np.ascontiguousarray(arr, dtype=target))
-        if np.issubdtype(out.dtype, np.floating) and not bool(cp.isfinite(out).all()):
-            raise ValueError(
-                f"Matrix-free device array exceeds requested floating-point precision ({self.precision})"
-            )
-        return out
+        return _to_device_checked(
+            cp, arr, self.dtype if dtype is None else dtype, self.precision, label="Matrix-free"
+        )
 
     def _upload_static(self, cp: Any) -> None:
         m = self.model
@@ -274,6 +319,8 @@ class MatrixFreeCUDAExecutor:
             self._d_sens_pres_val = self._to_dev(cp, m.sens_pres_val, dt)
             self._d_sens_pres_gx = self._to_dev(cp, m.sens_pres_grad_x, dt)
             self._d_sens_pres_gy = self._to_dev(cp, m.sens_pres_grad_y, dt)
+        # Ensure all H2D copies complete before non-blocking execution streams read them
+        cp.cuda.get_current_stream().synchronize()
 
     def _scaled_solid_matvec(self, x_flat: Any, *, mode: int) -> Any:
         import cupy as cp
@@ -421,11 +468,13 @@ class MatrixFreeCUDAExecutor:
 
         sample_cols = ncomp * n_sensors
         sample_bytes = max(1, sample_cols * dt_t.itemsize + (16 if do_energy else 0))
-        chunk_rows = int(min(max(1, n_samples - 1), max(1, HISTORY_CHUNK_BYTES // sample_bytes)))
+        chunk_rows = int(
+            min(max(1, n_samples - 1), max(1, _effective_chunk_bytes() // sample_bytes))
+        )
 
         with self.device_context():
             active_stream = stream if stream is not None else cp.cuda.Stream(non_blocking=True)
-            with active_stream:
+            with _synced_stream(active_stream):
                 d_src_table = self._to_dev(cp, src_table_h, dt_t)
                 src_stride_terms = int(src_table_h.shape[2])
 
@@ -507,22 +556,22 @@ class MatrixFreeCUDAExecutor:
                         su_in = (U1, U2, V1, V2)
                         su_out = (U1_a, U2_a, V1_a, V2_a)
                         fp_in = (P, W)
-                        fp_out = (P_a, W_a, P_int)
+                        fp_out = (P_a, W_a)
                     elif stage_idx == 1:
                         su_in = (U1_a, U2_a, V1_a, V2_a)
                         su_out = (U1_b, U2_b, V1_b, V2_b)
                         fp_in = (P_a, W_a)
-                        fp_out = (P_b, W_b, P_int)
+                        fp_out = (P_b, W_b)
                     elif stage_idx == 2:
                         su_in = (U1_b, U2_b, V1_b, V2_b)
                         su_out = (U1_a, U2_a, V1_a, V2_a)
                         fp_in = (P_b, W_b)
-                        fp_out = (P_a, W_a, P_int)
+                        fp_out = (P_a, W_a)
                     else:
                         su_in = (U1_a, U2_a, V1_a, V2_a)
-                        su_out = (U1, U2, V1, V2)
+                        su_out = (None, None, None, None)
                         fp_in = (P_a, W_a)
-                        fp_out = (P, W, P_int)
+                        fp_out = (None, None)
 
                     if m.Ny_s > 0:
                         self._k_solid(
@@ -537,10 +586,10 @@ class MatrixFreeCUDAExecutor:
                                 su_in[1],
                                 su_in[2],
                                 su_in[3],
-                                su_out[0],
-                                su_out[1],
-                                su_out[2],
-                                su_out[3],
+                                _null_or_arr(su_out[0]),
+                                _null_or_arr(su_out[1]),
+                                _null_or_arr(su_out[2]),
+                                _null_or_arr(su_out[3]),
                                 acc_u1,
                                 acc_u2,
                                 acc_v1,
@@ -586,7 +635,6 @@ class MatrixFreeCUDAExecutor:
                                 self._d_s_iface_slot,
                                 self._d_s_iface_sign,
                                 np.int32(1 if m.solid_has_damping else 0),
-                                sc(0.0),
                             ),
                         )
 
@@ -600,9 +648,8 @@ class MatrixFreeCUDAExecutor:
                                 _null_or_arr(P_int),
                                 fp_in[0],
                                 fp_in[1],
-                                fp_out[0],
-                                fp_out[1],
-                                _null_or_arr(fp_out[2]),
+                                _null_or_arr(fp_out[0]),
+                                _null_or_arr(fp_out[1]),
                                 acc_p,
                                 acc_w,
                                 _null_or_arr(acc_I),
@@ -644,8 +691,6 @@ class MatrixFreeCUDAExecutor:
                                 self._d_f_iface_slot,
                                 self._d_f_iface_sign,
                                 np.int32(1 if m.fluid_has_damping else 0),
-                                sc(0.0),
-                                sc(0.0),
                             ),
                         )
 
@@ -740,6 +785,45 @@ class MatrixFreeCUDAExecutor:
                     if bump:
                         _launch_bump(0, 1, 1)
 
+                inv_s_host = (
+                    (m.inv_sqrt_wy_s[:, None] * m.inv_sqrt_wx[None, :])
+                    if (vtk_writer is not None and m.Ny_s > 0)
+                    else None
+                )
+                inv_p_host = (
+                    (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
+                    if (vtk_writer is not None and m.Ny_f > 0)
+                    else None
+                )
+                last_vtk_step = -1
+
+                def _emit_vtk_gpu(step_now: int) -> None:
+                    nonlocal last_vtk_step
+                    if vtk_writer is None:
+                        return
+                    active_stream.synchronize()
+                    if m.Ny_s > 0:
+                        assert inv_s_host is not None
+                        u1_h = cp.asnumpy(U1).reshape(m.Ny_s, m.Nx) * inv_s_host
+                        u2_h = cp.asnumpy(U2).reshape(m.Ny_s, m.Nx) * inv_s_host
+                        v1_h = cp.asnumpy(V1).reshape(m.Ny_s, m.Nx) * inv_s_host
+                        v2_h = cp.asnumpy(V2).reshape(m.Ny_s, m.Nx) * inv_s_host
+                    else:
+                        u1_h = u2_h = v1_h = v2_h = None
+                    if m.Ny_f > 0:
+                        assert inv_p_host is not None
+                        p_h = cp.asnumpy(P).reshape(m.Ny_f, m.Nx) * inv_p_host
+                        if pres_g_steps is not None and m.pres_field is not None:
+                            gk = float(pres_g_steps[step_now])
+                            if gk != 0.0:
+                                p_h = p_h + gk * m.pres_field
+                    else:
+                        p_h = None
+                    vtk_writer.write_step(
+                        step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
+                    )
+                    last_vtk_step = step_now
+
                 # Record initial t = 0 state into row 0 (also warms up sample & energy kernels!)
                 _launch_record(0, zero_energy=True, bump=True)
                 active_stream.synchronize()
@@ -752,6 +836,7 @@ class MatrixFreeCUDAExecutor:
                         histories[1][0] = init_host[1::2]
                 if do_energy:
                     fluid_energy[0] = cp.asnumpy(d_energy_ring[0])
+                _emit_vtk_gpu(0)
 
                 if n_steps == 0:
                     return times, histories, fluid_energy, 0.0
@@ -816,7 +901,6 @@ class MatrixFreeCUDAExecutor:
                             _launch_bump(batch_samples * stride, batch_samples, batch_samples)
                             batch_graph = active_stream.end_capture()
                             capturing = False
-                        self.used_cuda_graphs = True
                     except Exception as exc:
                         if capturing:
                             with contextlib.suppress(Exception):
@@ -831,54 +915,8 @@ class MatrixFreeCUDAExecutor:
                         self.used_cuda_graphs = False
 
                 # Main time-marching loop
-                inv_s_host = (
-                    (m.inv_sqrt_wy_s[:, None] * m.inv_sqrt_wx[None, :])
-                    if (vtk_writer is not None and m.Ny_s > 0)
-                    else None
-                )
-                inv_p_host = (
-                    (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
-                    if (vtk_writer is not None and m.Ny_f > 0)
-                    else None
-                )
-                last_vtk_step = -1
-
-                def _emit_vtk_gpu(step_now: int) -> None:
-                    nonlocal last_vtk_step
-                    if vtk_writer is None:
-                        return
-                    active_stream.synchronize()
-                    if m.Ny_s > 0:
-                        assert inv_s_host is not None
-                        u1_h = cp.asnumpy(U1).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        u2_h = cp.asnumpy(U2).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        v1_h = cp.asnumpy(V1).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        v2_h = cp.asnumpy(V2).reshape(m.Ny_s, m.Nx) * inv_s_host
-                    else:
-                        u1_h = u2_h = v1_h = v2_h = None
-                    if m.Ny_f > 0:
-                        assert inv_p_host is not None
-                        p_h = cp.asnumpy(P).reshape(m.Ny_f, m.Nx) * inv_p_host
-                        if pres_g_steps is not None and m.pres_field is not None:
-                            gk = float(pres_g_steps[step_now])
-                            if gk != 0.0:
-                                p_h = p_h + gk * m.pres_field
-                    else:
-                        p_h = None
-                    vtk_writer.write_step(
-                        step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
-                    )
-                    last_vtk_step = step_now
-
-                _emit_vtk_gpu(0)
-                snap_sample_stride = (
-                    max(1, (max(1, int(save_every)) + stride - 1) // stride)
-                    if vtk_writer is not None
-                    else 0
-                )
-                next_snap_sample = (
-                    snap_sample_stride if vtk_writer is not None else total_rec_samples + 1
-                )
+                save_every_eff = max(1, int(save_every))
+                next_vtk_step = save_every_eff if vtk_writer is not None else n_steps + 1
 
                 rep = report_every if report_every is not None else max(1, n_steps // 10)
                 next_report = rep
@@ -918,37 +956,41 @@ class MatrixFreeCUDAExecutor:
                 while samples_done < total_rec_samples:
                     remaining_total = total_rec_samples - samples_done
                     remaining_ring = chunk_rows - pending
-                    remaining_snap = (
-                        (next_snap_sample - samples_done)
-                        if vtk_writer is not None
-                        else remaining_total
-                    )
+                    step_base = samples_done * stride
+                    steps_to_vtk = next_vtk_step - step_base
                     if (
                         batch_graph is not None
                         and remaining_total >= batch_samples
                         and remaining_ring >= batch_samples
-                        and remaining_snap >= batch_samples
+                        and (vtk_writer is None or steps_to_vtk >= batch_samples * stride)
                     ):
                         batch_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += batch_samples
                         pending += batch_samples
-                    elif sample_graph is not None:
+                    elif sample_graph is not None and (
+                        vtk_writer is None or steps_to_vtk >= stride
+                    ):
                         sample_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += 1
                         pending += 1
                     else:
                         for s_off in range(stride):
                             _launch_one_step(s_off, bump=False)
+                            step_cur = step_base + s_off + 1
+                            if vtk_writer is not None and step_cur == next_vtk_step:
+                                _emit_vtk_gpu(step_cur)
+                                next_vtk_step += save_every_eff
                         _launch_record(0, zero_energy=True, bump=False)
                         _launch_bump(stride, 1, 1)
                         samples_done += 1
                         pending += 1
 
                     step_now = samples_done * stride
-                    if vtk_writer is not None and samples_done >= next_snap_sample:
+                    if vtk_writer is not None and step_now == next_vtk_step:
                         _emit_vtk_gpu(step_now)
-                        while next_snap_sample <= samples_done:
-                            next_snap_sample += snap_sample_stride
+                        next_vtk_step += save_every_eff
                     if pending >= chunk_rows:
                         _flush_ring()
                     if step_now >= next_report or samples_done == total_rec_samples:
@@ -965,9 +1007,14 @@ class MatrixFreeCUDAExecutor:
                                 next_report += rep
 
                 # Handle any tail steps if n_steps is not a multiple of stride (sampled_time_grid rounds, so normally 0)
-                tail_steps = n_steps - total_rec_samples * stride
+                tail_base = total_rec_samples * stride
+                tail_steps = n_steps - tail_base
                 for t_off in range(tail_steps):
                     _launch_one_step(t_off, bump=False)
+                    step_cur = tail_base + t_off + 1
+                    if vtk_writer is not None and step_cur == next_vtk_step:
+                        _emit_vtk_gpu(step_cur)
+                        next_vtk_step += save_every_eff
                 if tail_steps > 0:
                     _launch_bump(tail_steps, 0, 0)
                     active_stream.synchronize()
@@ -1023,11 +1070,13 @@ class MatrixFreeCUDAExecutor:
 
         sample_cols = ncomp * n_sensors
         sample_bytes = max(1, sample_cols * dt_t.itemsize + (16 if do_energy else 0))
-        chunk_rows = int(min(max(1, n_samples - 1), max(1, HISTORY_CHUNK_BYTES // sample_bytes)))
+        chunk_rows = int(
+            min(max(1, n_samples - 1), max(1, _effective_chunk_bytes() // sample_bytes))
+        )
 
         with self.device_context():
             active_stream = stream if stream is not None else cp.cuda.Stream(non_blocking=True)
-            with active_stream:
+            with _synced_stream(active_stream):
                 d_src_table = self._to_dev(cp, src_table_2d, dt_t)
                 src_stride_terms = int(src_table_2d.shape[1])
 
@@ -1332,6 +1381,57 @@ class MatrixFreeCUDAExecutor:
                     if bump:
                         _launch_bump(0, 1, 1)
 
+                inv_s_host = (
+                    (m.inv_sqrt_wy_s[:, None] * m.inv_sqrt_wx[None, :])
+                    if (vtk_writer is not None and m.Ny_s > 0)
+                    else None
+                )
+                inv_p_host = (
+                    (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
+                    if (vtk_writer is not None and m.Ny_f > 0)
+                    else None
+                )
+                last_vtk_step = -1
+
+                def _emit_vtk_cd_gpu(step_now: int, parity: int) -> None:
+                    nonlocal last_vtk_step
+                    if vtk_writer is None:
+                        return
+                    active_stream.synchronize()
+                    sb = s_bufs[parity]
+                    fb = f_bufs[parity]
+                    if m.Ny_s > 0:
+                        assert inv_s_host is not None
+                        u1_h = cp.asnumpy(sb[0]).reshape(m.Ny_s, m.Nx) * inv_s_host
+                        u2_h = cp.asnumpy(sb[1]).reshape(m.Ny_s, m.Nx) * inv_s_host
+                        if step_now == 0:
+                            v1_raw = cp.asnumpy(sb[2])
+                            v2_raw = cp.asnumpy(sb[3])
+                        elif step_now == 1:
+                            v1_raw = 2.0 * cp.asnumpy(sb[2])
+                            v2_raw = 2.0 * cp.asnumpy(sb[3])
+                        else:
+                            sp = s_bufs[1 - parity]
+                            v1_raw = 1.5 * cp.asnumpy(sb[2]) - 0.5 * cp.asnumpy(sp[2])
+                            v2_raw = 1.5 * cp.asnumpy(sb[3]) - 0.5 * cp.asnumpy(sp[3])
+                        v1_h = v1_raw.reshape(m.Ny_s, m.Nx) * inv_s_host
+                        v2_h = v2_raw.reshape(m.Ny_s, m.Nx) * inv_s_host
+                    else:
+                        u1_h = u2_h = v1_h = v2_h = None
+                    if m.Ny_f > 0:
+                        assert inv_p_host is not None
+                        p_h = cp.asnumpy(fb[0]).reshape(m.Ny_f, m.Nx) * inv_p_host
+                        if pres_g_steps is not None and m.pres_field is not None:
+                            gk = float(pres_g_steps[step_now])
+                            if gk != 0.0:
+                                p_h = p_h + gk * m.pres_field
+                    else:
+                        p_h = None
+                    vtk_writer.write_step(
+                        step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
+                    )
+                    last_vtk_step = step_now
+
                 # Record initial t = 0 state into row 0
                 _launch_record(0, vel_mode="init", row_offset=0, zero_energy=True, bump=True)
                 active_stream.synchronize()
@@ -1344,6 +1444,7 @@ class MatrixFreeCUDAExecutor:
                         histories[1][0] = init_host[1::2]
                 if do_energy:
                     fluid_energy[0] = cp.asnumpy(d_energy_ring[0])
+                _emit_vtk_cd_gpu(0, 0)
 
                 if n_steps == 0:
                     return times, histories, fluid_energy, 0.0
@@ -1423,7 +1524,6 @@ class MatrixFreeCUDAExecutor:
                             _emit_units(target_units)
                             batch_graph = active_stream.end_capture()
                             capturing = False
-                        self.used_cuda_graphs = True
                     except Exception as exc:
                         if capturing:
                             with contextlib.suppress(Exception):
@@ -1437,56 +1537,8 @@ class MatrixFreeCUDAExecutor:
                         batch_samples = graph_unit_samples
                         self.used_cuda_graphs = False
 
-                inv_s_host = (
-                    (m.inv_sqrt_wy_s[:, None] * m.inv_sqrt_wx[None, :])
-                    if (vtk_writer is not None and m.Ny_s > 0)
-                    else None
-                )
-                inv_p_host = (
-                    (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
-                    if (vtk_writer is not None and m.Ny_f > 0)
-                    else None
-                )
-                last_vtk_step = -1
-
-                def _emit_vtk_cd_gpu(step_now: int, parity: int) -> None:
-                    nonlocal last_vtk_step
-                    if vtk_writer is None:
-                        return
-                    active_stream.synchronize()
-                    sb = s_bufs[parity]
-                    fb = f_bufs[parity]
-                    if m.Ny_s > 0:
-                        assert inv_s_host is not None
-                        u1_h = cp.asnumpy(sb[0]).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        u2_h = cp.asnumpy(sb[1]).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        v1_h = cp.asnumpy(sb[2]).reshape(m.Ny_s, m.Nx) * inv_s_host
-                        v2_h = cp.asnumpy(sb[3]).reshape(m.Ny_s, m.Nx) * inv_s_host
-                    else:
-                        u1_h = u2_h = v1_h = v2_h = None
-                    if m.Ny_f > 0:
-                        assert inv_p_host is not None
-                        p_h = cp.asnumpy(fb[0]).reshape(m.Ny_f, m.Nx) * inv_p_host
-                        if pres_g_steps is not None and m.pres_field is not None:
-                            gk = float(pres_g_steps[step_now])
-                            if gk != 0.0:
-                                p_h = p_h + gk * m.pres_field
-                    else:
-                        p_h = None
-                    vtk_writer.write_step(
-                        step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
-                    )
-                    last_vtk_step = step_now
-
-                _emit_vtk_cd_gpu(0, 0)
-                snap_sample_stride = (
-                    max(1, (max(1, int(save_every)) + stride - 1) // stride)
-                    if vtk_writer is not None
-                    else 0
-                )
-                next_snap_sample = (
-                    snap_sample_stride if vtk_writer is not None else total_rec_samples + 1
-                )
+                save_every_eff = max(1, int(save_every))
+                next_vtk_step = save_every_eff if vtk_writer is not None else n_steps + 1
 
                 rep = report_every if report_every is not None else max(1, n_steps // 10)
                 next_report = rep
@@ -1528,12 +1580,18 @@ class MatrixFreeCUDAExecutor:
                 _launch_cd2_step(0, 1, 0.5 * dt, step_offset=0, bump=False)
                 cur_parity = 1
                 steps_exec = 1
+                if vtk_writer is not None and steps_exec == next_vtk_step:
+                    _emit_vtk_cd_gpu(steps_exec, cur_parity)
+                    next_vtk_step += save_every_eff
                 if total_rec_samples > 0:
                     while steps_exec < stride:
                         nxt = 1 - cur_parity
                         _launch_cd2_step(cur_parity, nxt, dt, step_offset=steps_exec, bump=False)
                         cur_parity = nxt
                         steps_exec += 1
+                        if vtk_writer is not None and steps_exec == next_vtk_step:
+                            _emit_vtk_cd_gpu(steps_exec, cur_parity)
+                            next_vtk_step += save_every_eff
                     _launch_record(
                         cur_parity,
                         vel_mode="step1" if stride == 1 else "steady",
@@ -1544,10 +1602,6 @@ class MatrixFreeCUDAExecutor:
                     _launch_bump(stride, 1, 1)
                     samples_done = 1
                     pending = 1
-                    if vtk_writer is not None and samples_done >= next_snap_sample:
-                        _emit_vtk_cd_gpu(steps_exec, cur_parity)
-                        while next_snap_sample <= samples_done:
-                            next_snap_sample += snap_sample_stride
                     if pending >= chunk_rows:
                         _flush_ring()
                     if steps_exec >= next_report or samples_done == total_rec_samples:
@@ -1569,19 +1623,27 @@ class MatrixFreeCUDAExecutor:
                 while samples_done < total_rec_samples:
                     remaining_total = total_rec_samples - samples_done
                     remaining_ring = chunk_rows - pending
-                    remaining_snap = (
-                        (next_snap_sample - samples_done)
-                        if vtk_writer is not None
-                        else remaining_total
-                    )
+                    step_base = samples_done * stride
+                    steps_to_vtk = next_vtk_step - step_base
+                    if (
+                        unit_graph is not None
+                        and cur_parity == aligned_parity
+                        and remaining_total >= graph_unit_samples
+                        and pending > 0
+                        and remaining_ring < graph_unit_samples
+                        and (vtk_writer is None or steps_to_vtk >= graph_unit_samples * stride)
+                    ):
+                        _flush_ring()
+                        remaining_ring = chunk_rows
                     if (
                         batch_graph is not None
                         and cur_parity == aligned_parity
                         and remaining_total >= batch_samples
                         and remaining_ring >= batch_samples
-                        and remaining_snap >= batch_samples
+                        and (vtk_writer is None or steps_to_vtk >= batch_samples * stride)
                     ):
                         batch_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += batch_samples
                         pending += batch_samples
                     elif (
@@ -1589,9 +1651,10 @@ class MatrixFreeCUDAExecutor:
                         and cur_parity == aligned_parity
                         and remaining_total >= graph_unit_samples
                         and remaining_ring >= graph_unit_samples
-                        and remaining_snap >= graph_unit_samples
+                        and (vtk_writer is None or steps_to_vtk >= graph_unit_samples * stride)
                     ):
                         unit_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += graph_unit_samples
                         pending += graph_unit_samples
                     else:
@@ -1599,6 +1662,10 @@ class MatrixFreeCUDAExecutor:
                             nxt = 1 - cur_parity
                             _launch_cd2_step(cur_parity, nxt, dt, step_offset=s_off, bump=False)
                             cur_parity = nxt
+                            step_cur = step_base + s_off + 1
+                            if vtk_writer is not None and step_cur == next_vtk_step:
+                                _emit_vtk_cd_gpu(step_cur, cur_parity)
+                                next_vtk_step += save_every_eff
                         _launch_record(
                             cur_parity,
                             vel_mode="steady",
@@ -1611,10 +1678,9 @@ class MatrixFreeCUDAExecutor:
                         pending += 1
 
                     step_now = samples_done * stride
-                    if vtk_writer is not None and samples_done >= next_snap_sample:
+                    if vtk_writer is not None and step_now == next_vtk_step:
                         _emit_vtk_cd_gpu(step_now, cur_parity)
-                        while next_snap_sample <= samples_done:
-                            next_snap_sample += snap_sample_stride
+                        next_vtk_step += save_every_eff
                     if pending >= chunk_rows:
                         _flush_ring()
                     if step_now >= next_report or samples_done == total_rec_samples:
@@ -1636,6 +1702,10 @@ class MatrixFreeCUDAExecutor:
                     nxt = 1 - cur_parity
                     _launch_cd2_step(cur_parity, nxt, dt, step_offset=t_off, bump=False)
                     cur_parity = nxt
+                    step_cur = steps_exec + t_off + 1
+                    if vtk_writer is not None and step_cur == next_vtk_step:
+                        _emit_vtk_cd_gpu(step_cur, cur_parity)
+                        next_vtk_step += save_every_eff
                 if tail_steps > 0:
                     _launch_bump(tail_steps, 0, 0)
                     active_stream.synchronize()

@@ -47,11 +47,11 @@ def resolution_variants(cfg, refinement_factor, step_factor):
 
 def _extract_history(data) -> np.ndarray:
     """Return sensor histories with shape ``(n_times, n_sensors, n_components)``."""
-    observable = (
-        str(np.asarray(data["sensor_observable"]).item())
-        if "sensor_observable" in data
-        else ("pressure" if "sensor_data_pressure" in data else "displacement")
-    )
+    if "sensor_observable" in data:
+        raw = np.asarray(data["sensor_observable"]).item()
+        observable = raw.decode("utf-8") if isinstance(raw, bytes) else str(raw)
+    else:
+        observable = "pressure" if "sensor_data_pressure" in data else "displacement"
     if observable == "pressure":
         return np.asarray(data["sensor_data_pressure"], dtype=float)[..., None]
     if observable in ("velocity", "particle_velocity"):

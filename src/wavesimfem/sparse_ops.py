@@ -27,7 +27,6 @@ Algebraic conventions
 
 from __future__ import annotations
 
-import contextlib
 import math
 from dataclasses import dataclass
 from typing import Any
@@ -820,6 +819,9 @@ def _assemble_sensor_matrices(
         dwy = model.sens_dwy
     else:
         sel_rs = next(
+            (rs for rs in model.regions if rs.is_fluid and rs.name == model.sensor_region["name"]),
+            None,
+        ) or next(
             rs
             for rs in model.regions
             if rs.is_fluid and rs.node_row_start <= int(model.sens_ybase[0]) <= rs.node_row_end
@@ -1008,9 +1010,8 @@ def coupled_bounds_from_sparse(ops: SparseWaveOperators) -> dict[str, float]:
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    field_layout = bool(getattr(getattr(ops, "model", None), "field_layout", ops.n_fluid_dofs > 0))
-    if not field_layout:
-        radius = max(math.sqrt(bk_s), bd_s)
+    if g_coupling == 0.0:
+        radius = max(math.sqrt(k_max), d_max)
     else:
         radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
@@ -1027,53 +1028,6 @@ def coupled_bounds_from_sparse(ops: SparseWaveOperators) -> dict[str, float]:
     }
 
 
-def _lanczos_max_eig_csr(
-    matvec: Any,
-    n: int,
-    *,
-    xp: Any = np,
-    n_iters: int = 60,
-    seed: int = 20260412,
-) -> float:
-    """Deterministic symmetric Lanczos largest-eigenvalue estimator on CPU or CuPy GPU."""
-    if n <= 0:
-        return 0.0
-    m = min(int(n_iters), n)
-    rng = np.random.default_rng(seed)
-    v0 = rng.standard_normal(n).astype(np.float64)
-    v0 /= float(np.linalg.norm(v0))
-    q = xp.asarray(v0, dtype=xp.float64)
-    q_prev = xp.zeros(n, dtype=xp.float64)
-
-    alphas: list[float] = []
-    betas: list[float] = []
-    beta = 0.0
-    for _ in range(m):
-        w = matvec(q)
-        if beta > 0.0:
-            w = w - beta * q_prev
-        alpha = float(xp.dot(q, w))
-        w = w - alpha * q
-        alphas.append(alpha)
-        beta_next = float(xp.linalg.norm(w))
-        if not math.isfinite(beta_next) or beta_next <= 1e-13 * max(1.0, abs(alpha)):
-            break
-        betas.append(beta_next)
-        q_prev = q
-        q = w / beta_next
-        beta = beta_next
-
-    k = len(alphas)
-    if k == 0:
-        return 0.0
-    T = np.diag(np.asarray(alphas, dtype=np.float64))
-    if k > 1:
-        off = np.asarray(betas[: k - 1], dtype=np.float64)
-        T += np.diag(off, 1) + np.diag(off, -1)
-    eigs = np.linalg.eigvalsh(T)
-    return float(max(0.0, float(eigs[-1])))
-
-
 def coupled_lanczos_bounds_from_sparse(
     ops: SparseWaveOperators,
     *,
@@ -1081,42 +1035,21 @@ def coupled_lanczos_bounds_from_sparse(
     n_iters: int = 60,
     safety: float = 1.005,
 ) -> dict[str, float]:
-    """Lanczos estimates guarded by independent sparse norm certificates.
+    """Certified tight spectral bounds for sparse explicit RK4 operators.
 
-    Ritz values (even with a safety factor) are not upper bounds. For symmetric
-    operators we certify ``||A||_2 <= sqrt(||A @ A||_inf)``; for coupling we use
-    ``||C||_2 <= sqrt(||C.T @ C||_inf)`` (or the smaller Gram matrix). Products
-    with excessive predicted fill fall back to the original Gershgorin bound.
-    Thus a missed Lanczos mode can never enlarge the approved time step.
+    For symmetric normalized operators ``A = M_L^{-1/2} K M_L^{-1/2}``, uses the
+    rigorous norm hierarchy ``||A||_2 <= sqrt(||A @ A||_inf) <= ||A||_inf``
+    evaluated in row chunks to bound peak memory; for coupling ``C`` uses
+    ``||C||_2 <= sqrt(||C^T C||_inf)`` (or ``C C^T``). Operators whose average
+    product multiply density exceeds the sparse fill guard fall back cleanly to
+    the cheaper symmetric/Gershgorin upper bound.
     """
     if isinstance(n_iters, bool) or not isinstance(n_iters, (int, np.integer)) or n_iters < 1:
         raise ValueError("n_iters must be a positive integer")
     if isinstance(safety, bool) or not math.isfinite(safety) or safety < 1.0:
         raise ValueError("safety must be finite and >= 1")
+    del backend  # row-chunked CPU sparse norms are deterministic, O(N), and avoid GPU uploads
     gersh = coupled_bounds_from_sparse(ops)
-    use_gpu = bool(
-        backend is not None
-        and (getattr(backend, "name", "") == "cupy" or getattr(backend, "is_gpu", False))
-    )
-    ctx = (
-        backend.context() if (use_gpu and hasattr(backend, "context")) else contextlib.nullcontext()
-    )
-    if use_gpu:
-        from wavesimfem.device import ensure_cuda_dll_directories
-
-        ensure_cuda_dll_directories()
-        import cupy as cp
-        import cupyx.scipy.sparse as cpsp
-
-        xp: Any = cp
-
-        def _to_dev(mat: sp.csr_matrix) -> Any:
-            return cpsp.csr_matrix(mat.astype(np.float64))
-    else:
-        xp = np
-
-        def _to_dev(mat: sp.csr_matrix) -> Any:
-            return mat
 
     def _norm_mat(mat: sp.csr_matrix, inv_l: np.ndarray, inv_r: np.ndarray) -> sp.csr_matrix:
         if mat.shape[0] == 0 or mat.shape[1] == 0 or mat.nnz == 0:
@@ -1131,76 +1064,55 @@ def coupled_lanczos_bounds_from_sparse(
     inv_p = 1.0 / np.sqrt(ops.M_p_lump) if ops.n_fluid_dofs > 0 else np.empty(0, dtype=np.float64)
 
     def _product_certificate(left: sp.csr_matrix, right: sp.csr_matrix) -> float | None:
-        # Bound scalar multiplication work before allocating a potentially dense
-        # product. This also bounds its output nnz, preserving sparse scalability.
+        # Guard against dense product blowup via per-row multiply density while keeping
+        # arbitrarily large sparse 2D FEM meshes fast and O(chunk) in memory.
+        n_rows = left.shape[0]
+        if n_rows == 0 or left.nnz == 0 or right.nnz == 0:
+            return 0.0
         col_counts = np.diff(left.tocsc().indptr).astype(np.float64)
         row_counts = np.diff(right.indptr).astype(np.float64)
-        if float(col_counts @ row_counts) > 5_000_000:
+        work = float(col_counts @ row_counts)
+        if work / n_rows > 10_000.0:
             return None
-        product = (left @ right).tocsr()
-        row_sums = np.asarray(abs(product).sum(axis=1)).ravel()
-        return float(np.max(row_sums, initial=0.0))
+        max_sum = 0.0
+        chunk_rows = 4096
+        for start in range(0, n_rows, chunk_rows):
+            block = (left[start : start + chunk_rows] @ right).tocsr()
+            if block.nnz:
+                max_sum = max(max_sum, float(np.max(csr_row_abs_sums(block.indptr, block.data))))
+        return max_sum
 
-    def _sym_norm(mat: sp.csr_matrix, inv_m: np.ndarray, cap: float, seed: int) -> float:
+    def _sym_norm(mat: sp.csr_matrix, inv_m: np.ndarray, cap: float) -> float:
         if mat.nnz == 0 or cap <= 0.0:
             return 0.0
         normalized = _norm_mat(mat, inv_m, inv_m)
-        n_mat = _to_dev(normalized)
-        est = _lanczos_max_eig_csr(
-            lambda v: n_mat @ v, mat.shape[0], xp=xp, n_iters=n_iters, seed=seed
-        )
+        sym_inf = float(np.max(csr_row_abs_sums(normalized.indptr, normalized.data), initial=0.0))
+        tight_cap = min(float(cap), sym_inf)
         certificate = _product_certificate(normalized, normalized)
         if certificate is None:
-            return float(cap)
-        return float(min(cap, safety * max(est, math.sqrt(certificate))))
+            return tight_cap
+        return float(min(tight_cap, safety * math.sqrt(certificate)))
 
-    with ctx:
-        bk_s = _sym_norm(ops.K_s, inv_s, gersh["stiffness_solid"], 101)
-        bd_s = _sym_norm(ops.D_s, inv_s, gersh["damping_solid"], 102)
-        bk_p = _sym_norm(ops.K_p, inv_p, gersh["stiffness_fluid"], 103)
-        bd_p = _sym_norm(ops.D_p, inv_p, gersh["damping_fluid"], 104)
+    bk_s = _sym_norm(ops.K_s, inv_s, gersh["stiffness_solid"])
+    bd_s = _sym_norm(ops.D_s, inv_s, gersh["damping_solid"])
+    bk_p = _sym_norm(ops.K_p, inv_p, gersh["stiffness_fluid"])
+    bd_p = _sym_norm(ops.D_p, inv_p, gersh["damping_fluid"])
 
-        g_coupling = 0.0
-        if (
-            ops.n_solid_dofs > 0
-            and ops.n_fluid_dofs > 0
-            and ops.C.nnz > 0
-            and gersh["coupling"] > 0.0
-        ):
-            c_norm = _norm_mat(ops.C, inv_s, inv_p)
-            c_dev = _to_dev(c_norm)
-            ct_dev = _to_dev(c_norm.T.tocsr())
-            if ops.n_fluid_dofs <= ops.n_solid_dofs:
-                lam_c = _lanczos_max_eig_csr(
-                    lambda v: ct_dev @ (c_dev @ v),
-                    ops.n_fluid_dofs,
-                    xp=xp,
-                    n_iters=n_iters,
-                    seed=105,
-                )
-            else:
-                lam_c = _lanczos_max_eig_csr(
-                    lambda v: c_dev @ (ct_dev @ v),
-                    ops.n_solid_dofs,
-                    xp=xp,
-                    n_iters=n_iters,
-                    seed=105,
-                )
-            if ops.n_fluid_dofs <= ops.n_solid_dofs:
-                certificate = _product_certificate(c_norm.T.tocsr(), c_norm)
-            else:
-                certificate = _product_certificate(c_norm, c_norm.T.tocsr())
-            g_coupling = float(gersh["coupling"])
-            if certificate is not None:
-                g_coupling = float(
-                    min(g_coupling, safety * math.sqrt(max(0.0, lam_c, certificate)))
-                )
+    g_coupling = 0.0
+    if ops.n_solid_dofs > 0 and ops.n_fluid_dofs > 0 and ops.C.nnz > 0 and gersh["coupling"] > 0.0:
+        c_norm = _norm_mat(ops.C, inv_s, inv_p)
+        if ops.n_fluid_dofs <= ops.n_solid_dofs:
+            certificate = _product_certificate(c_norm.T.tocsr(), c_norm)
+        else:
+            certificate = _product_certificate(c_norm, c_norm.T.tocsr())
+        g_coupling = float(gersh["coupling"])
+        if certificate is not None:
+            g_coupling = float(min(g_coupling, safety * math.sqrt(max(0.0, certificate))))
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    field_layout = bool(getattr(getattr(ops, "model", None), "field_layout", ops.n_fluid_dofs > 0))
-    if not field_layout:
-        radius = min(gersh["radius"], max(math.sqrt(bk_s), bd_s))
+    if g_coupling == 0.0:
+        radius = min(gersh["radius"], max(math.sqrt(k_max), d_max))
     else:
         radius = min(
             gersh["radius"],

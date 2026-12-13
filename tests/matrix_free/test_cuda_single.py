@@ -674,3 +674,69 @@ def test_cuda_audit_regressions_has_f_dir_masked_rad_batched_validation_and_grap
     )
     assert len(res_gpu_sect) == 3
     assert all(r.runtime["batched"] is True and r.runtime["batch_size"] == 3 for r in res_gpu_sect)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_vtk_exact_cadence_cd2_velocity_sync_and_odd_stride_small_ring(tmp_path, monkeypatch):
+    import wavesimfem.matrix_free.cuda as mf_cuda
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor, MatrixFreeCUDAExecutor
+
+    dev = select_device("cuda")
+    cfg = parse_and_resolve_config(
+        custom_cfg=_base_plate_cfg(tmp_path / "vtk_gpu", degree=2, nx=12, ny=2)
+    )
+    m = build_matrix_free_model(cfg)
+    dt = 0.5 * mf_bounds._central_diff_dt_limit(matrix_free_gershgorin_bounds(m), coupled=False)
+
+    class _Recorder:
+        def __init__(self) -> None:
+            self.frames: list[tuple[int, np.ndarray, np.ndarray]] = []
+
+        def write_step(self, step, _time, *, u1=None, u2=None, v1=None, v2=None, p=None):
+            self.frames.append(
+                (
+                    int(step),
+                    np.asarray(u2, dtype=np.float64).copy(),
+                    np.asarray(v2, dtype=np.float64).copy(),
+                )
+            )
+
+    ex_cpu = MatrixFreeCPUExecutor(m, precision="double")
+    ex_gpu = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=True)
+
+    # 1. Exact VTK cadence when save_every=5 is not divisible by stride=3 (both RK4 and CD2)
+    for integ in ("rk4", "central_diff"):
+        rc, rg = _Recorder(), _Recorder()
+        ex_cpu.run(dt, 12, 3, integrator=integ, vtk_writer=rc, save_every=5)
+        ex_gpu.run(dt, 12, 3, integrator=integ, vtk_writer=rg, save_every=5)
+        assert [f[0] for f in rg.frames] == [0, 5, 10, 12]
+        assert [f[0] for f in rg.frames] == [f[0] for f in rc.frames]
+        for (_, uc, vc), (_, ug, vg) in zip(rc.frames, rg.frames, strict=True):
+            np.testing.assert_allclose(
+                ug, uc, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(uc))), 1e-20)
+            )
+            np.testing.assert_allclose(
+                vg, vc, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(vc))), 1e-20)
+            )
+
+        # n_steps == 0 still writes step 0 VTK snapshot on GPU
+        rz = _Recorder()
+        ex_gpu.run(dt, 0, 1, integrator=integ, vtk_writer=rz, save_every=1)
+        assert [f[0] for f in rz.frames] == [0]
+
+    # 2. CD2 odd stride=1 + chunk_rows==2 ring deadlock fixed: graphs launch and match CPU
+    ncomp = 2
+    n_sens = len(m.sensor_x)
+    monkeypatch.setattr(mf_cuda, "HISTORY_CHUNK_BYTES", 2 * ncomp * n_sens * 8)
+    ex_ring = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=True)
+    _, h_gpu, _, _ = ex_ring.run(dt, 10, 1, integrator="central_diff")
+    _, h_cpu, _, _ = ex_cpu.run(dt, 10, 1, integrator="central_diff")
+    assert ex_ring.used_cuda_graphs is True
+    for a, b in zip(h_gpu, h_cpu, strict=True):
+        np.testing.assert_allclose(
+            a, b, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(b))), 1e-20)
+        )

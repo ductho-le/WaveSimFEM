@@ -47,7 +47,6 @@ class PhysicalRegionSpec:
     name: str
     material: dict[str, Any]
     physical_tag: int | None = None
-    is_sponge_region: bool = False
 
 
 @dataclass(frozen=True)
@@ -132,6 +131,7 @@ _LENGTH_UNITS = {
     "mm": 1e-3,
     "um": 1e-6,
     "µm": 1e-6,
+    "μm": 1e-6,
 }
 
 
@@ -183,11 +183,18 @@ def validate_mesh_source(value: Any) -> str:
     return src
 
 
+_VALID_OBSERVABLES = ("auto", "displacement", "velocity", "pressure", "particle_velocity")
+
+
 def generate_sensor_coordinates(
     cfg: Mapping[str, Any],
 ) -> SensorLayoutSpec:
     """Resolve 2D sensor coordinates from ``sensors.points`` or ``sensors.layout``."""
     observable = str(cfg.get("sensor_observable", "auto")).strip().lower()
+    if observable not in _VALID_OBSERVABLES:
+        raise ValueError(
+            f"sensors.observable must be one of {_VALID_OBSERVABLES}, got {observable!r}"
+        )
     region = cfg.get("sensor_region")
     region_str = str(region) if region is not None else None
 
@@ -212,7 +219,10 @@ def generate_sensor_coordinates(
         if not isinstance(layout_raw, Mapping):
             raise ValueError("sensors.layout must be a mapping")
         kind = str(layout_raw.get("type", "line")).strip().lower()
-        n_pts = int(layout_raw.get("n_sensors", cfg.get("n_sensors", 32)))
+        raw_n = layout_raw.get("n_sensors")
+        if raw_n is None:
+            raw_n = cfg.get("n_sensors")
+        n_pts = 32 if raw_n is None else int(raw_n)
         if n_pts < 1:
             raise ValueError(f"sensors.layout.n_sensors must be >= 1, got {n_pts}")
 
@@ -268,8 +278,8 @@ def generate_sensor_coordinates(
     # Fallback: construct 1D horizontal sensor line from standard layered keys if provided
     n_sensors = int(cfg.get("n_sensors", 0) or 0)
     if n_sensors > 0 and cfg.get("sensor_y") is not None:
-        sx0 = float(cfg.get("source_x", 0.0)) + float(cfg.get("sensor_offset", 0.0))
-        pitch = float(cfg.get("sensor_pitch", 0.0))
+        sx0 = float(cfg.get("source_x") or 0.0) + float(cfg.get("sensor_offset") or 0.0)
+        pitch = float(cfg.get("sensor_pitch") or 0.0)
         xs = sx0 + np.arange(n_sensors, dtype=np.float64) * pitch
         ys = np.full_like(xs, float(cfg["sensor_y"]))
         return SensorLayoutSpec(
@@ -427,6 +437,11 @@ def parse_irregular_spec(
             "Row-sum mass lumping is invalid on P2 triangles (zero vertex weights); "
             "use mesh.lumping='hrz' (or 'auto')."
         )
+    if element_type == "triangle" and lumping == "gll":
+        raise ValueError(
+            "GLL mass lumping applies to quadrilateral elements only; "
+            "use mesh.lumping='hrz', 'row_sum' (P1), or 'auto' for triangles."
+        )
 
     cad_units = str(cfg.get("cad_units", "M")).strip().upper()
     if cad_units not in ("M", "MM", "CM", ""):
@@ -475,7 +490,6 @@ def parse_irregular_spec(
                 name=str(reg["name"]),
                 material=dict(reg),
                 physical_tag=int(raw_tag) if raw_tag is not None else None,
-                is_sponge_region=bool(reg.get("is_sponge_region", False)),
             )
         )
 
@@ -492,18 +506,21 @@ def parse_irregular_spec(
         solid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="solid"))
 
     fluid_bcs: list[BoundarySpec] = []
-    raw_fluid_bcs = cfg.get("acoustic_boundaries") or {}
-    if isinstance(raw_fluid_bcs, Mapping):
-        for pg_name, kind_raw in raw_fluid_bcs.items():
-            if kind_raw is None:
-                continue
-            kind = str(kind_raw).strip().lower()
-            if kind not in FLUID_BC_KINDS:
-                raise ValueError(
-                    f"acoustic_boundaries['{pg_name}'] must be one of {FLUID_BC_KINDS}, "
-                    f"got {kind_raw!r}"
-                )
-            fluid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="fluid"))
+    raw_fluid_bcs = cfg.get("acoustic_boundaries")
+    if raw_fluid_bcs is None:
+        raw_fluid_bcs = {}
+    if not isinstance(raw_fluid_bcs, Mapping):
+        raise ValueError("acoustic_boundaries must map 1D Physical Group names to boundary kinds")
+    for pg_name, kind_raw in raw_fluid_bcs.items():
+        if kind_raw is None:
+            continue
+        kind = str(kind_raw).strip().lower()
+        if kind not in FLUID_BC_KINDS:
+            raise ValueError(
+                f"acoustic_boundaries['{pg_name}'] must be one of {FLUID_BC_KINDS}, "
+                f"got {kind_raw!r}"
+            )
+        fluid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="fluid"))
 
     cracks = _parse_cracks(cfg.get("cracks"))
     for crack in cracks:
@@ -522,6 +539,14 @@ def parse_irregular_spec(
     sponge = _parse_sponge_spec(cfg)
     sensors = generate_sensor_coordinates(cfg)
     parametric = dict(cfg.get("parametric") or {})
+    if mesh_source == "parametric_defect":
+        geom_name = str(parametric.get("geometry", "plate_with_defect")).strip().lower()
+        if geom_name not in PARAMETRIC_GEOMETRIES:
+            raise ValueError(
+                f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "
+                f"got {geom_name!r}"
+            )
+        parametric["geometry"] = geom_name
 
     return IrregularGeometrySpec(
         mesh_source=mesh_source,

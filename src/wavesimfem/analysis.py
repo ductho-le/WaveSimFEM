@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ from wavesimfem._plotting import (
     typography_note as _typography_note,
 )
 from wavesimfem.materials import FLUID_SHEAR_RATIO, compute_rayleigh_speed
-from wavesimfem.numerics import dispersion_spectrum
+from wavesimfem.numerics import dispersion_spectrum, validate_uniform_axis
 from wavesimfem.reporting import log, warn
 from wavesimfem.sources import describe_source, source_delay, source_duration, source_signal
 from wavesimfem.storage import atomic_output
@@ -106,7 +107,10 @@ _LIMIT_KEYS = {
 
 def latex_available() -> bool:
     """True if the external tools required by Matplotlib ``usetex`` are on PATH."""
-    return all(shutil.which(tool) for tool in ("latex", "dvipng", "gs"))
+    if not (shutil.which("latex") and shutil.which("dvipng")):
+        return False
+    gs_names = ("gswin64c", "gswin32c", "mgs", "gs") if sys.platform == "win32" else ("gs",)
+    return any(shutil.which(tool) for tool in gs_names)
 
 
 def resolve_usetex(usetex: bool | str = False) -> bool:
@@ -171,12 +175,9 @@ def plot_quick_overview(
     if values.shape != (len(times), len(sensor_x)) or not np.isfinite(values).all():
         raise ValueError("Invalid displacement history shape or nonfinite values")
     for axis in (times, sensor_x):
-        delta = np.diff(axis)
-        if not np.isfinite(axis).all() or (
-            len(delta)
-            and (np.any(delta <= 0) or not np.allclose(delta, delta[0], rtol=1e-7, atol=0))
-        ):
-            raise ValueError("Overview requires uniform increasing coordinates")
+        validate_uniform_axis(
+            axis, min_len=1, message="Overview requires uniform increasing coordinates"
+        )
     if not np.isfinite([f_center, source_x]).all() or f_center <= 0:
         raise ValueError("Source frequency must be positive and source position finite")
     offsets = sensor_x - source_x
@@ -351,29 +352,17 @@ def plot_full_analysis(
         output_dir = os.path.dirname(sensor_data_filepath) or "."
     os.makedirs(output_dir, exist_ok=True)
 
-    from wavesimfem.structure_analysis import _scalar, structure_profile
+    from wavesimfem.structure_analysis import (
+        _scalar,
+        axial_christoffel_speeds,
+        resolve_archive_observable,
+        structure_profile,
+    )
 
     with np.load(sensor_data_filepath, allow_pickle=False) as archive:
         data = {key: archive[key] for key in archive.files}
 
-    raw_obs = _scalar(data, "sensor_observable", None)
-    if raw_obs is None:
-        observable = (
-            "pressure"
-            if "sensor_data_pressure" in data and "sensor_data_y" not in data
-            else "displacement"
-        )
-    else:
-        observable = str(raw_obs)
-    keys = {
-        "displacement": ("sensor_data_x", "sensor_data_y"),
-        "pressure": (None, "sensor_data_pressure"),
-        "velocity": ("sensor_data_vx", "sensor_data_vy"),
-        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
-    }
-    if observable not in keys:
-        raise ValueError(f"Unsupported sensor observable {observable!r}")
-    key_x, key_y = keys[observable]
+    observable, key_x, key_y, _ = resolve_archive_observable(data)
     required = ("times", "sensor_x", key_y, "f_center", "c_L")
     missing = set(required) - set(data)
     if missing:
@@ -430,13 +419,9 @@ def plot_full_analysis(
     if times.ndim != 1 or sensor_x.ndim != 1 or len(times) < 32 or len(sensor_x) < 3:
         raise ValueError("Postprocessing requires >=32 time samples and >=3 sensors")
     for axis in (times, sensor_x):
-        delta = np.diff(axis)
-        if (
-            not np.isfinite(axis).all()
-            or np.any(delta <= 0)
-            or not np.allclose(delta, delta[0], rtol=1e-7, atol=0)
-        ):
-            raise ValueError("Postprocessing requires uniform increasing coordinates")
+        validate_uniform_axis(
+            axis, message="Postprocessing requires uniform increasing coordinates"
+        )
     for values in (sensor_data_y, sensor_data_x):
         if values is not None and (
             values.shape != (len(times), len(sensor_x)) or not np.isfinite(values).all()
@@ -618,16 +603,12 @@ def plot_full_analysis(
             qsv = top_region.get("axial_qSV_m_s") if top_region is not None else None
             if (qp is None or qsv is None) and "C_ij" in data and "rho" in data:
                 c_mat = np.asarray(data["C_ij"], dtype=float)
-                rho_val = float(data["rho"])
-                if c_mat.shape == (3, 3) and np.isfinite(rho_val) and rho_val > 0:
-                    vals, vecs = np.linalg.eigh(
-                        [[c_mat[0, 0], c_mat[0, 2]], [c_mat[0, 2], c_mat[2, 2]]]
+                if c_mat.shape == (3, 3):
+                    speeds = axial_christoffel_speeds(
+                        c_mat[0, 0], c_mat[0, 2], c_mat[2, 2], float(data["rho"])
                     )
-                    if np.all(vals > 0):
-                        p_idx = int(np.argmax(np.abs(vecs[0])))
-                        s_idx = 1 - p_idx
-                        qp = float(np.sqrt(vals[p_idx] / rho_val))
-                        qsv = float(np.sqrt(vals[s_idx] / rho_val))
+                    if speeds is not None:
+                        qp, qsv = speeds
             if qp is not None and qsv is not None:
                 speed_lines.append((qp, "--", "#167D9A", _speed("c_{qP}", qp, top_note)))
                 speed_lines.append((qsv, ":", "#D97732", _speed("c_{qSV}", qsv, top_note)))

@@ -63,8 +63,11 @@ def ricker(t: ArrayLike, f0: float, t0: float) -> np.ndarray | float:
     t0_val = float(t0)
     if not np.isfinite(t0_val):
         raise ValueError(f"t0 must be finite, got {t0!r}")
-    a = (np.pi * f0_val * (np.asarray(t, dtype=float) - t0_val)) ** 2
-    return _scalar_or_array((1.0 - 2.0 * a) * np.exp(-a))
+    t_arr = np.asarray(t, dtype=float)
+    is_inf = np.isinf(t_arr)
+    t_safe = np.where(is_inf, t0_val, t_arr)
+    a = (np.pi * f0_val * (t_safe - t0_val)) ** 2
+    return _scalar_or_array(np.where(is_inf, 0.0, (1.0 - 2.0 * a) * np.exp(-a)))
 
 
 def ricker_delay(f0: float) -> float:
@@ -214,6 +217,66 @@ def acoustic_waveform(t: float, cfg: Mapping[str, Any]) -> tuple[float, float, f
         ddg = ddr * g + 2.0 * dr * dg + r * ddg
         dg = dr * g + r * dg
         g = r * g
+    return g, dg, ddg
+
+
+def acoustic_waveform_vec(
+    t: ArrayLike, cfg: Mapping[str, Any]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized unit acoustic waveform and exact derivatives ``(g, g', g'')``."""
+    f = _check_f0(cfg["f_center"])
+    t_arr = np.asarray(t, dtype=np.float64)
+    source_type = str(cfg["source_type"])
+    _check_type(source_type)
+
+    if source_type == "tone_burst":
+        n = _resolve_n_cycles(cfg.get("n_cycles"))
+        t_end = n / f
+        inside = (t_arr >= 0.0) & (t_arr <= t_end)
+        ts = np.where(inside, t_arr, 0.0)
+        w = 2.0 * math.pi * f
+        a = w / n
+        cos_at = np.cos(a * ts)
+        sin_at = np.sin(a * ts)
+        env = 0.5 * (1.0 - cos_at)
+        de = 0.5 * a * sin_at
+        dde = 0.5 * a * a * cos_at
+        s = np.sin(w * ts)
+        c = np.cos(w * ts)
+        g = np.where(inside, env * s, 0.0)
+        dg = np.where(inside, de * s + env * w * c, 0.0)
+        ddg = np.where(inside, dde * s + 2.0 * de * w * c - env * w * w * s, 0.0)
+        return g, dg, ddg
+
+    nonneg = (t_arr >= 0.0) & np.isfinite(t_arr)
+    ts = np.where(nonneg, t_arr, 0.0)
+    a = math.pi * f
+    a2 = a * a
+    x = a * (ts - 1.5 / f)
+    x2 = x * x
+    e = np.exp(-x2)
+    g = (1.0 - 2.0 * x2) * e
+    dg = a * (4.0 * x2 - 6.0) * x * e
+    ddg = a2 * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
+
+    ramp = 0.25 / f
+    in_ramp = nonneg & (ts < ramp)
+    if np.any(in_ramp):
+        z = np.where(in_ramp, ts / ramp, 0.0)
+        z2 = z * z
+        r = z2 * z * (10.0 - 15.0 * z + 6.0 * z2)
+        dr = z2 * (30.0 - 60.0 * z + 30.0 * z2) / ramp
+        ddr = z * (60.0 - 180.0 * z + 120.0 * z2) / (ramp * ramp)
+        g_r = r * g
+        dg_r = dr * g + r * dg
+        ddg_r = ddr * g + 2.0 * dr * dg + r * ddg
+        g = np.where(in_ramp, g_r, g)
+        dg = np.where(in_ramp, dg_r, dg)
+        ddg = np.where(in_ramp, ddg_r, ddg)
+
+    g = np.where(nonneg, g, 0.0)
+    dg = np.where(nonneg, dg, 0.0)
+    ddg = np.where(nonneg, ddg, 0.0)
     return g, dg, ddg
 
 

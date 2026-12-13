@@ -51,6 +51,8 @@ def _exit_with_error(
 
 def _plotting_preflight_error(cfg: dict[str, Any]) -> str | None:
     """Check figure prerequisites before any solve."""
+    if cfg["usetex"] is False:
+        return None
     from wavesimfem.analysis import resolve_usetex
 
     try:
@@ -333,7 +335,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         will_postprocess = (
             bool(args.postprocess or cfg["run_postprocess"]) and not args.no_postprocess
         )
-        if will_postprocess:
+        is_layered = str(cfg.get("mesh_source", "layered")) == "layered"
+        if will_postprocess and is_layered:
             error = _plotting_preflight_error(cfg)
             if error is not None:
                 if not args.dry_run:
@@ -363,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             if runner is None:
                 from wavesimfem.solvers import run_simulation as runner
             try:
-                sensor_data_file, out_dir = runner(args, cfg=cfg)
+                sensor_data_file, out_dir = runner(cfg=cfg)
             except DeviceUnavailableError as exc:
                 _exit_with_error(str(exc), EXIT_DEVICE_UNAVAILABLE, exc=exc, verbose=args.verbose)
             except (OSError, ValueError, TypeError) as exc:

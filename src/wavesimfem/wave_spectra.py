@@ -21,6 +21,8 @@ from typing import Any
 import numpy as np
 from scipy.signal import csd, find_peaks, welch
 
+from wavesimfem.numerics import validate_uniform_axis
+
 
 def _validate_records(
     times: np.ndarray, *records: np.ndarray
@@ -29,13 +31,9 @@ def _validate_records(
     arrays = [np.asarray(record, dtype=float) for record in records]
     if times.ndim != 1 or len(times) < 32:
         raise ValueError("Spectral analysis requires at least 32 time samples")
-    spacing = np.diff(times)
-    if (
-        not np.isfinite(times).all()
-        or np.any(spacing <= 0)
-        or not np.allclose(spacing, spacing[0], rtol=1e-7, atol=0)
-    ):
-        raise ValueError("Spectral analysis requires finite, uniform, increasing times")
+    dt = validate_uniform_axis(
+        times, message="Spectral analysis requires finite, uniform, increasing times"
+    )
     for array in arrays:
         if array.ndim != 2 or array.shape[0] != len(times) or array.shape[1] < 3:
             raise ValueError("Histories must have shape (time, receiver), with >=3 receivers")
@@ -47,7 +45,7 @@ def _validate_records(
     scale = max(float(np.max(np.abs(array))) for array in arrays)
     if scale > 0:
         arrays = [array / scale for array in arrays]
-    return times, arrays, float(spacing[0])
+    return times, arrays, dt
 
 
 def _band_indices(frequencies: np.ndarray, band: Sequence[float] | np.ndarray | None) -> np.ndarray:

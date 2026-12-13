@@ -343,99 +343,197 @@ __device__ __forceinline__ void cell_solid_ysp_add(
 #endif
     const int do_mass = (alpha_mass != (REAL)0.0);
     const int do_stiff = (beta_sp != (REAL)0.0);
+    REAL t[P1][P1];
 
+    // Component 1: M_x pass (mass + D66/D26 stiffness)
+    #pragma unroll
+    for (int by = 0; by < P1; ++by) {
+        REAL row[P1];
+        #pragma unroll
+        for (int bx = 0; bx < P1; ++bx) row[bx] = sh1[ly0 + by][lx0 + bx];
+        apply_M1_arr(row, t[by]);
+    }
     #pragma unroll
     for (int ax = 0; ax < P1; ++ax) {
-        REAL xm[P1], xk[P1], xg[P1], xgt[P1];
-        // Component 1
-        #pragma unroll
-        for (int by = 0; by < P1; ++by) {
-            REAL sm = (REAL)0.0, sk = (REAL)0.0, sg = (REAL)0.0, sgt = (REAL)0.0;
-            const int sy = ly0 + by;
-            #pragma unroll
-            for (int bx = 0; bx < P1; ++bx) {
-                const REAL v = sh1[sy][lx0 + bx];
-                sm += c_M1[ax][bx] * v;
-                if (do_stiff) {
-                    sk  += c_K1[ax][bx] * v;
-                    sg  += c_G1[ax][bx] * v;
-                    sgt += c_G1[bx][ax] * v;
-                }
-            }
-            xm[by] = sm; xk[by] = sk; xg[by] = sg; xgt[by] = sgt;
-        }
         #pragma unroll
         for (int ay = 0; ay < P1; ++ay) {
             if (do_mass) {
                 REAL mm = (REAL)0.0;
                 #pragma unroll
-                for (int by = 0; by < P1; ++by) mm += sy_m[ysoff + ay * P1 + by] * xm[by];
+                for (int by = 0; by < P1; ++by) mm += sy_m[ysoff + ay * P1 + by] * t[by][ax];
                 loc_r1[ay][ax] += alpha_mass * mm;
             }
             if (do_stiff) {
-                REAL km = (REAL)0.0, mk = (REAL)0.0, gtg = (REAL)0.0, ggt = (REAL)0.0;
+                REAL mk = (REAL)0.0;
                 #pragma unroll
-                for (int by = 0; by < P1; ++by) {
-                    km  += sy_m[ysoff + ay * P1 + by] * xk[by];
-                    mk  += sy_k[ysoff + ay * P1 + by] * xm[by];
-                    gtg += sy_g[ysoff + ay * P1 + by] * xgt[by];
-                    ggt += sy_g[ysoff + by * P1 + ay] * xg[by];
-                }
-                km *= hy_hx;
+                for (int by = 0; by < P1; ++by) mk += sy_k[ysoff + ay * P1 + by] * t[by][ax];
                 mk *= hx_hy;
-                loc_r1[ay][ax] += beta_sp * (D11 * km + D66 * mk);
-                loc_r2[ay][ax] += beta_sp * (D12 * ggt + D66 * gtg);
+                loc_r1[ay][ax] += beta_sp * D66 * mk;
 #if HAS_S_MONO
-                if (has_mono) {
-                    loc_r1[ay][ax] += beta_sp * (D16 * (gtg + ggt));
-                    loc_r2[ay][ax] += beta_sp * (D16 * km + D26 * mk);
-                }
+                if (has_mono) loc_r2[ay][ax] += beta_sp * D26 * mk;
 #endif
             }
         }
-        // Component 2
+    }
+    if (do_stiff) {
+        // Component 1: K_x pass
         #pragma unroll
         for (int by = 0; by < P1; ++by) {
-            REAL sm = (REAL)0.0, sk = (REAL)0.0, sg = (REAL)0.0, sgt = (REAL)0.0;
-            const int sy = ly0 + by;
+            REAL row[P1];
             #pragma unroll
-            for (int bx = 0; bx < P1; ++bx) {
-                const REAL v = sh2[sy][lx0 + bx];
-                sm += c_M1[ax][bx] * v;
-                if (do_stiff) {
-                    sk  += c_K1[ax][bx] * v;
-                    sg  += c_G1[ax][bx] * v;
-                    sgt += c_G1[bx][ax] * v;
-                }
-            }
-            xm[by] = sm; xk[by] = sk; xg[by] = sg; xgt[by] = sgt;
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh1[ly0 + by][lx0 + bx];
+            apply_K1_arr(row, t[by]);
         }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL km = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) km += sy_m[ysoff + ay * P1 + by] * t[by][ax];
+                km *= hy_hx;
+                loc_r1[ay][ax] += beta_sp * D11 * km;
+#if HAS_S_MONO
+                if (has_mono) loc_r2[ay][ax] += beta_sp * D16 * km;
+#endif
+            }
+        }
+        // Component 1: G_x pass (sy_g^T x G_x)
+        #pragma unroll
+        for (int by = 0; by < P1; ++by) {
+            REAL row[P1];
+            #pragma unroll
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh1[ly0 + by][lx0 + bx];
+            apply_G1_arr(row, t[by]);
+        }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL ggt = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) ggt += sy_g[ysoff + by * P1 + ay] * t[by][ax];
+                loc_r2[ay][ax] += beta_sp * D12 * ggt;
+#if HAS_S_MONO
+                if (has_mono) loc_r1[ay][ax] += beta_sp * D16 * ggt;
+#endif
+            }
+        }
+        // Component 1: G_x^T pass (sy_g x G_x^T)
+        #pragma unroll
+        for (int by = 0; by < P1; ++by) {
+            REAL row[P1];
+            #pragma unroll
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh1[ly0 + by][lx0 + bx];
+            apply_G1T_arr(row, t[by]);
+        }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL gtg = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) gtg += sy_g[ysoff + ay * P1 + by] * t[by][ax];
+                loc_r2[ay][ax] += beta_sp * D66 * gtg;
+#if HAS_S_MONO
+                if (has_mono) loc_r1[ay][ax] += beta_sp * D16 * gtg;
+#endif
+            }
+        }
+    }
+
+    // Component 2: M_x pass (mass + D22/D26 stiffness)
+    #pragma unroll
+    for (int by = 0; by < P1; ++by) {
+        REAL row[P1];
+        #pragma unroll
+        for (int bx = 0; bx < P1; ++bx) row[bx] = sh2[ly0 + by][lx0 + bx];
+        apply_M1_arr(row, t[by]);
+    }
+    #pragma unroll
+    for (int ax = 0; ax < P1; ++ax) {
         #pragma unroll
         for (int ay = 0; ay < P1; ++ay) {
             if (do_mass) {
                 REAL mm = (REAL)0.0;
                 #pragma unroll
-                for (int by = 0; by < P1; ++by) mm += sy_m[ysoff + ay * P1 + by] * xm[by];
+                for (int by = 0; by < P1; ++by) mm += sy_m[ysoff + ay * P1 + by] * t[by][ax];
                 loc_r2[ay][ax] += alpha_mass * mm;
             }
             if (do_stiff) {
-                REAL km = (REAL)0.0, mk = (REAL)0.0, gtg = (REAL)0.0, ggt = (REAL)0.0;
+                REAL mk = (REAL)0.0;
                 #pragma unroll
-                for (int by = 0; by < P1; ++by) {
-                    km  += sy_m[ysoff + ay * P1 + by] * xk[by];
-                    mk  += sy_k[ysoff + ay * P1 + by] * xm[by];
-                    gtg += sy_g[ysoff + ay * P1 + by] * xgt[by];
-                    ggt += sy_g[ysoff + by * P1 + ay] * xg[by];
-                }
-                km *= hy_hx;
+                for (int by = 0; by < P1; ++by) mk += sy_k[ysoff + ay * P1 + by] * t[by][ax];
                 mk *= hx_hy;
-                loc_r1[ay][ax] += beta_sp * (D12 * gtg + D66 * ggt);
-                loc_r2[ay][ax] += beta_sp * (D66 * km + D22 * mk);
+                loc_r2[ay][ax] += beta_sp * D22 * mk;
 #if HAS_S_MONO
-                if (has_mono) {
-                    loc_r1[ay][ax] += beta_sp * (D16 * km + D26 * mk);
-                    loc_r2[ay][ax] += beta_sp * (D26 * (gtg + ggt));
-                }
+                if (has_mono) loc_r1[ay][ax] += beta_sp * D26 * mk;
+#endif
+            }
+        }
+    }
+    if (do_stiff) {
+        // Component 2: K_x pass
+        #pragma unroll
+        for (int by = 0; by < P1; ++by) {
+            REAL row[P1];
+            #pragma unroll
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh2[ly0 + by][lx0 + bx];
+            apply_K1_arr(row, t[by]);
+        }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL km = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) km += sy_m[ysoff + ay * P1 + by] * t[by][ax];
+                km *= hy_hx;
+                loc_r2[ay][ax] += beta_sp * D66 * km;
+#if HAS_S_MONO
+                if (has_mono) loc_r1[ay][ax] += beta_sp * D16 * km;
+#endif
+            }
+        }
+        // Component 2: G_x pass (sy_g^T x G_x)
+        #pragma unroll
+        for (int by = 0; by < P1; ++by) {
+            REAL row[P1];
+            #pragma unroll
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh2[ly0 + by][lx0 + bx];
+            apply_G1_arr(row, t[by]);
+        }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL ggt = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) ggt += sy_g[ysoff + by * P1 + ay] * t[by][ax];
+                loc_r1[ay][ax] += beta_sp * D66 * ggt;
+#if HAS_S_MONO
+                if (has_mono) loc_r2[ay][ax] += beta_sp * D26 * ggt;
+#endif
+            }
+        }
+        // Component 2: G_x^T pass (sy_g x G_x^T)
+        #pragma unroll
+        for (int by = 0; by < P1; ++by) {
+            REAL row[P1];
+            #pragma unroll
+            for (int bx = 0; bx < P1; ++bx) row[bx] = sh2[ly0 + by][lx0 + bx];
+            apply_G1T_arr(row, t[by]);
+        }
+        #pragma unroll
+        for (int ax = 0; ax < P1; ++ax) {
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                REAL gtg = (REAL)0.0;
+                #pragma unroll
+                for (int by = 0; by < P1; ++by) gtg += sy_g[ysoff + ay * P1 + by] * t[by][ax];
+                loc_r1[ay][ax] += beta_sp * D12 * gtg;
+#if HAS_S_MONO
+                if (has_mono) loc_r2[ay][ax] += beta_sp * D26 * gtg;
 #endif
             }
         }
@@ -482,30 +580,6 @@ __device__ __forceinline__ void cell_fluid_ref_set(
         apply_K1_arr(col, out);
         #pragma unroll
         for (int ay = 0; ay < P1; ++ay) loc_r[ay][ax] += hx_hy_ir * out[ay];
-    }
-}
-
-__device__ __forceinline__ void cell_fluid_mass_set(
-    const REAL sh[SY][SX], int ly0, int lx0,
-    REAL factor,
-    REAL loc_r[P1][P1]
-) {
-    REAL t[P1][P1];
-    #pragma unroll
-    for (int by = 0; by < P1; ++by) {
-        REAL row[P1];
-        #pragma unroll
-        for (int bx = 0; bx < P1; ++bx) row[bx] = sh[ly0 + by][lx0 + bx];
-        apply_M1_arr(row, t[by]);
-    }
-    #pragma unroll
-    for (int ax = 0; ax < P1; ++ax) {
-        REAL col[P1], out[P1];
-        #pragma unroll
-        for (int by = 0; by < P1; ++by) col[by] = t[by][ax];
-        apply_M1_arr(col, out);
-        #pragma unroll
-        for (int ay = 0; ay < P1; ++ay) loc_r[ay][ax] = factor * out[ay];
     }
 }
 

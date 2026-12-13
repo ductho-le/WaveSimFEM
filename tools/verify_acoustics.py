@@ -300,29 +300,10 @@ def fluid_fluid_check():
     }
 
 
-def _rk4_free_fluid(kp: sp.csr_matrix, m_lump: np.ndarray, mode: np.ndarray, dt: float, count: int):
-    """Advance M_lump p'' + Kp p = 0 and pressure integral Z' = p with classical RK4."""
-    inv_m = 1.0 / m_lump
-    p = mode.copy()
-    w = np.zeros_like(p)
-    z = np.zeros_like(p)
-    for _ in range(count):
-        k1_p, k1_w, k1_z = w, -inv_m * (kp @ p), p
-        p2, w2 = p + 0.5 * dt * k1_p, w + 0.5 * dt * k1_w
-        k2_p, k2_w, k2_z = w2, -inv_m * (kp @ p2), p2
-        p3, w3 = p + 0.5 * dt * k2_p, w + 0.5 * dt * k2_w
-        k3_p, k3_w, k3_z = w3, -inv_m * (kp @ p3), p3
-        p4, w4 = p + dt * k3_p, w + dt * k3_w
-        k4_p, k4_w, k4_z = w4, -inv_m * (kp @ p4), p4
-        p = p + (dt / 6.0) * (k1_p + 2.0 * k2_p + 2.0 * k3_p + k4_p)
-        w = w + (dt / 6.0) * (k1_w + 2.0 * k2_w + 2.0 * k3_w + k4_w)
-        z = z + (dt / 6.0) * (k1_z + 2.0 * k2_z + 2.0 * k3_z + k4_z)
-    return p, w, z
-
-
 def temporal_check():
     """Advance a production cavity eigenvector; hold spatial error fixed."""
     from wavesimfem.implicit import ImplicitNewmarkStepper
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor
 
     problem = build(benchmark_config([fluid()], 6, [6], degree=1))
     op = operators(problem)
@@ -344,9 +325,17 @@ def temporal_check():
                     solver.step(step * dt)
                 p_end, pdot_end, z_end = solver.p, solver.pdot, solver.pressure_integral
             else:
-                p_end, pdot_end, z_end = _rk4_free_fluid(
-                    op["Kp"], problem.ops.M_p_lump, mode, dt, count
+                executor = MatrixFreeCPUExecutor(problem.model, precision="double")
+                executor.run(dt, count, count, record_energy=False, initial_p=mode)
+                scale = problem.model.inv_sqrt_wy_p[:, None] * problem.model.inv_sqrt_wx[None, :]
+                assert (
+                    executor._last_P is not None
+                    and executor._last_W is not None
+                    and executor._last_P_int is not None
                 )
+                p_end = (executor._last_P * scale).ravel()
+                pdot_end = (executor._last_W * scale).ravel()
+                z_end = (executor._last_P_int * scale).ravel()
             value = np.concatenate([p_end, pdot_end / omega])
             exact = np.concatenate([mode * np.cos(omega * end), -mode * np.sin(omega * end)])
             error = relative_error(value, exact)

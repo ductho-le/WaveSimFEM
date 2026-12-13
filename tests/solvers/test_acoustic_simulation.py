@@ -453,12 +453,24 @@ def test_prescribed_pressure_csr_multi_flush_matches_matrix_free(
         },
         "postprocess": {"run_postprocess": False},
     }
+    from wavesimfem import solvers as solvers_mod
+
     problem = build_problem(parse_and_resolve_config(custom_cfg=raw))
     monkeypatch.setattr(storage, "HISTORY_CHUNK_BYTES", 256)
+    flushes = {"count": 0}
+    orig_integrate = solvers_mod.integrate_coupled_explicit_rk4
+
+    def _spy_integrate(*args, **kwargs):
+        assert kwargs["history_chunk_bytes"] == 256
+        flushes["count"] += 1
+        return orig_integrate(*args, **kwargs)
+
+    monkeypatch.setattr(solvers_mod, "integrate_coupled_explicit_rk4", _spy_integrate)
     with storage.HistoryStore("disk", tmp_path) as store:
         csr_res = solve_explicit_csr(problem, device=CPU_DEVICE, history_store=store)
         csr_p = np.array(csr_res.histories["sensor_data_pressure"], copy=True)
         csr_e = csr_res.fluid_energy.copy()
+    assert flushes["count"] == 1
     problem_ref = build_problem(
         parse_and_resolve_config(
             custom_cfg={**raw, "solver": {**raw["solver"], "precision": "double"}}
@@ -493,3 +505,27 @@ def test_run_simulation_accepts_raw_acoustic_config_without_output_dir(tmp_path,
     assert out_dir == "results_wavesim_explicit"
     assert (tmp_path / out_dir / "sensor_data.npz").is_file()
     assert str(path).endswith("sensor_data.npz")
+
+
+def test_integrate_coupled_explicit_rk4_validation_and_no_p_int_parity(tmp_path):
+    from wavesimfem.solvers_gpu import integrate_coupled_explicit_rk4, make_backend
+
+    cfg = parse_and_resolve_config(custom_cfg=small_config(tmp_path))
+    model = build_problem(cfg)
+    ops = assemble_sparse_operators(model)
+    backend = make_backend(CPU_DEVICE, "double")
+
+    with pytest.raises(ValueError, match="dt must be finite and positive"):
+        integrate_coupled_explicit_rk4(ops, 0.0, 4, backend)
+    with pytest.raises(ValueError, match="n_steps must be an integer >= 1"):
+        integrate_coupled_explicit_rk4(ops, 1e-8, 0, backend)
+
+    # record_energy=False on pressure observable skips p_int and matches record_energy=True exactly
+    res_on = integrate_coupled_explicit_rk4(
+        ops, 1e-8, 8, backend, sample_every=2, record_energy=True
+    )
+    res_off = integrate_coupled_explicit_rk4(
+        ops, 1e-8, 8, backend, sample_every=2, record_energy=False
+    )
+    np.testing.assert_array_equal(res_on.histories[0], res_off.histories[0])
+    assert np.any(res_on.fluid_energy > 0.0) and np.all(res_off.fluid_energy == 0.0)

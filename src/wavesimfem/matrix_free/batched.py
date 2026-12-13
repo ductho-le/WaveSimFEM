@@ -10,7 +10,12 @@ from typing import Any
 
 import numpy as np
 
-from wavesimfem._publishing import MatrixFreeAcousticResult, MatrixFreeSolveResult
+from wavesimfem import storage as _storage
+from wavesimfem._publishing import (
+    MatrixFreeAcousticResult,
+    MatrixFreeSolveResult,
+    package_solve_result,
+)
 from wavesimfem.config import flatten_config, parse_and_resolve_config
 from wavesimfem.device import DeviceInfo
 from wavesimfem.materials import sampled_time_grid
@@ -21,7 +26,13 @@ from wavesimfem.matrix_free.bounds import (
     matrix_free_gershgorin_bounds,
     matrix_free_lanczos_bounds,
 )
-from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor, _null_or_arr
+from wavesimfem.matrix_free.cuda import (
+    MatrixFreeCUDAExecutor,
+    _compile_executor_modules,
+    _null_or_arr,
+    _synced_stream,
+    _to_device_checked,
+)
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
     _normalize_precision,
@@ -32,6 +43,17 @@ from wavesimfem.matrix_free.runner import _resolve_mf_device, solve_matrix_free
 from wavesimfem.numerics import RK4_STABILITY_RADIUS
 from wavesimfem.reporting import warn
 from wavesimfem.storage import HISTORY_CHUNK_BYTES, all_finite_history
+
+_DEFAULT_HISTORY_CHUNK_BYTES = HISTORY_CHUNK_BYTES
+
+
+def _effective_chunk_bytes() -> int:
+    return (
+        HISTORY_CHUNK_BYTES
+        if HISTORY_CHUNK_BYTES != _DEFAULT_HISTORY_CHUNK_BYTES
+        else _storage.HISTORY_CHUNK_BYTES
+    )
+
 
 __all__ = [
     "BatchedMatrixFreeCUDAExecutor",
@@ -55,7 +77,6 @@ class BatchedMatrixFreeCUDAExecutor:
         from wavesimfem.matrix_free.kernels import (
             BLOCK_THREADS,
             block_threads,
-            compile_cuda_module,
             tile_dims,
         )
 
@@ -161,29 +182,16 @@ class BatchedMatrixFreeCUDAExecutor:
             "has_iface": bool(m0.n_ifaces > 0),
             "batched": True,
         }
-        if m0.Ny_s > 0 and m0.Ny_f > 0 and self._tile_thin_s != self._tile_thin_f:
-            self._mod_s = compile_cuda_module(
-                m0.degree,
-                self.dtype.name,
-                self.device_id,
-                tile_thin=self._tile_thin_s,
-                **mod_kwargs,
-            )
-            self._mod_f = compile_cuda_module(
-                m0.degree,
-                self.dtype.name,
-                self.device_id,
-                tile_thin=self._tile_thin_f,
-                **mod_kwargs,
-            )
-            self._mod = self._mod_f
-        else:
-            active_thin = self._tile_thin_s if m0.Ny_s > 0 else self._tile_thin_f
-            self._mod = compile_cuda_module(
-                m0.degree, self.dtype.name, self.device_id, tile_thin=active_thin, **mod_kwargs
-            )
-            self._mod_s = self._mod
-            self._mod_f = self._mod
+        self._mod, self._mod_s, self._mod_f = _compile_executor_modules(
+            m0.degree,
+            self.dtype.name,
+            self.device_id,
+            m0.Ny_s,
+            m0.Ny_f,
+            self._tile_thin_s,
+            self._tile_thin_f,
+            mod_kwargs,
+        )
 
         self._k_solid = self._mod_s.get_function("solid_rk4_stage")
         self._k_fluid = self._mod_f.get_function("fluid_rk4_stage")
@@ -206,15 +214,13 @@ class BatchedMatrixFreeCUDAExecutor:
         return cp.cuda.Device(self.device_id)
 
     def _to_dev(self, cp: Any, arr: np.ndarray | None, dtype: Any | None = None) -> Any:
-        if arr is None:
-            return None
-        target = self.dtype if dtype is None else dtype
-        out = cp.asarray(np.ascontiguousarray(arr, dtype=target))
-        if np.issubdtype(out.dtype, np.floating) and not bool(cp.isfinite(out).all()):
-            raise ValueError(
-                f"Batched matrix-free device array exceeds requested precision ({self.precision})"
-            )
-        return out
+        return _to_device_checked(
+            cp,
+            arr,
+            self.dtype if dtype is None else dtype,
+            self.precision,
+            label="Batched matrix-free",
+        )
 
     def _stack_opt(
         self,
@@ -375,6 +381,7 @@ class BatchedMatrixFreeCUDAExecutor:
             self._d_sens_pres_val = self._stack_opt(cp, [m.sens_pres_val for m in ms], (n_s,), dt)
             self._d_sens_pres_gx = self._stack_opt(cp, [m.sens_pres_grad_x for m in ms], (n_s,), dt)
             self._d_sens_pres_gy = self._stack_opt(cp, [m.sens_pres_grad_y for m in ms], (n_s,), dt)
+        cp.cuda.get_current_stream().synchronize()
 
     def _batched_solid_matvec(self, x_batch: Any, *, mode: int) -> Any:
         import cupy as cp
@@ -523,6 +530,7 @@ class BatchedMatrixFreeCUDAExecutor:
                         tol=tol_gpu,
                         safety=safety,
                     )
+                del v0_s_dev
 
             if m0.Ny_f > 0 and any(m.n_fluid_dofs > 0 for m in self.models):
                 base_f = _init_vec_2d(m0.Ny_f, m0.Nx)
@@ -553,14 +561,18 @@ class BatchedMatrixFreeCUDAExecutor:
                         tol=tol_gpu,
                         safety=safety,
                     )
+                del v0_f_dev
+            if is_fp32:
+                # Release FP64 Lanczos pool blocks so FP32 state buffers don't double-count VRAM
+                cp.get_default_memory_pool().free_all_blocks()
 
         out: list[dict[str, float]] = []
         for b, (m, g) in enumerate(zip(self.models, gersh_list, strict=True)):
             g_c = _exact_1d_coupling_spectral_norm(m, g["coupling"]) if m.n_ifaces > 0 else 0.0
             k_max = max(bk_s[b], bk_p[b])
             d_max = max(bd_s[b], bd_p[b])
-            if not m.field_layout:
-                radius = max(math.sqrt(bk_s[b]), bd_s[b])
+            if not m.field_layout or g_c == 0.0:
+                radius = max(math.sqrt(k_max), d_max)
             else:
                 radius = 0.5 * (d_max + g_c + math.hypot(d_max + g_c, 2.0 * math.sqrt(k_max)))
             dt_lim = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
@@ -664,11 +676,13 @@ class BatchedMatrixFreeCUDAExecutor:
 
         sample_cols = ncomp * n_sensors
         sample_bytes = max(1, B * (sample_cols * dt_t.itemsize + (16 if do_energy else 0)))
-        chunk_rows = int(min(max(1, n_samples - 1), max(1, HISTORY_CHUNK_BYTES // sample_bytes)))
+        chunk_rows = int(
+            min(max(1, n_samples - 1), max(1, _effective_chunk_bytes() // sample_bytes))
+        )
 
         with self.device_context():
             active_stream = cp.cuda.Stream(non_blocking=True)
-            with active_stream:
+            with _synced_stream(active_stream):
                 (
                     d_src_table,
                     src_stride_terms,
@@ -757,16 +771,16 @@ class BatchedMatrixFreeCUDAExecutor:
                 def _launch_stage(stage_idx: int, step_offset: int = 0) -> None:
                     if stage_idx == 0:
                         su_in, su_out = (U1, U2, V1, V2), (U1_a, U2_a, V1_a, V2_a)
-                        fp_in, fp_out = (P, W), (P_a, W_a, P_int)
+                        fp_in, fp_out = (P, W), (P_a, W_a)
                     elif stage_idx == 1:
                         su_in, su_out = (U1_a, U2_a, V1_a, V2_a), (U1_b, U2_b, V1_b, V2_b)
-                        fp_in, fp_out = (P_a, W_a), (P_b, W_b, P_int)
+                        fp_in, fp_out = (P_a, W_a), (P_b, W_b)
                     elif stage_idx == 2:
                         su_in, su_out = (U1_b, U2_b, V1_b, V2_b), (U1_a, U2_a, V1_a, V2_a)
-                        fp_in, fp_out = (P_b, W_b), (P_a, W_a, P_int)
+                        fp_in, fp_out = (P_b, W_b), (P_a, W_a)
                     else:
-                        su_in, su_out = (U1_a, U2_a, V1_a, V2_a), (U1, U2, V1, V2)
-                        fp_in, fp_out = (P_a, W_a), (P, W, P_int)
+                        su_in, su_out = (U1_a, U2_a, V1_a, V2_a), (None, None, None, None)
+                        fp_in, fp_out = (P_a, W_a), (None, None)
 
                     if m0.Ny_s > 0:
                         self._k_solid(
@@ -781,10 +795,10 @@ class BatchedMatrixFreeCUDAExecutor:
                                 su_in[1],
                                 su_in[2],
                                 su_in[3],
-                                su_out[0],
-                                su_out[1],
-                                su_out[2],
-                                su_out[3],
+                                _null_or_arr(su_out[0]),
+                                _null_or_arr(su_out[1]),
+                                _null_or_arr(su_out[2]),
+                                _null_or_arr(su_out[3]),
                                 acc_u1,
                                 acc_u2,
                                 acc_v1,
@@ -830,7 +844,6 @@ class BatchedMatrixFreeCUDAExecutor:
                                 self._d_s_iface_slot,
                                 self._d_s_iface_sign,
                                 np.int32(1 if self._solid_has_damping else 0),
-                                sc(0.0),
                                 np.int32(m0.Ny_f),
                                 np.int32(m0.ny_s_cells),
                                 np.int32(m0.n_ifaces),
@@ -848,9 +861,8 @@ class BatchedMatrixFreeCUDAExecutor:
                                 _null_or_arr(P_int),
                                 fp_in[0],
                                 fp_in[1],
-                                fp_out[0],
-                                fp_out[1],
-                                _null_or_arr(fp_out[2]),
+                                _null_or_arr(fp_out[0]),
+                                _null_or_arr(fp_out[1]),
                                 acc_p,
                                 acc_w,
                                 _null_or_arr(acc_I),
@@ -892,8 +904,6 @@ class BatchedMatrixFreeCUDAExecutor:
                                 self._d_f_iface_slot,
                                 self._d_f_iface_sign,
                                 np.int32(1 if self._fluid_has_damping else 0),
-                                sc(0.0),
-                                sc(0.0),
                                 np.int32(m0.ny_f_cells),
                                 np.int32(m0.n_ifaces),
                                 np.int64(src_b_stride),
@@ -1072,7 +1082,6 @@ class BatchedMatrixFreeCUDAExecutor:
                             _launch_bump(batch_samples * stride, batch_samples, batch_samples)
                             batch_graph = active_stream.end_capture()
                             capturing = False
-                        self.used_cuda_graphs = True
                     except Exception as exc:
                         if capturing:
                             with contextlib.suppress(Exception):
@@ -1128,10 +1137,12 @@ class BatchedMatrixFreeCUDAExecutor:
                         and rem_ring >= batch_samples
                     ):
                         batch_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += batch_samples
                         pending += batch_samples
                     elif sample_graph is not None:
                         sample_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += 1
                         pending += 1
                     else:
@@ -1197,11 +1208,13 @@ class BatchedMatrixFreeCUDAExecutor:
 
         sample_cols = ncomp * n_sensors
         sample_bytes = max(1, B * (sample_cols * dt_t.itemsize + (16 if do_energy else 0)))
-        chunk_rows = int(min(max(1, n_samples - 1), max(1, HISTORY_CHUNK_BYTES // sample_bytes)))
+        chunk_rows = int(
+            min(max(1, n_samples - 1), max(1, _effective_chunk_bytes() // sample_bytes))
+        )
 
         with self.device_context():
             active_stream = cp.cuda.Stream(non_blocking=True)
-            with active_stream:
+            with _synced_stream(active_stream):
                 (
                     d_src_table,
                     src_stride_terms,
@@ -1616,7 +1629,6 @@ class BatchedMatrixFreeCUDAExecutor:
                             _emit_units(target_units)
                             batch_graph = active_stream.end_capture()
                             capturing = False
-                        self.used_cuda_graphs = True
                     except Exception as exc:
                         if capturing:
                             with contextlib.suppress(Exception):
@@ -1697,12 +1709,22 @@ class BatchedMatrixFreeCUDAExecutor:
                     rem_tot = total_rec_samples - samples_done
                     rem_ring = chunk_rows - pending
                     if (
+                        unit_graph is not None
+                        and cur_parity == aligned_parity
+                        and rem_tot >= graph_unit_samples
+                        and pending > 0
+                        and rem_ring < graph_unit_samples
+                    ):
+                        _flush_ring()
+                        rem_ring = chunk_rows
+                    if (
                         batch_graph is not None
                         and cur_parity == aligned_parity
                         and rem_tot >= batch_samples
                         and rem_ring >= batch_samples
                     ):
                         batch_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += batch_samples
                         pending += batch_samples
                     elif (
@@ -1712,6 +1734,7 @@ class BatchedMatrixFreeCUDAExecutor:
                         and rem_ring >= graph_unit_samples
                     ):
                         unit_graph.launch(stream=active_stream)
+                        self.used_cuda_graphs = True
                         samples_done += graph_unit_samples
                         pending += graph_unit_samples
                     else:
@@ -1822,11 +1845,13 @@ def _estimate_batch_sample_bytes(
         s_vecs = 16 if model.Ny_s > 0 else 0
         f_vecs = (8 + (2 if need_p_int else 0)) if model.Ny_f > 0 else 0
     state_bytes = (s_vecs * ns + f_vecs * nf) * itemsize
-    lanczos_bytes = (4 * max(2 * ns, nf) * 8) if step_bound == "lanczos" else 0
+    # Batched Lanczos allocates v0, v_prev, v_curr, w plus matvec split/concat temporaries in FP64
+    lanczos_bytes = (7 * max(2 * ns, nf) * 8) if step_bound == "lanczos" else 0
     peak_work_bytes = max(state_bytes, lanczos_bytes)
     static_bytes = (
         (2 * model.n_ifaces * model.Nx + 4 * model.Nx) * itemsize
         + (nf * (1 + itemsize) if model.Ny_f > 0 else 0)
+        + (model.ny_s_cells * 40 + model.ny_f_cells * 24) * itemsize
         + 4 * 1024 * 1024  # small per-sample metadata + source table + ring headroom
     )
     return int(1.25 * (peak_work_bytes + static_bytes))
@@ -1856,57 +1881,31 @@ def _package_mf_result(
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
         raise FloatingPointError("Non-finite sensor histories: matrix-free simulation failed")
-    runtime: dict[str, Any] = {
-        "integrator": "central_diff" if integrator == "central_diff" else "RK4",
-        "engine": "matrix_free_cuda",
-        "device": dev.device,
-        "precision": dtype.name,
-        "step_bound": step_bound,
-        "cuda_graphs": bool(used_cuda_graphs),
-        "record_energy": bool(record_energy),
-        "stiffness_bound": float(bounds["stiffness"]),
-        "damping_bound": float(bounds["damping"]),
-        "dt_limit": float(dt_limit),
-        "sample_stride": int(stride),
-        "batched": bool(batched),
-        "batch_size": int(batch_size),
-    }
-    if not model.field_layout:
-        return MatrixFreeSolveResult(
-            times=times,
-            sensor_data_x=raw_histories[0],
-            sensor_data_y=raw_histories[1],
-            dt=dt_val,
-            n_steps=n_steps,
-            setup_seconds=setup_seconds,
-            loop_seconds=loop_seconds,
-            runtime=runtime,
-        )
-    keys = {
-        "pressure": ("sensor_data_pressure",),
-        "displacement": ("sensor_data_x", "sensor_data_y"),
-        "velocity": ("sensor_data_vx", "sensor_data_vy"),
-        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
-    }[model.observable]
-    runtime.update(
-        coupling_bound=float(bounds["coupling"]),
-        fluid_formulation=(
-            "acoustic"
-            if model.summary.get("has_acoustic")
-            else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
-        ),
-        solid_dofs=model.n_solid_dofs,
-        pressure_dofs=model.n_fluid_dofs,
-    )
-    return MatrixFreeAcousticResult(
+    return package_solve_result(
+        model,
         times=times,
-        histories=dict(zip(keys, raw_histories, strict=True)),
+        histories=raw_histories,
         dt=dt_val,
         n_steps=n_steps,
         setup_seconds=setup_seconds,
         loop_seconds=loop_seconds,
-        runtime=runtime,
+        runtime={
+            "integrator": "central_diff" if integrator == "central_diff" else "RK4",
+            "engine": "matrix_free_cuda",
+            "device": dev.device,
+            "precision": dtype.name,
+            "step_bound": step_bound,
+            "cuda_graphs": bool(used_cuda_graphs),
+            "record_energy": bool(record_energy),
+            "stiffness_bound": float(bounds["stiffness"]),
+            "damping_bound": float(bounds["damping"]),
+            "dt_limit": float(dt_limit),
+            "sample_stride": int(stride),
+            "batched": bool(batched),
+            "batch_size": int(batch_size),
+        },
         fluid_energy=fluid_energy,
+        coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
     )
 
 
@@ -1955,6 +1954,9 @@ def run_batched_sweep(
     run_opts: list[tuple[str, str, str, bool, bool]] = []
     for raw in configs:
         merged = flatten_config(raw)
+        if str(merged.get("solver_type", "explicit")).lower().strip() != "explicit":
+            raise ValueError("run_batched_sweep supports solver.type='explicit' only")
+        merged["engine"] = "matrix_free"
         if precision is not None:
             merged["precision"] = precision
         if integrator is not None:

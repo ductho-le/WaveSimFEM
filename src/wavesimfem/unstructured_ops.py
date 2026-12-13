@@ -374,6 +374,31 @@ def _cell_local_edges(cell_type: str) -> tuple[tuple[int, ...], ...]:
     raise ValueError(f"Unsupported cell_type {cell_type!r}")
 
 
+def _build_cell_edge_index(
+    mesh: UnstructuredMesh, cell_indices: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build a sorted packed-key edge table ``(keys, cell_ids, edge_nodes)`` for ``cell_indices``."""
+    n_edge = 2 if mesh.degree == 1 else 3
+    if len(cell_indices) == 0:
+        return (
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+            np.empty((0, n_edge), dtype=np.int64),
+        )
+    local_edges = np.asarray(_cell_local_edges(mesh.cell_type), dtype=np.int64)
+    n_le = len(local_edges)
+    sub = mesh.cells[cell_indices]  # (E, n_loc)
+    enodes = sub[:, local_edges].reshape(-1, n_edge)  # (E * n_le, n_edge)
+    cids = np.repeat(np.asarray(cell_indices, dtype=np.int64), n_le)
+    a, b = enodes[:, 0], enodes[:, 1]
+    lo = np.minimum(a, b)
+    hi = np.maximum(a, b)
+    stride = int(mesh.n_nodes) + 1
+    keys = lo * stride + hi
+    order = np.argsort(keys, kind="mergesort")
+    return keys[order], cids[order], enodes[order]
+
+
 def _discover_fluid_solid_edges(
     mesh: UnstructuredMesh,
     is_solid_cell: np.ndarray,
@@ -386,37 +411,18 @@ def _discover_fluid_solid_edges(
     ``[v0, v1]`` for degree 1 or ``[v0, v1, v_mid]`` for degree 2) and
     ``solid_cell_idx`` gives the adjacent solid cell index for normal orientation.
     """
-    local_edges = _cell_local_edges(mesh.cell_type)
-    # Map sorted corner pair -> (cell_idx, edge_node_tuple)
-    solid_edge_map: dict[tuple[int, int], tuple[int, tuple[int, ...]]] = {}
-
-    for ci in np.flatnonzero(is_solid_cell):
-        c = mesh.cells[ci]
-        for le in local_edges:
-            a, b = int(c[le[0]]), int(c[le[1]])
-            key = (a, b) if a < b else (b, a)
-            enodes = tuple(int(c[k]) for k in le)
-            solid_edge_map[key] = (int(ci), enodes)
-
-    iface_edges: list[tuple[int, ...]] = []
-    iface_solid_cells: list[int] = []
-    for ci in np.flatnonzero(is_fluid_cell):
-        c = mesh.cells[ci]
-        for le in local_edges:
-            a, b = int(c[le[0]]), int(c[le[1]])
-            key = (a, b) if a < b else (b, a)
-            hit = solid_edge_map.get(key)
-            if hit is not None:
-                s_ci, s_enodes = hit
-                iface_edges.append(s_enodes)
-                iface_solid_cells.append(s_ci)
-
     n_edge = 2 if mesh.degree == 1 else 3
-    if not iface_edges:
+    s_keys, s_cids, s_enodes = _build_cell_edge_index(mesh, np.flatnonzero(is_solid_cell))
+    f_keys, _, _ = _build_cell_edge_index(mesh, np.flatnonzero(is_fluid_cell))
+    if len(s_keys) == 0 or len(f_keys) == 0:
         return np.zeros((0, n_edge), dtype=np.int64), np.zeros(0, dtype=np.int64)
-    return (
-        np.asarray(iface_edges, dtype=np.int64),
-        np.asarray(iface_solid_cells, dtype=np.int64),
+    pos = np.searchsorted(s_keys, f_keys)
+    valid = (pos < len(s_keys)) & (s_keys[np.minimum(pos, len(s_keys) - 1)] == f_keys)
+    if not np.any(valid):
+        return np.zeros((0, n_edge), dtype=np.int64), np.zeros(0, dtype=np.int64)
+    hits = pos[valid]
+    return np.ascontiguousarray(s_enodes[hits], dtype=np.int64), np.ascontiguousarray(
+        s_cids[hits], dtype=np.int64
     )
 
 
@@ -426,19 +432,17 @@ def _facet_adjacent_cells(
     allowed_cells: np.ndarray,
 ) -> np.ndarray:
     """Map each 1D facet in ``facets`` to its adjacent cell index within ``allowed_cells``."""
-    local_edges = _cell_local_edges(mesh.cell_type)
-    edge_to_cell: dict[tuple[int, int], int] = {}
-    for ci in allowed_cells:
-        c = mesh.cells[ci]
-        for le in local_edges:
-            a, b = int(c[le[0]]), int(c[le[1]])
-            key = (a, b) if a < b else (b, a)
-            edge_to_cell[key] = int(ci)
+    if len(facets) == 0:
+        return np.empty(0, dtype=np.int64)
+    keys, cids, _ = _build_cell_edge_index(mesh, allowed_cells)
+    if len(keys) == 0:
+        return np.full(len(facets), -1, dtype=np.int64)
+    a, b = facets[:, 0], facets[:, 1]
+    fkeys = np.minimum(a, b) * (int(mesh.n_nodes) + 1) + np.maximum(a, b)
+    pos = np.searchsorted(keys, fkeys)
+    found = (pos < len(keys)) & (keys[np.minimum(pos, len(keys) - 1)] == fkeys)
     out = np.full(len(facets), -1, dtype=np.int64)
-    for i, f in enumerate(facets):
-        a, b = int(f[0]), int(f[1])
-        key = (a, b) if a < b else (b, a)
-        out[i] = edge_to_cell.get(key, -1)
+    out[found] = cids[pos[found]]
     return out
 
 
@@ -489,10 +493,10 @@ def _element_jacobians(
     dy_dxi = np.einsum("qa,ea->eq", dN_xi, coords_e[:, :, 1])
     dy_deta = np.einsum("qa,ea->eq", dN_eta, coords_e[:, :, 1])
     detJ = dx_dxi * dy_deta - dx_deta * dy_dxi
-    if np.any(detJ <= 0.0):
+    if np.any(~np.isfinite(detJ) | (detJ <= 0.0)):
         raise ValueError(
-            f"Non-positive isoparametric Jacobian determinant detected (min={float(np.min(detJ)):g}). "
-            "Check mesh element quality or curvature."
+            f"Non-positive or non-finite isoparametric Jacobian determinant detected "
+            f"(min={float(np.min(detJ)):g}). Check mesh element quality or curvature."
         )
     inv_det = 1.0 / detJ
     # J^{-T} rows map (dN/dxi, dN/deta) -> (dN/dx, dN/dy):
@@ -532,6 +536,14 @@ def _assemble_solid_matrices(
     lumping = model.spec.lumping
     if lumping == "auto":
         lumping = "gll" if ct.startswith("quad") else ("row_sum" if ct == "tri3" else "hrz")
+    if lumping == "gll" and not ct.startswith("quad"):
+        raise ValueError(
+            f"GLL mass lumping applies to quadrilateral elements only, not cell_type={ct!r}"
+        )
+    if lumping == "row_sum" and ct == "tri6":
+        raise ValueError(
+            "Row-sum mass lumping is invalid on P2 triangles (tri6); use 'hrz' or 'auto'"
+        )
 
     xi_q, eta_q, w_q = reference_quadrature(ct)
     N_q, dN_xi, dN_eta = eval_reference_basis(ct, xi_q, eta_q)
@@ -546,13 +558,9 @@ def _assemble_solid_matrices(
     alpha_sp = float(model.cfg["absorb_alpha"])
     beta_sp = float(model.cfg["absorb_beta"])
 
-    m_rows: list[np.ndarray] = []
-    m_cols: list[np.ndarray] = []
-    m_vals: list[np.ndarray] = []
-    k_vals: list[np.ndarray] = []
-    d_rows: list[np.ndarray] = []
-    d_cols: list[np.ndarray] = []
-    d_vals: list[np.ndarray] = []
+    M_s: sp.csr_matrix | None = None
+    K_s: sp.csr_matrix | None = None
+    D_s: sp.csr_matrix | None = None
     m_lump_node = np.zeros(n_s_nodes, dtype=np.float64)
 
     # Group solid cells by 2D Physical Group tag (constant material per group)
@@ -597,9 +605,9 @@ def _assemble_solid_matrices(
             else:
                 raise ValueError(f"Unsupported solid mass lumping '{lumping}'")
 
-            if np.any(ml_e <= 0.0):
+            if np.any(~np.isfinite(ml_e) | (ml_e <= 0.0)):
                 raise ValueError(
-                    f"Non-positive lumped solid mass encountered with lumping='{lumping}' "
+                    f"Non-positive or non-finite lumped solid mass encountered with lumping='{lumping}' "
                     f"on cell_type='{ct}' (min={float(np.min(ml_e)):g})"
                 )
             np.add.at(m_lump_node, s_nodes, ml_e)
@@ -615,10 +623,21 @@ def _assemble_solid_matrices(
             DB = np.einsum("ij,eqja->eqia", D_mat, B)
             Ke = np.einsum("eq,eqia,eqib->eab", wdet, B, DB)  # (E, 2*n_loc, 2*n_loc)
 
-            # Vector consistent mass (2*n_loc, 2*n_loc): block diagonal in x, y
-            Me_vec = np.zeros((E, 2 * n_loc, 2 * n_loc), dtype=np.float64)
-            Me_vec[:, 0::2, 0::2] = Me_scalar
-            Me_vec[:, 1::2, 1::2] = Me_scalar
+            # Block-diagonal consistent mass without explicit x-y zeros, reduced per chunk
+            s_rr = np.repeat(s_nodes, n_loc, axis=1).ravel()
+            s_cc = np.tile(s_nodes, (1, n_loc)).ravel()
+            me_flat = Me_scalar.ravel()
+            m_chunk = sp.coo_matrix(
+                (
+                    np.concatenate([me_flat, me_flat]),
+                    (
+                        np.concatenate([2 * s_rr, 2 * s_rr + 1]),
+                        np.concatenate([2 * s_cc, 2 * s_cc + 1]),
+                    ),
+                ),
+                shape=(ns_all, ns_all),
+            ).tocsr()
+            M_s = m_chunk if M_s is None else M_s + m_chunk
 
             # Local DOF indices: (E, 2*n_loc)
             dofs = np.empty((E, 2 * n_loc), dtype=np.int64)
@@ -626,11 +645,8 @@ def _assemble_solid_matrices(
             dofs[:, 1::2] = 2 * s_nodes + 1
             rr = np.repeat(dofs, 2 * n_loc, axis=1).ravel()
             cc = np.tile(dofs, (1, 2 * n_loc)).ravel()
-
-            m_rows.append(rr)
-            m_cols.append(cc)
-            m_vals.append(Me_vec.ravel())
-            k_vals.append(Ke.ravel())
+            k_chunk = sp.coo_matrix((Ke.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+            K_s = k_chunk if K_s is None else K_s + k_chunk
 
             # Damping De (viscoelastic + sponge)
             g_q = (
@@ -651,22 +667,18 @@ def _assemble_solid_matrices(
                         De[:, 1::2, 1::2] += De_m
                     if beta_sp > 0.0:
                         De += np.einsum("eq,eqia,eqib->eab", beta_sp * g_q * wdet, B, DB)
-                d_rows.append(rr)
-                d_cols.append(cc)
-                d_vals.append(De.ravel())
+                d_chunk = sp.coo_matrix((De.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+                d_chunk.eliminate_zeros()
+                D_s = d_chunk if D_s is None else D_s + d_chunk
 
-    rr_all = np.concatenate(m_rows)
-    cc_all = np.concatenate(m_cols)
-    M_s = sp.coo_matrix((np.concatenate(m_vals), (rr_all, cc_all)), shape=(ns_all, ns_all)).tocsr()
-    K_s = sp.coo_matrix((np.concatenate(k_vals), (rr_all, cc_all)), shape=(ns_all, ns_all)).tocsr()
-    if d_rows:
-        D_s = sp.coo_matrix(
-            (np.concatenate(d_vals), (np.concatenate(d_rows), np.concatenate(d_cols))),
-            shape=(ns_all, ns_all),
-        ).tocsr()
-        D_s.eliminate_zeros()
-    else:
+    if M_s is None:
+        M_s = sp.csr_matrix((ns_all, ns_all), dtype=np.float64)
+    if K_s is None:
+        K_s = sp.csr_matrix((ns_all, ns_all), dtype=np.float64)
+    if D_s is None:
         D_s = sp.csr_matrix((ns_all, ns_all), dtype=np.float64)
+    else:
+        D_s.eliminate_zeros()
 
     M_s_lump = np.repeat(m_lump_node, 2)
     return M_s, M_s_lump, K_s, D_s
@@ -688,6 +700,14 @@ def _assemble_fluid_matrices(
     lumping = model.spec.lumping
     if lumping == "auto":
         lumping = "gll" if ct.startswith("quad") else ("row_sum" if ct == "tri3" else "hrz")
+    if lumping == "gll" and not ct.startswith("quad"):
+        raise ValueError(
+            f"GLL mass lumping applies to quadrilateral elements only, not cell_type={ct!r}"
+        )
+    if lumping == "row_sum" and ct == "tri6":
+        raise ValueError(
+            "Row-sum mass lumping is invalid on P2 triangles (tri6); use 'hrz' or 'auto'"
+        )
 
     xi_q, eta_q, w_q = reference_quadrature(ct)
     N_q, dN_xi, dN_eta = eval_reference_basis(ct, xi_q, eta_q)
@@ -702,13 +722,9 @@ def _assemble_fluid_matrices(
     alpha_sp = float(model.cfg["absorb_alpha"])
     beta_sp = float(model.cfg["absorb_beta"])
 
-    m_rows: list[np.ndarray] = []
-    m_cols: list[np.ndarray] = []
-    m_vals: list[np.ndarray] = []
-    k_vals: list[np.ndarray] = []
-    d_rows: list[np.ndarray] = []
-    d_cols: list[np.ndarray] = []
-    d_vals: list[np.ndarray] = []
+    M_p: sp.csr_matrix | None = None
+    K_p: sp.csr_matrix | None = None
+    D_p: sp.csr_matrix | None = None
     m_lump = np.zeros(nf_all, dtype=np.float64)
 
     fluid_tags = np.unique(mesh.cell_tags[model.fluid_cells])
@@ -750,19 +766,19 @@ def _assemble_fluid_matrices(
             else:
                 raise ValueError(f"Unsupported fluid mass lumping '{lumping}'")
 
-            if np.any(ml_e <= 0.0):
+            if np.any(~np.isfinite(ml_e) | (ml_e <= 0.0)):
                 raise ValueError(
-                    f"Non-positive lumped fluid mass encountered with lumping='{lumping}' "
+                    f"Non-positive or non-finite lumped fluid mass encountered with lumping='{lumping}' "
                     f"on cell_type='{ct}' (min={float(np.min(ml_e)):g})"
                 )
             np.add.at(m_lump, f_nodes, ml_e)
 
             rr = np.repeat(f_nodes, n_loc, axis=1).ravel()
             cc = np.tile(f_nodes, (1, n_loc)).ravel()
-            m_rows.append(rr)
-            m_cols.append(cc)
-            m_vals.append(Me.ravel())
-            k_vals.append(Ke.ravel())
+            m_chunk = sp.coo_matrix((Me.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+            k_chunk = sp.coo_matrix((Ke.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+            M_p = m_chunk if M_p is None else M_p + m_chunk
+            K_p = k_chunk if K_p is None else K_p + k_chunk
 
             g_q = (
                 sponge_eval(np.einsum("qa,ead->eqd", N_q, coords_e))
@@ -778,9 +794,9 @@ def _assemble_fluid_matrices(
                     De += np.einsum("eq,eqa,eqb->eab", gw, dN_dx, dN_dx) + np.einsum(
                         "eq,eqa,eqb->eab", gw, dN_dy, dN_dy
                     )
-                d_rows.append(rr)
-                d_cols.append(cc)
-                d_vals.append(De.ravel())
+                d_chunk = sp.coo_matrix((De.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+                d_chunk.eliminate_zeros()
+                D_p = d_chunk if D_p is None else D_p + d_chunk
 
     # First-order Sommerfeld radiation boundary integrals: int (1 / (rho * c)) psi z ds
     xi_1d, w_1d = leggauss(6)
@@ -823,22 +839,18 @@ def _assemble_fluid_matrices(
         De_rad = np.einsum("eq,qa,qb->eab", inv_zc[:, None] * ds_q * w_1d[None, :], N_1d, N_1d)
         rr = np.repeat(f_nodes, n_edge, axis=1).ravel()
         cc = np.tile(f_nodes, (1, n_edge)).ravel()
-        d_rows.append(rr)
-        d_cols.append(cc)
-        d_vals.append(De_rad.ravel())
+        d_chunk = sp.coo_matrix((De_rad.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+        d_chunk.eliminate_zeros()
+        D_p = d_chunk if D_p is None else D_p + d_chunk
 
-    rr_all = np.concatenate(m_rows)
-    cc_all = np.concatenate(m_cols)
-    M_p = sp.coo_matrix((np.concatenate(m_vals), (rr_all, cc_all)), shape=(nf_all, nf_all)).tocsr()
-    K_p = sp.coo_matrix((np.concatenate(k_vals), (rr_all, cc_all)), shape=(nf_all, nf_all)).tocsr()
-    if d_rows:
-        D_p = sp.coo_matrix(
-            (np.concatenate(d_vals), (np.concatenate(d_rows), np.concatenate(d_cols))),
-            shape=(nf_all, nf_all),
-        ).tocsr()
-        D_p.eliminate_zeros()
-    else:
+    if M_p is None:
+        M_p = sp.csr_matrix((nf_all, nf_all), dtype=np.float64)
+    if K_p is None:
+        K_p = sp.csr_matrix((nf_all, nf_all), dtype=np.float64)
+    if D_p is None:
         D_p = sp.csr_matrix((nf_all, nf_all), dtype=np.float64)
+    else:
+        D_p.eliminate_zeros()
 
     return M_p, m_lump, K_p, D_p
 
@@ -1030,10 +1042,11 @@ def _assemble_unstructured_forcing(
         if len(f_idx) == 0:
             raise ValueError(f"Traction source Physical Group '{pg}' has no 1D facets")
         facets = mesh.facets[f_idx]
-        s_nodes = model.global_to_solid[facets]
-        valid = np.all(s_nodes >= 0, axis=1)
+        adj_all = _facet_adjacent_cells(mesh, facets, model.solid_cells)
+        valid = adj_all >= 0
         facets = facets[valid]
-        s_nodes = s_nodes[valid]
+        adj = adj_all[valid]
+        s_nodes = model.global_to_solid[facets]
         if len(facets) == 0:
             raise ValueError(f"Traction source Physical Group '{pg}' touches no solid cells")
 
@@ -1051,7 +1064,6 @@ def _assemble_unstructured_forcing(
             fx, fy = fx / norm, fy / norm
             dir_q = np.broadcast_to(np.array([fx, fy]), pts_q.shape).copy()
         else:
-            adj = _facet_adjacent_cells(mesh, facets, model.solid_cells)
             n_corners = 3 if mesh.cell_type.startswith("tri") else 4
             centroids = np.mean(mesh.nodes[mesh.cells[adj, :n_corners]], axis=1)
             mids = np.mean(coords_f[:, :2, :], axis=1)
@@ -1063,7 +1075,8 @@ def _assemble_unstructured_forcing(
             elif orient == "normal":
                 dir_q = n_q
             elif orient == "tangent":
-                dir_q = tau / ds[:, :, None]
+                # Oriented unit tangent (90 deg CCW from outward normal) stays consistent across flipped edges.
+                dir_q = np.stack([-n_q[:, :, 1], n_q[:, :, 0]], axis=2)
             else:
                 raise ValueError(
                     f"Unknown source_orientation {orient!r}; choose global|normal|inward_normal|tangent"
@@ -1126,9 +1139,10 @@ def _assemble_unstructured_forcing(
         pg = _source_boundary_group(cfg)
         f_idx = mesh.facet_indices(str(pg))
         facets = mesh.facets[f_idx]
+        adj_f = _facet_adjacent_cells(mesh, facets, model.fluid_cells)
+        valid = adj_f >= 0
+        facets = facets[valid]
         f_nodes = model.global_to_fluid[facets]
-        valid = np.all(f_nodes >= 0, axis=1)
-        facets, f_nodes = facets[valid], f_nodes[valid]
         if len(facets) == 0:
             raise ValueError(
                 f"acoustic_normal_acceleration Physical Group '{pg}' touches no fluid cells"
@@ -1141,12 +1155,9 @@ def _assemble_unstructured_forcing(
 
     elif kind == "acoustic_pressure":
         pg = _source_boundary_group(cfg)
-        f_idx = mesh.facet_indices(str(pg))
-        facets = mesh.facets[f_idx]
-        f_nodes_all = np.unique(model.global_to_fluid[facets].ravel())
-        f_nodes_all = f_nodes_all[f_nodes_all >= 0]
-        if len(f_nodes_all) == 0:
-            raise ValueError(f"acoustic_pressure Physical Group '{pg}' touches no fluid cells")
+        f_nodes_all = _boundary_phase_nodes(
+            mesh, str(pg), model.global_to_fluid, model.fluid_cells, "fluid"
+        )
         pres_vec = np.zeros(nf_all, dtype=np.float64)
         pts_d = mesh.nodes[model.fluid_node_ids[f_nodes_all]]
         pres_vec[f_nodes_all] = _spatial_env(pts_d)
@@ -1278,6 +1289,50 @@ def _assemble_unstructured_sensors(
     centroids = np.mean(mesh.nodes[mesh.cells[cand_cells, :n_corners]], axis=1)
     tree = cKDTree(centroids)
     k_try = min(32, len(cand_cells))
+    cand_bboxes: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+
+    def _locate_cell(
+        pt: np.ndarray,
+    ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray] | None:
+        nonlocal cand_bboxes
+        _, idxs = tree.query(pt, k=k_try)
+        tried = np.atleast_1d(idxs)
+        for idx in tried:
+            ci = int(cand_cells[int(idx)])
+            ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
+                mesh.cell_type, mesh.nodes[mesh.cells[ci]], pt
+            )
+            if ok:
+                return ci, N, dN_dx, dN_dy
+        # Graded meshes can place >32 fine defect cells closer by centroid than the
+        # containing coarse cell; fall back lazily to cell bounding boxes.
+        if cand_bboxes is None:
+            pts_c = mesh.nodes[mesh.cells[cand_cells]]
+            cand_bboxes = (
+                pts_c[:, :, 0].min(axis=1),
+                pts_c[:, :, 0].max(axis=1),
+                pts_c[:, :, 1].min(axis=1),
+                pts_c[:, :, 1].max(axis=1),
+            )
+        xmin, xmax, ymin, ymax = cand_bboxes
+        tol = 1e-6 * max(mesh.quality.h_max, 1e-12)
+        box_hits = np.flatnonzero(
+            (pt[0] >= xmin - tol)
+            & (pt[0] <= xmax + tol)
+            & (pt[1] >= ymin - tol)
+            & (pt[1] <= ymax + tol)
+        )
+        tried_set = {int(i) for i in tried}
+        for idx in box_hits:
+            if int(idx) in tried_set:
+                continue
+            ci = int(cand_cells[int(idx)])
+            ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
+                mesh.cell_type, mesh.nodes[mesh.cells[ci]], pt
+            )
+            if ok:
+                return ci, N, dN_dx, dN_dy
+        return None
 
     if not on_fluid:
         # Map full solid DOF -> free solid DOF (-1 if constrained)
@@ -1288,36 +1343,28 @@ def _assemble_unstructured_sensors(
         vals: list[float] = []
 
         for si, pt in enumerate(coords):
-            _, idxs = tree.query(pt, k=k_try)
-            idxs_arr = np.atleast_1d(idxs)
-            found = False
-            for idx in idxs_arr:
-                ci = int(cand_cells[int(idx)])
-                g_nodes = mesh.cells[ci]
-                ok, _, _, N, _, _ = _invert_point_in_cell(mesh.cell_type, mesh.nodes[g_nodes], pt)
-                if ok:
-                    s_nodes = model.global_to_solid[g_nodes]
-                    for a, sn in enumerate(s_nodes):
-                        w = float(N[a])
-                        if w == 0.0:
-                            continue
-                        fx = int(s_full_to_free[2 * sn])
-                        fy = int(s_full_to_free[2 * sn + 1])
-                        if fx >= 0:
-                            rows.append(2 * si)
-                            cols.append(fx)
-                            vals.append(w)
-                        if fy >= 0:
-                            rows.append(2 * si + 1)
-                            cols.append(fy)
-                            vals.append(w)
-                    found = True
-                    break
-            if not found:
+            hit = _locate_cell(pt)
+            if hit is None:
                 raise ValueError(
                     f"Sensor {si} at ({pt[0]:g}, {pt[1]:g}) m does not lie inside any "
                     f"matching solid cell"
                 )
+            ci, N, _, _ = hit
+            s_nodes = model.global_to_solid[mesh.cells[ci]]
+            for a, sn in enumerate(s_nodes):
+                w = float(N[a])
+                if w == 0.0:
+                    continue
+                fx = int(s_full_to_free[2 * sn])
+                fy = int(s_full_to_free[2 * sn + 1])
+                if fx >= 0:
+                    rows.append(2 * si)
+                    cols.append(fx)
+                    vals.append(w)
+                if fy >= 0:
+                    rows.append(2 * si + 1)
+                    cols.append(fy)
+                    vals.append(w)
         S_disp = sp.coo_matrix((vals, (rows, cols)), shape=(2 * n_sens, model.n_solid_dofs)).tocsr()
         S_disp.eliminate_zeros()
         return S_disp, S_disp.copy(), None, None, None, None, None, None
@@ -1341,51 +1388,41 @@ def _assemble_unstructured_sensors(
     sens_gy_off = np.zeros(n_sens, dtype=np.float64) if pres_vec is not None else None
 
     for si, pt in enumerate(coords):
-        _, idxs = tree.query(pt, k=k_try)
-        idxs_arr = np.atleast_1d(idxs)
-        found = False
-        for idx in idxs_arr:
-            ci = int(cand_cells[int(idx)])
-            g_nodes = mesh.cells[ci]
-            ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
-                mesh.cell_type, mesh.nodes[g_nodes], pt
-            )
-            if ok:
-                inv_rho = 1.0 / float(model.cell_tag_to_region[int(mesh.cell_tags[ci])]["rho"])
-                f_nodes = model.global_to_fluid[g_nodes]
-                for a, fn in enumerate(f_nodes):
-                    w = float(N[a])
-                    wx = -inv_rho * float(dN_dx[a])
-                    wy = -inv_rho * float(dN_dy[a])
-                    free_id = int(f_full_to_free[fn])
-                    if free_id >= 0:
-                        if w != 0.0:
-                            p_rows.append(si)
-                            p_cols.append(free_id)
-                            p_vals.append(w)
-                        if wx != 0.0:
-                            gx_rows.append(si)
-                            gx_cols.append(free_id)
-                            gx_vals.append(wx)
-                        if wy != 0.0:
-                            gy_rows.append(si)
-                            gy_cols.append(free_id)
-                            gy_vals.append(wy)
-                    elif pres_vec is not None:
-                        pv = float(pres_vec[fn])
-                        assert sens_p_off is not None
-                        assert sens_gx_off is not None
-                        assert sens_gy_off is not None
-                        sens_p_off[si] += w * pv
-                        sens_gx_off[si] += wx * pv
-                        sens_gy_off[si] += wy * pv
-                found = True
-                break
-        if not found:
+        hit = _locate_cell(pt)
+        if hit is None:
             raise ValueError(
                 f"Sensor {si} at ({pt[0]:g}, {pt[1]:g}) m does not lie inside any "
                 "matching fluid cell"
             )
+        ci, N, dN_dx, dN_dy = hit
+        inv_rho = 1.0 / float(model.cell_tag_to_region[int(mesh.cell_tags[ci])]["rho"])
+        f_nodes = model.global_to_fluid[mesh.cells[ci]]
+        for a, fn in enumerate(f_nodes):
+            w = float(N[a])
+            wx = -inv_rho * float(dN_dx[a])
+            wy = -inv_rho * float(dN_dy[a])
+            free_id = int(f_full_to_free[fn])
+            if free_id >= 0:
+                if w != 0.0:
+                    p_rows.append(si)
+                    p_cols.append(free_id)
+                    p_vals.append(w)
+                if wx != 0.0:
+                    gx_rows.append(si)
+                    gx_cols.append(free_id)
+                    gx_vals.append(wx)
+                if wy != 0.0:
+                    gy_rows.append(si)
+                    gy_cols.append(free_id)
+                    gy_vals.append(wy)
+            elif pres_vec is not None:
+                pv = float(pres_vec[fn])
+                assert sens_p_off is not None
+                assert sens_gx_off is not None
+                assert sens_gy_off is not None
+                sens_p_off[si] += w * pv
+                sens_gx_off[si] += wx * pv
+                sens_gy_off[si] += wy * pv
 
     S_pres = sp.coo_matrix((p_vals, (p_rows, p_cols)), shape=(n_sens, model.n_fluid_dofs)).tocsr()
     S_pvel_x = sp.coo_matrix(
@@ -1400,9 +1437,12 @@ def _assemble_unstructured_sensors(
 
     if sens_p_off is not None and not np.any(sens_p_off != 0.0):
         sens_p_off = None
-    if sens_gx_off is not None and not np.any(sens_gx_off != 0.0):
+    if (
+        sens_gx_off is not None
+        and sens_gy_off is not None
+        and not (np.any(sens_gx_off != 0.0) or np.any(sens_gy_off != 0.0))
+    ):
         sens_gx_off = None
-    if sens_gy_off is not None and not np.any(sens_gy_off != 0.0):
         sens_gy_off = None
 
     return None, None, S_pres, S_pvel_x, S_pvel_y, sens_p_off, sens_gx_off, sens_gy_off
@@ -1473,21 +1513,37 @@ def build_unstructured_model(
             solid_fixed_mask[2 * s_nodes + 1] = True
     free_s_idx = np.flatnonzero(~solid_fixed_mask).astype(np.int64)
 
-    # Fluid Dirichlet elimination (pressure_release + acoustic_pressure)
+    # Fluid Dirichlet elimination (pressure_release + acoustic_pressure) & BC/source conflicts
     nf_all = len(fluid_node_ids)
     fluid_fixed_mask = np.zeros(nf_all, dtype=bool)
+    nonrigid_fluid_tags: dict[int, str] = {}
     for bc in spec.fluid_boundaries:
         f_nodes = _boundary_phase_nodes(
             mesh, bc.physical_group, global_to_fluid, fluid_cells, "fluid"
         )
-        if bc.kind != "pressure_release":
-            continue
-        fluid_fixed_mask[f_nodes] = True
+        btag = mesh.physical_tag(bc.physical_group, dim=1)
+        if bc.kind != "rigid":
+            nonrigid_fluid_tags[btag] = bc.kind
+        if bc.kind == "pressure_release":
+            fluid_fixed_mask[f_nodes] = True
 
-    if str(cfg.get("source_kind", "")).strip().lower() == "acoustic_pressure":
+    src_kind = str(cfg.get("source_kind", "")).strip().lower()
+    if src_kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
         pg = _source_boundary_group(cfg)
         f_nodes = _boundary_phase_nodes(mesh, pg, global_to_fluid, fluid_cells, "fluid")
-        fluid_fixed_mask[f_nodes] = True
+        src_tag = mesh.physical_tag(pg, dim=1)
+        conflict = nonrigid_fluid_tags.get(src_tag)
+        if conflict is not None:
+            raise ValueError(
+                f"A driven '{src_kind}' boundary ('{pg}') cannot also specify '{conflict}'"
+            )
+        if src_kind == "acoustic_pressure":
+            if np.any(fluid_fixed_mask[f_nodes]):
+                raise ValueError(
+                    f"Driven acoustic_pressure boundary '{pg}' shares nodes with a "
+                    "pressure_release boundary; keep Dirichlet pressure boundaries disjoint"
+                )
+            fluid_fixed_mask[f_nodes] = True
 
     free_p_idx = np.flatnonzero(~fluid_fixed_mask).astype(np.int64)
 

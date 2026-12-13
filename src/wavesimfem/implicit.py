@@ -29,11 +29,15 @@ import numpy as np
 import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
-from wavesimfem._publishing import MatrixFreeAcousticResult, MatrixFreeSolveResult
+from wavesimfem._publishing import (
+    MatrixFreeAcousticResult,
+    MatrixFreeSolveResult,
+    package_solve_result,
+)
 from wavesimfem.materials import implicit_time_step, sampled_time_grid
-from wavesimfem.matrix_free.model import StructuredWaveModel, _acoustic_waveform_vec
+from wavesimfem.matrix_free.model import StructuredWaveModel
 from wavesimfem.reporting import log
-from wavesimfem.sources import compile_source
+from wavesimfem.sources import acoustic_waveform, compile_source
 from wavesimfem.sparse_ops import SparseWaveOperators, assemble_sparse_operators
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
@@ -56,21 +60,30 @@ def _make_source_coeffs(cfg: Mapping[str, Any]) -> Callable[[float], tuple[float
         return lambda _t: (0.0, 0.0, 0.0)
 
     def _eval(t: float) -> tuple[float, float, float]:
-        g, dg, ddg = _acoustic_waveform_vec(np.array([float(t)], dtype=np.float64), cfg)
-        return float(amp * g[0]), float(-amp * ddg[0]), float(-amp * dg[0])
+        g, dg, ddg = acoustic_waveform(float(t), cfg)
+        return float(amp * g), float(-amp * ddg), float(-amp * dg)
 
     return _eval
 
 
 def _solve_spd_scaled(mat: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
-    """Solve ``mat @ x = rhs`` with diagonal ``1/sqrt(diag)`` equilibration."""
+    """Solve ``mat @ x = rhs`` with diagonal ``1/sqrt(diag)`` equilibration.
+
+    Consistent FE mass matrices are well-conditioned SPD (condition number O(10)),
+    so Jacobi-equilibrated CG converges to machine precision in O(N) memory without
+    a throwaway direct LU factorization; falls back to direct/GMRES if needed.
+    """
     diag = mat.diagonal()
     if np.any(~np.isfinite(diag) | (diag <= 0.0)):
         raise ValueError("Consistent mass matrix has non-positive diagonal entries")
     scale = 1.0 / np.sqrt(diag)
-    scaled = (sp.diags(scale) @ mat @ sp.diags(scale)).tocsc()
-    solve_fn, _ = _factor_or_iterative(scaled, label_prefix="mass")
-    return scale * solve_fn(scale * rhs)
+    scaled = (sp.diags(scale) @ mat @ sp.diags(scale)).tocsr()
+    b = scale * rhs
+    y, info = spla.cg(scaled, b, rtol=1e-13, atol=0.0, maxiter=500)
+    if info == 0 and np.isfinite(y).all():
+        return scale * y
+    solve_fn, _ = _factor_or_iterative(scaled.tocsc(), label_prefix="mass")
+    return scale * solve_fn(b)
 
 
 def _factor_or_iterative(
@@ -198,8 +211,10 @@ class ImplicitNewmarkStepper:
                 fp[:] = fp_c
             return fs, fp
         if self._source_coeffs is None:
+            self._last_c0 = 0.0
             return fs, fp
         c0, c1, c2 = self._source_coeffs(float(t))
+        self._last_c0 = c0
         ops = self.ops
         if c0 != 0.0 and ops.F_s_vec is not None:
             fs += c0 * ops.F_s_vec
@@ -488,16 +503,15 @@ def solve_implicit(
     fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
 
     is_prescribed = cfg.get("source_kind", "traction") == "acoustic_pressure"
-    amplitude = float(cfg["source_amplitude"]) if is_prescribed else 0.0
-    g_prev = float(_acoustic_waveform_vec(np.array([0.0]), cfg)[0][0]) if is_prescribed else 0.0
+    p_scale_prev = float(getattr(stepper, "_last_c0", 0.0)) if is_prescribed else 0.0
     boundary_integral = 0.0
 
     # Initial sample t = 0
-    init_vals = _sample_sensors_implicit(sparse_ops, stepper, amplitude * g_prev, 0.0)
+    init_vals = _sample_sensors_implicit(sparse_ops, stepper, p_scale_prev, 0.0)
     for c_i in range(ncomp):
         histories[c_i][0] = init_vals[c_i]
     if record_energy and model.Ny_f > 0:
-        fluid_energy[0] = stepper.fluid_energy(amplitude * g_prev, 0.0)
+        fluid_energy[0] = stepper.fluid_energy(p_scale_prev, 0.0)
 
     def _emit_vtk(step_idx: int, t_now: float, p_scale: float) -> None:
         if vtk_writer is None:
@@ -539,7 +553,7 @@ def solve_implicit(
     save_every = max(1, n_steps // int(cfg["target_snapshots"]))
     report_every = max(1, n_steps // (10 if model.field_layout else 20))
 
-    _emit_vtk(0, 0.0, amplitude * g_prev)
+    _emit_vtk(0, 0.0, p_scale_prev)
     t_loop = pytime.perf_counter()
     for i in range(n_steps):
         t = i * dt_val
@@ -547,10 +561,11 @@ def solve_implicit(
         step = i + 1
         t_now = step * dt_val
         if is_prescribed:
-            g_next = float(_acoustic_waveform_vec(np.array([t_now]), cfg)[0][0])
-            boundary_integral += amplitude * 0.5 * dt_val * (g_prev + g_next)
-            g_prev = g_next
-        p_scale = amplitude * g_prev if is_prescribed else 0.0
+            p_scale = float(getattr(stepper, "_last_c0", 0.0))
+            boundary_integral += 0.5 * dt_val * (p_scale_prev + p_scale)
+            p_scale_prev = p_scale
+        else:
+            p_scale = 0.0
 
         if step % stride == 0:
             row = step // stride
@@ -590,36 +605,10 @@ def solve_implicit(
         "record_energy": record_energy,
         "dt_limit": None,
     }
-    if not model.field_layout:
-        return MatrixFreeSolveResult(
-            times=times,
-            sensor_data_x=histories[0],
-            sensor_data_y=histories[1],
-            dt=dt_val,
-            n_steps=n_steps,
-            setup_seconds=setup_seconds,
-            loop_seconds=loop_seconds,
-            runtime=runtime,
-        )
-
-    keys = {
-        "pressure": ("sensor_data_pressure",),
-        "displacement": ("sensor_data_x", "sensor_data_y"),
-        "velocity": ("sensor_data_vx", "sensor_data_vy"),
-        "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
-    }[model.observable]
-    runtime.update(
-        fluid_formulation=(
-            "acoustic"
-            if model.summary.get("has_acoustic")
-            else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
-        ),
-        solid_dofs=model.n_solid_dofs,
-        pressure_dofs=model.n_fluid_dofs,
-    )
-    return MatrixFreeAcousticResult(
+    return package_solve_result(
+        model,
         times=times,
-        histories=dict(zip(keys, histories, strict=True)),
+        histories=histories,
         dt=dt_val,
         n_steps=n_steps,
         setup_seconds=setup_seconds,

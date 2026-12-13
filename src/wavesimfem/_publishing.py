@@ -35,13 +35,22 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 DAMPING_LIMITED_RATIO = 2.0
 ELASTIC_ARCHIVE_SCHEMA_VERSION = 1
 
+OBSERVABLE_HISTORY_KEYS: dict[str, tuple[str, ...]] = {
+    "pressure": ("sensor_data_pressure",),
+    "displacement": ("sensor_data_x", "sensor_data_y"),
+    "velocity": ("sensor_data_vx", "sensor_data_vy"),
+    "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
+}
+
 __all__ = [
     "DAMPING_LIMITED_RATIO",
     "ELASTIC_ARCHIVE_SCHEMA_VERSION",
+    "OBSERVABLE_HISTORY_KEYS",
     "PACKAGE_DIR",
     "MatrixFreeAcousticResult",
     "MatrixFreeSolveResult",
     "archive_fields",
+    "package_solve_result",
     "publish_archive",
     "publish_simulation_result",
     "runtime_record",
@@ -82,6 +91,56 @@ class MatrixFreeAcousticResult:
     @property
     def sample_stride(self) -> int:
         return int(self.runtime.get("sample_stride", 1))
+
+
+def package_solve_result(
+    model: Any,
+    *,
+    times: np.ndarray,
+    histories: list[np.ndarray],
+    dt: float,
+    n_steps: int,
+    setup_seconds: float,
+    loop_seconds: float,
+    runtime: dict[str, Any],
+    fluid_energy: np.ndarray | None = None,
+    coupling_bound: float | None = None,
+) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
+    """Build a standard elastic or field-aware solve result with consistent metadata."""
+    rt = dict(runtime)
+    if not model.field_layout:
+        return MatrixFreeSolveResult(
+            times=times,
+            sensor_data_x=histories[0],
+            sensor_data_y=histories[1],
+            dt=dt,
+            n_steps=n_steps,
+            setup_seconds=setup_seconds,
+            loop_seconds=loop_seconds,
+            runtime=rt,
+        )
+    keys = OBSERVABLE_HISTORY_KEYS[model.observable]
+    if coupling_bound is not None:
+        rt["coupling_bound"] = float(coupling_bound)
+    rt.update(
+        fluid_formulation=(
+            "acoustic"
+            if model.summary.get("has_acoustic")
+            else ("regularized_elastic" if model.summary.get("has_fluid") else "none")
+        ),
+        solid_dofs=model.n_solid_dofs,
+        pressure_dofs=model.n_fluid_dofs,
+    )
+    return MatrixFreeAcousticResult(
+        times=times,
+        histories=dict(zip(keys, histories, strict=True)),
+        dt=dt,
+        n_steps=n_steps,
+        setup_seconds=setup_seconds,
+        loop_seconds=loop_seconds,
+        runtime=rt,
+        fluid_energy=fluid_energy if fluid_energy is not None else np.empty((0, 2)),
+    )
 
 
 def _material_fields(region: Mapping[str, Any]) -> dict[str, Any]:

@@ -491,12 +491,250 @@ def test_reporting_uses_reference_wavelength_for_anisotropic_halfspace(capsys):
     assert "Rayleigh wavelength" not in out
 
 
-def test_preview_postprocessing_generates_png(tmp_path):
+def test_preview_postprocessing_generates_png(tmp_path, monkeypatch):
+    import sys
+
     preview_spec = importlib.util.spec_from_file_location(
         "preview_postprocessing", REPO / "tools" / "preview_postprocessing.py"
     )
     preview = importlib.util.module_from_spec(preview_spec)
     preview_spec.loader.exec_module(preview)
 
-    # Exercise synthetic archive creation without heavy full-resolution rendering.
-    assert callable(preview.main)
+    out_dir = tmp_path / "preview"
+    monkeypatch.setattr(sys, "argv", ["preview_postprocessing.py", "--output", str(out_dir)])
+    preview.main()
+    assert (out_dir / "quick_overview.png").is_file()
+    assert (out_dir / "full_analysis.png").is_file()
+    assert (out_dir / "lamb_modes" / "modal_resolution.png").is_file()
+
+
+def test_cleaner_preserves_nested_build_when_root_is_subdirectory(tmp_path, monkeypatch):
+    sub = tmp_path / "src"
+    _make_tree(tmp_path, ["src/build/keep.txt", "src/__pycache__/a.pyc"])
+    monkeypatch.setattr(clean_junk, "repository_root", lambda _p: tmp_path.resolve())
+    monkeypatch.setattr(clean_junk, "tracked_paths", lambda _p: frozenset())
+    assert clean_junk.main(["--root", str(sub), "-q"]) == 0
+    assert (sub / "build" / "keep.txt").is_file()
+    assert not (sub / "__pycache__").exists()
+
+
+def test_benchmark_matrix_free_windowed_speedups_l2_and_external_baseline(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    import numpy as np
+
+    bm_spec = importlib.util.spec_from_file_location(
+        "benchmark_matrix_free", REPO / "tools" / "benchmark_matrix_free.py"
+    )
+    bm = importlib.util.module_from_spec(bm_spec)
+    monkeypatch.setitem(sys.modules, bm_spec.name, bm)
+    bm_spec.loader.exec_module(bm)
+
+    # 1. Zero-norm reference raises ValueError instead of silently returning 0.0
+    with pytest.raises(ValueError, match="zero norm"):
+        bm._relative_l2(np.ones(4), np.zeros(4))
+
+    # 2. Windowed CPU run never produces bogus 100x wall/loop speedups against full GPU window
+    data = {
+        "metadata": {"gpu_name": "Test GPU"},
+        "records": [
+            {
+                "case": "01_alum_144k",
+                "mode": "csr_gpu_fp64",
+                "window_duration": 100e-6,
+                "warm": {
+                    "ndofs": 144000,
+                    "n_steps": 10000,
+                    "dt": 1e-8,
+                    "setup_s": 1.0,
+                    "loop_s": 10.0,
+                    "wall_s": 11.0,
+                    "ms_per_step": 1.0,
+                    "steps_per_s": 1000.0,
+                    "pool_vram_mb": 200.0,
+                    "dev_vram_mb": 200.0,
+                },
+            },
+            {
+                "case": "01_alum_144k",
+                "mode": "csr_cpu_fp64",
+                "window_duration": 1e-6,
+                "warm": {
+                    "ndofs": 144000,
+                    "n_steps": 100,
+                    "dt": 1e-8,
+                    "setup_s": 1.0,
+                    "loop_s": 2.0,
+                    "wall_s": 3.0,
+                    "ms_per_step": 20.0,
+                    "steps_per_s": 50.0,
+                    "pool_vram_mb": 0.0,
+                    "dev_vram_mb": 0.0,
+                },
+            },
+        ],
+    }
+    rows = {r["mode"]: r for r in bm.build_summary_rows(data)}
+    assert rows["csr_cpu_fp64"]["wall_speedup_vs_csr64"] is None
+    assert rows["csr_cpu_fp64"]["loop_speedup_vs_cpu64"] == pytest.approx(1.0)
+    assert rows["csr_gpu_fp64"]["loop_speedup_vs_cpu64"] == pytest.approx(20.0)
+
+    # 3. --plot-only merges --external-baseline cleanly
+    res_json = tmp_path / "res.json"
+    ext_json = tmp_path / "ext.json"
+    res_json.write_text(
+        json.dumps({"metadata": {"gpu_name": "Test"}, "records": [data["records"][0]]}),
+        encoding="utf-8",
+    )
+    ext_json.write_text(json.dumps({"records": [data["records"][1]]}), encoding="utf-8")
+    out_dir = tmp_path / "bm_out"
+    assert (
+        bm.main(
+            [
+                "--plot-only",
+                str(res_json),
+                "--external-baseline",
+                str(ext_json),
+                "--output",
+                str(out_dir),
+                "--formats",
+                "png",
+            ]
+        )
+        == 0
+    )
+    assert "csr_cpu_fp64" in (out_dir / "benchmark_summary.csv").read_text(encoding="utf-8")
+
+
+def test_core_audit_regressions_newmark_ricker_exports_storage_dll_and_cli(
+    tmp_path, monkeypatch, capsys
+):
+    import ast
+    import os
+    import stat
+    import sys
+    import warnings
+
+    import numpy as np
+
+    import wavesimfem
+    from wavesimfem import cli, config, device, sources, storage
+
+    # 1. Exact damped Newmark beta = 0.25*(gamma+0.5)^2 accepted despite IEEE-754 roundoff
+    cfg_nm = config.parse_and_resolve_config(
+        custom_cfg={
+            "solver_type": "implicit",
+            "gamma_val": 0.6,
+            "beta_val": 0.3025,
+            "sensing_length": 0.02,
+            "absorb_length": 0.005,
+            "structure_mode": "1_layer",
+            "single_layer": {"thickness": 0.002, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+            "nx": 16,
+            "ny_per_region": [2],
+            "f_center": 5e5,
+        }
+    )
+    assert cfg_nm["gamma_val"] == pytest.approx(0.6)
+    assert cfg_nm["beta_val"] == pytest.approx(0.3025)
+
+    # 2. ricker(np.inf, ...) returns 0.0 with no RuntimeWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        assert float(sources.ricker(np.inf, 1e6, 1e-6)) == 0.0
+        assert np.all(sources.ricker(np.array([-np.inf, np.inf]), 1e6, 1e-6) == 0.0)
+
+    # 3. __init__.py TYPE_CHECKING imports match every symbol in _EXPORTS
+    init_src = (REPO / "src" / "wavesimfem" / "__init__.py").read_text(encoding="utf-8")
+    tree = ast.parse(init_src)
+    tc_names: set[str] = set()
+    for node in tree.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and node.test.id == "TYPE_CHECKING"
+        ):
+            for stmt in node.body:
+                if isinstance(stmt, ast.ImportFrom):
+                    for alias in stmt.names:
+                        tc_names.add(alias.asname or alias.name)
+    assert set(wavesimfem._EXPORTS).issubset(tc_names)
+
+    # 4. atomic_output never leaks .tmp files on read-only target (Windows raises PermissionError cleanly)
+    ro_file = tmp_path / "readonly.txt"
+    ro_file.write_text("old", encoding="utf-8")
+    os.chmod(ro_file, stat.S_IREAD)
+    try:
+        if sys.platform == "win32":
+            with pytest.raises(PermissionError), storage.atomic_output(ro_file) as fh:
+                fh.write("new")
+            assert ro_file.read_text(encoding="utf-8") == "old"
+        else:
+            with storage.atomic_output(ro_file) as fh:
+                fh.write("new")
+            assert ro_file.read_text(encoding="utf-8") == "new"
+        assert not list(tmp_path.glob("*.tmp"))
+    finally:
+        if ro_file.exists():
+            os.chmod(ro_file, stat.S_IREAD | stat.S_IWRITE)
+
+    # 5. ensure_cuda_dll_directories registers nvidia/*/bin dirs on mocked win32
+    from types import SimpleNamespace
+
+    fake_site = tmp_path / "site"
+    dll_dir = fake_site / "nvidia" / "cuda_nvrtc" / "bin"
+    dll_dir.mkdir(parents=True)
+    registered: list[str] = []
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(device, "_CUDA_DLL_DIRS", None)
+    monkeypatch.setattr(device, "_CUDA_DLL_DIR_HANDLES", [])
+    monkeypatch.setattr(
+        device.importlib.util,
+        "find_spec",
+        lambda name: (
+            SimpleNamespace(submodule_search_locations=[str(fake_site / "nvidia")])
+            if name == "nvidia"
+            else None
+        ),
+    )
+    monkeypatch.setattr(device, "_get_win32_path", lambda: str(dll_dir.resolve()))
+    monkeypatch.setattr(
+        os,
+        "add_dll_directory",
+        lambda path: registered.append(path) or object(),
+        raising=False,
+    )
+    device.ensure_cuda_dll_directories()
+    assert str(dll_dir.resolve()) in registered
+
+    # 6. CLI --write-vtx emits deprecation warning only once (no double config resolution)
+    # and custom_mesh dry-run with usetex=True does not require LaTeX
+    custom_yaml = tmp_path / "custom.yaml"
+    custom_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+                "structure": {
+                    "mode": "custom_mesh",
+                    "regions": [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+                    "parametric": {
+                        "geometry": "plate_with_defect",
+                        "length": 0.02,
+                        "thickness": 0.004,
+                        "h_mesh": 0.003,
+                    },
+                },
+                "mesh": {"source": "parametric_defect", "degree": 1},
+                "excitation": {"f_center": 250e3},
+                "sensors": {"observable": "displacement", "points": [[0.01, 0.002]]},
+                "postprocess": {"run_postprocess": True},
+                "output": {"usetex": True, "quick_plot": False},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("wavesimfem.analysis.latex_available", lambda: False)
+    cli.main(["-c", str(custom_yaml), "--write-vtx", "--dry-run"])
+    out_text = capsys.readouterr().out
+    assert out_text.count("deprecated") == 1

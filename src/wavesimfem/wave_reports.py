@@ -41,10 +41,16 @@ from wavesimfem._plotting import (
 from wavesimfem._plotting import (
     typography_note as _typography_note,
 )
-from wavesimfem.analysis import resolve_usetex
+from wavesimfem.analysis import _LIMIT_KEYS, resolve_usetex
+from wavesimfem.numerics import validate_uniform_axis
 from wavesimfem.reporting import log
 from wavesimfem.storage import atomic_output
-from wavesimfem.structure_analysis import _scalar, reference_dispersion, structure_profile
+from wavesimfem.structure_analysis import (
+    _scalar,
+    reference_dispersion,
+    resolve_archive_observable,
+    structure_profile,
+)
 from wavesimfem.units import (
     Unit,
     frequency_unit,
@@ -74,35 +80,22 @@ def _read_record(
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     with np.load(path, allow_pickle=False) as archive:
         data = dict(archive)
-    observable = str(_scalar(data, "sensor_observable", "displacement"))
-    if "sensor_data_pressure" in data and "sensor_observable" not in data:
-        observable = "pressure"
-    if observable == "pressure":
-        keys, unit = (None, "sensor_data_pressure"), "Pa"
-    elif observable in ("velocity", "particle_velocity"):
-        keys, unit = ("sensor_data_vx", "sensor_data_vy"), "m/s"
-    elif observable == "displacement":
-        keys, unit = ("sensor_data_x", "sensor_data_y"), "m"
-    else:
-        raise ValueError(f"Unknown archived sensor_observable {observable!r}")
+    observable, key_x, key_y, unit = resolve_archive_observable(data)
+    keys = (key_x, key_y)
     data["sensor_observable"] = observable
     data.setdefault("sensor_units", unit)
     if str(_scalar(data, "sensor_units")) != unit:
         raise ValueError(f"Archived {observable} history must use SI units '{unit}'")
-    missing = {"times", "sensor_x", keys[1]} - data.keys()
+    missing = {"times", "sensor_x", key_y} - data.keys()
     if missing:
         raise ValueError(f"Wave report archive is missing {sorted(missing)}")
     t, x = [np.asarray(data[key], dtype=float) for key in ("times", "sensor_x")]
     if t.ndim != 1 or x.ndim != 1 or len(t) < 32 or len(x) < 3:
         raise ValueError("Wave report requires >=32 stored times and >=3 receivers")
     for axis in (t, x):
-        step = np.diff(axis)
-        if (
-            not np.isfinite(axis).all()
-            or np.any(step <= 0)
-            or not np.allclose(step, step[0], rtol=1e-7, atol=0)
-        ):
-            raise ValueError("Wave report requires finite, uniform increasing coordinates")
+        validate_uniform_axis(
+            axis, message="Wave report requires finite, uniform increasing coordinates"
+        )
     arrays = []
     # Two slots allow the existing spectral routine to process vector or scalar
     # observables. A scalar has one empty slot; it never becomes a motion field.
@@ -149,17 +142,18 @@ def _frequency_band(
     nyquist = 0.5 / (t[1] - t[0])
     f0 = float(data.get("f_center", nyquist / 4))
 
-    def bound(value: float | str | None, key: str, legacy: str, default: float) -> float:
+    def bound(value: float | str | None, name: str, default: float) -> float:
+        si_key, legacy_key, factor = _LIMIT_KEYS[name]
         if value is not None:
             return parse_quantity(value, "frequency")
-        if key in data:
-            return float(data[key])
-        if legacy in data:
-            return float(data[legacy]) * 1e6
+        if si_key in data:
+            return float(data[si_key])
+        if legacy_key in data:
+            return float(data[legacy_key]) * factor
         return default
 
-    lo = bound(f_min, "disp_f_min", "f_min_disp_MHz", 0.0)
-    hi = bound(f_max, "disp_f_max", "f_max_disp_MHz", min(2 * f0, nyquist))
+    lo = bound(f_min, "f_min", 0.0)
+    hi = bound(f_max, "f_max", min(2 * f0, nyquist))
     if not np.isfinite([lo, hi]).all() or not 0 <= lo < hi:
         raise ValueError("Wave report frequency limits require finite 0 <= min < max")
     hi = min(hi, nyquist)
@@ -179,7 +173,9 @@ def _array_spectra(
     scale = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy)))) or 1.0
     dt, pitch = t[1] - t[0], x[1] - x[0]
     f = np.fft.rfftfreq(len(t), dt)
-    select = np.flatnonzero((f > 0) & (f >= band[0]) & (f <= band[1]) & (f < 0.5 / dt))
+    select = np.flatnonzero(
+        (f > 0) & (f >= band[0]) & (f <= band[1]) & (f < 0.5 / dt * (1 - 1e-12))
+    )
     if not len(select):
         raise ValueError("Report band contains no positive FFT bins below Nyquist")
     transforms = [

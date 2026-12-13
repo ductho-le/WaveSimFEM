@@ -17,6 +17,7 @@ import numpy as np
 from scipy.signal import butter, find_peaks, hilbert, sosfiltfilt
 from scipy.stats import linregress
 
+from wavesimfem.numerics import validate_uniform_axis
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import parse_quantity
 
@@ -131,9 +132,7 @@ def measure_packets(
         raise ValueError("Characterisation requires >=32 time samples and >=3 receivers")
     if not all(np.isfinite(a).all() for a in (times, positions, ux, uy)):
         raise ValueError("Characterisation inputs must be finite")
-    dt = np.diff(times)
-    if np.any(dt <= 0) or not np.allclose(dt, dt[0], rtol=1e-7, atol=0):
-        raise ValueError("Characterisation requires uniform increasing times")
+    dt0 = validate_uniform_axis(times, message="Characterisation requires uniform increasing times")
     if np.any(np.diff(positions) <= 0):
         raise ValueError("Receiver positions must be increasing")
     if ux.shape != (len(times), len(positions)) or uy.shape != ux.shape:
@@ -143,7 +142,7 @@ def measure_packets(
     ux, uy = [a - a[:1] for a in (ux, uy)]
     baselines = [a.mean(axis=0) for a in (ux, uy)]
     ux, uy = [a - baseline for a, baseline in zip((ux, uy), baselines, strict=True)]
-    fs = 1 / dt[0]
+    fs = 1 / dt0
     band = options["frequency_band"]
     if band is not None:
         if band[1] >= fs / 2:
@@ -155,7 +154,7 @@ def measure_packets(
         )
         ux, uy = [sosfiltfilt(sos, a, axis=0) for a in (ux, uy)]
     window = options["time_window"] or [float(times[0]), float(times[-1])]
-    tolerance = 8 * np.finfo(float).eps * max(abs(times[0]), abs(times[-1]), dt[0])
+    tolerance = 8 * np.finfo(float).eps * max(abs(times[0]), abs(times[-1]), dt0)
     if window[0] < times[0] - tolerance or window[1] > times[-1] + tolerance:
         raise ValueError("time_window must lie within the recorded time interval")
     mask = (times >= window[0] - tolerance) & (times <= window[1] + tolerance)
@@ -220,7 +219,7 @@ def measure_packets(
                 gate_boundary_ratio=boundary_ratio,
                 secondary_peak_ratio=secondary_ratio,
                 energy_centroid_s=float(centroid[i] + t[0]) if amplitude else None,
-                envelope_energy_m2_s=float(totals[i] * amplitude**2 * dt[0]),
+                envelope_energy_m2_s=float(totals[i] * amplitude**2 * dt0),
                 envelope_fwhm_s=fwhm,
             )
         )
@@ -228,7 +227,7 @@ def measure_packets(
     diagnostics = dict(
         min_r_squared=0.9,
         min_time_span_samples=2,
-        sample_interval_s=float(dt[0]),
+        sample_interval_s=float(dt0),
         max_gate_boundary_ratio=0.1,
         max_secondary_peak_ratio=0.5,
         r_squared=None,
@@ -259,7 +258,7 @@ def measure_packets(
         diagnostics.update(
             r_squared=r_squared, residual_rms_s=residual_rms, fitted_time_span_s=time_span
         )
-        if time_span < 2 * dt[0]:
+        if time_span < 2 * dt0:
             summary["fit_status"] = "unresolved_travel_time"
         elif r_squared < 0.9:
             summary["fit_status"] = "inconsistent_arrivals"
@@ -331,7 +330,7 @@ def measure_packets(
             peak_time="Three-point parabolic interpolation of log envelope",
             recorded_time_window_s=[float(times[0]), float(times[-1])],
             effective_time_window_s=[float(t[0]), float(t[-1])],
-            sampling_interval_s=float(dt[0]),
+            sampling_interval_s=dt0,
             nyquist_frequency_hz=float(fs / 2),
             stored_samples=len(times),
             gated_samples=len(t),
@@ -362,31 +361,14 @@ def write_characterisation(
     )
     from wavesimfem.analysis import resolve_usetex
     from wavesimfem.characterisation_plots import render_characterisation
-    from wavesimfem.structure_analysis import _scalar
+    from wavesimfem.structure_analysis import _scalar, resolve_archive_observable
 
     validated_options = validate_options({} if options is None else options)
     assert validated_options is not None
     with np.load(archive_path, allow_pickle=False) as archive:
-        raw_obs = _scalar(archive, "sensor_observable", None)
-        if raw_obs is None:
-            observable = (
-                "pressure"
-                if "sensor_data_pressure" in archive and "sensor_data_y" not in archive
-                else "displacement"
-            )
-        else:
-            observable = str(raw_obs)
-        if observable not in ("displacement", "pressure", "velocity", "particle_velocity"):
-            raise ValueError(f"Unsupported sensor observable {observable!r}")
-        vector_keys = (
-            ("sensor_data_x", "sensor_data_y")
-            if observable == "displacement"
-            else ("sensor_data_vx", "sensor_data_vy")
-        )
+        observable, key_x, key_y, _ = resolve_archive_observable(archive)
         required = (
-            ("times", "sensor_x", "sensor_data_pressure")
-            if observable == "pressure"
-            else ("times", "sensor_x", *vector_keys)
+            ("times", "sensor_x", key_y) if key_x is None else ("times", "sensor_x", key_x, key_y)
         )
         missing = set(required) - set(archive.files)
         if missing:

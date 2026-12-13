@@ -1,8 +1,4 @@
-"""Console entry point for the standalone ``wavesim`` CLI.
-
-Optionally honours explicit user BLAS/OpenMP thread environment variables
-without overriding them, then dispatches to :func:`wavesimfem.cli.main`.
-"""
+"""Optional BLAS/OpenMP thread capping helper for benchmark and comparison scripts."""
 
 from __future__ import annotations
 
@@ -29,10 +25,3 @@ def cap_blas_threads(
     val = str(int(max_threads))
     for name in THREAD_ENV_VARS:
         target.setdefault(name, val)
-
-
-def main() -> None:
-    """Run the ``wavesim`` command-line interface."""
-    from wavesimfem.cli import main as cli_main
-
-    cli_main()

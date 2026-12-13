@@ -284,8 +284,6 @@ def test_closed_cavity_constant_pressure_mode_is_preserved():
 
 
 def test_coupled_newmark_iterative_fallback_and_validation(monkeypatch):
-    import scipy.sparse.linalg as spla
-
     ops = _scalar_ops(damping=0.1)
     with pytest.raises(ValueError, match="beta"):
         ImplicitNewmarkStepper(ops, dt=0.01, use_model_forcing=False, gamma=0.5, beta=0.1)
@@ -300,25 +298,11 @@ def test_coupled_newmark_iterative_fallback_and_validation(monkeypatch):
     def _oom(_mat):
         raise MemoryError("simulated direct-LU OOM")
 
-    monkeypatch.setattr(spla, "splu", _oom)
     dt, end = 0.01, 0.3
     ops_undamped = _scalar_ops(damping=0.0)
-    # _compute_initial_acceleration also calls splu for M_s/M_p when non-zero; test on zero initial + forcing
-    # or patch only inside _factor_or_iterative:
-    monkeypatch.undo()
     import wavesimfem.implicit as imp_mod
 
-    orig_splu = imp_mod.spla.splu
-    calls = {"n": 0}
-
-    def _oom_on_effective(mat):
-        calls["n"] += 1
-        # First two calls are M_s/M_p initial acceleration solves; 3rd is the coupled effective block!
-        if calls["n"] >= 3:
-            raise MemoryError("simulated effective-block OOM")
-        return orig_splu(mat)
-
-    monkeypatch.setattr(imp_mod.spla, "splu", _oom_on_effective)
+    monkeypatch.setattr(imp_mod.spla, "splu", _oom)
     solver = ImplicitNewmarkStepper(ops_undamped, dt, use_model_forcing=False, initial=initial)
     assert "GMRES" in solver.linear_solver_description
     for step in range(round(end / dt)):

@@ -19,7 +19,7 @@ from typing import Any
 import numpy as np
 from scipy.special import h1vp, hankel1, jv, jvp
 
-from wavesimfem.matrix_free.model import _acoustic_waveform_vec
+from wavesimfem.sources import acoustic_waveform_vec as _acoustic_waveform_vec
 
 __all__ = [
     "faran_cylinder_modal_coefficients",
@@ -42,7 +42,13 @@ def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int
     nz = np.abs(x) > 1e-12
     xz = x[nz]
     for n in range(n_max + 1):
-        out[n, nz] = -jvp(n, xz, 1) / h1vp(n, xz, 1)
+        jp = jvp(n, xz, 1)
+        hp = h1vp(n, xz, 1)
+        ok = np.isfinite(jp) & np.isfinite(hp) & (np.abs(hp) > 1e-200) & (np.abs(jp) > 1e-300)
+        vals = np.zeros_like(xz, dtype=np.complex128)
+        if np.any(ok):
+            vals[ok] = -jp[ok] / hp[ok]
+        out[n, nz] = vals
     return out
 
 
@@ -207,7 +213,7 @@ def faran_form_function(
     freqs = np.asarray(frequencies, dtype=np.float64)
     ang = np.asarray(angles_rad, dtype=np.float64)
     omega = 2.0 * math.pi * freqs
-    ka_max = float(np.max(np.abs(omega)) * radius / c_f)
+    ka_max = float(np.max(np.abs(omega), initial=0.0) * radius / c_f)
     n_modes = int(
         n_max
         if n_max is not None
@@ -227,13 +233,13 @@ def faran_form_function(
     eps_n = np.where(n_arr == 0, 1.0, 2.0)
     cos_nt = np.cos(np.outer(n_arr, ang))  # (N+1, n_ang)
     ka = omega * radius / c_f
+    # Far-field H_n^(1)(kr) ~ sqrt(2/(pi kr)) exp(i(kr - n pi/2 - pi/4)); with
+    # p_scat ~ sqrt(a / (2r)) f_inf exp(i kr), f_inf = (2 / sqrt(pi ka)) e^{-i pi/4} sum eps_n R_n cos(n theta).
     pref = np.where(
-        ka > 0, np.sqrt(2.0 / (math.pi * np.maximum(ka, 1e-30))) * np.exp(-0.25j * math.pi), 0.0
+        ka > 0, 2.0 / np.sqrt(math.pi * np.maximum(ka, 1e-30)) * np.exp(-0.25j * math.pi), 0.0
     )
-    # Plane wave expansion: exp(i k x) = sum eps_n i^n J_n(kr) cos(n theta)
-    # Far-field H_n^(1)(kr) ~ sqrt(2/(pi kr)) exp(i(kr - n pi/2 - pi/4)) -> i^n * (-i)^n = 1
     modal_sum = (eps_n[:, None] * R_n).T @ cos_nt  # (len(f), n_ang)
-    return 2.0 * pref[:, None] * modal_sum
+    return pref[:, None] * modal_sum
 
 
 def faran_transient_monopole_pressure(
@@ -273,19 +279,26 @@ def faran_transient_monopole_pressure(
         Unscaled physical SI pressures [Pa]. Total pressure is ``p_inc + p_scat``.
     """
     t = np.asarray(times, dtype=np.float64)
+    if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
+        raise ValueError("times must be a finite 1D array with at least 2 samples")
     coords = np.asarray(sensor_coords, dtype=np.float64)
     if coords.ndim != 2 or coords.shape[1] != 2:
         raise ValueError("sensor_coords must have shape (n_sensors, 2)")
     dt = float(t[1] - t[0])
-    if not np.allclose(np.diff(t), dt, rtol=1e-6, atol=1e-15):
-        raise ValueError("times must be uniformly spaced")
+    if dt <= 0.0 or not np.allclose(np.diff(t), dt, rtol=1e-6, atol=1e-15):
+        raise ValueError("times must be strictly increasing and uniformly spaced")
+    t0 = float(t[0])
+    if t0 < -1e-12 * dt:
+        raise ValueError(f"times must start at t >= 0 for causal synthesis, got t[0]={t0:g}")
+    t0_shift = max(0.0, t0)
 
     n_t = len(t)
-    n_fft = 1 << math.ceil(math.log2(max(256, math.ceil(t_pad_factor * n_t))))
+    total_span = max(n_t, math.ceil(float(t[-1]) / dt) + 1)
+    n_fft = 1 << math.ceil(math.log2(max(256, math.ceil(t_pad_factor * total_span))))
     T_fft = n_fft * dt
     eta = math.log(float(damp_ratio)) / T_fft if damp_ratio > 1.0 else 0.0
 
-    # Evaluate exact ramped acoustic waveform matching WaveSimFEM's _acoustic_waveform_vec
+    # Evaluate exact ramped acoustic waveform matching WaveSimFEM's acoustic_waveform_vec
     t_full = np.arange(n_fft, dtype=np.float64) * dt
     cfg_src = {
         "source_type": source_type,
@@ -302,9 +315,9 @@ def faran_transient_monopole_pressure(
     freqs = np.fft.rfftfreq(n_fft, d=dt)
     omega = 2.0 * math.pi * freqs + 1j * eta
 
-    # Keep only active frequency band (up to 6 * f_center where Gaussian & wavelet vanish)
+    # Keep only active nonzero-frequency band (skip DC singularity when eta == 0)
     f_cut = min(float(freqs[-1]), 6.0 * float(f_center))
-    active = freqs <= f_cut
+    active = (freqs <= f_cut) & (np.abs(omega) > 1e-12)
     w_act = omega[active]
     kf = w_act / float(c_f)
 
@@ -335,6 +348,8 @@ def faran_transient_monopole_pressure(
         raise ValueError("Acoustic source center must lie outside the solid cylinder")
     if np.any(r_rec < float(radius) * (1.0 - 1e-9)):
         raise ValueError("Fluid sensor coordinates must lie on or outside the cylinder (r >= a)")
+    if np.any(d_src_rec <= 0.0):
+        raise ValueError("Fluid sensor coordinates cannot coincide with source_center")
 
     ka_max = float(np.max(np.abs(kf)) * float(radius))
     n_modes = int(
@@ -384,7 +399,11 @@ def faran_transient_monopole_pressure(
         scat_act[idx_n] += term[good_n]
     p_scat_hat[active, :] = S0[:, None] * scat_act
 
-    # Inverse FFT back to real time and undo exp(-eta * t) damping
+    # Inverse FFT back to real time (with phase shift when times[0] > 0) and undo exp(-eta * t)
+    if t0_shift > 0.0:
+        shift = np.exp(-2j * math.pi * freqs * t0_shift)[:, None]
+        p_inc_hat *= shift
+        p_scat_hat *= shift
     exp_undamp = np.exp(eta * t)[:, None]
     p_inc = (np.fft.irfft(np.conj(p_inc_hat), n=n_fft, axis=0)[:n_t, :] / dt) * exp_undamp
     p_scat = (np.fft.irfft(np.conj(p_scat_hat), n=n_fft, axis=0)[:n_t, :] / dt) * exp_undamp
@@ -408,7 +427,10 @@ def subtract_baseline(
 
     c_tot = np.asarray(total_archive["sensor_coords"], dtype=np.float64)
     c_base = np.asarray(baseline_archive["sensor_coords"], dtype=np.float64)
-    if c_tot.shape != c_base.shape or float(np.max(np.abs(c_tot - c_base))) > coord_tol:
+    if (
+        c_tot.shape != c_base.shape
+        or float(np.max(np.abs(c_tot - c_base), initial=0.0)) > coord_tol
+    ):
         raise ValueError("Total and baseline archives have mismatched sensor coordinates")
 
     u_tot = np.asarray(total_archive[field_key], dtype=np.float64)
@@ -430,8 +452,18 @@ def polar_directivity(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Extract normalized polar scattering amplitude ``|hat(p_scat)(f, theta)|`` at ``frequency``."""
     t = np.asarray(times, dtype=np.float64)
+    traces = np.asarray(scattered_traces, dtype=np.float64)
+    if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
+        raise ValueError("times must be a finite 1D array with at least 2 samples")
     dt = float(t[1] - t[0])
-    spec = np.fft.rfft(scattered_traces, axis=0) * dt
+    if dt <= 0.0 or not np.allclose(np.diff(t), dt, rtol=1e-6, atol=1e-15):
+        raise ValueError("times must be strictly increasing and uniformly spaced")
+    if traces.ndim < 1 or traces.shape[0] != len(t):
+        raise ValueError(
+            f"scattered_traces first dimension ({traces.shape[0] if traces.ndim else 0}) "
+            f"must match len(times) ({len(t)})"
+        )
+    spec = np.fft.rfft(traces, axis=0) * dt
     freqs = np.fft.rfftfreq(len(t), d=dt)
     idx = int(np.argmin(np.abs(freqs - float(frequency))))
     amps = np.abs(spec[idx])

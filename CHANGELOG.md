@@ -5,6 +5,32 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.1.2] — 2026-12-12 — audit hardening, CUDA/meshing/scattering fixes
+
+### Fixed
+
+- **Matrix-free CUDA & batched engines**:
+  - Eliminated `__restrict__` pointer-aliasing undefined behavior in RK4 solid/fluid CUDA stages and consolidated shared two-pass stencil templates (`sp_active` sponge gating, register even-odd contractions, strict `dtype_name` validation).
+  - Fixed CD2 CUDA Graph parity deadlock on odd-stride / small-ring configurations, enforced exact `save_every` cadence and step-0 export for CUDA VTK snapshots, synchronized CD2 VTK velocities, and added guaranteed stream synchronization plus host-side finiteness checks.
+  - Guarded `matrix_free` models against non-layered meshes, fixed uncoupled (`g_coupling == 0`) stability radius and Lanczos nullspace fallback, freed transient GPU Lanczos buffers, and removed the unused legacy `_mf_cuda_kernels` shim.
+- **Unstructured FEM, meshing & sparse operators**:
+  - Used downward curve adjacencies (`gmsh.model.getAdjacencies`) in `_prepare_imported_cracks` so cracks meeting closed circular/elliptical hole rims split cleanly instead of cancelling seam vertices, and reused `_prepare_imported_cracks` in `build_plate_with_defect_mesh`.
+  - Fixed `build_cad_mesh` `unit_scale` global mesh sizing, `ry > rx` elliptical holes/inclusions, 1D/2D Physical Group tag separation, overlapping 2D group rejection, and fluid-named unstructured regions.
+  - Vectorized edge/facet adjacency, switched solid mass assembly to block-diagonal scalar with incremental chunked CSR reduction, filtered boundary facets by adjacent phase, derived tangent orientation from outward normals, added lazy bounding-box fallback for graded-mesh sensor lookup, and rejected `triangle+gll`, `tri6+row_sum`, non-finite coordinates, and conflicting acoustic source/BC combinations.
+  - Fixed fluid–fluid interface lookup in `sparse_ops.py` and replaced unused CSR Lanczos with a density-guarded chunked $\|A^2\|_\infty$ certificate.
+- **Scattering, solvers, config, storage & CLI**:
+  - Restored the missing $\sqrt{2}$ prefactor in `faran_form_function`, fixed `faran_transient_monopole_pressure` `t0` shift, DC bin handling, and input guards, and stabilized small-$|ka|$ modal coefficients.
+  - Added Jacobi-equilibrated CG with direct fallback in `ImplicitNewmarkStepper`, validated `integrate_coupled_explicit_rk4`, gated `p_int` allocation on actual need, and compacted forcing tables.
+  - Fixed Windows `atomic_output` read-only temp-file leaks, `ricker(np.inf)` `NaN`, Greek `"μm"` unit parsing, `sensors.layout` with `n_sensors=None`, unstructured `source_units` archival, `1e-12` Newmark parameter tolerance, and eliminated double config resolution in the CLI.
+- **Postprocessing & tools**:
+  - Guarded `custom_mesh` archives in `structure_analysis.py` and `lamb.py`, fixed Windows Ghostscript detection in `latex_available()`, fixed Nyquist bin boundary tolerance in `wave_reports.py`, and shared uniform-axis / Christoffel / observable helpers.
+  - Replaced the standalone fluid stepper in `tools/verify_acoustics.py` with production `MatrixFreeCPUExecutor`, fixed windowed CPU speedup math, zero-reference error handling, and `rc_context` cleanup in `tools/benchmark_matrix_free.py`, guarded `tools/clean_junk.py` against non-repo-root `build`/`dist` removal, and fixed `bytes` observable decoding in `tools/compare_resolution.py`.
+
+### Verification
+
+- Added focused regression tests across CUDA/batched matrix-free, unstructured meshing/cracks/FEM, Faran scattering, storage/CLI, postprocessing, and benchmark tools.
+- Verified locally on Windows (Python 3.11, NVIDIA RTX 3060 Ti, SM 8.6): `ruff check` and `ruff format --check` clean (101 files), 176/176 NVRTC kernel builds with zero local-memory spill, all 10 `configs/*.yaml` CLI `--dry-run` checks passing, and 1,045/1,049 pytest tests passing (4 expected Windows POSIX-chmod / external TeX skips), including all 29 slow convergence/physics/example tests and all 20 GPU tests.
+
 ## [1.1.1] — 2026-12-11 — irregular domains and release hardening
 
 ### Added

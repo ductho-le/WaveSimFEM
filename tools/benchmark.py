@@ -117,6 +117,11 @@ def main(argv: list[str] | None = None) -> int:
     # Benchmark cost excludes plotting and VTK snapshots; output archives are included.
     cfg.update(output_dir=str(output / "simulation"), run_postprocess=False, write_vtk=False)
     parse_and_resolve_config(custom_cfg=dict(cfg))
+    external_baseline = (
+        json.loads(args.external_baseline.read_text(encoding="utf-8"))
+        if args.external_baseline is not None
+        else None
+    )
     config_sha = hashlib.sha256(args.config.read_bytes()).hexdigest()
     output.mkdir(parents=True, exist_ok=False)
 
@@ -162,8 +167,8 @@ def main(argv: list[str] | None = None) -> int:
         "summary": summarize_ranks(ranks),
         "ranks": ranks,
     }
-    if args.external_baseline is not None:
-        report["external_baseline"] = json.loads(args.external_baseline.read_text(encoding="utf-8"))
+    if external_baseline is not None:
+        report["external_baseline"] = external_baseline
     write_report(output / "benchmark.json", report)
     print(json.dumps({"benchmark": str(output / "benchmark.json"), **report["summary"]}))
     return 0

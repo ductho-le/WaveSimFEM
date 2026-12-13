@@ -32,9 +32,6 @@ ArrayT = TypeVar("ArrayT")
 #: :func:`rk4_half_disk_radius`); it is rounded down for a safety margin.
 RK4_STABILITY_RADIUS = 2.6
 
-#: DOF count above which direct implicit factorization memory warnings apply.
-ITERATIVE_DOF_THRESHOLD = 500_000
-
 
 def rk4_amplification(z: complex | np.ndarray) -> complex | np.ndarray:
     """RK4 amplification factor ``R(z) = 1 + z + z²/2 + z³/6 + z⁴/24``."""
@@ -116,6 +113,28 @@ def sample_stride(
     if min_samples > 1:
         stride = min(stride, max(1, n_steps // (min_samples - 1)))
     return stride
+
+
+def validate_uniform_axis(
+    axis: np.ndarray,
+    *,
+    min_len: int = 2,
+    rtol: float = 1e-7,
+    message: str = "Coordinates must be finite, uniform, and strictly increasing",
+) -> float:
+    """Validate a 1D finite, strictly increasing, uniformly spaced coordinate axis.
+
+    Returns the grid spacing ``axis[1] - axis[0]`` (or ``0.0`` if ``len(axis) < 2``).
+    """
+    arr = np.asarray(axis, dtype=float)
+    if arr.ndim != 1 or len(arr) < min_len or not np.isfinite(arr).all():
+        raise ValueError(message)
+    if len(arr) < 2:
+        return 0.0
+    step = np.diff(arr)
+    if np.any(step <= 0) or not np.allclose(step, step[0], rtol=rtol, atol=0.0):
+        raise ValueError(message)
+    return float(step[0])
 
 
 def csr_row_abs_sums(indptr: np.ndarray, values: np.ndarray) -> np.ndarray:

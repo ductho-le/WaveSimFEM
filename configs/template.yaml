@@ -224,9 +224,12 @@ absorbing_boundaries:
   # explicit dt. Reduce it if preflight identifies a damping-limited step.
   # Zero disables the corresponding term, not material viscosity Cv.
   # Optional irregular-mesh absorbing boundary settings (used when mesh.source != layered):
-  # type: radial | box | regions | none; radial / box / regions dicts; solid_boundaries mapping.
+  # type: radial | box | regions | none; radial / box / regions dicts.
   alpha: null
   beta: null
+
+# Optional top-level solid_boundaries mapping for irregular meshes (mesh.source != layered):
+# solid_boundaries: {clamped: fixed, sym_x: roller_x}
 
 acoustic_boundaries:
   # Exterior fluid faces: rigid (zero normal acceleration), pressure_release

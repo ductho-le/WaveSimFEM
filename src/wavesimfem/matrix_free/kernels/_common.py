@@ -58,38 +58,18 @@ HEADER_PRELUDE = r"""
 #define SY_E 25
 #endif
 
-// Exact 1D reference matrices on [0, 1] for Q1 (DEG=1) and Q2 (DEG=2):
+// Exact 1D reference mass matrix on [0, 1] for Q1 (DEG=1) and Q2 (DEG=2):
 //   M1[a][b] = int_0^1 L_a(xi) L_b(xi) dxi
-//   K1[a][b] = int_0^1 L_a'(xi) L_b'(xi) dxi
-//   G1[a][b] = int_0^1 L_a(xi) L_b'(xi) dxi
 #if DEG == 1
 __device__ __constant__ REAL c_M1[2][2] = {
     {(REAL)(1.0 / 3.0), (REAL)(1.0 / 6.0)},
     {(REAL)(1.0 / 6.0), (REAL)(1.0 / 3.0)}
-};
-__device__ __constant__ REAL c_K1[2][2] = {
-    {(REAL)(1.0), (REAL)(-1.0)},
-    {(REAL)(-1.0), (REAL)(1.0)}
-};
-__device__ __constant__ REAL c_G1[2][2] = {
-    {(REAL)(-0.5), (REAL)(0.5)},
-    {(REAL)(-0.5), (REAL)(0.5)}
 };
 #else
 __device__ __constant__ REAL c_M1[3][3] = {
     {(REAL)(4.0 / 30.0), (REAL)(2.0 / 30.0), (REAL)(-1.0 / 30.0)},
     {(REAL)(2.0 / 30.0), (REAL)(16.0 / 30.0), (REAL)(2.0 / 30.0)},
     {(REAL)(-1.0 / 30.0), (REAL)(2.0 / 30.0), (REAL)(4.0 / 30.0)}
-};
-__device__ __constant__ REAL c_K1[3][3] = {
-    {(REAL)(7.0 / 3.0), (REAL)(-8.0 / 3.0), (REAL)(1.0 / 3.0)},
-    {(REAL)(-8.0 / 3.0), (REAL)(16.0 / 3.0), (REAL)(-8.0 / 3.0)},
-    {(REAL)(1.0 / 3.0), (REAL)(-8.0 / 3.0), (REAL)(7.0 / 3.0)}
-};
-__device__ __constant__ REAL c_G1[3][3] = {
-    {(REAL)(-3.0 / 6.0), (REAL)(4.0 / 6.0), (REAL)(-1.0 / 6.0)},
-    {(REAL)(-4.0 / 6.0), (REAL)(0.0), (REAL)(4.0 / 6.0)},
-    {(REAL)(1.0 / 6.0), (REAL)(-4.0 / 6.0), (REAL)(3.0 / 6.0)}
 };
 #endif
 
@@ -316,6 +296,24 @@ __device__ __forceinline__ REAL contract_1d_x_row(
     return acc;
 }
 
+// 1D consistent mass contraction on already-physical row values (e.g. au2_iface).
+__device__ __forceinline__ REAL contract_1d_x_row_raw(
+    const REAL* __restrict__ arow, int i, int nx, REAL hx
+) {
+    const int ex_lo = (i % DEG == 0) ? ((i > 0) ? (i / DEG - 1) : 0) : (i / DEG);
+    const int ex_hi = (i % DEG == 0) ? ((i / DEG < nx) ? (i / DEG) : (nx - 1)) : (i / DEG);
+    REAL acc = (REAL)0.0;
+    for (int ex = ex_lo; ex <= ex_hi; ++ex) {
+        const int base = ex * DEG;
+        const int ax = i - base;
+        REAL s = (REAL)0.0;
+        #pragma unroll
+        for (int bx = 0; bx < P1; ++bx) s += c_M1[ax][bx] * arow[base + bx];
+        acc += hx * s;
+    }
+    return acc;
+}
+
 #if HAS_F_DIR
 __device__ __forceinline__ REAL contract_1d_x_row_masked(
     const REAL* __restrict__ field_row,
@@ -344,4 +342,419 @@ __device__ __forceinline__ REAL contract_1d_x_row_masked(
     return acc;
 }
 #endif
+"""
+
+SOLID_TWO_PASS_BODY = r"""
+    __shared__ REAL sh_f1[SY][SX];
+    __shared__ REAL sh_f2[SY][SX];
+    __shared__ REAL sh_r1[BY][BX];
+    __shared__ REAL sh_r2[BY][BX];
+#if HAS_S_VISCO || HAS_S_GX || HAS_S_GY
+    __shared__ int blk_has_damp;
+#endif
+
+    const int tid = threadIdx.x;
+    const int tx = tid & TILE_TX_MASK;
+    const int ty = tid >> TILE_TY_SHIFT;
+    const int i0 = blockIdx.x * BX;
+    const int j0 = blockIdx.y * BY;
+    const int i_end = (i0 + BX < Nx) ? (i0 + BX - 1) : (Nx - 1);
+    const int j_end = (j0 + BY < Ny_s) ? (j0 + BY - 1) : (Ny_s - 1);
+
+    const int ex_b0 = (i0 % DEG == 0) ? ((i0 > 0) ? (i0 / DEG - 1) : 0) : (i0 / DEG);
+    const int ex_b1 = (i_end % DEG == 0) ? ((i_end / DEG < nx) ? (i_end / DEG) : (nx - 1)) : (i_end / DEG);
+    const int ey_b0 = cell_lo[j0];
+    const int ey_b1 = cell_hi[j_end];
+    const int n_cx = ex_b1 - ex_b0 + 1;
+    const int n_cy = ey_b1 - ey_b0 + 1;
+
+    const int x_min = ex_b0 * DEG;
+    const int x_max = ex_b1 * DEG + DEG;
+    const int y_min = cell_node_base[ey_b0];
+    const int y_max = cell_node_base[ey_b1] + DEG;
+    const int load_nx = x_max - x_min + 1;
+    const int load_ny = y_max - y_min + 1;
+
+#if HAS_S_VISCO || HAS_S_GX || HAS_S_GY
+    const int sp_active = (alpha_sp != (REAL)0.0 || beta_sp != (REAL)0.0);
+    if (tid == 0) {
+        int hd = 0;
+        if (has_any_damping) {
+#if HAS_S_VISCO || HAS_S_GY
+            for (int ey = ey_b0; ey <= ey_b1; ++ey) {
+                if (
+#if HAS_S_VISCO
+                    cell_has_visco[ey]
+#else
+                    0
+#endif
+                    ||
+#if HAS_S_GY
+                    (sp_active && cell_has_gy[ey])
+#else
+                    0
+#endif
+                ) {
+                    hd = 1;
+                    break;
+                }
+            }
+#endif
+#if HAS_S_GX
+            if (!hd && sp_active) {
+                for (int ex = ex_b0; ex <= ex_b1; ++ex) {
+                    if (col_has_gx[ex]) {
+                        hd = 1;
+                        break;
+                    }
+                }
+            }
+#endif
+        }
+        blk_has_damp = hd;
+    }
+#endif
+    for (int ly = ty; ly < load_ny; ly += TILE_NY) {
+        const int gy = y_min + ly;
+        const REAL inv_y = inv_sqrt_wy_s[gy];
+        const int roff = gy * Nx + x_min;
+        for (int lx = tx; lx < load_nx; lx += TILE_NX) {
+            const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
+            sh_f1[ly][lx] = U1_in[roff + lx] * inv_s;
+            sh_f2[ly][lx] = U2_in[roff + lx] * inv_s;
+        }
+    }
+    for (int oy = ty; oy < BY; oy += TILE_NY) {
+        for (int ox = tx; ox < BX; ox += TILE_NX) {
+            sh_r1[oy][ox] = (REAL)0.0;
+            sh_r2[oy][ox] = (REAL)0.0;
+        }
+    }
+    __syncthreads();
+
+    // Pass 1: Elastic stiffness K_s * u
+    for (int cy_base = 0; cy_base < n_cy; cy_base += TILE_NY) {
+        const int cy = cy_base + ty;
+        const int in_cell = (cy < n_cy && tx < n_cx);
+        int ey = 0, ybase = 0, xbase = 0;
+        REAL loc_r1[P1][P1], loc_r2[P1][P1];
+        if (in_cell) {
+            ey = ey_b0 + cy;
+            const int ex = ex_b0 + tx;
+            ybase = cell_node_base[ey];
+            xbase = ex * DEG;
+            #pragma unroll
+            for (int ay = 0; ay < P1; ++ay) {
+                #pragma unroll
+                for (int ax = 0; ax < P1; ++ax) {
+                    loc_r1[ay][ax] = (REAL)0.0;
+                    loc_r2[ay][ax] = (REAL)0.0;
+                }
+            }
+            const int doff = ey * 6;
+            cell_solid_ref_add(
+                sh_f1, sh_f2, ybase - y_min, xbase - x_min,
+                hx, cell_hy[ey],
+                cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
+                cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
+                loc_r1, loc_r2
+            );
+        }
+        scatter_solid_2color(
+            loc_r1, loc_r2, in_cell, in_cell, ey, ybase, xbase,
+            tx, n_cx, i0, j0, sh_r1, sh_r2
+        );
+    }
+
+#if HAS_S_VISCO || HAS_S_GX || HAS_S_GY
+    // Pass 2: Damping D_s * v (compiled only for enabled terms, skipped on undamped blocks)
+    if (blk_has_damp) {
+        for (int ly = ty; ly < load_ny; ly += TILE_NY) {
+            const int gy = y_min + ly;
+            const REAL inv_y = inv_sqrt_wy_s[gy];
+            const int roff = gy * Nx + x_min;
+            for (int lx = tx; lx < load_nx; lx += TILE_NX) {
+                const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
+                sh_f1[ly][lx] = V1_in[roff + lx] * inv_s;
+                sh_f2[ly][lx] = V2_in[roff + lx] * inv_s;
+            }
+        }
+        __syncthreads();
+
+        for (int cy_base = 0; cy_base < n_cy; cy_base += TILE_NY) {
+            const int cy = cy_base + ty;
+            const int in_cell = (cy < n_cy && tx < n_cx);
+            int active = 0;
+            int ey = 0, ybase = 0, xbase = 0;
+            REAL loc_r1[P1][P1], loc_r2[P1][P1];
+            if (in_cell) {
+                ey = ey_b0 + cy;
+                const int ex = ex_b0 + tx;
+                ybase = cell_node_base[ey];
+                xbase = ex * DEG;
+#if HAS_S_VISCO
+                const int h_visco = (int)cell_has_visco[ey];
+#else
+                const int h_visco = 0;
+#endif
+#if HAS_S_GX
+                const int h_gx = (sp_active && col_has_gx[ex]);
+#else
+                const int h_gx = 0;
+#endif
+#if HAS_S_GY
+                const int h_gy = (sp_active && cell_has_gy[ey]);
+#else
+                const int h_gy = 0;
+#endif
+                if (h_visco || h_gx || h_gy) {
+                    active = 1;
+                    const int ly0 = ybase - y_min;
+                    const int lx0 = xbase - x_min;
+                    const REAL hy = cell_hy[ey];
+                    const int doff = ey * 6;
+                    #pragma unroll
+                    for (int ay = 0; ay < P1; ++ay) {
+                        #pragma unroll
+                        for (int ax = 0; ax < P1; ++ax) {
+                            loc_r1[ay][ax] = (REAL)0.0;
+                            loc_r2[ay][ax] = (REAL)0.0;
+                        }
+                    }
+#if HAS_S_VISCO
+                    if (h_visco) {
+                        cell_solid_ref_add(
+                            sh_f1, sh_f2, ly0, lx0, hx, hy,
+                            cell_Dv[doff + 0], cell_Dv[doff + 1], cell_Dv[doff + 2],
+                            cell_Dv[doff + 3], cell_Dv[doff + 4], cell_Dv[doff + 5],
+                            loc_r1, loc_r2
+                        );
+                    }
+#endif
+#if HAS_S_GX
+                    if (h_gx) {
+                        cell_solid_xsp_add(
+                            sh_f1, sh_f2, ly0, lx0, sx_m, sx_k, sx_g, ex * P1 * P1,
+                            hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
+                            cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
+                            cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
+                            loc_r1, loc_r2
+                        );
+                    }
+#endif
+#if HAS_S_GY
+                    if (h_gy) {
+                        cell_solid_ysp_add(
+                            sh_f1, sh_f2, ly0, lx0, sy_m, sy_k, sy_g, ey * P1 * P1,
+                            hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
+                            cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
+                            cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
+                            loc_r1, loc_r2
+                        );
+                    }
+#endif
+                }
+            }
+            scatter_solid_2color(
+                loc_r1, loc_r2, in_cell, active, ey, ybase, xbase,
+                tx, n_cx, i0, j0, sh_r1, sh_r2
+            );
+        }
+    }
+#endif
+"""
+
+FLUID_TWO_PASS_BODY = r"""
+    __shared__ REAL sh_f[SY][SX];
+    __shared__ REAL sh_r[BY][BX];
+    __shared__ int blk_has_damp;
+
+    const int tid = threadIdx.x;
+    const int tx = tid & TILE_TX_MASK;
+    const int ty = tid >> TILE_TY_SHIFT;
+    const int i0 = blockIdx.x * BX;
+    const int j0 = blockIdx.y * BY;
+    const int i_end = (i0 + BX < Nx) ? (i0 + BX - 1) : (Nx - 1);
+    const int j_end = (j0 + BY < Ny_f) ? (j0 + BY - 1) : (Ny_f - 1);
+
+    const int ex_b0 = (i0 % DEG == 0) ? ((i0 > 0) ? (i0 / DEG - 1) : 0) : (i0 / DEG);
+    const int ex_b1 = (i_end % DEG == 0) ? ((i_end / DEG < nx) ? (i_end / DEG) : (nx - 1)) : (i_end / DEG);
+    const int ey_b0 = cell_lo[j0];
+    const int ey_b1 = cell_hi[j_end];
+    const int n_cx = ex_b1 - ex_b0 + 1;
+    const int n_cy = ey_b1 - ey_b0 + 1;
+
+    const int x_min = ex_b0 * DEG;
+    const int x_max = ex_b1 * DEG + DEG;
+    const int y_min = cell_node_base[ey_b0];
+    const int y_max = cell_node_base[ey_b1] + DEG;
+    const int load_nx = x_max - x_min + 1;
+    const int load_ny = y_max - y_min + 1;
+
+    const int sp_active = (alpha_sp != (REAL)0.0 || beta_sp != (REAL)0.0);
+    if (tid == 0) {
+        int hd = 0;
+        if (has_any_damping) {
+            for (int ey = ey_b0; ey <= ey_b1; ++ey) {
+                if ((sp_active && cell_has_gy[ey])
+#if HAS_F_RAD
+                    || (ex_b0 == 0 && rad_left[ey] != (REAL)0.0)
+                    || (ex_b1 == nx - 1 && rad_right[ey] != (REAL)0.0)
+#endif
+                ) {
+                    hd = 1;
+                    break;
+                }
+            }
+            if (!hd && sp_active) {
+                for (int ex = ex_b0; ex <= ex_b1; ++ex) {
+                    if (col_has_gx[ex]) {
+                        hd = 1;
+                        break;
+                    }
+                }
+            }
+        }
+        blk_has_damp = hd;
+    }
+    for (int ly = ty; ly < load_ny; ly += TILE_NY) {
+        const int gy = y_min + ly;
+        const REAL inv_y = inv_sqrt_wy_p[gy];
+        const int roff = gy * Nx + x_min;
+        for (int lx = tx; lx < load_nx; lx += TILE_NX) {
+            const int off = roff + lx;
+#if HAS_F_DIR
+            sh_f[ly][lx] = free_mask[off]
+                ? (P_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y))
+                : (REAL)0.0;
+#else
+            sh_f[ly][lx] = P_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y);
+#endif
+        }
+    }
+    for (int oy = ty; oy < BY; oy += TILE_NY) {
+        for (int ox = tx; ox < BX; ox += TILE_NX) {
+            sh_r[oy][ox] = (REAL)0.0;
+        }
+    }
+    __syncthreads();
+
+    // Pass 1: Fluid stiffness K_p * p
+    for (int cy_base = 0; cy_base < n_cy; cy_base += TILE_NY) {
+        const int cy = cy_base + ty;
+        const int in_cell = (cy < n_cy && tx < n_cx);
+        int ey = 0, ybase = 0, xbase = 0;
+        REAL loc_r[P1][P1];
+        if (in_cell) {
+            ey = ey_b0 + cy;
+            const int ex = ex_b0 + tx;
+            ybase = cell_node_base[ey];
+            xbase = ex * DEG;
+            const REAL hy = cell_hy[ey];
+            const REAL inv_rho = cell_inv_rho[ey];
+            cell_fluid_ref_set(
+                sh_f, ybase - y_min, xbase - x_min,
+                (hy / hx) * inv_rho, (hx / hy) * inv_rho,
+                loc_r
+            );
+        }
+        scatter_fluid_2color(
+            loc_r, in_cell, in_cell, ey, ybase, xbase,
+            tx, n_cx, i0, j0, sh_r
+        );
+    }
+
+    // Pass 2: Fluid damping D_p * w (sponges + vertical radiation), skipped on interior blocks
+    if (blk_has_damp) {
+        for (int ly = ty; ly < load_ny; ly += TILE_NY) {
+            const int gy = y_min + ly;
+            const REAL inv_y = inv_sqrt_wy_p[gy];
+            const int roff = gy * Nx + x_min;
+            for (int lx = tx; lx < load_nx; lx += TILE_NX) {
+                const int off = roff + lx;
+#if HAS_F_DIR
+                sh_f[ly][lx] = free_mask[off]
+                    ? (W_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y))
+                    : (REAL)0.0;
+#else
+                sh_f[ly][lx] = W_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y);
+#endif
+            }
+        }
+        __syncthreads();
+
+        for (int cy_base = 0; cy_base < n_cy; cy_base += TILE_NY) {
+            const int cy = cy_base + ty;
+            const int in_cell = (cy < n_cy && tx < n_cx);
+            int active = 0;
+            int ey = 0, ybase = 0, xbase = 0;
+            REAL loc_r[P1][P1];
+            if (in_cell) {
+                ey = ey_b0 + cy;
+                const int ex = ex_b0 + tx;
+                ybase = cell_node_base[ey];
+                xbase = ex * DEG;
+                const int h_gx = (sp_active && col_has_gx[ex]);
+                const int h_gy = (sp_active && cell_has_gy[ey]);
+#if HAS_F_RAD
+                const int h_rl = (ex == 0 && rad_left[ey] != (REAL)0.0);
+                const int h_rr = (ex == nx - 1 && rad_right[ey] != (REAL)0.0);
+#else
+                const int h_rl = 0;
+                const int h_rr = 0;
+#endif
+                if (h_gx || h_gy || h_rl || h_rr) {
+                    active = 1;
+                    const int ly0 = ybase - y_min;
+                    const int lx0 = xbase - x_min;
+                    const REAL hy = cell_hy[ey];
+                    const REAL inv_rho = cell_inv_rho[ey];
+                    const REAL beta_hy_hx_ir = beta_sp * (hy / hx) * inv_rho;
+                    const REAL beta_hx_hy_ir = beta_sp * (hx / hy) * inv_rho;
+                    const REAL alpha_mass = alpha_sp * cell_inv_K[ey] * hx * hy;
+                    #pragma unroll
+                    for (int ay = 0; ay < P1; ++ay) {
+                        #pragma unroll
+                        for (int ax = 0; ax < P1; ++ax) loc_r[ay][ax] = (REAL)0.0;
+                    }
+                    if (h_gx) {
+                        cell_fluid_xsp_add(
+                            sh_f, ly0, lx0, sx_m, sx_k, ex * P1 * P1,
+                            alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
+                        );
+                    }
+                    if (h_gy) {
+                        cell_fluid_ysp_add(
+                            sh_f, ly0, lx0, sy_m, sy_k, ey * P1 * P1,
+                            alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
+                        );
+                    }
+#if HAS_F_RAD
+                    if (h_rl) {
+                        const REAL fac = rad_left[ey] * hy;
+                        REAL col[P1], out[P1];
+                        #pragma unroll
+                        for (int by = 0; by < P1; ++by) col[by] = sh_f[ly0 + by][lx0];
+                        apply_M1_arr(col, out);
+                        #pragma unroll
+                        for (int ay = 0; ay < P1; ++ay) loc_r[ay][0] += fac * out[ay];
+                    }
+                    if (h_rr) {
+                        const REAL fac = rad_right[ey] * hy;
+                        REAL col[P1], out[P1];
+                        #pragma unroll
+                        for (int by = 0; by < P1; ++by) col[by] = sh_f[ly0 + by][lx0 + DEG];
+                        apply_M1_arr(col, out);
+                        #pragma unroll
+                        for (int ay = 0; ay < P1; ++ay) loc_r[ay][DEG] += fac * out[ay];
+                    }
+#endif
+                }
+            }
+            scatter_fluid_2color(
+                loc_r, in_cell, active, ey, ybase, xbase,
+                tx, n_cx, i0, j0, sh_r
+            );
+        }
+    }
 """

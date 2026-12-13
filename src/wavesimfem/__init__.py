@@ -242,6 +242,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         detect_available_devices,
         select_device,
     )
+    from wavesimfem.geometry_spec import IrregularGeometrySpec
     from wavesimfem.implicit import ImplicitNewmarkStepper
     from wavesimfem.lamb import separate_fundamentals, write_lamb_report
     from wavesimfem.materials import (
@@ -260,6 +261,15 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         run_matrix_free_simulation,
         solve_matrix_free,
     )
+    from wavesimfem.meshing import (
+        UnstructuredMesh,
+        build_cad_mesh,
+        build_cylinder_in_fluid_mesh,
+        build_irregular_cavity_mesh,
+        build_plate_with_defect_mesh,
+        inspect_mesh,
+        load_msh,
+    )
     from wavesimfem.numerics import (
         RK4_STABILITY_RADIUS,
         dispersion_spectrum,
@@ -269,6 +279,14 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         validate_tensor,
     )
     from wavesimfem.reporting import set_verbosity
+    from wavesimfem.scattering import (
+        faran_cylinder_modal_coefficients,
+        faran_form_function,
+        faran_transient_monopole_pressure,
+        polar_directivity,
+        rigid_cylinder_modal_coefficients,
+        subtract_baseline,
+    )
     from wavesimfem.solvers import (
         AcousticSolveResult,
         SolveResult,
@@ -288,10 +306,21 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         SparseWaveOperators,
         assemble_sparse_operators,
         coupled_bounds_from_sparse,
+        coupled_lanczos_bounds_from_sparse,
         node_coordinates,
     )
     from wavesimfem.structure_analysis import reference_dispersion, structure_profile
     from wavesimfem.units import parse_quantity
-    from wavesimfem.vtk_export import StructuredVTKWriter, read_vtr_file
+    from wavesimfem.unstructured_ops import (
+        UnstructuredWaveModel,
+        assemble_unstructured_operators,
+        build_unstructured_model,
+    )
+    from wavesimfem.vtk_export import (
+        StructuredVTKWriter,
+        UnstructuredVTKWriter,
+        read_vtr_file,
+        read_vtu_file,
+    )
     from wavesimfem.wave_reports import write_structure_report
     from wavesimfem.wave_spectra import phase_velocity_spectrum, polarization_spectrum

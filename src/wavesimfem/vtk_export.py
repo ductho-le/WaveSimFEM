@@ -88,6 +88,65 @@ def _encode_zlib_base64(array: np.ndarray, *, level: int = 1) -> str:
     return b64_header + b64_payload
 
 
+class _AppendedBuffer:
+    """Accumulates zlib+base64 VTK AppendedData blobs and tracks byte offsets."""
+
+    def __init__(self, compression_level: int = 1) -> None:
+        self.compression_level = compression_level
+        self.blobs: list[str] = []
+        self.offset = 0
+
+    def add(self, arr: np.ndarray) -> tuple[str, int]:
+        le_arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("<"))
+        vtk_type = _VTK_TYPE_MAP[le_arr.dtype]
+        blob = _encode_zlib_base64(le_arr, level=self.compression_level)
+        this_off = self.offset
+        self.blobs.append(blob)
+        self.offset += len(blob)
+        return vtk_type, this_off
+
+    def joined(self) -> str:
+        return "_" + "".join(self.blobs)
+
+
+def _open_vtk_appended(path: str | os.PathLike[str], expected_type: str) -> tuple[ET.Element, str]:
+    """Parse a VTK XML file, validate its grid type, and return ``(piece, base64_stream)``."""
+    root = ET.parse(path).getroot()
+    if root.tag != "VTKFile" or root.attrib.get("type") != expected_type:
+        raise ValueError(f"Not a VTK {expected_type} XML file: {path}")
+    appended = root.find("AppendedData")
+    if appended is None or appended.text is None:
+        raise ValueError(f"Missing AppendedData block in {expected_type} file")
+    text = appended.text.strip()
+    if not text.startswith("_"):
+        raise ValueError("AppendedData block must begin with '_'")
+    piece = root.find(f"./{expected_type}/Piece")
+    if piece is None:
+        raise ValueError(f"Missing {expected_type}/Piece element")
+    return piece, text[1:]
+
+
+def _decode_data_arrays(piece: ET.Element, xpath: str, stream: str) -> dict[str, np.ndarray]:
+    out: dict[str, np.ndarray] = {}
+    for da in piece.findall(xpath):
+        dt = _VTK_TO_NUMPY[da.attrib["type"]]
+        ncomp = int(da.attrib.get("NumberOfComponents", "1"))
+        arr = _decode_zlib_base64(stream, int(da.attrib["offset"]), dt)
+        if ncomp > 1:
+            arr = arr.reshape(-1, ncomp)
+        out[da.attrib["Name"]] = arr
+    return out
+
+
+def _resolve_vtk_dtype(dtype: str | np.dtype[Any] | type[np.floating[Any]]) -> np.dtype[Any]:
+    dt_norm = dtype.lower().strip() if isinstance(dtype, str) else np.dtype(dtype).name.lower()
+    if dt_norm in ("float32", "single", "f4"):
+        return np.dtype("<f4")
+    if dt_norm in ("float64", "double", "f8"):
+        return np.dtype("<f8")
+    raise ValueError(f"VTK field dtype must be 'float32' or 'float64', got {dtype!r}")
+
+
 def _write_vtr_file(
     path: Path,
     x_coords: np.ndarray,
@@ -101,33 +160,17 @@ def _write_vtr_file(
     ny_pts = len(y_coords)
     extent = f"0 {nx_pts - 1} 0 {ny_pts - 1} 0 0"
     z_coords = np.array([0.0], dtype="<f8")
+    buf = _AppendedBuffer(compression_level)
 
-    blobs: list[str] = []
-    offset = 0
-
-    def _add_array(arr: np.ndarray) -> tuple[str, int]:
-        nonlocal offset
-        le_arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("<"))
-        vtk_type = _VTK_TYPE_MAP[le_arr.dtype]
-        blob = _encode_zlib_base64(le_arr, level=compression_level)
-        this_off = offset
-        blobs.append(blob)
-        offset += len(blob)
-        return vtk_type, this_off
-
-    coord_specs = []
-    for cname, carr in (
-        ("x", x_coords.astype("<f8")),
-        ("y", y_coords.astype("<f8")),
-        ("z", z_coords),
-    ):
-        vtype, off = _add_array(carr)
-        coord_specs.append((cname, vtype, off))
-
-    data_specs = []
-    for name, arr, ncomp in point_arrays:
-        vtype, off = _add_array(arr)
-        data_specs.append((name, vtype, ncomp, off))
+    coord_specs = [
+        (cname, *buf.add(carr))
+        for cname, carr in (
+            ("x", x_coords.astype("<f8")),
+            ("y", y_coords.astype("<f8")),
+            ("z", z_coords),
+        )
+    ]
+    data_specs = [(name, *buf.add(arr), ncomp) for name, arr, ncomp in point_arrays]
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -136,31 +179,27 @@ def _write_vtr_file(
         f'  <RectilinearGrid WholeExtent="{extent}">',
         f'    <Piece Extent="{extent}">',
         "      <Coordinates>",
-    ]
-    for cname, vtype, off in coord_specs:
-        lines.append(
+        *(
             f'        <DataArray type="{vtype}" Name="{cname}" format="appended" offset="{off}"/>'
-        )
-    lines.append("      </Coordinates>")
-    lines.append("      <PointData>")
-    for name, vtype, ncomp, off in data_specs:
-        lines.append(
+            for cname, vtype, off in coord_specs
+        ),
+        "      </Coordinates>",
+        "      <PointData>",
+        *(
             f'        <DataArray type="{vtype}" Name="{name}" NumberOfComponents="{ncomp}" '
             f'format="appended" offset="{off}"/>'
-        )
-    lines.extend(
-        [
-            "      </PointData>",
-            "      <CellData/>",
-            "    </Piece>",
-            "  </RectilinearGrid>",
-            '  <AppendedData encoding="base64">',
-            "_" + "".join(blobs),
-            "  </AppendedData>",
-            "</VTKFile>",
-            "",
-        ]
-    )
+            for name, vtype, off, ncomp in data_specs
+        ),
+        "      </PointData>",
+        "      <CellData/>",
+        "    </Piece>",
+        "  </RectilinearGrid>",
+        '  <AppendedData encoding="base64">',
+        buf.joined(),
+        "  </AppendedData>",
+        "</VTKFile>",
+        "",
+    ]
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
@@ -195,37 +234,10 @@ def _decode_zlib_base64(stream: str, offset: int, np_dtype: np.dtype) -> np.ndar
 
 def read_vtr_file(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Parse and decompress a WaveSimFEM ``.vtr`` RectilinearGrid file."""
-    tree = ET.parse(path)
-    root = tree.getroot()
-    if root.tag != "VTKFile" or root.attrib.get("type") != "RectilinearGrid":
-        raise ValueError(f"Not a VTK RectilinearGrid XML file: {path}")
-    appended = root.find("AppendedData")
-    if appended is None or appended.text is None:
-        raise ValueError("Missing AppendedData block in .vtr file")
-    text = appended.text.strip()
-    if not text.startswith("_"):
-        raise ValueError("AppendedData block must begin with '_'")
-    stream = text[1:]
-
-    piece = root.find("./RectilinearGrid/Piece")
-    if piece is None:
-        raise ValueError("Missing RectilinearGrid/Piece element")
+    piece, stream = _open_vtk_appended(path, "RectilinearGrid")
     extent = [int(v) for v in piece.attrib["Extent"].split()]
-
-    coords: dict[str, np.ndarray] = {}
-    for da in piece.findall("./Coordinates/DataArray"):
-        dt = _VTK_TO_NUMPY[da.attrib["type"]]
-        coords[da.attrib["Name"]] = _decode_zlib_base64(stream, int(da.attrib["offset"]), dt)
-
-    point_data: dict[str, np.ndarray] = {}
-    for da in piece.findall("./PointData/DataArray"):
-        dt = _VTK_TO_NUMPY[da.attrib["type"]]
-        ncomp = int(da.attrib.get("NumberOfComponents", "1"))
-        arr = _decode_zlib_base64(stream, int(da.attrib["offset"]), dt)
-        if ncomp > 1:
-            arr = arr.reshape(-1, ncomp)
-        point_data[da.attrib["Name"]] = arr
-
+    coords = _decode_data_arrays(piece, "./Coordinates/DataArray", stream)
+    point_data = _decode_data_arrays(piece, "./PointData/DataArray", stream)
     return {
         "extent": extent,
         "x": coords["x"],
@@ -249,22 +261,46 @@ def _write_pvd_file(path: Path, entries: list[tuple[float, int, str]]) -> None:
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-class StructuredVTKWriter:
-    """ParaView RectilinearGrid (``.vtr``) + collection (``.pvd``) writer for layered wavefields.
+class _VTKCollectionWriter:
+    """Shared directory, dtype, and PVD lifecycle logic for VTK snapshot writers."""
 
-    Parameters
-    ----------
-    output_dir
-        Directory where ``solid_wavefield.pvd``, ``fluid_pressure.pvd``, and
-        per-snapshot ``vtk_snapshots/*.vtr`` files are written.
-    model
-        Structured layered model defining solid and fluid slabs and coordinates.
-    dtype
-        Field precision for stored point arrays: ``"float32"`` (default, compact
-        ParaView animations) or ``"float64"``.
-    compression_level
-        zlib compression level ``0..9`` (default ``1`` for fast streaming).
-    """
+    def __init__(
+        self,
+        output_dir: str | os.PathLike[str],
+        model: Any,
+        *,
+        dtype: str | np.dtype[Any] | type[np.floating[Any]] = "float32",
+        compression_level: int = 1,
+    ) -> None:
+        self.output_dir = Path(output_dir)
+        self.snap_dir = self.output_dir / "vtk_snapshots"
+        self.model = model
+        self.field_dtype = _resolve_vtk_dtype(dtype)
+        self.compression_level = int(compression_level)
+        self._solid_entries: list[tuple[float, int, str]] = []
+        self._fluid_entries: list[tuple[float, int, str]] = []
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.snap_dir.mkdir(parents=True, exist_ok=True)
+
+    def flush_pvd(self) -> None:
+        """Update master ``.pvd`` collection files on disk."""
+        if self._solid_entries:
+            _write_pvd_file(self.output_dir / "solid_wavefield.pvd", self._solid_entries)
+        if self._fluid_entries:
+            _write_pvd_file(self.output_dir / "fluid_pressure.pvd", self._fluid_entries)
+
+    def close(self) -> None:
+        self.flush_pvd()
+
+    def __enter__(self) -> Any:
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+
+class StructuredVTKWriter(_VTKCollectionWriter):
+    """ParaView RectilinearGrid (``.vtr``) + collection (``.pvd``) writer for layered wavefields."""
 
     def __init__(
         self,
@@ -274,22 +310,8 @@ class StructuredVTKWriter:
         dtype: str | np.dtype[Any] | type[np.floating[Any]] = "float32",
         compression_level: int = 1,
     ) -> None:
-        self.output_dir = Path(output_dir)
-        self.snap_dir = self.output_dir / "vtk_snapshots"
-        self.model = model
-        dt_norm = dtype.lower().strip() if isinstance(dtype, str) else np.dtype(dtype).name.lower()
-        if dt_norm in ("float32", "single", "f4"):
-            self.field_dtype = np.dtype("<f4")
-        elif dt_norm in ("float64", "double", "f8"):
-            self.field_dtype = np.dtype("<f8")
-        else:
-            raise ValueError(f"VTK field dtype must be 'float32' or 'float64', got {dtype!r}")
-        self.compression_level = int(compression_level)
+        super().__init__(output_dir, model, dtype=dtype, compression_level=compression_level)
         self.x_coords, self.y_solid, self.y_fluid = node_coordinates(model)
-        self._solid_entries: list[tuple[float, int, str]] = []
-        self._fluid_entries: list[tuple[float, int, str]] = []
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.snap_dir.mkdir(parents=True, exist_ok=True)
 
     def write_step(
         self,
@@ -348,22 +370,6 @@ class StructuredVTKWriter:
 
         self.flush_pvd()
 
-    def flush_pvd(self) -> None:
-        """Update master ``.pvd`` collection files on disk."""
-        if self._solid_entries:
-            _write_pvd_file(self.output_dir / "solid_wavefield.pvd", self._solid_entries)
-        if self._fluid_entries:
-            _write_pvd_file(self.output_dir / "fluid_pressure.pvd", self._fluid_entries)
-
-    def close(self) -> None:
-        self.flush_pvd()
-
-    def __enter__(self) -> StructuredVTKWriter:
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        self.close()
-
 
 # ---------------------------------------------------------------------------
 # UnstructuredGrid (.vtu / .pvd) Exporter for Irregular 2D Meshes
@@ -384,34 +390,14 @@ def _write_vtu_file(
     conn_flat = np.ascontiguousarray(connectivity.ravel(), dtype="<i8")
     offsets = np.arange(n_loc, (n_cells + 1) * n_loc, n_loc, dtype="<i8")
     types = np.full(n_cells, int(vtk_cell_code), dtype="|u1")
+    buf = _AppendedBuffer(compression_level)
 
-    blobs: list[str] = []
-    offset = 0
-
-    def _add_array(arr: np.ndarray) -> tuple[str, int]:
-        nonlocal offset
-        le_arr = np.ascontiguousarray(arr, dtype=arr.dtype.newbyteorder("<"))
-        vtk_type = _VTK_TYPE_MAP[le_arr.dtype]
-        blob = _encode_zlib_base64(le_arr, level=compression_level)
-        this_off = offset
-        blobs.append(blob)
-        offset += len(blob)
-        return vtk_type, this_off
-
-    pts_type, pts_off = _add_array(points_3d.astype("<f8"))
-    conn_type, conn_off = _add_array(conn_flat)
-    off_type, off_off = _add_array(offsets)
-    typ_type, typ_off = _add_array(types)
-
-    pdata_specs = []
-    for name, arr, ncomp in point_arrays:
-        vtype, off = _add_array(arr)
-        pdata_specs.append((name, vtype, ncomp, off))
-
-    cdata_specs = []
-    for name, arr, ncomp in cell_arrays:
-        vtype, off = _add_array(arr)
-        cdata_specs.append((name, vtype, ncomp, off))
+    pts_type, pts_off = buf.add(points_3d.astype("<f8"))
+    conn_type, conn_off = buf.add(conn_flat)
+    off_type, off_off = buf.add(offsets)
+    typ_type, typ_off = buf.add(types)
+    pdata_specs = [(name, *buf.add(arr), ncomp) for name, arr, ncomp in point_arrays]
+    cdata_specs = [(name, *buf.add(arr), ncomp) for name, arr, ncomp in cell_arrays]
 
     lines = [
         '<?xml version="1.0" encoding="utf-8"?>',
@@ -428,51 +414,33 @@ def _write_vtu_file(
         f'        <DataArray type="{typ_type}" Name="types" format="appended" offset="{typ_off}"/>',
         "      </Cells>",
         "      <PointData>",
+        *(
+            f'        <DataArray type="{vtype}" Name="{name}" NumberOfComponents="{ncomp}" '
+            f'format="appended" offset="{off}"/>'
+            for name, vtype, off, ncomp in pdata_specs
+        ),
+        "      </PointData>",
+        "      <CellData>",
+        *(
+            f'        <DataArray type="{vtype}" Name="{name}" NumberOfComponents="{ncomp}" '
+            f'format="appended" offset="{off}"/>'
+            for name, vtype, off, ncomp in cdata_specs
+        ),
+        "      </CellData>",
+        "    </Piece>",
+        "  </UnstructuredGrid>",
+        '  <AppendedData encoding="base64">',
+        buf.joined(),
+        "  </AppendedData>",
+        "</VTKFile>",
+        "",
     ]
-    for name, vtype, ncomp, off in pdata_specs:
-        lines.append(
-            f'        <DataArray type="{vtype}" Name="{name}" NumberOfComponents="{ncomp}" '
-            f'format="appended" offset="{off}"/>'
-        )
-    lines.append("      </PointData>")
-    lines.append("      <CellData>")
-    for name, vtype, ncomp, off in cdata_specs:
-        lines.append(
-            f'        <DataArray type="{vtype}" Name="{name}" NumberOfComponents="{ncomp}" '
-            f'format="appended" offset="{off}"/>'
-        )
-    lines.extend(
-        [
-            "      </CellData>",
-            "    </Piece>",
-            "  </UnstructuredGrid>",
-            '  <AppendedData encoding="base64">',
-            "_" + "".join(blobs),
-            "  </AppendedData>",
-            "</VTKFile>",
-            "",
-        ]
-    )
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
 def read_vtu_file(path: str | os.PathLike[str]) -> dict[str, Any]:
     """Parse and decompress a WaveSimFEM ``.vtu`` UnstructuredGrid file."""
-    tree = ET.parse(path)
-    root = tree.getroot()
-    if root.tag != "VTKFile" or root.attrib.get("type") != "UnstructuredGrid":
-        raise ValueError(f"Not a VTK UnstructuredGrid XML file: {path}")
-    appended = root.find("AppendedData")
-    if appended is None or appended.text is None:
-        raise ValueError("Missing AppendedData block in .vtu file")
-    text = appended.text.strip()
-    if not text.startswith("_"):
-        raise ValueError("AppendedData block must begin with '_'")
-    stream = text[1:]
-
-    piece = root.find("./UnstructuredGrid/Piece")
-    if piece is None:
-        raise ValueError("Missing UnstructuredGrid/Piece element")
+    piece, stream = _open_vtk_appended(path, "UnstructuredGrid")
     n_pts = int(piece.attrib["NumberOfPoints"])
     n_cells = int(piece.attrib["NumberOfCells"])
 
@@ -482,30 +450,9 @@ def read_vtu_file(path: str | os.PathLike[str]) -> dict[str, Any]:
         stream, int(pts_da.attrib["offset"]), _VTK_TO_NUMPY[pts_da.attrib["type"]]
     ).reshape(n_pts, 3)
 
-    cells: dict[str, np.ndarray] = {}
-    for da in piece.findall("./Cells/DataArray"):
-        cells[da.attrib["Name"]] = _decode_zlib_base64(
-            stream, int(da.attrib["offset"]), _VTK_TO_NUMPY[da.attrib["type"]]
-        )
-
-    point_data: dict[str, np.ndarray] = {}
-    for da in piece.findall("./PointData/DataArray"):
-        dt = _VTK_TO_NUMPY[da.attrib["type"]]
-        ncomp = int(da.attrib.get("NumberOfComponents", "1"))
-        arr = _decode_zlib_base64(stream, int(da.attrib["offset"]), dt)
-        if ncomp > 1:
-            arr = arr.reshape(-1, ncomp)
-        point_data[da.attrib["Name"]] = arr
-
-    cell_data: dict[str, np.ndarray] = {}
-    for da in piece.findall("./CellData/DataArray"):
-        dt = _VTK_TO_NUMPY[da.attrib["type"]]
-        ncomp = int(da.attrib.get("NumberOfComponents", "1"))
-        arr = _decode_zlib_base64(stream, int(da.attrib["offset"]), dt)
-        if ncomp > 1:
-            arr = arr.reshape(-1, ncomp)
-        cell_data[da.attrib["Name"]] = arr
-
+    cells = _decode_data_arrays(piece, "./Cells/DataArray", stream)
+    point_data = _decode_data_arrays(piece, "./PointData/DataArray", stream)
+    cell_data = _decode_data_arrays(piece, "./CellData/DataArray", stream)
     return {
         "n_points": n_pts,
         "n_cells": n_cells,
@@ -518,7 +465,7 @@ def read_vtu_file(path: str | os.PathLike[str]) -> dict[str, Any]:
     }
 
 
-class UnstructuredVTKWriter:
+class UnstructuredVTKWriter(_VTKCollectionWriter):
     """ParaView UnstructuredGrid (``.vtu``) + collection (``.pvd``) writer for irregular 2D meshes."""
 
     def __init__(
@@ -529,17 +476,7 @@ class UnstructuredVTKWriter:
         dtype: str | np.dtype[Any] | type[np.floating[Any]] = "float32",
         compression_level: int = 1,
     ) -> None:
-        self.output_dir = Path(output_dir)
-        self.snap_dir = self.output_dir / "vtk_snapshots"
-        self.model = model
-        dt_norm = dtype.lower().strip() if isinstance(dtype, str) else np.dtype(dtype).name.lower()
-        if dt_norm in ("float32", "single", "f4"):
-            self.field_dtype = np.dtype("<f4")
-        elif dt_norm in ("float64", "double", "f8"):
-            self.field_dtype = np.dtype("<f8")
-        else:
-            raise ValueError(f"VTK field dtype must be 'float32' or 'float64', got {dtype!r}")
-        self.compression_level = int(compression_level)
+        super().__init__(output_dir, model, dtype=dtype, compression_level=compression_level)
         mesh = model.mesh
         self.vtk_cell_code = _CELL_TYPE_TO_VTK[mesh.cell_type]
 
@@ -559,11 +496,6 @@ class UnstructuredVTKWriter:
             self._f_tags = mesh.cell_tags[model.fluid_cells].astype("<i4")
         else:
             self._f_pts = self._f_conn = self._f_tags = None
-
-        self._solid_entries: list[tuple[float, int, str]] = []
-        self._fluid_entries: list[tuple[float, int, str]] = []
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.snap_dir.mkdir(parents=True, exist_ok=True)
 
     def write_step(
         self,
@@ -618,18 +550,3 @@ class UnstructuredVTKWriter:
             self._fluid_entries.append((float(time_val), 0, f"vtk_snapshots/{fname}"))
 
         self.flush_pvd()
-
-    def flush_pvd(self) -> None:
-        if self._solid_entries:
-            _write_pvd_file(self.output_dir / "solid_wavefield.pvd", self._solid_entries)
-        if self._fluid_entries:
-            _write_pvd_file(self.output_dir / "fluid_pressure.pvd", self._fluid_entries)
-
-    def close(self) -> None:
-        self.flush_pvd()
-
-    def __enter__(self) -> UnstructuredVTKWriter:
-        return self
-
-    def __exit__(self, *_exc: Any) -> None:
-        self.close()

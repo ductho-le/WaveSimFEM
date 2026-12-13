@@ -379,3 +379,292 @@ def test_zero_source_direction_and_missing_interior_center_are_rejected():
     pytest.importorskip("gmsh")
     with pytest.raises(ValueError, match=r"requires excitation\.source_center"):
         build_problem(resolved)
+
+
+def test_faran_form_function_rigid_limit_and_transient_edge_cases():
+    import warnings
+
+    from wavesimfem.scattering import (
+        faran_form_function,
+        faran_transient_monopole_pressure,
+        rigid_cylinder_modal_coefficients,
+        subtract_baseline,
+    )
+
+    # Empty frequency list must not crash on np.max
+    empty_f = faran_form_function(
+        np.array([]),
+        np.array([np.pi]),
+        radius=0.005,
+        rho_s=7800.0,
+        c_L=5900.0,
+        c_T=3200.0,
+        rho_f=1000.0,
+        c_f=1500.0,
+    )
+    assert empty_f.shape == (0, 1)
+
+    # High-ka rigid-cylinder backscattering limit: |f_inf(pi)| -> 1.0 (not 2.0)
+    a = 0.01
+    c_f = 1500.0
+    f_hi = np.array([15.0 * c_f / (2.0 * np.pi * a)])
+    f_inf = faran_form_function(
+        f_hi,
+        np.array([np.pi]),
+        radius=a,
+        rho_s=1e8,
+        c_L=1e6,
+        c_T=5e5,
+        rho_f=1000.0,
+        c_f=c_f,
+        n_max=40,
+    )
+    assert abs(f_inf[0, 0]) == pytest.approx(1.0, abs=0.15)
+
+    # Small |ka| high-order modal coefficients stay finite with zero RuntimeWarning
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        coeffs = rigid_cylinder_modal_coefficients(np.array([1e-4 / a]), radius=a, n_max=30)
+    assert np.isfinite(coeffs).all()
+
+    # Transient monopole: damp_ratio=1.0 (no DC Hankel NaN) & nonzero t[0] phase-shift accuracy
+    t_full = np.arange(0, 256) * 1e-7
+    common_kw = dict(
+        source_center=(-0.015, 0.0),
+        excitation_width=0.001,
+        source_amplitude=1.0,
+        source_type="tone_burst",
+        f_center=5e5,
+        n_cycles=3,
+        cylinder_center=(0.0, 0.0),
+        radius=0.003,
+        rho_s=2700.0,
+        c_L=6200.0,
+        c_T=3100.0,
+        rho_f=1000.0,
+        c_f=1500.0,
+        damp_ratio=1.0,
+    )
+    p_inc_full, p_scat_full = faran_transient_monopole_pressure(
+        t_full, np.array([[0.015, 0.0]]), **common_kw
+    )
+    assert np.isfinite(p_inc_full).all() and np.isfinite(p_scat_full).all()
+    assert np.max(np.abs(p_inc_full)) > 0.0 and np.max(np.abs(p_scat_full)) > 0.0
+
+    t_sub = t_full[40:200]
+    p_inc_sub, p_scat_sub = faran_transient_monopole_pressure(
+        t_sub, np.array([[0.015, 0.0]]), **common_kw
+    )
+    np.testing.assert_allclose(
+        p_inc_sub, p_inc_full[40:200], rtol=1e-4, atol=1e-5 * np.max(np.abs(p_inc_full))
+    )
+    np.testing.assert_allclose(
+        p_scat_sub, p_scat_full[40:200], rtol=1e-4, atol=1e-5 * np.max(np.abs(p_scat_full))
+    )
+
+    # Sensor on source rejected cleanly; empty sensor_coords in subtract_baseline doesn't crash
+    with pytest.raises(ValueError, match="source_center"):
+        faran_transient_monopole_pressure(t_full, np.array([[-0.015, 0.0]]), **common_kw)
+    empty_arch = {
+        "times": np.arange(4, dtype=float),
+        "sensor_coords": np.zeros((0, 2)),
+        "sensor_data_pressure": np.zeros((4, 0)),
+    }
+    res_sub = subtract_baseline(empty_arch, empty_arch)
+    assert res_sub["scattered"].shape == (4, 0)
+
+
+@pytest.mark.parametrize("boundary", ["left", "top"])
+def test_unstructured_prescribed_pressure_particle_velocity_explicit_and_implicit(
+    tmp_path, boundary
+):
+    pytest.importorskip("gmsh")
+    base = _plate_config(fluid=True)
+    base["solver"].update(duration=3.0e-6, CFL=0.6, steps_per_period=24)
+    base["structure"]["parametric"].update(length=0.012, thickness=0.006, h_mesh=0.002)
+    base["excitation"].update(
+        source_kind="acoustic_pressure",
+        source_physical_group=boundary,
+        source_amplitude=1e4,
+        source_type="tone_burst",
+        n_cycles=2,
+        f_center=250e3,
+        excitation_width=None,
+    )
+    base["sensors"].update(
+        observable="particle_velocity",
+        points=[[0.006, 0.003], [0.004, 0.003]],
+    )
+    exp_npz, _ = run_simulation(
+        cfg={**base, "output": {"output_dir": str(tmp_path / "exp"), "quick_plot": False}}
+    )
+    imp_cfg = {
+        **base,
+        "solver": {**base["solver"], "type": "implicit"},
+        "output": {"output_dir": str(tmp_path / "imp"), "quick_plot": False},
+    }
+    imp_npz, _ = run_simulation(cfg=imp_cfg)
+    with np.load(exp_npz) as de, np.load(imp_npz) as di:
+        vx_e, vy_e = de["sensor_data_vx"], de["sensor_data_vy"]
+        vx_i, vy_i = di["sensor_data_vx"], di["sensor_data_vy"]
+        assert np.isfinite(vx_e).all() and np.isfinite(vy_e).all()
+        assert np.isfinite(vx_i).all() and np.isfinite(vy_i).all()
+        primary_e = vx_e if boundary == "left" else vy_e
+        primary_i = vx_i if boundary == "left" else vy_i
+        assert float(np.max(np.abs(primary_e))) > 1e-4
+        assert float(np.max(np.abs(primary_i))) > 1e-4
+
+
+def test_cad_unit_scale_ellipse_ry_gt_rx_and_hole_rim_crack(tmp_path):
+    gmsh = pytest.importorskip("gmsh")
+
+    # 1. CAD unit_scale=1e-3 (20mm x 4mm CAD in mm) with mesh_size=0.002m -> h_global=2mm
+    brep = tmp_path / "mm_plate.brep"
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("mm_plate")
+        gmsh.model.occ.addRectangle(0.0, 0.0, 0.0, 20.0, 4.0)
+        gmsh.model.occ.synchronize()
+        gmsh.write(str(brep))
+    finally:
+        gmsh.finalize()
+    mesh_mm = build_cad_mesh(
+        brep,
+        unit_scale=1e-3,
+        element_type="triangle",
+        degree=1,
+        mesh_size=0.002,
+    )
+    assert mesh_mm.quality.bbox == pytest.approx((0.0, 0.02, 0.0, 0.004), abs=1e-9)
+    assert mesh_mm.n_cells < 500  # would blow up to ~1e6 if h_global wasn't divided by unit_scale
+
+    # 2. Elliptical hole with ry > rx builds cleanly with nodes on vertical semiaxis y = cy +- ry
+    mesh_ell = build_plate_with_defect_mesh(
+        length=0.02,
+        thickness=0.01,
+        h_mesh=0.0025,
+        h_defect=0.001,
+        degree=1,
+        element_type="triangle",
+        defect={"type": "hole", "x_center": 0.01, "y_center": 0.005, "rx": 0.001, "ry": 0.002},
+    )
+    assert mesh_ell.n_cells > 0
+    assert np.any(np.linalg.norm(mesh_ell.nodes - (0.01, 0.007), axis=1) < 1e-6)
+    assert np.any(np.linalg.norm(mesh_ell.nodes - (0.01, 0.003), axis=1) < 1e-6)
+
+    # 3. Crack starting on a circular hole rim opens its rim tip under open_tips='auto'
+    crack = CrackSpec("rim_crack", endpoints=((0.012, 0.005), (0.015, 0.005)), open_tips="auto")
+    mesh_rc = build_plate_with_defect_mesh(
+        length=0.02,
+        thickness=0.01,
+        h_mesh=0.0025,
+        h_defect=0.0008,
+        degree=1,
+        element_type="triangle",
+        defect={"type": "hole", "x_center": 0.01, "y_center": 0.005, "radius": 0.002},
+        cracks=(crack,),
+    )
+    c_rim = int(np.sum(np.linalg.norm(mesh_rc.nodes - (0.012, 0.005), axis=1) < 1e-9))
+    c_int = int(np.sum(np.linalg.norm(mesh_rc.nodes - (0.015, 0.005), axis=1) < 1e-9))
+    assert (c_rim, c_int) == (2, 1)
+
+
+def test_unstructured_validation_graded_locator_and_source_units(tmp_path):
+    pytest.importorskip("gmsh")
+
+    # 1. sensors.layout with n_sensors=None falls back cleanly to 32 points (no TypeError)
+    from wavesimfem.geometry_spec import generate_sensor_coordinates
+
+    spec_line = generate_sensor_coordinates(
+        {
+            "sensor_layout": {"type": "line", "start": [0.004, 0.002], "end": [0.016, 0.002]},
+            "n_sensors": None,
+            "sensor_observable": "displacement",
+        }
+    )
+    assert spec_line.coords.shape == (32, 2)
+
+    # 2. Non-mapping acoustic_boundaries rejected
+    bad_ab = _plate_config(fluid=True)
+    bad_ab["excitation"].update(
+        source_kind="acoustic_volume", source_amplitude=1.0, source_center=[0.01, 0.002]
+    )
+    bad_ab["acoustic_boundaries"] = "rigid"
+    with pytest.raises(ValueError, match="must map"):
+        parse_and_resolve_config(custom_cfg=bad_ab)
+
+    # 3. triangle + lumping='gll' rejected
+    bad_gll = _plate_config()
+    bad_gll["mesh"].update(element_type="triangle", lumping="gll")
+    with pytest.raises(ValueError, match=r"gll|GLL"):
+        parse_and_resolve_config(custom_cfg=bad_gll)
+
+    # 4. Conflicting acoustic boundary source + pressure_release on same group rejected
+    bad_bc = _plate_config(fluid=True)
+    bad_bc["excitation"].update(
+        source_kind="acoustic_pressure", source_physical_group="top", source_amplitude=1.0
+    )
+    bad_bc["acoustic_boundaries"] = {"top": "pressure_release"}
+    with pytest.raises(ValueError, match=r"Cannot combine|pressure_release|acoustic"):
+        build_problem(parse_and_resolve_config(custom_cfg=bad_bc))
+
+    # 5. Fluid-named plate_with_defect archives exact source_units for acoustic_volume
+    vol_cfg = _plate_config(fluid=True)
+    vol_cfg["structure"]["regions"][0]["name"] = "water"
+    vol_cfg["excitation"].update(
+        source_kind="acoustic_volume", source_amplitude=1.0, source_center=[0.01, 0.002]
+    )
+    vol_cfg["output"]["output_dir"] = str(tmp_path / "vol_out")
+    npz_path, _ = run_simulation(cfg=vol_cfg)
+    with np.load(npz_path) as data:
+        assert str(data["source_units"]) == "s^-2"
+
+    # 6. Graded mesh sensor inside a coarse cell triggers bbox fallback accurately
+    graded = _plate_config()
+    graded["structure"]["parametric"].update(
+        length=0.04,
+        thickness=0.01,
+        h_mesh=0.006,
+        h_defect=0.0005,
+        defect={"type": "hole", "x_center": 0.005, "y_center": 0.005, "radius": 0.001},
+    )
+    graded["sensors"]["points"] = [[0.009, 0.005], [0.035, 0.005]]
+    model = build_problem(parse_and_resolve_config(custom_cfg=graded))
+    assert model.sensor_coords.shape == (2, 2)
+
+
+def test_unstructured_sponge_orientations_rollers_aniso_and_tight_lanczos():
+    pytest.importorskip("gmsh")
+
+    # Anisotropic + viscoelastic solid with rollers, region sponge, and all source orientations
+    cfg = _plate_config()
+    cfg["structure"]["regions"] = [
+        {
+            "name": "plate",
+            "material_model": "viscoelastic",
+            "rho": 1600.0,
+            "C": [42e9, 10e9, 3.0e9, 14e9, -1.5e9, 6.5e9],
+            "Cv": [50.0, 8.0, 2.0, 15.0, -1.0, 7.0],
+        }
+    ]
+    cfg["mesh"].update(degree=2, element_type="quad")
+    cfg["solid_boundaries"] = {"left": "roller_x", "bottom": "roller_y"}
+    cfg["absorbing_boundaries"] = {
+        "type": "regions",
+        "regions": {"names": ["plate"], "distance_from": "left", "thickness": 0.005},
+        "alpha": 1e4,
+        "beta": 0.0,
+    }
+    for orient in ("normal", "inward_normal", "tangent"):
+        c = {
+            **cfg,
+            "excitation": {**cfg["excitation"], "source_orientation": orient},
+        }
+        model = build_problem(parse_and_resolve_config(custom_cfg=c))
+        ops = assemble_unstructured_operators(model)
+        assert np.linalg.norm(ops.F_s_vec) > 0.0
+        assert ops.D_s.nnz > 0
+        # Chunked A^2 certificate tightens Q2 unstructured dt_limit beyond Gershgorin
+        bnd = coupled_lanczos_bounds_from_sparse(ops)
+        assert bnd["dt_limit"] > bnd["gershgorin_dt_limit"]

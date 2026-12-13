@@ -94,16 +94,7 @@ from wavesimfem.matrix_free.model import (
     _ref_1d_basis as _ref_1d_basis,
 )
 from wavesimfem.matrix_free.runner import (
-    _archive_fields_mf as _archive_fields_mf,
-)
-from wavesimfem.matrix_free.runner import (
-    _publish_results_mf as _publish_results_mf,
-)
-from wavesimfem.matrix_free.runner import (
     _resolve_mf_device as _resolve_mf_device,
-)
-from wavesimfem.matrix_free.runner import (
-    _runtime_record_mf as _runtime_record_mf,
 )
 from wavesimfem.matrix_free.runner import (
     run_matrix_free_simulation,

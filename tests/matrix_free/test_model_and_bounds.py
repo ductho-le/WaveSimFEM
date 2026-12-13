@@ -44,7 +44,7 @@ def test_cuda_kernel_source_generation_sanity(degree, dtype_name):
         "sample_sensors_kernel",
         "sample_velocity_blend_kernel",
         "fluid_energy_cells_kernel",
-        "bump_int_kernel",
+        "bump_counters_kernel",
         "zero_energy_row_kernel",
     ):
         assert f"__global__ void {entry}(" in src
@@ -348,3 +348,52 @@ def test_preflight_estimate_matrix_free_and_central_diff(tmp_path, capsys):
     # Banner displays engine/integrator/step_bound and Lanczos note cleanly
     assert "matrix_free (central_diff, lanczos, single" in banner
     assert "Lanczos spectral bound" in banner
+
+
+def test_matrix_free_bounds_uncoupled_nullspace_dtype_and_mesh_source_guards(tmp_path):
+    from wavesimfem.matrix_free import _lanczos_max_eig, matrix_free_lanczos_bounds
+    from wavesimfem.matrix_free.kernels import get_cuda_source
+
+    # 1. Invalid dtype_name rejected instead of silently generating double
+    with pytest.raises(ValueError, match=r"float32.*float64"):
+        get_cuda_source(2, "single")
+
+    # 2. Lanczos nullspace breakdown falls back to gershgorin_cap instead of returning 0.0
+    A = np.diag([100.0, 0.0, 0.0, 0.0])
+    v0_null = np.array([0.0, 1.0, 0.0, 0.0])
+    assert _lanczos_max_eig(lambda x: A @ x, v0_null, np, gershgorin_cap=120.0) == pytest.approx(
+        120.0
+    )
+
+    # 3. Uncoupled field_layout=True (pure acoustic fluid, g_coupling == 0) uses tight max(sqrt(k), d)
+    cfg_f = parse_and_resolve_config(
+        custom_cfg=_pure_fluid_prescribed_cfg(tmp_path / "pf_rad", degree=2)
+    )
+    m_f = build_matrix_free_model(cfg_f)
+    for bnd in (matrix_free_gershgorin_bounds(m_f), matrix_free_lanczos_bounds(m_f)):
+        assert bnd["coupling"] == 0.0
+        assert bnd["radius"] == pytest.approx(
+            max(math.sqrt(bnd["stiffness"]), bnd["damping"]), rel=1e-13
+        )
+
+    # 4. build_matrix_free_model rejects non-layered mesh_source clearly
+    unstruct_cfg = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+                "parametric": {
+                    "geometry": "plate_with_defect",
+                    "length": 0.02,
+                    "thickness": 0.004,
+                    "h_mesh": 0.003,
+                },
+            },
+            "mesh": {"source": "parametric_defect", "degree": 1},
+            "excitation": {"f_center": 250e3},
+            "sensors": {"observable": "displacement", "points": [[0.01, 0.002]]},
+        }
+    )
+    with pytest.raises(ValueError, match="layered"):
+        build_matrix_free_model(unstruct_cfg)

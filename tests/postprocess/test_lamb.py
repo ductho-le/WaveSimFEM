@@ -357,3 +357,37 @@ def test_lamb_dc_removal_k0_overlap_and_wavenumber_unit(tmp_path, monkeypatch):
     short_report = write_lamb_report(short_archive, output_dir=tmp_path / "short_out", formats=())
     assert "zero_wavenumber_overlap" in short_report["rejected_bins"]
     assert short_report["rejected_bins"]["zero_wavenumber_overlap"] > 0
+
+
+def test_lamb_rejects_custom_mesh_and_handles_sparse_packet_colorbar(tmp_path, monkeypatch):
+    from wavesimfem.lamb import lamb_eligibility_error
+
+    custom_cfg = {
+        "structure_mode": "custom_mesh",
+        "regions": [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+    }
+    assert lamb_eligibility_error(custom_cfg) is not None
+
+    # Sparse localized packet (>99% exact zeros) still gets a positive symmetric colorbar limit
+    clims: list[tuple[float, float]] = []
+
+    def capture(fig, *args, **kwargs):
+        for ax in fig.axes:
+            if ax.get_title() and ax.collections:
+                clims.append(ax.collections[0].get_clim())
+        return []
+
+    monkeypatch.setattr("wavesimfem._plotting.save_figure", capture)
+    archive, _, _ = _report_archive(tmp_path)
+    with np.load(archive) as orig:
+        payload = {k: orig[k] for k in orig.files}
+    sparse = np.zeros_like(payload["sensor_data_y"])
+    sparse[100:103, 5:7] = payload["sensor_data_y"][100:103, 5:7]
+    payload["sensor_data_y"] = sparse
+    payload["sensor_data_x"] = sparse
+    sparse_npz = tmp_path / "sparse.npz"
+    np.savez(sparse_npz, **payload)
+    write_lamb_report(sparse_npz, output_dir=tmp_path / "sparse_out", formats=("png",))
+    # Separation panel colorbars must be strictly symmetric and finite (robust_limit)
+    sep_clims = clims[-4:]
+    assert all(lo < 0.0 < hi and np.isclose(-lo, hi) for lo, hi in sep_clims)

@@ -12,7 +12,7 @@ import math
 import os
 import sys
 from collections.abc import Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +75,7 @@ class UnstructuredMesh:
     physical_groups: dict[str, tuple[int, int]]  # {name: (dim, tag)}
     quality: MeshQualityReport
     source_description: str = ""
+    physical_groups_by_dim: dict[tuple[int, str], int] = field(default_factory=dict)
 
     @property
     def n_nodes(self) -> int:
@@ -86,6 +87,8 @@ class UnstructuredMesh:
 
     def physical_tag(self, name: str, *, dim: int | None = None) -> int:
         """Resolve a Physical Group name (or integer string) to its integer tag."""
+        if dim is not None and (dim, name) in self.physical_groups_by_dim:
+            return int(self.physical_groups_by_dim[(dim, name)])
         if name in self.physical_groups:
             gdim, gtag = self.physical_groups[name]
             if dim is not None and gdim != dim:
@@ -98,17 +101,13 @@ class UnstructuredMesh:
             tag_int = int(name)
         except ValueError:
             avail = sorted(
-                k for k, (d, _) in self.physical_groups.items() if dim is None or d == dim
+                {n for (d, n) in self.physical_groups_by_dim if dim is None or d == dim}
+                | {k for k, (d, _) in self.physical_groups.items() if dim is None or d == dim}
             )
             raise ValueError(
                 f"Unknown Physical Group '{name}' (dim={dim}). Available groups: {avail}"
             ) from None
         return tag_int
-
-    def region_cells(self, name: str) -> np.ndarray:
-        """Return 0-based cell indices belonging to 2D Physical Group ``name``."""
-        tag = self.physical_tag(name, dim=2)
-        return np.flatnonzero(self.cell_tags == tag)
 
     def facet_indices(self, name: str) -> np.ndarray:
         """Return 0-based indices into ``self.facets`` for 1D Physical Group ``name``."""
@@ -216,70 +215,31 @@ def _orient_cells_positive(
     return c, min_jac
 
 
+_NODAL_CHECK_PTS: dict[str, tuple[np.ndarray, np.ndarray]] = {
+    "quad4": (
+        np.array([-1.0, 1.0, 1.0, -1.0], dtype=np.float64),
+        np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float64),
+    ),
+    "quad9": (
+        np.array([-1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], dtype=np.float64),
+        np.array([-1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+    ),
+    "tri6": (
+        np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64),
+        np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64),
+    ),
+}
+
+
 def _nodal_basis_derivatives(cell_type: str) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(dN_dxi, dN_deta)`` evaluated at the element's nodal/GLL check points."""
-    if cell_type == "quad4":
-        xi = np.array([-1.0, 1.0, 1.0, -1.0], dtype=np.float64)
-        eta = np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float64)
-        xm, xp = 1.0 - xi, 1.0 + xi
-        em, ep = 1.0 - eta, 1.0 + eta
-        dxi = 0.25 * np.stack([-em, em, ep, -ep], axis=-1)
-        deta = 0.25 * np.stack([-xm, -xp, xp, xm], axis=-1)
-        return dxi, deta
+    if cell_type not in _NODAL_CHECK_PTS:
+        raise ValueError(f"Unsupported cell_type {cell_type!r}")
+    from wavesimfem.unstructured_ops import eval_reference_basis
 
-    if cell_type == "quad9":
-        pos = (
-            (-1, -1),
-            (1, -1),
-            (1, 1),
-            (-1, 1),
-            (0, -1),
-            (1, 0),
-            (0, 1),
-            (-1, 0),
-            (0, 0),
-        )
-        xi = np.array([p[0] for p in pos], dtype=np.float64)
-        eta = np.array([p[1] for p in pos], dtype=np.float64)
-        lx = {-1: 0.5 * xi * (xi - 1.0), 0: 1.0 - xi * xi, 1: 0.5 * xi * (xi + 1.0)}
-        dlx = {-1: xi - 0.5, 0: -2.0 * xi, 1: xi + 0.5}
-        ly = {-1: 0.5 * eta * (eta - 1.0), 0: 1.0 - eta * eta, 1: 0.5 * eta * (eta + 1.0)}
-        dly = {-1: eta - 0.5, 0: -2.0 * eta, 1: eta + 0.5}
-        dxi = np.stack([dlx[i] * ly[j] for i, j in pos], axis=-1)
-        deta = np.stack([lx[i] * dly[j] for i, j in pos], axis=-1)
-        return dxi, deta
-
-    if cell_type == "tri6":
-        xi = np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64)
-        eta = np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64)
-        l0 = 1.0 - xi - eta
-        l1 = xi
-        l2 = eta
-        dxi = np.stack(
-            [
-                1.0 - 4.0 * l0,
-                4.0 * l1 - 1.0,
-                np.zeros_like(xi),
-                4.0 * (l0 - l1),
-                4.0 * l2,
-                -4.0 * l2,
-            ],
-            axis=-1,
-        )
-        deta = np.stack(
-            [
-                1.0 - 4.0 * l0,
-                np.zeros_like(xi),
-                4.0 * l2 - 1.0,
-                -4.0 * l1,
-                4.0 * l1,
-                4.0 * (l0 - l2),
-            ],
-            axis=-1,
-        )
-        return dxi, deta
-
-    raise ValueError(f"Unsupported cell_type {cell_type!r}")
+    xi, eta = _NODAL_CHECK_PTS[cell_type]
+    _, dxi, deta = eval_reference_basis(cell_type, xi, eta)
+    return dxi, deta
 
 
 def _min_nodal_jacobian(
@@ -323,6 +283,7 @@ def _extract_from_gmsh_model(
     """Extract a standalone pure-NumPy :class:`UnstructuredMesh` from the active Gmsh model."""
     # Gather Physical Groups first
     phys_groups: dict[str, tuple[int, int]] = {}
+    phys_groups_by_dim: dict[tuple[int, str], int] = {}
     phys_entities_2d: dict[int, list[int]] = {}
     phys_entities_1d: dict[int, list[int]] = {}
     for dim, tag in gmsh.model.getPhysicalGroups():
@@ -330,6 +291,7 @@ def _extract_from_gmsh_model(
         if not name:
             name = f"group_{dim}d_{tag}"
         phys_groups[name] = (int(dim), int(tag))
+        phys_groups_by_dim[(int(dim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(dim, tag)]
         if dim == 2:
             phys_entities_2d[int(tag)] = ents
@@ -342,6 +304,8 @@ def _extract_from_gmsh_model(
         raise ValueError("Gmsh mesh contains zero nodes")
     node_tags_arr = np.asarray(node_tags, dtype=np.int64)
     coords_3d = np.asarray(coords_flat, dtype=np.float64).reshape(-1, 3)
+    if not np.isfinite(coords_3d).all():
+        raise ValueError("Gmsh mesh contains non-finite node coordinates")
     if np.max(np.abs(coords_3d[:, 2])) > 1e-6 * max(1.0, float(np.ptp(coords_3d[:, :2]))):
         raise ValueError(
             "Input mesh is not planar 2D (non-negligible z coordinates found); "
@@ -363,6 +327,11 @@ def _extract_from_gmsh_model(
     entity_to_pg2: dict[int, int] = {}
     for ptag, ents in phys_entities_2d.items():
         for ent in ents:
+            if ent in entity_to_pg2 and entity_to_pg2[ent] != ptag:
+                raise ValueError(
+                    f"2D surface entity {ent} belongs to multiple 2D Physical Groups "
+                    f"({entity_to_pg2[ent]} and {ptag}); assign each surface to exactly one region."
+                )
             entity_to_pg2[ent] = ptag
 
     if not entity_to_pg2:
@@ -446,7 +415,7 @@ def _extract_from_gmsh_model(
 
     cells, elem_jac = _orient_cells_positive(nodes, cells, cell_type)
     min_jac = _min_nodal_jacobian(nodes, cells, cell_type, elem_jac)
-    if min_jac <= 0.0:
+    if not np.isfinite(min_jac) or min_jac <= 0.0:
         raise ValueError(f"Degenerate or inverted 2D element detected (min Jacobian={min_jac:g})")
 
     h_min, h_max = _edge_lengths(nodes, cells, cell_type)
@@ -479,6 +448,7 @@ def _extract_from_gmsh_model(
         physical_groups=phys_groups,
         quality=quality,
         source_description=source_description,
+        physical_groups_by_dim=phys_groups_by_dim,
     )
 
 
@@ -604,9 +574,11 @@ def _prepare_imported_cracks(
             boundary_counts[curve] = boundary_counts.get(curve, 0) + 1
     for curve, count in boundary_counts.items():
         if count == 1:
-            exterior_points.update(
-                abs(t) for d, t in gmsh.model.getBoundary([(1, curve)], oriented=False) if d == 0
-            )
+            # Use downward adjacencies rather than getBoundary so closed periodic
+            # boundary curves (e.g., circular/elliptical holes) still expose their
+            # seam vertex instead of cancelling it to an empty boundary.
+            _, down_points = gmsh.model.getAdjacencies(1, curve)
+            exterior_points.update(int(abs(t)) for t in down_points)
     result = []
     for crack in cracks:
         group = crack.physical_group or crack.name
@@ -851,7 +823,9 @@ def build_cad_mesh(
             gmsh.model.addPhysicalGroup(1, curve_map[line], name=crack.name)
         crack_args = _prepare_imported_cracks(gmsh, cracks, unit_scale=unit_scale)
 
-        _configure_gmsh_meshing(gmsh, element_type=element_type, degree=degree, h_global=mesh_size)
+        _configure_gmsh_meshing(
+            gmsh, element_type=element_type, degree=degree, h_global=mesh_size / unit_scale
+        )
         _generate_and_optimize_2d_mesh(gmsh, degree=degree)
         _apply_cracks_plugin(gmsh, crack_args)
         gmsh.model.mesh.renumberNodes()
@@ -1081,7 +1055,11 @@ def build_plate_with_defect_mesh(
                 y_c = float(defect.get("y_center", 0.5 * H))
                 rx = float(defect.get("radius", defect.get("rx")))
                 ry = float(defect.get("ry", rx))
-                cutter = occ.addDisk(x_c, y_c, 0.0, rx, ry)
+                if ry > rx:
+                    cutter = occ.addDisk(x_c, y_c, 0.0, ry, rx)
+                    occ.rotate([(2, cutter)], x_c, y_c, 0.0, 0.0, 0.0, 1.0, 0.5 * math.pi)
+                else:
+                    cutter = occ.addDisk(x_c, y_c, 0.0, rx, ry)
                 out, _ = occ.cut(plate_surfs, [(2, cutter)])
                 plate_surfs = [(d, t) for d, t in out if d == 2]
                 defect_focus_pt = (x_c, y_c)
@@ -1091,7 +1069,11 @@ def build_plate_with_defect_mesh(
                 y_c = float(defect.get("y_center", 0.5 * H))
                 rx = float(defect.get("radius", defect.get("rx")))
                 ry = float(defect.get("ry", rx))
-                inc = occ.addDisk(x_c, y_c, 0.0, rx, ry)
+                if ry > rx:
+                    inc = occ.addDisk(x_c, y_c, 0.0, ry, rx)
+                    occ.rotate([(2, inc)], x_c, y_c, 0.0, 0.0, 0.0, 1.0, 0.5 * math.pi)
+                else:
+                    inc = occ.addDisk(x_c, y_c, 0.0, rx, ry)
                 out, out_map = occ.fragment(plate_surfs, [(2, inc)])
                 inc_tags_set = {t for d, t in out_map[1] if d == 2}
                 inc_surfs = sorted(inc_tags_set)
@@ -1165,28 +1147,11 @@ def build_plate_with_defect_mesh(
             if clist:
                 gmsh.model.addPhysicalGroup(1, clist, name=bname)
 
-        # Prepare crack physical groups and explicitly opened endpoint groups.
-        crack_plugin_args: list[tuple[str, int, tuple[int, ...]]] = []
-        for (cname, p0, p1, open_tips), ctags in zip(
-            crack_entries, mapped_crack_curves, strict=True
-        ):
-            cpg = gmsh.model.addPhysicalGroup(1, ctags, name=cname)
-            # Identify vertex tags at p0 and p1
-            boundary_pts = gmsh.model.getBoundary([(1, ct) for ct in ctags], combined=True)
-            tip_tags: list[int] = []
-            for _, ptag in boundary_pts:
-                px, py, _ = gmsh.model.getValue(0, ptag, [])
-                on_ext = abs(px) < tol or abs(px - L) < tol or abs(py) < tol or abs(py - H) < tol
-                is_start = math.hypot(px - p0[0], py - p0[1]) < 10.0 * tol
-                is_end = math.hypot(px - p1[0], py - p1[1]) < 10.0 * tol
-                if (
-                    (open_tips == "auto" and on_ext)
-                    or open_tips == "both"
-                    or (open_tips == "start" and is_start)
-                    or (open_tips == "end" and is_end)
-                ):
-                    tip_tags.append(ptag)
-            crack_plugin_args.append((cname, int(cpg), tuple(tip_tags)))
+        # Prepare crack physical groups and select genuinely exterior tips via topology
+        # (including mouths on hole rims and notch walls, not just the outer rectangle).
+        for (cname, _, _, _), ctags in zip(crack_entries, mapped_crack_curves, strict=True):
+            gmsh.model.addPhysicalGroup(1, ctags, name=cname)
+        crack_plugin_args = _prepare_imported_cracks(gmsh, cracks)
 
         # Sizing field: refined near defect/crack, uniform h_mesh elsewhere
         if defect_focus_pt is not None:
@@ -1352,7 +1317,7 @@ def build_mesh_from_spec(
             save_msh_path=save_path,
         )
     if geom == "plate_with_defect":
-        solid_names = [r.name for r in spec.regions if not r.material.get("is_acoustic")]
+        region_names = [r.name for r in spec.regions]
         return build_plate_with_defect_mesh(
             length=float(p["length"]),
             thickness=float(p["thickness"]),
@@ -1362,8 +1327,8 @@ def build_mesh_from_spec(
             cracks=spec.cracks,
             element_type=spec.element_type,
             degree=spec.degree,
-            solid_name=solid_names[0] if solid_names else "plate",
-            inclusion_name=solid_names[1] if len(solid_names) > 1 else "inclusion",
+            solid_name=region_names[0] if region_names else "plate",
+            inclusion_name=region_names[1] if len(region_names) > 1 else "inclusion",
             save_msh_path=save_path,
         )
     if geom == "irregular_cavity":

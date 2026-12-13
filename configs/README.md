@@ -411,7 +411,7 @@ free-plate Lamb references, halfspace Rayleigh/polarization comparisons,
 layered-ground wavelength/thickness, viscoelastic spatial-decay fits, or
 solid–fluid sound-line comparisons. Qualified measurements, exclusion reasons
 and physical references accompany the figures in CSV, JSON and NPZ files.
-The [main output artifacts guide](../README.md#-output-artifacts)
+The [main output artifacts guide](../README.md#files-in-the-output-directory)
 describes the sampling checks and limits of each measurement.
 
 Examples 03–06 enable the receiver report in `postprocess`. Example 01 uses the

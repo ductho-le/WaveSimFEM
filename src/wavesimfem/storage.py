@@ -51,11 +51,8 @@ def atomic_output(path: str | os.PathLike[str], *, binary: bool = False) -> Iter
     fd, name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
     stream: BinaryIO | TextIO | None = None
     try:
-        mode = _output_mode(target)
         if hasattr(os, "fchmod"):
-            os.fchmod(fd, mode)
-        else:  # pragma: no cover - non-POSIX fallback
-            os.chmod(name, mode)
+            os.fchmod(fd, _output_mode(target))
         stream = os.fdopen(fd, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
         with stream:
             yield stream

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from wavesimfem._launcher import main
+from wavesimfem.cli import main
 
 if __name__ == "__main__":
     main()

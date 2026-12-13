@@ -82,7 +82,6 @@ class MatrixFreeCPUExecutor:
     ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
         """Compute energy-scaled accelerations ``(a1, a2, ap)`` for one RK4 stage."""
         m = self.model
-        self.used_cuda_graphs = False
         dt_t = self.dtype
         a1 = a2 = ap = None
         au2_phys_ifaces: dict[int, np.ndarray] = {}
@@ -135,10 +134,10 @@ class MatrixFreeCPUExecutor:
             s0 = dt_t.type(s_row[0])
             if self._load_p0 is not None and s0 != 0.0:
                 ap = ap + s0 * self._load_p0
-            if len(s_row) > 2 and self._load_dp is not None:
-                s2 = dt_t.type(s_row[2])
-                if s2 != 0.0:
-                    ap = ap + s2 * self._load_dp
+            if len(s_row) > 1 and self._load_dp is not None:
+                s1 = dt_t.type(s_row[1])
+                if s1 != 0.0:
+                    ap = ap + s1 * self._load_dp
             ap *= self._free_p
 
         return a1, a2, ap
@@ -258,6 +257,32 @@ class MatrixFreeCPUExecutor:
             ek += 0.5 * float(np.sum(I_cells * kp_cells))
         return ep, ek
 
+    def _emit_vtk_snapshot(
+        self,
+        vtk_writer: Any | None,
+        step_now: int,
+        dt: float,
+        gk_val: float,
+        u1: np.ndarray | None,
+        u2: np.ndarray | None,
+        v1: np.ndarray | None,
+        v2: np.ndarray | None,
+        p: np.ndarray | None,
+    ) -> None:
+        if vtk_writer is None:
+            return
+        u1_p = (u1 * self._inv_s) if u1 is not None else None
+        u2_p = (u2 * self._inv_s) if u2 is not None else None
+        v1_p = (v1 * self._inv_s) if v1 is not None else None
+        v2_p = (v2 * self._inv_s) if v2 is not None else None
+        if p is not None:
+            p_p = p * self._inv_p
+            if self.model.pres_field is not None and gk_val != 0.0:
+                p_p = p_p + gk_val * self.model.pres_field
+        else:
+            p_p = None
+        vtk_writer.write_step(step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p)
+
     def run(
         self,
         dt: float,
@@ -271,6 +296,7 @@ class MatrixFreeCPUExecutor:
         log_func: Callable[[str], None] | None = None,
         vtk_writer: Any | None = None,
         save_every: int = 1,
+        initial_p: np.ndarray | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
         """Run explicit time integration (``'rk4'`` or ``'central_diff'``) on CPU."""
         if integrator == "central_diff":
@@ -284,6 +310,7 @@ class MatrixFreeCPUExecutor:
                 log_func=log_func,
                 vtk_writer=vtk_writer,
                 save_every=save_every,
+                initial_p=initial_p,
             )
         if integrator != "rk4":
             raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
@@ -311,6 +338,9 @@ class MatrixFreeCPUExecutor:
         v1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
         v2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
         p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        if initial_p is not None and p is not None:
+            p_phys = np.asarray(initial_p, dtype=dt_t).reshape(m.Ny_f, m.Nx)
+            p[:] = p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
         w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
 
@@ -323,24 +353,7 @@ class MatrixFreeCPUExecutor:
         if record_energy and m.Ny_f > 0:
             fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
 
-        def _emit_vtk(step_now: int, gk_val: float) -> None:
-            if vtk_writer is None:
-                return
-            u1_p = (u1 * self._inv_s) if u1 is not None else None
-            u2_p = (u2 * self._inv_s) if u2 is not None else None
-            v1_p = (v1 * self._inv_s) if v1 is not None else None
-            v2_p = (v2 * self._inv_s) if v2 is not None else None
-            if p is not None:
-                p_p = p * self._inv_p
-                if m.pres_field is not None and gk_val != 0.0:
-                    p_p = p_p + gk_val * m.pres_field
-            else:
-                p_p = None
-            vtk_writer.write_step(
-                step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p
-            )
-
-        _emit_vtk(0, g0)
+        self._emit_vtk_snapshot(vtk_writer, 0, dt, g0, u1, u2, v1, v2, p)
         save_every_use = max(1, int(save_every))
         rep = report_every if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
@@ -429,7 +442,7 @@ class MatrixFreeCPUExecutor:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
 
             if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                _emit_vtk(step, gk_step)
+                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, v1, v2, p)
 
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
@@ -450,6 +463,7 @@ class MatrixFreeCPUExecutor:
         self._last_V2 = v2
         self._last_P = p
         self._last_W = w
+        self._last_P_int = p_int
         return times, histories, fluid_energy, loop_seconds
 
     def _run_central_diff(
@@ -464,6 +478,7 @@ class MatrixFreeCPUExecutor:
         log_func: Callable[[str], None] | None = None,
         vtk_writer: Any | None = None,
         save_every: int = 1,
+        initial_p: np.ndarray | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
         """Run 2nd-order leapfrog / central-difference time integration on CPU."""
         m = self.model
@@ -492,17 +507,13 @@ class MatrixFreeCPUExecutor:
         u2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
         v1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
         v2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if m.Ny_s > 0 else None
-        v1_prev = (
-            np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
-            if (m.Ny_s > 0 and m.observable == "velocity")
-            else None
-        )
-        v2_prev = (
-            np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
-            if (m.Ny_s > 0 and m.observable == "velocity")
-            else None
-        )
+        need_v_prev = m.Ny_s > 0 and (m.observable == "velocity" or vtk_writer is not None)
+        v1_prev = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if need_v_prev else None
+        v2_prev = np.zeros((m.Ny_s, m.Nx), dtype=dt_t) if need_v_prev else None
         p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
+        if initial_p is not None and p is not None:
+            p_phys = np.asarray(initial_p, dtype=dt_t).reshape(m.Ny_f, m.Nx)
+            p[:] = p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])
         w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if need_p_int else None
 
@@ -515,24 +526,15 @@ class MatrixFreeCPUExecutor:
         if do_energy:
             fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
 
-        def _emit_vtk_cd(step_now: int, gk_val: float) -> None:
-            if vtk_writer is None:
-                return
-            u1_p = (u1 * self._inv_s) if u1 is not None else None
-            u2_p = (u2 * self._inv_s) if u2 is not None else None
-            v1_p = (v1 * self._inv_s) if v1 is not None else None
-            v2_p = (v2 * self._inv_s) if v2 is not None else None
-            if p is not None:
-                p_p = p * self._inv_p
-                if m.pres_field is not None and gk_val != 0.0:
-                    p_p = p_p + gk_val * m.pres_field
-            else:
-                p_p = None
-            vtk_writer.write_step(
-                step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p
-            )
+        def _sync_cd_vel(step_now: int) -> tuple[np.ndarray | None, np.ndarray | None]:
+            if v1 is None or v2 is None or step_now == 0:
+                return v1, v2
+            if step_now == 1:
+                return c20 * v1, c20 * v2
+            assert v1_prev is not None and v2_prev is not None
+            return c15 * v1 + c05 * v1_prev, c15 * v2 + c05 * v2_prev
 
-        _emit_vtk_cd(0, g0)
+        self._emit_vtk_snapshot(vtk_writer, 0, dt, g0, u1, u2, v1, v2, p)
         save_every_use = max(1, int(save_every))
         rep = report_every if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
@@ -576,7 +578,8 @@ class MatrixFreeCPUExecutor:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
 
             if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                _emit_vtk_cd(step, gk_step)
+                sv1, sv2 = _sync_cd_vel(step)
+                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, sv1, sv2, p)
 
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
@@ -597,4 +600,5 @@ class MatrixFreeCPUExecutor:
         self._last_V2 = v2
         self._last_P = p
         self._last_W = w
+        self._last_P_int = p_int
         return times, histories, fluid_energy, loop_seconds
