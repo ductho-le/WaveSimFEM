@@ -266,7 +266,11 @@ def test_cuda_batched_sweep_mixed_topology_fallback_and_dt_bucketing(tmp_path):
 
 
 def test_batch_compat_key_handles_auto_duration_and_max_freq_and_rejects_vtk(tmp_path):
-    from wavesimfem.matrix_free import _model_batch_compat_key, run_batched_sweep
+    from wavesimfem.matrix_free import (
+        _estimate_batch_sample_bytes,
+        _model_batch_compat_key,
+        run_batched_sweep,
+    )
 
     # Auto-sized duration=None and max_frequency=None must never crash _model_batch_compat_key
     base = _base_plate_cfg(tmp_path / "auto_dur", degree=2, nx=12, ny=2)
@@ -280,6 +284,11 @@ def test_batch_compat_key_handles_auto_duration_and_max_freq_and_rejects_vtk(tmp
     m_a = build_matrix_free_model(cfg_a)
     m_b = build_matrix_free_model(cfg_b)
     m_c = build_matrix_free_model(cfg_c)
+
+    # Certified non-iterative bounds allocate no extra GPU Lanczos buffers.
+    assert _estimate_batch_sample_bytes(
+        m_a, "single", "central_diff", False, "lanczos"
+    ) == _estimate_batch_sample_bytes(m_a, "single", "central_diff", False, "gershgorin")
 
     k_a = _model_batch_compat_key(m_a, "double", "rk4", "gershgorin", False, True)
     k_b = _model_batch_compat_key(m_b, "double", "rk4", "gershgorin", False, True)
@@ -450,14 +459,13 @@ def test_batched_heterogeneous_sources_bcs_visco_and_remainder_lanczos(tmp_path)
         step_bound="lanczos",
         batch_size=1,
     )
+    from scipy.interpolate import CubicSpline
+
     for rb, rs in zip(batched_f, seq_f, strict=True):
         pb = rb.histories["sensor_data_pressure"]
-        ps = np.column_stack(
-            [
-                np.interp(rb.times, rs.times, rs.histories["sensor_data_pressure"][:, j])
-                for j in range(pb.shape[1])
-            ]
-        )
+        # Use cubic spline so 1-step grid differences between batched min-dt and solo runs
+        # do not introduce O(dt^2) piecewise-linear interpolation error on a 20-sample window.
+        ps = CubicSpline(rs.times, rs.histories["sensor_data_pressure"], axis=0)(rb.times)
         assert float(np.linalg.norm(pb - ps) / max(float(np.linalg.norm(ps)), 1e-20)) < 1e-3
 
     # Mixed isotropic + viscoelastic solid batch (tests heterogeneous damping + sp_active guard)

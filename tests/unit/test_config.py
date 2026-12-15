@@ -818,3 +818,43 @@ def test_right_boundary_auto_sensor_offset_tolerates_roundoff():
     # A genuinely oversized array must still be rejected.
     with pytest.raises(ValueError, match="must lie inside"):
         parse_and_resolve_config(custom_cfg=_right_fluid(5))
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("mesh__file", "mesh.msh"),
+        ("mesh__element_type", "triangle"),
+        ("mesh__lumping", "hrz"),
+        ("mesh__cad_units", "MM"),
+        ("mesh__unit_scale", 1e-3),
+        ("mesh__mesh_size", 1e-3),
+        ("mesh__save_mesh", True),
+        ("structure__mode", "custom_mesh"),
+        (
+            "structure__parametric",
+            {"geometry": "plate_with_defect", "length": 0.1, "thickness": 0.01},
+        ),
+        ("structure__regions", [{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}]),
+        ("sensors__points", [[0.1, 0.0]]),
+        ("sensors__layout", {"type": "circle", "radius": 1e-3}),
+        ("excitation__source_center", [0.01, 0.0]),
+        ("excitation__source_orientation", "normal"),
+        ("excitation__spatial_profile", "uniform"),
+        ("absorbing_boundaries__type", "radial"),
+        ("structure__cracks", [{"name": "slot"}]),
+    ],
+)
+def test_layered_mesh_rejects_ignored_irregular_inputs(key, value):
+    with pytest.raises(ValueError, match="irregular mesh"):
+        parse_and_resolve_config(custom_cfg=_base(**{key: value}))
+
+
+def test_newmark_gamma_matches_stepper_threshold():
+    with pytest.raises(ValueError, match="Newmark"):
+        parse_and_resolve_config(
+            custom_cfg=_base(solver__type="implicit", solver__gamma=0.5 - 5e-13)
+        )
+    parse_and_resolve_config(
+        custom_cfg=_base(solver__type="implicit", solver__gamma=0.6, solver__beta=0.3025)
+    )

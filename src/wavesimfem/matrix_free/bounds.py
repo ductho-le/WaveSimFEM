@@ -8,11 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from wavesimfem.materials import _element_integrands, _voigt_stiffness
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
-    _apply_1d_mass_x,
-    _apply_fluid_phys_op,
-    _apply_solid_phys_op,
     _ref_1d_basis,
 )
 from wavesimfem.numerics import RK4_STABILITY_RADIUS
@@ -519,10 +517,12 @@ def _lanczos_max_eig(
     tol: float = 1e-6,
     safety: float = 1.01,
 ) -> float:
-    """Symmetric Lanczos upper estimate of ``lambda_max(A)``, capped by ``gershgorin_cap``.
+    """Symmetric Lanczos Ritz estimate of ``lambda_max(A)``, capped by ``gershgorin_cap``.
 
-    Uses a 3-term recurrence with Ritz residual error bound ``theta_max + beta_m * |u_m|``
-    multiplied by ``safety`` and clamped to ``<= gershgorin_cap``.
+    Uses a 3-term recurrence with Ritz residual buffer ``theta_max + beta_m * |u_m|``
+    multiplied by ``safety`` and clamped to ``<= gershgorin_cap``. A small residual
+    only identifies a nearby eigenvalue; ``matrix_free_lanczos_bounds`` uses
+    independent certified element and interface bounds directly.
     """
     if gershgorin_cap <= 0.0:
         return 0.0
@@ -584,32 +584,83 @@ def _lanczos_max_eig(
     return float(min(gershgorin_cap, max(0.0, best_upper)))
 
 
-def _exact_1d_coupling_spectral_norm(model: StructuredWaveModel, gershgorin_g: float) -> float:
-    """Tight spectral norm ``||M_{s,L}^{-1/2} C M_{p,L}^{-1/2}||_2`` via 1D Lanczos on ``C^T C``."""
-    if model.n_ifaces == 0 or gershgorin_g <= 0.0:
+def _coupling_norm_bound(model: StructuredWaveModel, gershgorin_g: float) -> float:
+    """Bound the interface norm without iteration, including constrained end nodes.
+
+    For Q1 and Q2 the consistent line mass is dominated by the diagonal GLL
+    mass (their difference is positive semidefinite). Hence the symmetrically
+    scaled line mass has norm one, attained on constants. Restricting pressure
+    columns cannot increase it. Distinct interfaces share neither field row.
+    """
+    if gershgorin_g <= 0.0:
         return 0.0
-    deg, nx, Nx, hx = model.degree, model.nx, model.Nx, model.hx
-    inv_sx = model.inv_sqrt_wx
-    rng = np.random.default_rng(20250103)
-    base_v = rng.standard_normal(Nx) + 0.5 * ((-1.0) ** np.arange(Nx))
-    best_sigma = 0.0
-    for _, s_row, f_row, _ in model.interfaces:
-        scale = float(model.inv_sqrt_wy_s[s_row] * model.inv_sqrt_wy_p[f_row])
-        free_row = model.free_p_mask[f_row].astype(np.float64)
-        if not np.any(free_row):
-            continue
-        v0 = base_v * free_row
-        if not np.any(v0 != 0.0):
-            continue
+    scale = max(
+        (
+            float(model.inv_sqrt_wy_s[s] * model.inv_sqrt_wy_p[f])
+            for _, s, f, _ in model.interfaces
+            if np.any(model.free_p_mask[f])
+        ),
+        default=0.0,
+    )
+    return min(gershgorin_g, scale)
 
-        def _ctc(x: np.ndarray, sc: float = scale, fr: np.ndarray = free_row) -> np.ndarray:
-            y = sc * inv_sx * _apply_1d_mass_x((x * fr) * inv_sx, deg, nx, hx)
-            z = sc * fr * inv_sx * _apply_1d_mass_x(y * inv_sx, deg, nx, hx)
-            return z
 
-        lam = _lanczos_max_eig(_ctc, v0, np, gershgorin_g * gershgorin_g, max_iter=40, safety=1.005)
-        best_sigma = max(best_sigma, math.sqrt(max(0.0, lam)))
-    return float(min(gershgorin_g, best_sigma))
+def _validate_lanczos_options(max_iter: int, tol: float, safety: float) -> None:
+    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or max_iter < 1:
+        raise ValueError("max_iter must be a positive integer")
+    if isinstance(tol, (bool, np.bool_)) or not math.isfinite(tol) or tol <= 0:
+        raise ValueError("tol must be finite and positive")
+    if isinstance(safety, (bool, np.bool_)) or not math.isfinite(safety) or safety < 1:
+        raise ValueError("safety must be finite and >= 1")
+
+
+def _element_spectral_bounds(model: StructuredWaveModel) -> tuple[float, float, float, float]:
+    """Bound assembled spectra by the largest local Rayleigh quotients.
+
+    If K_e <= k M_e,lumped for every element, summing the quadratic forms
+    proves the same inequality globally, also after Dirichlet elimination.
+    Only one cell per material is needed on a layered grid (at most 18 DOFs).
+    Each sponge axis contributes at most alpha M_lumped + beta K. A radiation
+    edge contributes its consistent line mass divided by impedance, bounded
+    by the GLL line mass. The endpoint weight gives its ratio to volume mass.
+    """
+    ks = ds = kp = dp = 0.0
+    hx = model.hx
+    _, gll, *_ = _ref_1d_basis(model.degree)
+    lateral = int(np.any(model.col_has_gx))
+    for rs in model.regions:
+        if rs.is_fluid and not model.n_fluid_dofs:
+            continue
+        reg = rs.region
+        hy = rs.hy
+        w, _, B = _element_integrands(hx, hy, model.degree)
+        m = hx * hy * np.outer(gll, gll).ravel()
+        rows = slice(rs.cell_row_start, rs.cell_row_end)
+        if rs.is_fluid:
+            m /= float(reg["K"])
+            B = np.stack((B[:, 0, 0::2], B[:, 1, 1::2]), axis=1)
+            tensor = np.eye(2) / float(reg["rho"])
+            vertical = np.any(model.f_cell_has_gy[rows])
+        else:
+            m = np.repeat(m * float(reg["rho"]), 2)
+            tensor = _voigt_stiffness(reg)
+            vertical = np.any(model.s_cell_has_gy[rows])
+        scaled = B / np.sqrt(m)[None, None, :]
+        stiffness = np.einsum("q,qai,ab,qbj->ij", w, scaled, tensor, scaled)
+        k = float(np.linalg.eigvalsh(stiffness)[-1])
+        axes = lateral + int(vertical)
+        d = axes * (model.alpha_sp + model.beta_sp * k)
+        if rs.is_fluid:
+            side = bool(np.any(model.rad_left[rows]) or np.any(model.rad_right[rows]))
+            end = bool(np.any(model.rad_horiz[rs.node_row_start : rs.node_row_end + 1]))
+            d += float(reg["c_fluid"]) * (side / hx + end / hy) / gll[0]
+            kp, dp = max(kp, k), max(dp, d)
+        else:
+            if reg.get("Cv_mat") is not None:
+                visc = np.einsum("q,qai,ab,qbj->ij", w, scaled, reg["Cv_mat"], scaled)
+                d += float(np.linalg.eigvalsh(visc)[-1])
+            ks, ds = max(ks, k), max(ds, d)
+    return ks, ds, kp, dp
 
 
 def matrix_free_lanczos_bounds(
@@ -620,155 +671,22 @@ def matrix_free_lanczos_bounds(
     tol: float = 1e-6,
     safety: float = 1.01,
 ) -> dict[str, float]:
-    """Tight matrix-free symmetric Lanczos spectral estimates capped by Gershgorin.
+    """Certified element-level spectral bounds capped by Gershgorin.
 
-    Runs on GPU via ``cuda_executor`` when provided, otherwise on CPU in pure NumPy.
-    Uses a safety-buffered Ritz residual estimate capped at the certified Gershgorin
-    bound and plugs into the half-disk stability formula.
+    Computes local element spectra and an analytic interface-coupling bound,
+    each capped by the row-sum Gershgorin certificate, without iterative
+    Krylov matvecs. The legacy ``cuda_executor``, ``max_iter``, ``tol``, and
+    ``safety`` arguments are accepted and validated for API compatibility.
     """
+    del cuda_executor
+    _validate_lanczos_options(max_iter, tol, safety)
     gersh = matrix_free_gershgorin_bounds(model)
-    rng = np.random.default_rng(20250101)
-
-    def _init_vec_2d(ny: int, nx_nodes: int) -> np.ndarray:
-        # Mix pseudorandom + checkerboard high-frequency modes across every slab/row
-        y_alt = (-1.0) ** np.arange(ny, dtype=np.float64)[:, None]
-        x_alt = (-1.0) ** np.arange(nx_nodes, dtype=np.float64)[None, :]
-        return rng.standard_normal((ny, nx_nodes)) + 0.5 * (y_alt * x_alt)
-
-    # Solid stiffness & damping bounds
-    bk_s = 0.0
-    bd_s = 0.0
-    if model.Ny_s > 0:
-        v0_s = np.stack(
-            [_init_vec_2d(model.Ny_s, model.Nx), _init_vec_2d(model.Ny_s, model.Nx)], axis=0
-        )
-        if cuda_executor is not None:
-            import cupy as cp
-
-            is_fp32 = cuda_executor.dtype == np.dtype(np.float32)
-            tol_gpu = max(tol, 1e-4) if is_fp32 else tol
-
-            def _gpu_solid_mv(x: Any, *, mode: int) -> Any:
-                y = cuda_executor._scaled_solid_matvec(x, mode=mode)
-                return y.astype(cp.float64, copy=False) if is_fp32 else y
-
-            with cuda_executor.device_context():
-                v0_dev = cp.asarray(v0_s.ravel(), dtype=cp.float64)
-                bk_s = _lanczos_max_eig(
-                    lambda x: _gpu_solid_mv(x, mode=0),
-                    v0_dev,
-                    cp,
-                    gersh["stiffness_solid"],
-                    max_iter=max_iter,
-                    tol=tol_gpu,
-                    safety=safety,
-                )
-                if model.solid_has_damping and gersh["damping_solid"] > 0.0:
-                    bd_s = _lanczos_max_eig(
-                        lambda x: _gpu_solid_mv(x, mode=1),
-                        v0_dev,
-                        cp,
-                        gersh["damping_solid"],
-                        max_iter=max_iter,
-                        tol=tol_gpu,
-                        safety=safety,
-                    )
-        else:
-            inv_s = model.inv_sqrt_wy_s[:, None] * model.inv_sqrt_wx[None, :]
-
-            def _solid_mv(x_flat: np.ndarray, *, damp: bool) -> np.ndarray:
-                x = x_flat.reshape(2, model.Ny_s, model.Nx)
-                r1, r2 = _apply_solid_phys_op(
-                    model, x[0] * inv_s, x[1] * inv_s, include_k=not damp, include_d=damp
-                )
-                return np.concatenate([(r1 * inv_s).ravel(), (r2 * inv_s).ravel()])
-
-            bk_s = _lanczos_max_eig(
-                lambda x: _solid_mv(x, damp=False),
-                v0_s.ravel(),
-                np,
-                gersh["stiffness_solid"],
-                max_iter=max_iter,
-                tol=tol,
-                safety=safety,
-            )
-            if model.solid_has_damping and gersh["damping_solid"] > 0.0:
-                bd_s = _lanczos_max_eig(
-                    lambda x: _solid_mv(x, damp=True),
-                    v0_s.ravel(),
-                    np,
-                    gersh["damping_solid"],
-                    max_iter=max_iter,
-                    tol=tol,
-                    safety=safety,
-                )
-
-    # Fluid stiffness & damping bounds
-    bk_p = 0.0
-    bd_p = 0.0
-    if model.Ny_f > 0 and model.n_fluid_dofs > 0:
-        free_f = model.free_p_mask.astype(np.float64)
-        v0_f = _init_vec_2d(model.Ny_f, model.Nx) * free_f
-        if cuda_executor is not None:
-            import cupy as cp
-
-            is_fp32 = cuda_executor.dtype == np.dtype(np.float32)
-            tol_gpu = max(tol, 1e-4) if is_fp32 else tol
-
-            def _gpu_fluid_mv(x: Any, *, mode: int) -> Any:
-                y = cuda_executor._scaled_fluid_matvec(x, mode=mode)
-                return y.astype(cp.float64, copy=False) if is_fp32 else y
-
-            with cuda_executor.device_context():
-                v0_dev = cp.asarray(v0_f.ravel(), dtype=cp.float64)
-                bk_p = _lanczos_max_eig(
-                    lambda x: _gpu_fluid_mv(x, mode=0),
-                    v0_dev,
-                    cp,
-                    gersh["stiffness_fluid"],
-                    max_iter=max_iter,
-                    tol=tol_gpu,
-                    safety=safety,
-                )
-                if model.fluid_has_damping and gersh["damping_fluid"] > 0.0:
-                    bd_p = _lanczos_max_eig(
-                        lambda x: _gpu_fluid_mv(x, mode=1),
-                        v0_dev,
-                        cp,
-                        gersh["damping_fluid"],
-                        max_iter=max_iter,
-                        tol=tol_gpu,
-                        safety=safety,
-                    )
-        else:
-            inv_p = model.inv_sqrt_wy_p[:, None] * model.inv_sqrt_wx[None, :]
-
-            def _fluid_mv(x_flat: np.ndarray, *, damp: bool) -> np.ndarray:
-                x = x_flat.reshape(model.Ny_f, model.Nx) * free_f
-                r = _apply_fluid_phys_op(model, x * inv_p, include_k=not damp, include_d=damp)
-                return ((r * free_f) * inv_p).ravel()
-
-            bk_p = _lanczos_max_eig(
-                lambda x: _fluid_mv(x, damp=False),
-                v0_f.ravel(),
-                np,
-                gersh["stiffness_fluid"],
-                max_iter=max_iter,
-                tol=tol,
-                safety=safety,
-            )
-            if model.fluid_has_damping and gersh["damping_fluid"] > 0.0:
-                bd_p = _lanczos_max_eig(
-                    lambda x: _fluid_mv(x, damp=True),
-                    v0_f.ravel(),
-                    np,
-                    gersh["damping_fluid"],
-                    max_iter=max_iter,
-                    tol=tol,
-                    safety=safety,
-                )
-
-    g_coupling = _exact_1d_coupling_spectral_norm(model, gersh["coupling"])
+    local = _element_spectral_bounds(model)
+    keys = ("stiffness_solid", "damping_solid", "stiffness_fluid", "damping_fluid")
+    bk_s, bd_s, bk_p, bd_p = (
+        min(gersh[key], bound * (1.0 + 1e-12)) for key, bound in zip(keys, local, strict=True)
+    )
+    g_coupling = _coupling_norm_bound(model, gersh["coupling"])
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
     if g_coupling == 0.0:

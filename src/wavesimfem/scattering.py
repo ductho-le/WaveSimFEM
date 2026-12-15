@@ -31,12 +31,27 @@ __all__ = [
 ]
 
 
+def _positive_parameters(**params: float) -> None:
+    for name, value in params.items():
+        if isinstance(value, (bool, np.bool_)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+
+
+def _check_modes(n_max: int) -> None:
+    if isinstance(n_max, bool) or not isinstance(n_max, (int, np.integer)) or n_max < 0:
+        raise ValueError("n_max must be a nonnegative integer")
+
+
 def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int) -> np.ndarray:
     """Exact Morse-Ingard scattering coefficients ``R_n = -J_n'(ka) / H_n^{(1)'}(ka)``.
 
     Returns complex array of shape ``(n_max + 1, len(k_f))``.
     """
+    _positive_parameters(radius=radius)
+    _check_modes(n_max)
     kf = np.asarray(k_f, dtype=np.complex128)
+    if kf.ndim != 1 or not np.isfinite(kf).all():
+        raise ValueError("k_f must be a finite 1D array")
     x = kf * float(radius)
     out = np.zeros((n_max + 1, len(kf)), dtype=np.complex128)
     nz = np.abs(x) > 1e-12
@@ -52,8 +67,8 @@ def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int
     return out
 
 
-def _safe_bessel_logderiv(n: int, x: np.ndarray) -> np.ndarray:
-    """Compute ``x * J_n'(x) / J_n(x)`` without underflow for small ``|x|``."""
+def _bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
+    """Return ``n - x J_n'(x) / J_n(x)`` without subtractive cancellation."""
     # Exact recurrence: x J_n'(x) / J_n(x) = n - x * J_{n+1}(x) / J_n(x)
     # Using scipy.special.jv: when |J_n(x)| underflows for small |x| << n,
     # the asymptotic expansion gives x J_n'(x) / J_n(x) = n - x^2 / (2*(n+1)) + O(x^4).
@@ -64,14 +79,13 @@ def _safe_bessel_logderiv(n: int, x: np.ndarray) -> np.ndarray:
     ratio[good] = x[good] * (jn1[good] / jn[good])
     xg = x[~good]
     ratio[~good] = (xg * xg) / (2.0 * (n + 1.0))
-    return n - ratio
+    return ratio
 
 
-def _safe_hankel1_logderiv(n: int, x: np.ndarray) -> np.ndarray:
+def _safe_hankel1_logderiv(n: int, x: np.ndarray, hn: np.ndarray) -> np.ndarray:
     """Compute ``x * H_n^{(1)'}(x) / H_n^{(1)}(x)`` without overflow for small ``|x|``."""
     # Exact recurrence: x H_n'(x) / H_n(x) = n - x * H_{n+1}(x) / H_n(x)
     # For small |x| << n (n >= 1): H_n(x) ~ -i (n-1)!/pi (2/x)^n -> x H_n'/H_n -> -n.
-    hn = hankel1(n, x)
     hn1 = hankel1(n + 1, x)
     good = np.isfinite(hn) & np.isfinite(hn1) & (np.abs(hn) > 1e-200) & (np.abs(hn) < 1e200)
     out = np.empty_like(x, dtype=np.complex128)
@@ -94,8 +108,8 @@ def faran_cylinder_modal_coefficients(
     """Exact Faran (1951) plane-strain elastic cylinder scattering coefficients ``R_n(omega)``.
 
     Uses column-normalized Helmholtz potentials (Bessel/Hankel log-derivatives)
-    so the 3x3 boundary system stays ``O(1)`` and immune to Bessel underflow or
-    Hankel overflow across all frequencies and mode orders.
+    and dimensionless minors to retain small-argument terms in the boundary
+    system. The zero-frequency limit is returned as zero.
 
     Every lossless mode satisfies exact unitarity ``|1 + 2 R_n(omega)| = 1``.
 
@@ -103,94 +117,53 @@ def faran_cylinder_modal_coefficients(
     -------
     R_n : ndarray of complex128, shape ``(n_max + 1, len(omega))``
     """
+    _positive_parameters(radius=radius, rho_s=rho_s, c_L=c_L, c_T=c_T, rho_f=rho_f, c_f=c_f)
+    _check_modes(n_max)
     w = np.asarray(omega, dtype=np.complex128)
-    a = float(radius)
-    mu = float(rho_s) * float(c_T) ** 2
+    if w.ndim != 1 or not np.isfinite(w).all():
+        raise ValueError("omega must be a finite 1D array")
     out = np.zeros((n_max + 1, len(w)), dtype=np.complex128)
-
     nz = np.abs(w) > 1e-12
     if not np.any(nz):
         return out
 
-    wz = w[nz]
-    kf = wz / float(c_f)
-    kL = wz / float(c_L)
-    kT = wz / float(c_T)
-    xf = kf * a
-    xL = kL * a
-    xT = kT * a
-    # Dimensionless fluid-to-solid inertia ratio factor: mu / (rho_f * omega^2 * a^2)
-    # Using exact scaled variables:
-    #   alpha_L = xL * J_n'(xL) / J_n(xL)
-    #   alpha_T = xT * J_n'(xT) / J_n(xT)
-    #   beta_f  = xf * J_n'(xf) / J_n(xf)
-    #   gamma_f = xf * H_n'(xf) / H_n(xf)
-    #   R_n = (J_n(xf) / H_n(xf)) * R_tilde_n
-    inv_rf_w2_a = 1.0 / (float(rho_f) * wz * wz * a)
-    a2 = a * a
-
-    # n = 0 (purely radial compression; shear potential Psi_0 = 0, exact 2x2 system)
-    al0 = _safe_bessel_logderiv(0, xL)
-    bf0 = _safe_bessel_logderiv(0, xf)
-    gf0 = _safe_hankel1_logderiv(0, xf)
-    j0_f = jv(0, xf)
-    h0_f = hankel1(0, xf)
-    ok0 = np.isfinite(j0_f) & np.isfinite(h0_f) & (np.abs(h0_f) > 1e-200)
-
-    # Row 0: (al0 / a) * A_tilde - (gf0 * inv_rf_w2_a) * R_tilde = bf0 * inv_rf_w2_a
-    # Row 1: (-rho_s * w^2 - 2*mu*al0/a^2) * A_tilde + R_tilde = -1
-    m00 = al0 / a
-    m01 = -gf0 * inv_rf_w2_a
-    m10 = -float(rho_s) * wz * wz - (2.0 * mu / a2) * al0
-    m11 = np.ones_like(wz)
-    rhs0 = bf0 * inv_rf_w2_a
-    rhs1 = -np.ones_like(wz)
-    r_tilde0 = (m00 * rhs1 - m10 * rhs0) / (m00 * m11 - m01 * m10)
-    r0 = np.zeros_like(wz)
-    r0[ok0] = (j0_f[ok0] / h0_f[ok0]) * r_tilde0[ok0]
-    out[0, nz] = r0
-
-    # n >= 1 (column-normalized 3x3 P-SV + fluid system)
-    for n in range(1, n_max + 1):
-        alL = _safe_bessel_logderiv(n, xL)
-        alT = _safe_bessel_logderiv(n, xT)
-        bf = _safe_bessel_logderiv(n, xf)
-        gf = _safe_hankel1_logderiv(n, xf)
-        jn_f = jv(n, xf)
-        hn_f = hankel1(n, xf)
-        ok = (
-            np.isfinite(jn_f)
-            & np.isfinite(hn_f)
-            & (np.abs(hn_f) > 1e-200)
-            & (np.abs(jn_f) > 1e-300)
-        )
+    wa = w[nz] * radius
+    xf, xL, xT = wa / c_f, wa / c_L, wa / c_T
+    u = xT * xT
+    inertia = (rho_f / rho_s) * u
+    for n in range(n_max + 1):
+        jf = jv(n, xf)
+        hf = hankel1(n, xf)
+        ok = np.isfinite(jf) & np.isfinite(hf) & (np.abs(hf) > 1e-200)
         if not np.any(ok):
             continue
 
-        # Row 0: u_r = u_{f,r}  (columns scaled by J_n(xL), J_n(xT), H_n(xf), RHS by J_n(xf))
-        a00 = alL / a
-        a01 = np.full_like(wz, n / a)
-        a02 = -gf * inv_rf_w2_a
-        b0 = bf * inv_rf_w2_a
+        # Eliminate the two solid potentials using the traction and radial
+        # displacement minors. Write alpha_j = x_j J'_n(x_j)/J_n(x_j) = n - d_j.
+        # At small ka, d_j is O(x_j^2). Forming alpha_j first and subtracting
+        # O(n^4) terms in the stress determinant can produce an artificial 0/0.
+        dl = _bessel_correction(n, xL)
+        if n == 0:
+            # Radially symmetric compression has no shear potential.
+            stress = 2 * dl - u
+            radial = -dl
+        else:
+            dt = _bessel_correction(n, xT)
+            stress = (
+                4 * n * (n - 1) * (u - (n + 1) * (dl + dt))
+                - (u - 2 * dl) * (u - 2 * dt)
+                + 4 * n * n * dl * dt
+            )
+            radial = n * (u - 2 * (dl + dt)) + dl * (2 * dt - u)
 
-        # Row 1: sigma_rr + p = 0
-        a10 = -float(rho_s) * wz * wz + (2.0 * mu / a2) * (n * n - alL)
-        a11 = (2.0 * mu * n / a2) * (alT - 1.0)
-        a12 = np.ones_like(wz)
-        b1 = -np.ones_like(wz)
-
-        # Row 2: sigma_rtheta / mu = 0
-        a20 = -(2.0 * n / a2) * (alL - 1.0)
-        a21 = (kT * kT) + (2.0 / a2) * (alT - n * n)
-
-        c0 = a10 * a21 - a11 * a20
-        c1 = a00 * a21 - a01 * a20
-        r_tilde = (b0 * c0 - b1 * c1) / (a02 * c0 - a12 * c1)
-
-        rn = np.zeros_like(wz)
-        rn[ok] = (jn_f[ok] / hn_f[ok]) * r_tilde[ok]
+        # Keep J and xJ' separate to avoid dividing by J at an incident-field zero.
+        xjp = n * jf - xf * jv(n + 1, xf)
+        gamma = _safe_hankel1_logderiv(n, xf, hf)
+        numerator = xjp * stress + jf * (inertia * radial)
+        denominator = gamma * stress + inertia * radial
+        rn = np.zeros_like(wa)
+        rn[ok] = -(numerator[ok] / denominator[ok]) / hf[ok]
         out[n, nz] = rn
-
     return out
 
 
@@ -210,8 +183,15 @@ def faran_form_function(
 
     Here ``theta = 0`` is forward scattering and ``theta = pi`` is backscattering.
     """
+    _positive_parameters(radius=radius, c_f=c_f)
+    if n_max is not None:
+        _check_modes(n_max)
     freqs = np.asarray(frequencies, dtype=np.float64)
     ang = np.asarray(angles_rad, dtype=np.float64)
+    if freqs.ndim != 1 or not np.isfinite(freqs).all() or np.any(freqs < 0):
+        raise ValueError("frequencies must be a finite nonnegative 1D array")
+    if ang.ndim != 1 or not np.isfinite(ang).all():
+        raise ValueError("angles_rad must be a finite 1D array")
     omega = 2.0 * math.pi * freqs
     ka_max = float(np.max(np.abs(omega), initial=0.0) * radius / c_f)
     n_modes = int(
@@ -282,8 +262,22 @@ def faran_transient_monopole_pressure(
     if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
         raise ValueError("times must be a finite 1D array with at least 2 samples")
     coords = np.asarray(sensor_coords, dtype=np.float64)
-    if coords.ndim != 2 or coords.shape[1] != 2:
-        raise ValueError("sensor_coords must have shape (n_sensors, 2)")
+    if coords.ndim != 2 or coords.shape[1] != 2 or not np.isfinite(coords).all():
+        raise ValueError("sensor_coords must have shape (n_sensors, 2) and be finite")
+    for label, center in (("source_center", source_center), ("cylinder_center", cylinder_center)):
+        if np.shape(center) != (2,) or not np.isfinite(center).all():
+            raise ValueError(f"{label} must contain two finite coordinates")
+    _positive_parameters(
+        radius=radius, rho_f=rho_f, c_f=c_f, f_center=f_center, excitation_width=excitation_width
+    )
+    if not math.isfinite(source_amplitude):
+        raise ValueError("source_amplitude must be finite")
+    if not math.isfinite(t_pad_factor) or t_pad_factor < 1.0:
+        raise ValueError("t_pad_factor must be finite and >= 1")
+    if not math.isfinite(damp_ratio) or damp_ratio < 1.0:
+        raise ValueError("damp_ratio must be finite and >= 1")
+    if n_max is not None:
+        _check_modes(n_max)
     dt = float(t[1] - t[0])
     if dt <= 0.0 or not np.allclose(np.diff(t), dt, rtol=1e-6, atol=1e-15):
         raise ValueError("times must be strictly increasing and uniformly spaced")
@@ -351,6 +345,8 @@ def faran_transient_monopole_pressure(
     if np.any(d_src_rec <= 0.0):
         raise ValueError("Fluid sensor coordinates cannot coincide with source_center")
 
+    if not kf.size:
+        raise ValueError("No frequency bins in the source band. Increase the time span or padding.")
     ka_max = float(np.max(np.abs(kf)) * float(radius))
     n_modes = int(
         n_max
@@ -422,19 +418,37 @@ def subtract_baseline(
     """Compute scattered wavefield ``u_scat = u_total - u_baseline`` with grid validation."""
     t_tot = np.asarray(total_archive["times"], dtype=np.float64)
     t_base = np.asarray(baseline_archive["times"], dtype=np.float64)
-    if t_tot.shape != t_base.shape or not np.allclose(t_tot, t_base, rtol=1e-9, atol=1e-15):
+    if not math.isfinite(coord_tol) or coord_tol < 0:
+        raise ValueError("coord_tol must be finite and nonnegative")
+    if (
+        t_tot.ndim != 1
+        or t_tot.shape != t_base.shape
+        or not np.isfinite(t_tot).all()
+        or np.any(np.diff(t_tot) <= 0)
+        or np.any(np.diff(t_base) <= 0)
+        or not np.allclose(t_tot, t_base, rtol=1e-9, atol=1e-15)
+    ):
         raise ValueError("Total and baseline archives have mismatched time grids")
 
     c_tot = np.asarray(total_archive["sensor_coords"], dtype=np.float64)
     c_base = np.asarray(baseline_archive["sensor_coords"], dtype=np.float64)
     if (
-        c_tot.shape != c_base.shape
+        c_tot.ndim != 2
+        or c_tot.shape[1] != 2
+        or c_tot.shape != c_base.shape
+        or not np.isfinite(c_tot).all()
+        or not np.isfinite(c_base).all()
         or float(np.max(np.abs(c_tot - c_base), initial=0.0)) > coord_tol
     ):
         raise ValueError("Total and baseline archives have mismatched sensor coordinates")
 
     u_tot = np.asarray(total_archive[field_key], dtype=np.float64)
     u_base = np.asarray(baseline_archive[field_key], dtype=np.float64)
+    expected = (len(t_tot), len(c_tot))
+    if u_tot.shape != expected or u_base.shape != expected:
+        raise ValueError(f"Both {field_key} arrays must have shape {expected}")
+    if not np.isfinite(u_tot).all() or not np.isfinite(u_base).all():
+        raise ValueError(f"{field_key} must contain only finite values")
     return {
         "times": t_tot,
         "sensor_coords": c_tot,
@@ -450,7 +464,11 @@ def polar_directivity(
     angles_rad: np.ndarray,
     frequency: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Extract normalized polar scattering amplitude ``|hat(p_scat)(f, theta)|`` at ``frequency``."""
+    """Return the magnitude of the time Fourier integral at the requested frequency.
+
+    The rectangular sum includes the sample interval. Values retain the physical
+    trace units times seconds and are not rescaled to a unit peak.
+    """
     t = np.asarray(times, dtype=np.float64)
     traces = np.asarray(scattered_traces, dtype=np.float64)
     if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
@@ -463,8 +481,17 @@ def polar_directivity(
             f"scattered_traces first dimension ({traces.shape[0] if traces.ndim else 0}) "
             f"must match len(times) ({len(t)})"
         )
-    spec = np.fft.rfft(traces, axis=0) * dt
-    freqs = np.fft.rfftfreq(len(t), d=dt)
-    idx = int(np.argmin(np.abs(freqs - float(frequency))))
-    amps = np.abs(spec[idx])
-    return np.asarray(angles_rad, dtype=np.float64), amps
+    angles = np.asarray(angles_rad, dtype=np.float64)
+    if traces.ndim == 1:
+        traces = traces[:, None]
+    if traces.ndim != 2 or angles.shape != (traces.shape[1],):
+        raise ValueError("Provide one angle per scattered trace")
+    if not np.isfinite(angles).all() or not np.isfinite(traces).all():
+        raise ValueError("Angles and scattered traces must be finite")
+    if not math.isfinite(frequency) or not 0 <= frequency <= (0.5 / dt) * (1 + 1e-12):
+        raise ValueError("frequency must be finite and between zero and Nyquist")
+    # A single DFT sample costs O(nt * n_receivers), including off-bin frequencies.
+    # Split real and imaginary products to avoid copying a full complex trace matrix.
+    phase = 2.0 * math.pi * frequency * (t - t[0])
+    amps = dt * np.hypot(np.cos(phase) @ traces, np.sin(phase) @ traces)
+    return angles, amps

@@ -5,6 +5,22 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.1.3] — 2026-12-15 — certified element bounds, irregular mesh, scattering & validation fixes
+
+### Fixed
+
+- Replaced iterative matrix-free Lanczos estimation (single and batched) with certified local element spectra and an analytic interface-coupling bound capped by Gershgorin, removing setup overhead, GPU Lanczos buffer reservations, and short-iteration underestimates; time steps can be slightly smaller than in 1.1.2 on some meshes.
+- Resolved Gmsh material names and numeric tags consistently across sources, sensors, and sponges; rejected duplicate assignments and nonconforming quadratic edges; serialized package Gmsh sessions, restored caller-owned options and active model on exit, and prevented MSH input overwrite.
+- Corrected uniform solid body forces, bounded volume quadrature workspace (2,048 cells per block), and selected source facets by adjacent material; saved each receiver's material in `sensor_regions` and preserved unrestricted selections for replay.
+- Distinguished acoustic volume source amplitude units (`source_amplitude_units`) from pressure equation units (`source_units`) in NPZ output; aligned irregular mesh frequency defaults (`3 * f_center`) and rejected non-default irregular-only inputs on layered meshes.
+- Stabilized elastic cylinder Faran modal coefficients at small arguments via dimensionless minors, evaluated `polar_directivity` at the requested frequency without nearest-bin error, and prevented incompatible array broadcasting in `subtract_baseline`.
+- Documented the accuracy loss from lagged damping in `central_diff` and aligned config-level Newmark parameter checks with `ImplicitNewmarkStepper`.
+- Prevented cross-window benchmark speedups when duration metadata is absent and compared all refinement runs over their common recorded interval without spline extrapolation.
+
+### Verification
+
+- Verified locally on macOS arm64 (`wavesim`, Python 3.11.15, NumPy 2.4.3, SciPy 1.17.1, Gmsh 4.15.2) and Windows x86_64 with NVIDIA RTX 3060 Ti (SM 8.6, CuPy 14.2.0 / CUDA 12.9): `ruff check` and `ruff format --check` clean (102 files), `tools/verify_acoustics.py --case all` (8/8 pass), all 10 `configs/*.yaml` CLI `--dry-run` checks, 105/105 live CUDA tests (0 GPU skips), 1,095/1,095 runnable full-suite tests on Windows (4 non-GPU TeX/POSIX skips), 1,058/1,058 CPU tests on macOS, and GPU benchmark/accuracy runs on `01_alum_144k` and `08_acoustic_686k`.
+
 ## [1.1.2] — 2026-12-12 — audit hardening, CUDA/meshing/scattering fixes
 
 ### Fixed

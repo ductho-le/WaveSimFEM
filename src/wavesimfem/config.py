@@ -184,8 +184,8 @@ DEFAULTS: dict[str, Any] = {
     "device": "auto",
     "precision": "double",
     "engine": "auto",  # auto | matrix_free | csr
-    "integrator": "rk4",  # rk4 (4th-order exact) | central_diff (2nd-order leapfrog)
-    "step_bound": "gershgorin",  # gershgorin (certified) | lanczos (tight matrix-free spectral norm)
+    "integrator": "rk4",  # rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
+    "step_bound": "gershgorin",  # gershgorin (row-sum) | lanczos (certified element/sparse spectral bound)
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
     "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
     "CFL": None,  # required for explicit: user-selected fraction of the stability certificate
@@ -752,9 +752,7 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
         if integrator == "central_diff":
             raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
-    if solver == "implicit" and (
-        gamma < 0.5 - 1e-12 or beta < 0.25 * (gamma + 0.5) ** 2 * (1.0 - 1e-12)
-    ):
+    if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
 
 
@@ -1068,6 +1066,8 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
         raise ValueError("spatial_profile must be gaussian or uniform")
     if cfg.get("source_orientation") not in ("global", "normal", "inward_normal", "tangent"):
         raise ValueError("source_orientation must be global|normal|inward_normal|tangent")
+    if kind != "traction" and cfg.get("source_orientation") != "global":
+        raise ValueError("source_orientation applies only to boundary traction")
     if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
         if cfg.get("source_amplitude") is None:
             raise ValueError(f"source_kind '{kind}' requires excitation.source_amplitude")
@@ -1151,6 +1151,53 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     cfg["mesh_source"] = mesh_source
     if mesh_source != "layered":
         return _validate_unstructured_simulation(cfg, source)
+
+    # These inputs change the physical problem or mesh discretization. Ignoring
+    # them on a layered grid would silently run a different model.
+    if str(cfg.get("structure_mode") or "").strip().lower() in (
+        "custom_mesh",
+        "custom",
+        "unstructured",
+        "cad",
+        "gmsh",
+    ):
+        raise ValueError(
+            "structure.mode='custom_mesh' requires an irregular mesh (mesh.source != 'layered')"
+        )
+    for key in (
+        "mesh_file",
+        "element_type",
+        "lumping",
+        "cad_units",
+        "unit_scale",
+        "mesh_size",
+        "defect_mesh_size",
+        "save_mesh",
+        "region_surfaces",
+        "boundary_curves",
+        "parametric",
+        "regions",
+        "source_center",
+        "source_physical_group",
+        "source_orientation",
+        "spatial_profile",
+        "sensor_points",
+        "sensor_layout",
+        "solid_boundaries",
+        "cracks",
+        "absorb_type",
+        "absorb_box",
+        "absorb_radial",
+        "absorb_regions",
+    ):
+        value = cfg.get(key)
+        default = DEFAULTS[key]
+        if value is not None and (
+            default is None
+            or isinstance(value, bool) != isinstance(default, bool)
+            or value != default
+        ):
+            raise ValueError(f"{key} requires an irregular mesh (mesh.source != 'layered')")
 
     for key in ("sensing_length", "absorb_length", "f_center"):
         if cfg.get(key) is None:
@@ -1442,8 +1489,8 @@ solver:
   device: "auto"                # Explicit compute device: auto | cpu | cuda | cuda:N
   precision: "double"           # Explicit precision: "double" or "single"
   engine: "auto"                # Explicit engine: auto | matrix_free | csr
-  integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd-order leapfrog)
-  step_bound: "gershgorin"      # Explicit bound: gershgorin (certified) | lanczos (tight)
+  integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
+  step_bound: "gershgorin"      # Explicit bound: gershgorin (row-sum) | lanczos (certified element/sparse)
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
   cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
 

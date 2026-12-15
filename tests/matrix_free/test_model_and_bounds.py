@@ -397,3 +397,61 @@ def test_matrix_free_bounds_uncoupled_nullspace_dtype_and_mesh_source_guards(tmp
     )
     with pytest.raises(ValueError, match="layered"):
         build_matrix_free_model(unstruct_cfg)
+
+
+@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize(
+    "factory", [_base_plate_cfg, _trilayer_coupled_cfg, _pure_fluid_prescribed_cfg]
+)
+def test_one_iteration_lanczos_cannot_miss_fast_modes(tmp_path, degree, factory, monkeypatch):
+    """Certified element/interface bounds are non-iterative and cannot miss fast modes."""
+    import wavesimfem.matrix_free.model as mf_model
+    from wavesimfem import assemble_sparse_operators
+
+    cfg = factory(tmp_path, degree=degree)
+    cfg["nx"] = 2
+    model = build_matrix_free_model(cfg)
+
+    def _forbid_matvec(*_args, **_kwargs):
+        raise AssertionError("matrix_free_lanczos_bounds should not run iterative matvecs")
+
+    monkeypatch.setattr(mf_model, "_apply_solid_phys_op", _forbid_matvec)
+    monkeypatch.setattr(mf_model, "_apply_fluid_phys_op", _forbid_matvec)
+
+    bounds = matrix_free_lanczos_bounds(model, max_iter=1, safety=1.0)
+    bounds_default = matrix_free_lanczos_bounds(model)
+    assert bounds == bounds_default
+    ops = assemble_sparse_operators(model)
+    for phase, K, D, mass in (
+        ("solid", ops.K_s, ops.D_s, ops.M_s_lump),
+        ("fluid", ops.K_p, ops.D_p, ops.M_p_lump),
+    ):
+        if not len(mass):
+            continue
+        inv = 1.0 / np.sqrt(mass)
+        for key, op in (("stiffness", K), ("damping", D)):
+            normalized = inv[:, None] * op.toarray() * inv[None, :]
+            exact = np.linalg.eigvalsh(normalized)[-1]
+            assert bounds[f"{key}_{phase}"] >= exact * (1 - 1e-12)
+    if ops.C.nnz:
+        C = ops.C.toarray() / np.sqrt(ops.M_s_lump[:, None] * ops.M_p_lump[None, :])
+        assert bounds["coupling"] >= np.linalg.norm(C, ord=2) * (1 - 1e-12)
+    assert 0 < bounds["gershgorin_dt_limit"] <= bounds["dt_limit"]
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("max_iter", 0),
+        ("max_iter", True),
+        ("max_iter", 2.5),
+        ("tol", 0),
+        ("tol", np.inf),
+        ("safety", np.nan),
+        ("safety", 0.99),
+    ],
+)
+def test_matrix_free_lanczos_rejects_invalid_controls(tmp_path, key, value):
+    model = build_matrix_free_model(_base_plate_cfg(tmp_path))
+    with pytest.raises(ValueError, match=key):
+        matrix_free_lanczos_bounds(model, **{key: value})

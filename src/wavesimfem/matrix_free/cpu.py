@@ -480,7 +480,7 @@ class MatrixFreeCPUExecutor:
         save_every: int = 1,
         initial_p: np.ndarray | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
-        """Run 2nd-order leapfrog / central-difference time integration on CPU."""
+        """Run leapfrog with lagged velocity for damping in central-difference time integration on CPU."""
         m = self.model
         self.used_cuda_graphs = False
         dt_t = self.dtype

@@ -580,6 +580,16 @@ def test_benchmark_matrix_free_windowed_speedups_l2_and_external_baseline(tmp_pa
     assert rows["csr_cpu_fp64"]["loop_speedup_vs_cpu64"] == pytest.approx(1.0)
     assert rows["csr_gpu_fp64"]["loop_speedup_vs_cpu64"] == pytest.approx(20.0)
 
+    # Legacy records without a window still contain a duration in dt * n_steps.
+    short = {"warm": data["records"][1]["warm"]}
+    long = {"warm": data["records"][0]["warm"]}
+    assert not bm._same_window(short, long)
+    assert bm._same_window(short, data["records"][1])
+    assert not bm._same_window({}, {})
+    samples = np.arange(3.0)
+    with pytest.raises(ValueError, match="sampled interval"):
+        bm._resample_to_ref(samples, samples[:, None] ** 2, np.arange(4.0))
+
     # 3. --plot-only merges --external-baseline cleanly
     res_json = tmp_path / "res.json"
     ext_json = tmp_path / "ext.json"

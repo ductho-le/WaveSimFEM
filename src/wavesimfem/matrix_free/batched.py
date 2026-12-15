@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import math
 import time as pytime
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -20,14 +19,11 @@ from wavesimfem.config import flatten_config, parse_and_resolve_config
 from wavesimfem.device import DeviceInfo
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.bounds import (
-    _batched_lanczos_max_eig,
     _central_diff_dt_limit,
-    _exact_1d_coupling_spectral_norm,
     matrix_free_gershgorin_bounds,
     matrix_free_lanczos_bounds,
 )
 from wavesimfem.matrix_free.cuda import (
-    MatrixFreeCUDAExecutor,
     _compile_executor_modules,
     _null_or_arr,
     _synced_stream,
@@ -40,7 +36,6 @@ from wavesimfem.matrix_free.model import (
     build_matrix_free_model,
 )
 from wavesimfem.matrix_free.runner import _resolve_mf_device, solve_matrix_free
-from wavesimfem.numerics import RK4_STABILITY_RADIUS
 from wavesimfem.reporting import warn
 from wavesimfem.storage import HISTORY_CHUNK_BYTES, all_finite_history
 
@@ -197,8 +192,6 @@ class BatchedMatrixFreeCUDAExecutor:
         self._k_fluid = self._mod_f.get_function("fluid_rk4_stage")
         self._k_solid_cd2 = self._mod_s.get_function("solid_cd2_step")
         self._k_fluid_cd2 = self._mod_f.get_function("fluid_cd2_step")
-        self._k_solid_mv = self._mod_s.get_function("solid_scaled_matvec")
-        self._k_fluid_mv = self._mod_f.get_function("fluid_scaled_matvec")
         self._k_sample = self._mod.get_function("sample_sensors_kernel")
         self._k_sample_vel = self._mod.get_function("sample_velocity_blend_kernel")
         self._k_energy = self._mod.get_function("fluid_energy_cells_kernel")
@@ -383,97 +376,6 @@ class BatchedMatrixFreeCUDAExecutor:
             self._d_sens_pres_gy = self._stack_opt(cp, [m.sens_pres_grad_y for m in ms], (n_s,), dt)
         cp.cuda.get_current_stream().synchronize()
 
-    def _batched_solid_matvec(self, x_batch: Any, *, mode: int) -> Any:
-        import cupy as cp
-
-        m0 = self.m0
-        ns = m0.Ny_s * m0.Nx
-        x1 = cp.ascontiguousarray(x_batch[:, :ns], dtype=self.dtype)
-        x2 = cp.ascontiguousarray(x_batch[:, ns:], dtype=self.dtype)
-        y1 = cp.empty((self.B, ns), dtype=self.dtype)
-        y2 = cp.empty((self.B, ns), dtype=self.dtype)
-        self._k_solid_mv(
-            self._grid_s,
-            self._block_s,
-            (
-                x1,
-                x2,
-                y1,
-                y2,
-                np.int32(mode),
-                np.int32(m0.Nx),
-                np.int32(m0.Ny_s),
-                np.int32(m0.nx),
-                self._d_hx,
-                self._d_alpha_sp,
-                self._d_beta_sp,
-                self._d_inv_sqrt_wx,
-                self._d_inv_sqrt_wy_s,
-                self._d_s_cell_lo,
-                self._d_s_cell_hi,
-                self._d_s_cell_node_base,
-                self._d_s_cell_hy,
-                self._d_s_cell_rho,
-                self._d_s_cell_D,
-                self._d_s_cell_Dv,
-                self._d_s_cell_has_visco,
-                self._d_s_cell_has_gy,
-                self._d_s_sy_m,
-                self._d_s_sy_k,
-                self._d_s_sy_g,
-                self._d_col_has_gx,
-                self._d_sx_m,
-                self._d_sx_k,
-                self._d_sx_g,
-                np.int32(m0.ny_s_cells),
-            ),
-        )
-        out = cp.concatenate([y1, y2], axis=1)
-        return out.astype(cp.float64, copy=False) if self.dtype == np.dtype(np.float32) else out
-
-    def _batched_fluid_matvec(self, x_batch: Any, *, mode: int) -> Any:
-        import cupy as cp
-
-        m0 = self.m0
-        nf = m0.Ny_f * m0.Nx
-        x = cp.ascontiguousarray(x_batch, dtype=self.dtype)
-        y = cp.empty((self.B, nf), dtype=self.dtype)
-        self._k_fluid_mv(
-            self._grid_f,
-            self._block_f,
-            (
-                x,
-                y,
-                np.int32(mode),
-                np.int32(m0.Nx),
-                np.int32(m0.Ny_f),
-                np.int32(m0.nx),
-                self._d_hx,
-                self._d_alpha_sp,
-                self._d_beta_sp,
-                self._d_inv_sqrt_wx,
-                self._d_inv_sqrt_wy_p,
-                self._d_free_p,
-                self._d_f_cell_lo,
-                self._d_f_cell_hi,
-                self._d_f_cell_node_base,
-                self._d_f_cell_hy,
-                self._d_f_cell_inv_K,
-                self._d_f_cell_inv_rho,
-                self._d_f_cell_has_gy,
-                self._d_f_sy_m,
-                self._d_f_sy_k,
-                self._d_col_has_gx,
-                self._d_sx_m,
-                self._d_sx_k,
-                self._d_rad_horiz,
-                self._d_rad_left,
-                self._d_rad_right,
-                np.int32(m0.ny_f_cells),
-            ),
-        )
-        return y.astype(cp.float64, copy=False) if self.dtype == np.dtype(np.float32) else y
-
     def compute_lanczos_bounds(
         self,
         *,
@@ -481,116 +383,11 @@ class BatchedMatrixFreeCUDAExecutor:
         tol: float = 1e-6,
         safety: float = 1.01,
     ) -> list[dict[str, float]]:
-        """Compute certified Lanczos spectral bounds for all ``B`` models concurrently on GPU."""
-        import cupy as cp
-
-        m0 = self.m0
-        gersh_list = [matrix_free_gershgorin_bounds(m) for m in self.models]
-        rng = np.random.default_rng(20250101)
-        is_fp32 = self.dtype == np.dtype(np.float32)
-        tol_gpu = max(tol, 1e-4) if is_fp32 else tol
-
-        def _init_vec_2d(ny: int, nx_nodes: int) -> np.ndarray:
-            y_alt = (-1.0) ** np.arange(ny, dtype=np.float64)[:, None]
-            x_alt = (-1.0) ** np.arange(nx_nodes, dtype=np.float64)[None, :]
-            return rng.standard_normal((ny, nx_nodes)) + 0.5 * (y_alt * x_alt)
-
-        bk_s = [0.0] * self.B
-        bd_s = [0.0] * self.B
-        bk_p = [0.0] * self.B
-        bd_p = [0.0] * self.B
-
-        with self.device_context():
-            if m0.Ny_s > 0:
-                v0_s_1 = np.stack(
-                    [_init_vec_2d(m0.Ny_s, m0.Nx), _init_vec_2d(m0.Ny_s, m0.Nx)], axis=0
-                ).ravel()
-                v0_s_dev = cp.broadcast_to(
-                    cp.asarray(v0_s_1, dtype=cp.float64)[None, :], (self.B, v0_s_1.size)
-                ).copy()
-                bk_s = _batched_lanczos_max_eig(
-                    lambda x: self._batched_solid_matvec(x, mode=0),
-                    v0_s_dev,
-                    cp,
-                    [g["stiffness_solid"] for g in gersh_list],
-                    max_iter=max_iter,
-                    tol=tol_gpu,
-                    safety=safety,
-                )
-                if self._solid_has_damping and any(g["damping_solid"] > 0.0 for g in gersh_list):
-                    bd_s = _batched_lanczos_max_eig(
-                        lambda x: self._batched_solid_matvec(x, mode=1),
-                        v0_s_dev,
-                        cp,
-                        [
-                            g["damping_solid"] if m.solid_has_damping else 0.0
-                            for m, g in zip(self.models, gersh_list, strict=True)
-                        ],
-                        max_iter=max_iter,
-                        tol=tol_gpu,
-                        safety=safety,
-                    )
-                del v0_s_dev
-
-            if m0.Ny_f > 0 and any(m.n_fluid_dofs > 0 for m in self.models):
-                base_f = _init_vec_2d(m0.Ny_f, m0.Nx)
-                v0_f_h = np.stack(
-                    [(base_f * m.free_p_mask.astype(np.float64)).ravel() for m in self.models],
-                    axis=0,
-                )
-                v0_f_dev = cp.asarray(v0_f_h, dtype=cp.float64)
-                bk_p = _batched_lanczos_max_eig(
-                    lambda x: self._batched_fluid_matvec(x, mode=0),
-                    v0_f_dev,
-                    cp,
-                    [g["stiffness_fluid"] for g in gersh_list],
-                    max_iter=max_iter,
-                    tol=tol_gpu,
-                    safety=safety,
-                )
-                if self._fluid_has_damping and any(g["damping_fluid"] > 0.0 for g in gersh_list):
-                    bd_p = _batched_lanczos_max_eig(
-                        lambda x: self._batched_fluid_matvec(x, mode=1),
-                        v0_f_dev,
-                        cp,
-                        [
-                            g["damping_fluid"] if m.fluid_has_damping else 0.0
-                            for m, g in zip(self.models, gersh_list, strict=True)
-                        ],
-                        max_iter=max_iter,
-                        tol=tol_gpu,
-                        safety=safety,
-                    )
-                del v0_f_dev
-            if is_fp32:
-                # Release FP64 Lanczos pool blocks so FP32 state buffers don't double-count VRAM
-                cp.get_default_memory_pool().free_all_blocks()
-
-        out: list[dict[str, float]] = []
-        for b, (m, g) in enumerate(zip(self.models, gersh_list, strict=True)):
-            g_c = _exact_1d_coupling_spectral_norm(m, g["coupling"]) if m.n_ifaces > 0 else 0.0
-            k_max = max(bk_s[b], bk_p[b])
-            d_max = max(bd_s[b], bd_p[b])
-            if not m.field_layout or g_c == 0.0:
-                radius = max(math.sqrt(k_max), d_max)
-            else:
-                radius = 0.5 * (d_max + g_c + math.hypot(d_max + g_c, 2.0 * math.sqrt(k_max)))
-            dt_lim = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
-            out.append(
-                {
-                    "stiffness": float(k_max),
-                    "stiffness_solid": float(bk_s[b]),
-                    "stiffness_fluid": float(bk_p[b]),
-                    "damping": float(d_max),
-                    "damping_solid": float(bd_s[b]),
-                    "damping_fluid": float(bd_p[b]),
-                    "coupling": float(g_c),
-                    "radius": float(radius),
-                    "dt_limit": dt_lim,
-                    "gershgorin_dt_limit": float(g["dt_limit"]),
-                }
-            )
-        return out
+        """Compute certified element/row-sum spectral bounds for all ``B`` models."""
+        return [
+            matrix_free_lanczos_bounds(m, max_iter=max_iter, tol=tol, safety=safety)
+            for m in self.models
+        ]
 
     def _prepare_batched_sources(
         self,
@@ -1833,6 +1630,7 @@ def _estimate_batch_sample_bytes(
     record_energy: bool,
     step_bound: str = "gershgorin",
 ) -> int:
+    del step_bound  # Certified bounds run without GPU Lanczos buffers.
     itemsize = 4 if precision == "single" else 8
     ns = model.Ny_s * model.Nx
     nf = model.Ny_f * model.Nx
@@ -1845,16 +1643,13 @@ def _estimate_batch_sample_bytes(
         s_vecs = 16 if model.Ny_s > 0 else 0
         f_vecs = (8 + (2 if need_p_int else 0)) if model.Ny_f > 0 else 0
     state_bytes = (s_vecs * ns + f_vecs * nf) * itemsize
-    # Batched Lanczos allocates v0, v_prev, v_curr, w plus matvec split/concat temporaries in FP64
-    lanczos_bytes = (7 * max(2 * ns, nf) * 8) if step_bound == "lanczos" else 0
-    peak_work_bytes = max(state_bytes, lanczos_bytes)
     static_bytes = (
         (2 * model.n_ifaces * model.Nx + 4 * model.Nx) * itemsize
         + (nf * (1 + itemsize) if model.Ny_f > 0 else 0)
         + (model.ny_s_cells * 40 + model.ny_f_cells * 24) * itemsize
         + 4 * 1024 * 1024  # small per-sample metadata + source table + ring headroom
     )
-    return int(1.25 * (peak_work_bytes + static_bytes))
+    return int(1.25 * (state_bytes + static_bytes))
 
 
 def _package_mf_result(
@@ -2049,45 +1844,15 @@ def run_batched_sweep(
                 results[i0] = res
             continue
 
-        # Compute per-sample certified bounds (batched GPU Lanczos in VRAM-safe chunks!)
+        # Compute per-sample certified bounds without allocating GPU executors up front.
         t_bounds0 = pytime.perf_counter()
-        bounds_map: dict[int, dict[str, float]] = {}
+        bound_fn = (
+            matrix_free_gershgorin_bounds if sb_g == "gershgorin" else matrix_free_lanczos_bounds
+        )
+        bounds_map: dict[int, dict[str, float]] = {i: bound_fn(built_models[i]) for i in idxs}
         dt_lim_map: dict[int, float] = {}
         dt_req_map: dict[int, float] = {}
-        pre_exec: BatchedMatrixFreeCUDAExecutor | None = None
-        if sb_g == "gershgorin":
-            for i in idxs:
-                bounds_map[i] = matrix_free_gershgorin_bounds(built_models[i])
-        else:
-            # Reuse batched executor when the whole group fits in one chunk!
-            if len(idxs) <= b_cap and b_cap >= 2:
-                pre_exec = BatchedMatrixFreeCUDAExecutor(
-                    [built_models[i] for i in idxs], dev, precision=prec_g, cuda_graphs=cg_g
-                )
-                b_list = pre_exec.compute_lanczos_bounds()
-                for i, bnd in zip(idxs, b_list, strict=True):
-                    bounds_map[i] = bnd
-            else:
-                for start in range(0, len(idxs), max(1, b_cap)):
-                    sub = idxs[start : start + max(1, b_cap)]
-                    if len(sub) == 1:
-                        ex1 = MatrixFreeCUDAExecutor(
-                            built_models[sub[0]], dev, precision=prec_g, cuda_graphs=cg_g
-                        )
-                        bounds_map[sub[0]] = matrix_free_lanczos_bounds(
-                            built_models[sub[0]], cuda_executor=ex1
-                        )
-                        del ex1
-                    else:
-                        ex_b = BatchedMatrixFreeCUDAExecutor(
-                            [built_models[i] for i in sub], dev, precision=prec_g, cuda_graphs=cg_g
-                        )
-                        for i, bnd in zip(sub, ex_b.compute_lanczos_bounds(), strict=True):
-                            bounds_map[i] = bnd
-                        del ex_b
         bounds_elapsed = pytime.perf_counter() - t_bounds0
-        reuse_exec = pre_exec
-        pre_exec = None
 
         for i in idxs:
             m = built_models[i]
@@ -2115,20 +1880,9 @@ def run_batched_sweep(
             else:
                 buckets[-1].append(i)
 
-        # If everything stayed in a single bucket matching the pre-built batched executor, reuse it!
-        can_reuse_all = (
-            reuse_exec is not None
-            and len(buckets) == 1
-            and len(buckets[0]) == len(idxs)
-            and len(idxs) <= b_cap
-        )
-        if not can_reuse_all and reuse_exec is not None:
-            del reuse_exec
-            reuse_exec = None
-
         for bucket in buckets:
             for start in range(0, len(bucket), max(1, b_cap)):
-                chunk = idxs if can_reuse_all else bucket[start : start + max(1, b_cap)]
+                chunk = bucket[start : start + max(1, b_cap)]
                 if len(chunk) == 1:
                     i0 = chunk[0]
                     res = solve_matrix_free(
@@ -2147,14 +1901,9 @@ def run_batched_sweep(
                 dt_batch_req = min(dt_req_map[i] for i in chunk)
                 dt_val, n_steps, stride = _batched_chunk_time_grid(chunk_models, dt_batch_req)
                 t_ex0 = pytime.perf_counter()
-                if can_reuse_all and reuse_exec is not None:
-                    exec_b = reuse_exec
-                    reuse_exec = None
-                    can_reuse_all = False
-                else:
-                    exec_b = BatchedMatrixFreeCUDAExecutor(
-                        chunk_models, dev, precision=prec_g, cuda_graphs=cg_g
-                    )
+                exec_b = BatchedMatrixFreeCUDAExecutor(
+                    chunk_models, dev, precision=prec_g, cuda_graphs=cg_g
+                )
                 exec_setup_s = pytime.perf_counter() - t_ex0
                 times, hist_list, energy_list, loop_s = exec_b.run(
                     dt_val,

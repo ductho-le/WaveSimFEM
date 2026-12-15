@@ -619,6 +619,7 @@ def test_unstructured_validation_graded_locator_and_source_units(tmp_path):
     npz_path, _ = run_simulation(cfg=vol_cfg)
     with np.load(npz_path) as data:
         assert str(data["source_units"]) == "s^-2"
+        assert str(data["source_amplitude_units"]) == "m^2/s^2"
 
     # 6. Graded mesh sensor inside a coarse cell triggers bbox fallback accurately
     graded = _plate_config()
@@ -668,3 +669,180 @@ def test_unstructured_sponge_orientations_rollers_aniso_and_tight_lanczos():
         # Chunked A^2 certificate tightens Q2 unstructured dt_limit beyond Gershgorin
         bnd = coupled_lanczos_bounds_from_sparse(ops)
         assert bnd["dt_limit"] > bnd["gershgorin_dt_limit"]
+
+
+def test_unstructured_material_assignments_are_unique():
+    cfg = _plate_config()
+    regions = cfg["structure"]["regions"]
+    regions.append({**regions[0], "rho": 10.0})
+    with pytest.raises(ValueError, match="Duplicate material region"):
+        parse_and_resolve_config(custom_cfg=cfg)
+    regions[0].update(physical_tag=1)
+    regions[1].update(name="second", physical_tag=1)
+    with pytest.raises(ValueError, match="Duplicate physical_tag"):
+        parse_and_resolve_config(custom_cfg=cfg)
+
+
+def test_mesh_tag_alias_used_by_uniform_load_sensors_and_sponge(tmp_path):
+    pytest.importorskip("gmsh")
+    path = tmp_path / "input.msh"
+    mesh = build_plate_with_defect_mesh(
+        length=0.02, thickness=0.004, h_mesh=0.002, degree=1, save_msh_path=path
+    )
+    cfg = _plate_config()
+    cfg["mesh"].update(source="msh", file=str(path))
+    cfg["structure"]["regions"][0].update(
+        name="alloy", physical_tag=mesh.physical_tag("plate", dim=2)
+    )
+    cfg["sensors"].update(region="alloy")
+    cfg["excitation"].update(
+        source_kind="body_force",
+        source_region="alloy",
+        spatial_profile="uniform",
+        excitation_width=None,
+    )
+    cfg["absorbing_boundaries"] = {
+        "type": "regions",
+        "regions": {"names": ["alloy"], "distance_from": "left", "thickness": 0.005},
+    }
+    model = build_problem(parse_and_resolve_config(custom_cfg=cfg))
+    assert model.layout.mesh_frequency == 3 * cfg["excitation"]["f_center"]
+    ops = assemble_unstructured_operators(model)
+    assert ops.D_s.nnz > 0
+    assert model.sensor_region["name"] == "alloy"
+    np.testing.assert_allclose(ops.S_disp @ np.ones(model.n_solid_dofs), 1.0)
+    # Shape function integrals divided by total area, before any constraints.
+    mass = np.asarray(ops.M_s.sum(axis=1)).ravel()[1::2]
+    np.testing.assert_allclose(ops.F_s_vec[1::2], mass / mass.sum(), atol=1e-14)
+    np.testing.assert_array_equal(ops.F_s_vec[0::2], 0.0)
+    cfg["excitation"].update(source_center=[0.01, 0.002], excitation_width=0.001)
+    moved = assemble_unstructured_operators(build_problem(parse_and_resolve_config(custom_cfg=cfg)))
+    np.testing.assert_allclose(ops.F_s_vec, moved.F_s_vec)
+    cfg["structure"]["regions"].append({"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33})
+    with pytest.raises(ValueError, match="Multiple material regions"):
+        build_problem(parse_and_resolve_config(custom_cfg=cfg))
+
+
+def test_auto_observable_on_explicit_fluid_region_and_wrong_source_side():
+    pytest.importorskip("gmsh")
+    cfg = _plate_config()
+    cfg["structure"]["parametric"] = {"geometry": "irregular_cavity", "h_mesh": 0.16}
+    cfg["structure"]["regions"].append(
+        {"name": "water", "material_model": "fluid", "rho": 1000.0, "c": 1500.0}
+    )
+    cfg["sensors"].update(region="water", observable="auto", points=[[0.5, 0.75]])
+    cfg["excitation"].update(
+        source_kind="acoustic_volume",
+        source_region="water",
+        source_amplitude=1.0,
+        source_center=[0.3, 0.8],
+        excitation_width=0.2,
+    )
+    model = build_problem(parse_and_resolve_config(custom_cfg=cfg))
+    assert model.observable == "pressure"
+    assert assemble_unstructured_operators(model).S_pres.shape == (1, model.n_fluid_dofs)
+    cfg["excitation"].update(source_kind="acoustic_pressure", source_physical_group="bottom")
+    with pytest.raises(ValueError, match="no facets adjacent to fluid"):
+        build_problem(parse_and_resolve_config(custom_cfg=cfg))
+
+
+def test_caller_owned_gmsh_state_and_original_mesh_are_preserved(tmp_path):
+    gmsh = pytest.importorskip("gmsh")
+    path = tmp_path / "mesh.msh"
+    gmsh.initialize()
+    try:
+        gmsh.model.add("caller")
+        gmsh.model.occ.addRectangle(0, 0, 0, 1, 1)
+        gmsh.model.occ.synchronize()
+        gmsh.model.add("another")
+        gmsh.model.setCurrent("caller")
+        gmsh.option.setNumber("General.Terminal", 1)
+        gmsh.option.setNumber("General.Verbosity", 3)
+        gmsh.option.setNumber("Mesh.ElementOrder", 1)
+        original_models = gmsh.model.list()
+        build_plate_with_defect_mesh(
+            length=0.02, thickness=0.004, h_mesh=0.003, degree=2, save_msh_path=path
+        )
+        content = path.read_bytes()
+        with pytest.raises(ValueError, match="overwrite"):
+            load_msh(path, degree=1, save_msh_path=path)
+        assert path.read_bytes() == content
+        with pytest.raises(ValueError, match="unknown curve Physical Group"):
+            load_msh(path, cracks=(CrackSpec("missing", physical_group="missing"),))
+        assert load_msh(path).degree == 2
+        assert gmsh.isInitialized()
+        assert gmsh.model.list() == original_models
+        assert gmsh.model.getCurrent() == "caller"
+        assert gmsh.model.getEntities(2) == [(2, 1)]
+        assert gmsh.option.getNumber("General.Terminal") == 1
+        assert gmsh.option.getNumber("General.Verbosity") == 3
+        assert gmsh.option.getNumber("Mesh.ElementOrder") == 1
+    finally:
+        gmsh.finalize()
+
+
+@pytest.mark.parametrize("extra", [{"n_sensors": True}, {"n_sensors": 2.7}, {"start_deg": np.nan}])
+def test_bad_circular_layout_is_rejected(extra):
+    from wavesimfem.geometry_spec import generate_sensor_coordinates
+
+    with pytest.raises(ValueError, match=r"sensors\.layout"):
+        generate_sensor_coordinates({"sensor_layout": {"type": "circle", "radius": 1.0, **extra}})
+
+
+def test_inconsistent_quadratic_facet_is_rejected():
+    from wavesimfem.unstructured_ops import _discover_fluid_solid_edges, _facet_adjacent_cells
+
+    mesh = SimpleNamespace(
+        cell_type="tri6",
+        degree=2,
+        n_nodes=10,
+        cells=np.array([[0, 1, 2, 3, 4, 5], [1, 0, 6, 7, 8, 9]]),
+    )
+    with pytest.raises(ValueError, match="mid-edge"):
+        _facet_adjacent_cells(mesh, np.array([[0, 1, 7]]), np.array([0]))
+    with pytest.raises(ValueError, match="mid-edge"):
+        _discover_fluid_solid_edges(mesh, np.array([True, False]), np.array([False, True]))
+
+
+@pytest.mark.parametrize(
+    "layout, missing", [({"type": "circle"}, "radius"), ({"type": "line"}, "start")]
+)
+def test_incomplete_sensor_layout_reports_missing_key(layout, missing):
+    cfg = _plate_config()
+    cfg["sensors"] = {"layout": layout}
+    with pytest.raises(ValueError, match=missing):
+        parse_and_resolve_config(custom_cfg=cfg)
+
+
+def test_irregular_mesh_rejects_missing_geometry_and_ignored_direction():
+    cfg = _plate_config()
+    cfg["excitation"].update(source_kind="body_force", source_orientation="normal")
+    with pytest.raises(ValueError, match="source_orientation"):
+        parse_and_resolve_config(custom_cfg=cfg)
+    cfg["excitation"].update(source_orientation="global")
+    del cfg["structure"]["parametric"]["length"]
+    with pytest.raises(ValueError, match="length"):
+        parse_and_resolve_config(custom_cfg=cfg)
+
+
+def test_multimaterial_sensor_provenance_survives_replay(tmp_path):
+    pytest.importorskip("gmsh")
+    cfg = _plate_config()
+    cfg["structure"]["parametric"].update(
+        h_mesh=0.001,
+        defect={"type": "inclusion", "x_center": 0.01, "y_center": 0.002, "radius": 0.001},
+    )
+    cfg["structure"]["regions"].append({"name": "insert", "rho": 5000.0, "E": 100e9, "nu": 0.29})
+    cfg["sensors"]["points"] = [[0.002, 0.002], [0.01, 0.002]]
+    cfg["output"]["output_dir"] = str(tmp_path)
+    archive, _ = run_simulation(cfg=cfg)
+    with np.load(archive, allow_pickle=False) as data:
+        assert data["sensor_regions"].tolist() == ["plate", "insert"]
+        assert str(data["sensor_region"]) == "multiple"
+        original = data["sensor_data_y"]
+    replay = parse_and_resolve_config(str(tmp_path / "simulation_config.yaml"))
+    assert replay["sensor_region"] is None
+    replay["output_dir"] = str(tmp_path / "replay")
+    replay_archive, _ = run_simulation(cfg=replay)
+    with np.load(replay_archive, allow_pickle=False) as data:
+        np.testing.assert_allclose(data["sensor_data_y"], original, rtol=1e-10, atol=1e-18)

@@ -85,15 +85,15 @@ solver:
   # step_bound is lanczos or integrator is central_diff) and pure-SciPy CSR on CPU.
   engine: auto
 
-  # Explicit time integrator: rk4 (default, 4th-order classical RK4, exact parity
-  # with CSR) or central_diff (2nd-order leapfrog / velocity-Verlet, 1 RHS
-  # evaluation per step, ~2.5-6x faster and ~2.5x lower VRAM on matrix_free).
+  # rk4 is classical fourth-order Runge-Kutta. Matrix-free central_diff uses
+  # one RHS evaluation per step. It is second order without damping and can
+  # be first order with damping because it uses a lagged velocity.
   integrator: rk4
 
-  # Explicit spectral-bound method: gershgorin (default, certified) or
-  # lanczos (spectral estimate capped by Gershgorin). On the CSR engine,
-  # independent sparse norm bounds certify any tightening; excessive sparse
-  # product fill falls back to Gershgorin rather than trusting a Ritz estimate.
+  # Explicit spectral-bound method: gershgorin (default, row-sum) or
+  # lanczos (certified local element and interface bounds capped by Gershgorin
+  # on layered meshes; sparse product norm bounds with row-sum fallback on
+  # irregular CSR meshes).
   step_bound: gershgorin
 
   # Record physical fluid pressure and kinetic energy diagnostics at every
@@ -244,6 +244,9 @@ excitation:
   # traction acts on solids. Acoustic amplitudes use source_amplitude in SI units:
   # acoustic_pressure [Pa], acoustic_normal_acceleration [m/s^2] (positive inward),
   # acoustic_volume [s^-2] in (1/K)*p_tt - div((1/rho)*grad(p)) = q.
+  # On irregular meshes a normalized 2-D Gaussian volume source uses A [m²/s²]
+  # with q = A*s(t)*g(x,y), where the spatial density g has units m⁻².
+  # An irregular uniform body_force uses traction_max [N/m] over the selected area.
   source_kind: traction
   source_amplitude: null       # Required for acoustic source kinds; omit for traction
   source_boundary: auto        # auto | top | bottom | left | right | interface

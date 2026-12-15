@@ -1041,7 +1041,7 @@ class MatrixFreeCUDAExecutor:
         vtk_writer: Any | None = None,
         save_every: int = 1,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
-        """Run 2nd-order leapfrog / central-difference integration on CUDA with CUDA Graphs."""
+        """Run leapfrog with lagged velocity for damping in central-difference integration on CUDA with CUDA Graphs."""
         import cupy as cp
 
         m = self.model

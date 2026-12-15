@@ -168,7 +168,7 @@ def _as_length(val: Any, label: str, *, allow_zero: bool = False) -> float:
 
 
 def _as_point2(val: Any, label: str) -> tuple[float, float]:
-    if isinstance(val, (str, bytes, Mapping)) or len(val) != 2:
+    if isinstance(val, (str, bytes, Mapping)) or np.shape(val) != (2,):
         raise ValueError(f"{label} must be a 2-element [x, y] coordinate pair")
     x = _parse_length(val[0], f"{label}[0]")
     y = _parse_length(val[1], f"{label}[1]")
@@ -186,6 +186,24 @@ def validate_mesh_source(value: Any) -> str:
 _VALID_OBSERVABLES = ("auto", "displacement", "velocity", "pressure", "particle_velocity")
 
 
+def _require_keys(data: Mapping[str, Any], section: str, *keys: str) -> None:
+    for key in keys:
+        if data.get(key) is None:
+            raise ValueError(f"{section}.{key} is required")
+
+
+def _sensor_count(n_pts: Any, label: str) -> int:
+    if (
+        isinstance(n_pts, (bool, np.bool_))
+        or not isinstance(n_pts, (int, np.integer, float, np.floating))
+        or not np.isfinite(n_pts)
+        or n_pts < 1
+        or int(n_pts) != n_pts
+    ):
+        raise ValueError(f"{label} must be a positive integer, got {n_pts!r}")
+    return int(n_pts)
+
+
 def generate_sensor_coordinates(
     cfg: Mapping[str, Any],
 ) -> SensorLayoutSpec:
@@ -201,6 +219,8 @@ def generate_sensor_coordinates(
     points_raw = cfg.get("sensor_points")
     layout_raw = cfg.get("sensor_layout")
 
+    if points_raw is not None and layout_raw is not None:
+        raise ValueError("Specify either sensors.points or sensors.layout")
     if points_raw is not None:
         pts = np.asarray(
             [_as_point2(p, f"sensors.points[{i}]") for i, p in enumerate(points_raw)],
@@ -222,21 +242,22 @@ def generate_sensor_coordinates(
         raw_n = layout_raw.get("n_sensors")
         if raw_n is None:
             raw_n = cfg.get("n_sensors")
-        n_pts = 32 if raw_n is None else int(raw_n)
-        if n_pts < 1:
-            raise ValueError(f"sensors.layout.n_sensors must be >= 1, got {n_pts}")
+        n_pts = 32 if raw_n is None else raw_n
+        n_pts = _sensor_count(n_pts, "sensors.layout.n_sensors")
 
         if kind in ("circle", "arc"):
             center = _as_point2(layout_raw.get("center", [0.0, 0.0]), "sensors.layout.center")
+            _require_keys(layout_raw, "sensors.layout", "radius")
             radius = _as_length(layout_raw["radius"], "sensors.layout.radius")
+            start_deg = float(layout_raw.get("start_deg", 0.0))
+            end_deg = float(layout_raw.get("end_deg", 180.0))
+            if not (np.isfinite(start_deg) and np.isfinite(end_deg)):
+                raise ValueError("sensors.layout angles must be finite")
             if kind == "circle":
-                start_deg = float(layout_raw.get("start_deg", 0.0))
                 angles = np.deg2rad(start_deg) + np.linspace(
                     0.0, 2.0 * np.pi, n_pts, endpoint=False, dtype=np.float64
                 )
             else:
-                start_deg = float(layout_raw.get("start_deg", 0.0))
-                end_deg = float(layout_raw.get("end_deg", 180.0))
                 angles = np.deg2rad(np.linspace(start_deg, end_deg, n_pts, dtype=np.float64))
             coords = np.column_stack(
                 [
@@ -255,6 +276,7 @@ def generate_sensor_coordinates(
             )
 
         if kind == "line":
+            _require_keys(layout_raw, "sensors.layout", "start", "end")
             start = _as_point2(layout_raw["start"], "sensors.layout.start")
             end = _as_point2(layout_raw["end"], "sensors.layout.end")
             t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
@@ -276,12 +298,15 @@ def generate_sensor_coordinates(
         )
 
     # Fallback: construct 1D horizontal sensor line from standard layered keys if provided
-    n_sensors = int(cfg.get("n_sensors", 0) or 0)
-    if n_sensors > 0 and cfg.get("sensor_y") is not None:
+    if cfg.get("n_sensors") is not None and cfg.get("sensor_y") is not None:
+        n_sensors = _sensor_count(cfg["n_sensors"], "sensors.n_sensors")
         sx0 = float(cfg.get("source_x") or 0.0) + float(cfg.get("sensor_offset") or 0.0)
         pitch = float(cfg.get("sensor_pitch") or 0.0)
+        y = float(cfg["sensor_y"])
+        if not np.isfinite([sx0, pitch, y]).all() or (n_sensors > 1 and pitch <= 0):
+            raise ValueError("Sensor line requires finite coordinates and positive sensor_pitch")
         xs = sx0 + np.arange(n_sensors, dtype=np.float64) * pitch
-        ys = np.full_like(xs, float(cfg["sensor_y"]))
+        ys = np.full_like(xs, y)
         return SensorLayoutSpec(
             coords=np.column_stack([xs, ys]),
             layout="line",
@@ -311,6 +336,7 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
                 "with keys 'center', 'r_in', and 'r_out'"
             )
         center = _as_point2(rad.get("center", [0.0, 0.0]), "absorbing_boundaries.radial.center")
+        _require_keys(rad, "absorbing_boundaries.radial", "r_in", "r_out")
         r_in = _as_length(rad["r_in"], "absorbing_boundaries.radial.r_in", allow_zero=True)
         r_out = _as_length(rad["r_out"], "absorbing_boundaries.radial.r_out")
         if r_out <= r_in:
@@ -330,6 +356,7 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
                 "absorbing_boundaries.type='box' requires absorbing_boundaries.box "
                 "with keys 'x_min', 'x_max', 'y_min', 'y_max' and side widths"
             )
+        _require_keys(box, "absorbing_boundaries.box", "x_min", "x_max", "y_min", "y_max")
         x0 = _parse_length(box["x_min"], "absorbing_boundaries.box.x_min")
         x1 = _parse_length(box["x_max"], "absorbing_boundaries.box.x_max")
         y0 = _parse_length(box["y_min"], "absorbing_boundaries.box.y_min")
@@ -356,6 +383,7 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
     if not names_raw or isinstance(names_raw, (str, bytes)):
         raise ValueError("absorbing_boundaries.regions.names must be a non-empty list of strings")
     names = tuple(str(n) for n in names_raw)
+    _require_keys(reg, "absorbing_boundaries.regions", "distance_from", "thickness")
     dist_from = str(reg["distance_from"])
     thickness = _as_length(reg["thickness"], "absorbing_boundaries.regions.thickness")
     return SpongeSpec(
@@ -493,6 +521,12 @@ def parse_irregular_spec(
             )
         )
 
+    if len({r.name for r in region_specs}) != len(region_specs):
+        raise ValueError("Duplicate material region name in structure.regions")
+    explicit_tags = [r.physical_tag for r in region_specs if r.physical_tag is not None]
+    if len(set(explicit_tags)) != len(explicit_tags):
+        raise ValueError("Duplicate physical_tag in structure.regions")
+
     solid_bcs: list[BoundarySpec] = []
     raw_solid_bcs = cfg.get("solid_boundaries") or {}
     if not isinstance(raw_solid_bcs, Mapping):
@@ -546,6 +580,10 @@ def parse_irregular_spec(
                 f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "
                 f"got {geom_name!r}"
             )
+        if geom_name == "cylinder_in_fluid":
+            _require_keys(parametric, "structure.parametric", "radius_cylinder", "radius_outer")
+        elif geom_name == "plate_with_defect":
+            _require_keys(parametric, "structure.parametric", "length", "thickness")
         parametric["geometry"] = geom_name
 
     return IrregularGeometrySpec(
@@ -558,7 +596,7 @@ def parse_irregular_spec(
         unit_scale=unit_scale,
         mesh_size=mesh_size,
         defect_mesh_size=defect_mesh_size,
-        save_mesh=save_mesh,
+        save_mesh=bool(save_mesh),
         regions=tuple(region_specs),
         solid_boundaries=tuple(solid_bcs),
         fluid_boundaries=tuple(fluid_bcs),

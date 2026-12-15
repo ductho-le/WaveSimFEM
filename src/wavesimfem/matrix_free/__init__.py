@@ -55,7 +55,7 @@ from wavesimfem.matrix_free.bounds import (
     _central_diff_dt_limit as _central_diff_dt_limit,
 )
 from wavesimfem.matrix_free.bounds import (
-    _exact_1d_coupling_spectral_norm as _exact_1d_coupling_spectral_norm,
+    _coupling_norm_bound as _coupling_norm_bound,
 )
 from wavesimfem.matrix_free.bounds import (
     _lanczos_max_eig as _lanczos_max_eig,

@@ -251,7 +251,9 @@ CLI overrides take precedence over file values. Unknown keys are rejected.
 - **Pulses:** broadband `ricker` or Hann-windowed `tone_burst` (`n_cycles`).
 - **Sources:** solid `traction`; fluid `acoustic_pressure`,
   `acoustic_normal_acceleration`, or `acoustic_volume`. Custom meshes also support
-  solid `body_force`.
+  solid `body_force`. A uniform body force distributes the specified resultant
+  (`traction_max` in N/m of out-of-plane depth) over the selected solid area.
+  The normalized Gaussian body force can be truncated at the domain boundary.
 - **Receivers:** solid `displacement` or `velocity`; fluid `pressure` or
   `particle_velocity`. Set the observable and material region explicitly in mixed models.
 
@@ -432,8 +434,8 @@ the model against a converged reference.
 | Explicit RK4 (`type: explicit`) | CPU/GPU; matrix-free or CSR | CPU/GPU CSR |
 | Implicit Newmark (`type: implicit`) | CPU, consistent mass | CPU, consistent mass |
 | `engine: matrix_free` | Q1/Q2 structured grids | Not supported |
-| `integrator: central_diff` | Matrix-free only; second-order | Not supported |
-| `step_bound: lanczos` | Matrix-free estimate | CSR estimate guarded by independent norm certificates |
+| `integrator: central_diff` | Matrix-free only, second order without damping | Not supported |
+| `step_bound: lanczos` | Certified local element and interface bounds capped by Gershgorin | CSR with sparse product and row-sum bounds |
 | CUDA Graphs / concurrent batched sweeps | Matrix-free optimizations | Not the unstructured CSR path |
 
 `engine: auto` selects the appropriate path. `--device cuda` explicitly requires
@@ -452,10 +454,34 @@ wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --device cpu
 
 The default explicit stability bound is `gershgorin`. The alternative
 `--step-bound lanczos` may allow larger time steps, depending on the model.
-Neither option replaces mesh and time-step convergence checks.
+On layered meshes it uses certified local element spectra and an analytic
+interface bound (capped by Gershgorin) without iterative Krylov matvecs. The
+resulting time step can be slightly smaller than in 1.1.2 on some meshes.
+Check convergence in both mesh size and time step.
+
+`central_diff` uses one force evaluation per step. Its damping force uses the
+previous half-step velocity, which can reduce temporal accuracy to first order
+with sponges, material damping, or radiation boundaries. Use RK4 and compare
+successive time-step refinements when attenuation or phase accuracy matters.
+
 `--max-frequency` changes the analysis/sampling band, not the mesh resolution.
 
 ## Reading and visualizing results
+
+### Receiver and source metadata
+
+For irregular meshes, `sensor_regions` in the NPZ file records the material
+used for each receiver projection. The scalar `sensor_region` reads `multiple`
+when the array spans several materials. Specify `sensors.region` to select
+a side at a material interface. A material can use a different name from the
+Gmsh surface group when its unique numeric `physical_tag` is supplied.
+
+For `acoustic_volume`, the right-hand side of the pressure equation has units
+s⁻². A custom mesh with a Gaussian profile and a specified width uses
+`q = A s(t) exp(-r²/(2σ²)) / (2πσ²)`, where `σ = excitation_width / 3`.
+Here `source_amplitude` is the integrated strength A in m²/s². Uniform and
+layered volume profiles use amplitudes in s⁻². The archive records both
+`source_units` for the equation and `source_amplitude_units` for the input.
 
 ### Files in the output directory
 
@@ -560,7 +586,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.1.2},
+  version   = {1.1.3},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

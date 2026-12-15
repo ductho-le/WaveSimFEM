@@ -11,6 +11,7 @@ import ctypes
 import math
 import os
 import sys
+import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -145,31 +146,64 @@ def _set_win32_path(value: str) -> None:
         ctypes.windll.kernel32.SetEnvironmentVariableW("PATH", value)
 
 
+# The Gmsh API has one process-wide current model and option registry.
+_GMSH_LOCK = threading.RLock()
+_SESSION_OPTIONS = (
+    "General.Terminal",
+    "General.Verbosity",
+    "Mesh.SecondOrderIncomplete",
+    "Mesh.CharacteristicLengthMin",
+    "Mesh.CharacteristicLengthMax",
+    "Mesh.Algorithm",
+    "Mesh.RecombineAll",
+    "Mesh.RecombinationAlgorithm",
+    "Mesh.RecombineMinimumQuality",
+    "Mesh.RecombineOptimizeTopology",
+    "Mesh.Smoothing",
+    "Mesh.SubdivisionAlgorithm",
+    "Mesh.ElementOrder",
+    "Mesh.MeshSizeExtendFromBoundary",
+    "Mesh.MeshSizeFromPoints",
+    "Mesh.MeshSizeFromCurvature",
+)
+
+
 @contextlib.contextmanager
 def _gmsh_session(*, model_name: str = "wavesimfem") -> Iterator[Any]:
-    """Isolated Gmsh session manager (safe even if Gmsh is already initialized)."""
-    gmsh = _import_gmsh()
-    was_init = bool(gmsh.isInitialized())
-    saved_win_path = _get_win32_path() if not was_init else None
-    if not was_init:
-        gmsh.initialize()
-        # Gmsh's Windows DLL init can truncate the native Win32 PATH to ~298 chars,
-        # breaking downstream DLL loaders (notably CuPy's NVRTC builtins lookup).
-        if saved_win_path is not None and _get_win32_path() != saved_win_path:
-            _set_win32_path(saved_win_path)
-    gmsh.option.setNumber("General.Terminal", 0)
-    gmsh.option.setNumber("General.Verbosity", 1)
-    gmsh.model.add(model_name)
-    try:
+    """Serialize WaveSimFEM sessions and restore caller-owned Gmsh state on exit."""
+    with _GMSH_LOCK, contextlib.ExitStack() as cleanup:
+        gmsh = _import_gmsh()
+        if gmsh.isInitialized():
+            previous = gmsh.model.getCurrent()
+            cleanup.callback(gmsh.model.setCurrent, previous)
+            for key in _SESSION_OPTIONS:
+                cleanup.callback(gmsh.option.setNumber, key, gmsh.option.getNumber(key))
+            unit = "Geometry.OCCTargetUnit"
+            cleanup.callback(gmsh.option.setString, unit, gmsh.option.getString(unit))
+        else:
+            saved_path = _get_win32_path()
+            if saved_path is not None:
+                cleanup.callback(_set_win32_path, saved_path)
+            # Python signal handlers can only be installed on the main thread.
+            gmsh.initialize(interruptible=False)
+            cleanup.callback(gmsh.finalize)
+            if saved_path is not None and _get_win32_path() != saved_path:
+                _set_win32_path(saved_path)
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.option.setNumber("General.Verbosity", 1)
+        gmsh.model.add(model_name)
+        cleanup.callback(gmsh.model.remove)
         yield gmsh
-    finally:
-        with contextlib.suppress(Exception):
-            gmsh.model.remove()
-        if not was_init:
-            with contextlib.suppress(Exception):
-                gmsh.finalize()
-            if saved_win_path is not None and _get_win32_path() != saved_win_path:
-                _set_win32_path(saved_win_path)
+
+
+def _validate_mesh_parameters(element_type: str, degree: int, **sizes: float) -> None:
+    if element_type not in ("triangle", "quad"):
+        raise ValueError("element_type must be triangle or quad")
+    if isinstance(degree, (bool, np.bool_)) or degree not in (1, 2):
+        raise ValueError("degree must be 1 or 2")
+    for name, value in sizes.items():
+        if not math.isfinite(value) or value <= 0.0:
+            raise ValueError(f"{name} must be finite and positive")
 
 
 def _orient_cells_positive(
@@ -290,6 +324,8 @@ def _extract_from_gmsh_model(
         name = gmsh.model.getPhysicalName(dim, tag).strip()
         if not name:
             name = f"group_{dim}d_{tag}"
+        if (dim, name) in phys_groups_by_dim:
+            raise ValueError(f"Duplicate Physical Group name {name!r} in dimension {dim}")
         phys_groups[name] = (int(dim), int(tag))
         phys_groups_by_dim[(int(dim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(dim, tag)]
@@ -319,7 +355,7 @@ def _extract_from_gmsh_model(
 
     def _remap(raw_conn: np.ndarray) -> np.ndarray:
         idx = np.searchsorted(sorted_tags, raw_conn)
-        if not np.all(sorted_tags[idx] == raw_conn):
+        if np.any(idx >= len(sorted_tags)) or not np.all(sorted_tags[idx] == raw_conn):
             raise ValueError("Mesh element references unknown Gmsh node tag")
         return idx.astype(np.int64)
 
@@ -339,6 +375,10 @@ def _extract_from_gmsh_model(
             "Gmsh mesh defines no 2D Physical Groups. Assign at least one named 2D Physical "
             "Surface so WaveSimFEM can map mesh regions to materials."
         )
+
+    for _, ent in gmsh.model.getEntities(2):
+        if ent not in entity_to_pg2 and len(gmsh.model.mesh.getElementTypes(2, ent)):
+            raise ValueError(f"Meshed 2D surface entity {ent} has no Physical Group")
 
     detected_2d_types: set[int] = set()
     cell_blocks: list[np.ndarray] = []
@@ -633,8 +673,18 @@ def load_msh(
     msh_path = Path(path)
     if not msh_path.is_file():
         raise FileNotFoundError(f"Gmsh mesh file not found: {msh_path}")
+    if not math.isfinite(unit_scale) or unit_scale <= 0.0:
+        raise ValueError("unit_scale must be finite and positive")
+    if degree is not None and (isinstance(degree, (bool, np.bool_)) or degree not in (1, 2)):
+        raise ValueError("degree must be 1 or 2")
+    if save_msh_path is not None:
+        target = Path(save_msh_path)
+        if target.exists() and target.samefile(msh_path):
+            raise ValueError(
+                "Refusing to overwrite the input mesh. Choose a different output directory."
+            )
     with _gmsh_session(model_name=f"msh_{msh_path.stem}") as gmsh:
-        gmsh.open(str(msh_path))
+        gmsh.merge(str(msh_path))
         if degree is not None:
             gmsh.option.setNumber("Mesh.SecondOrderIncomplete", 0)
             gmsh.model.mesh.setOrder(int(degree))
@@ -708,6 +758,7 @@ def build_cad_mesh(
     fpath = Path(cad_path)
     if not fpath.is_file():
         raise FileNotFoundError(f"CAD file not found: {fpath}")
+    _validate_mesh_parameters(element_type, degree, mesh_size=mesh_size, unit_scale=unit_scale)
     with _gmsh_session(model_name=f"cad_{fpath.stem}") as gmsh:
         if cad_units:
             gmsh.option.setString("Geometry.OCCTargetUnit", cad_units)
@@ -864,12 +915,15 @@ def build_cylinder_in_fluid_mesh(
     a = float(radius_cylinder)
     r_out = float(radius_outer)
     cx, cy = float(center[0]), float(center[1])
+    if not all(map(math.isfinite, (a, r_out, cx, cy))):
+        raise ValueError("Cylinder center and radii must be finite")
     if a <= 0.0 or r_out <= a:
         raise ValueError(f"Require 0 < radius_cylinder ({a}) < radius_outer ({r_out})")
     h_cyl = float(h_cylinder)
     h_fl = float(h_fluid if h_fluid is not None else h_cyl)
     h_ext = float(h_outer if h_outer is not None else 1.5 * h_fl)
 
+    _validate_mesh_parameters(element_type, degree, h_cylinder=h_cyl, h_fluid=h_fl, h_outer=h_ext)
     with _gmsh_session(model_name="cylinder_in_fluid") as gmsh:
         geo = gmsh.model.geo
         p_c = geo.addPoint(cx, cy, 0.0)
@@ -1029,6 +1083,9 @@ def build_plate_with_defect_mesh(
     H = float(thickness)
     h_def = float(h_defect if h_defect is not None else 0.5 * h_mesh)
 
+    _validate_mesh_parameters(
+        element_type, degree, length=L, thickness=H, h_mesh=h_mesh, h_defect=h_def
+    )
     with _gmsh_session(model_name="plate_with_defect") as gmsh:
         occ = gmsh.model.occ
         plate_tag = occ.addRectangle(0.0, 0.0, 0.0, L, H)
@@ -1044,6 +1101,8 @@ def build_plate_with_defect_mesh(
                 w = float(defect["width"])
                 depth = float(defect["depth"])
                 side = str(defect.get("side", "top")).strip().lower()
+                if side not in ("top", "bottom"):
+                    raise ValueError("Notch side must be top or bottom")
                 y0 = H - depth if side == "top" else 0.0
                 cutter = occ.addRectangle(x_c - 0.5 * w, y0, 0.0, w, depth)
                 out, _ = occ.cut(plate_surfs, [(2, cutter)])
@@ -1205,6 +1264,11 @@ def build_irregular_cavity_mesh(
     y_mid = 0.5 * H
     n_pts = 9
 
+    _validate_mesh_parameters(element_type, degree, width=W, height=H, h_mesh=h_mesh)
+    if not math.isfinite(amp) or abs(amp) >= y_mid:
+        raise ValueError(
+            "interface_amplitude must be finite and smaller in magnitude than height/2"
+        )
     with _gmsh_session(model_name="irregular_cavity") as gmsh:
         occ = gmsh.model.occ
         p_bl = occ.addPoint(0.0, 0.0, 0.0)

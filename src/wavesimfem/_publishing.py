@@ -175,6 +175,7 @@ def archive_fields(model: Any) -> dict[str, Any]:
             "sensor_y": model.sensor_y,
             "sensor_coords": model.sensor_coords,
             "sensor_layout": model.spec.sensors.layout,
+            "sensor_regions": np.asarray(model.sensor_regions, dtype="U"),
             "load_y": model.load_y,
             "f_center": cfg["f_center"],
             "f_centers": np.array([cfg["f_center"]]),
@@ -395,7 +396,10 @@ def publish_simulation_result(
         "velocity": "m/s",
         "particle_velocity": "m/s",
     }[model.observable]
-    cfg["sensor_region"] = model.sensor_region["name"]
+    # Preserve the original selection on irregular meshes. Writing the first
+    # material here would restrict every receiver to it on replay.
+    if not getattr(model, "is_unstructured", False):
+        cfg["sensor_region"] = model.sensor_region["name"]
     cfg["sensor_observable"] = model.observable
     archive = {
         **archive_fields(model),
@@ -413,6 +417,16 @@ def publish_simulation_result(
         ),
         "source_kind": cfg["source_kind"],
         "source_units": cfg.get("source_units", "Pa"),
+        # q has units s^-2. For a normalized 2-D Gaussian, A in q=A*s(t)*g
+        # is a spatial integral and g carries the inverse area.
+        "source_amplitude_units": (
+            "m^2/s^2"
+            if cfg["source_kind"] == "acoustic_volume"
+            and cfg.get("mesh_source", "layered") != "layered"
+            and cfg.get("spatial_profile") == "gaussian"
+            and cfg.get("excitation_width") is not None
+            else cfg.get("source_units", "Pa")
+        ),
         "initial_state": "rest",
         "fluid_pressure_energy": result.fluid_energy[:, 0],
         "fluid_kinetic_energy": result.fluid_energy[:, 1],

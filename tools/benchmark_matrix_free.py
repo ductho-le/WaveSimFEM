@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Reproducible CPU/GPU benchmark suite and publication figure generator for WaveSimFEM.
 
-Benchmarks the structured Q1/Q2 matrix-free explicit engine (exact RK4 and opt-in
-2nd-order ``central_diff`` leapfrog, FP64 and FP32, Gershgorin and Lanczos bounds,
+Benchmarks the structured Q1/Q2 matrix-free explicit engine (classical RK4 and opt-in
+``central_diff`` leapfrog with lagged damping, FP64 and FP32, Gershgorin and Lanczos bounds,
 CUDA Graphs) head-to-head against pure-SciPy/CuPy assembled CSR on GPU (FP64 &
 matched FP32) and CPU across five canonical problems spanning 144k to 2.72M DOFs,
 with optional external baseline JSON import for FEniCSx comparisons.
@@ -574,7 +574,7 @@ def _run_subprocess_benchmark(case_key: str, mode_key: str, *, quick: bool) -> d
 
 
 # ---------------------------------------------------------------------------
-# Live central_diff vs RK4 Accuracy & O(dt^2) Convergence Check
+# Live central_diff vs RK4 Accuracy and Time Refinement
 # ---------------------------------------------------------------------------
 def _extract_primary_signal(res: Any) -> np.ndarray:
     """Return the primary 2D ``(n_samples, n_sensors)`` array from a solve result."""
@@ -613,18 +613,18 @@ def _resample_to_ref(t_src: np.ndarray, y_src: np.ndarray, t_ref: np.ndarray) ->
         return np.asarray(y_src, dtype=np.float64)
     from scipy.interpolate import CubicSpline
 
-    return np.asarray(CubicSpline(t_src, y_src, axis=0)(t_ref), dtype=np.float64)
+    if t_ref[0] < t_src[0] or t_ref[-1] > t_src[-1]:
+        raise ValueError("Reference grid extends outside the sampled interval")
+    return np.asarray(CubicSpline(t_src, y_src, axis=0, extrapolate=False)(t_ref), dtype=np.float64)
 
 
 def run_accuracy_suite(
     case_keys: list[str], *, device: str = "cuda", quick: bool = False
 ) -> dict[str, Any]:
-    """Measure ``central_diff`` waveform & f-k relative L2 errors vs exact RK4 FP64."""
+    """Measure ``central_diff`` waveform & f-k relative L2 errors vs RK4 reference FP64."""
     from wavesimfem.config import flatten_config, load_config, parse_and_resolve_config
     from wavesimfem.matrix_free import build_matrix_free_model, solve_matrix_free
-    from wavesimfem.reporting import set_verbosity
 
-    set_verbosity("ERROR")
     target_cases = [k for k in case_keys if k != "08_stress_2.72M"]
     rows: list[dict[str, Any]] = []
     convergence: list[dict[str, Any]] = []
@@ -656,25 +656,34 @@ def run_accuracy_suite(
         res_rk4 = solve_matrix_free(build_matrix_free_model(cfg_rk4), device=device, quiet=True)
         t_ref = np.asarray(res_rk4.times, dtype=np.float64)
         y_ref = _extract_primary_signal(res_rk4)
-        fk_ref = _fk_spectrum_mag(y_ref)
 
         cfl_list = [0.8, 0.4, 0.2] if ckey == "01_alum_144k" else [0.8]
+        runs = []
         for cfl in cfl_list:
             cfg_cd = parse_and_resolve_config(
                 custom_cfg={**raw_base, "integrator": "central_diff", "CFL": cfl},
             )
             res_cd = solve_matrix_free(build_matrix_free_model(cfg_cd), device=device, quiet=True)
-            y_cd = _resample_to_ref(
-                np.asarray(res_cd.times, dtype=np.float64),
-                _extract_primary_signal(res_cd),
-                t_ref,
+            runs.append(
+                (cfl, float(res_cd.dt), np.asarray(res_cd.times), _extract_primary_signal(res_cd))
             )
+
+        # Different sample strides can truncate the final interval differently.
+        # Use one common measured window for the entire refinement sequence.
+        last = min(float(times[-1]) for _, _, times, _ in runs)
+        stop = int(np.searchsorted(t_ref, last, side="right"))
+        if stop < 2:
+            raise ValueError("Accuracy comparison requires at least two common samples")
+        t_ref, y_ref = t_ref[:stop], y_ref[:stop]
+        fk_ref = _fk_spectrum_mag(y_ref)
+        for cfl, dt, times, signal in runs:
+            y_cd = _resample_to_ref(times, signal, t_ref)
             wf_err = _relative_l2(y_cd, y_ref)
             fk_err = _relative_l2(_fk_spectrum_mag(y_cd), fk_ref)
             entry = {
                 "case": ckey,
                 "cfl": float(cfl),
-                "dt_ns": float(res_cd.dt) * 1e9,
+                "dt_ns": dt * 1e9,
                 "duration_us": float(t_ref[-1]) * 1e6,
                 "waveform_rel_l2": wf_err,
                 "fk_rel_l2": fk_err,
@@ -719,8 +728,6 @@ def _record_duration(rec: dict[str, Any]) -> float | None:
 
 def _same_window(rec: dict[str, Any], base: dict[str, Any]) -> bool:
     """True when two records simulated the same physical time window."""
-    if rec.get("window_duration") == base.get("window_duration"):
-        return True
     d_rec = _record_duration(rec)
     d_base = _record_duration(base)
     if d_rec is not None and d_base is not None:
@@ -884,7 +891,7 @@ def format_markdown_tables(data: dict[str, Any], rows: list[dict[str, Any]]) -> 
 
     acc = data.get("accuracy")
     if acc and (acc.get("cases") or acc.get("cfl_convergence")):
-        lines.append("## `central_diff` Accuracy vs Exact RK4 (FP64)")
+        lines.append("## `central_diff` Accuracy vs RK4 Reference (FP64)")
         lines.append("")
         if acc.get("cases"):
             lines.append(
@@ -899,7 +906,7 @@ def format_markdown_tables(data: dict[str, Any], rows: list[dict[str, Any]]) -> 
                 )
             lines.append("")
         if acc.get("cfl_convergence"):
-            lines.append("### $O(\\Delta t^2)$ CFL Convergence (`01_alum_144k`)")
+            lines.append("### Measured CFL Convergence (`01_alum_144k`)")
             lines.append("")
             lines.append(
                 "| CFL | dt (ns) | Waveform Rel. $L_2$ | $f$–$k$ Rel. $L_2$ | Empirical Order |"
@@ -1390,7 +1397,7 @@ def _plot_fig4_accuracy(
     out_dir: Path,
     formats: tuple[str, ...],
 ) -> list[Path]:
-    """Fig 4: central_diff accuracy at CFL=0.8 (a) and O(dt^2) convergence on 01_alum (b)."""
+    """Fig 4: central_diff accuracy at CFL=0.8 (a) and measured convergence on 01_alum (b)."""
     import matplotlib.pyplot as plt
 
     cases_acc = accuracy.get("cases") or []
@@ -1438,12 +1445,12 @@ def _plot_fig4_accuracy(
             ax1.set_ylim(max(1e-4, ymin_a), max([*wf_pct, *fk_pct, 1.0]) * 2.6)
             ax1.set_xticks(x)
             ax1.set_xticklabels(short_labs, rotation=14, ha="right")
-            ax1.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
+            ax1.set_ylabel("Relative $L_2$ error vs RK4 reference (%)")
             ax1.set_title("(a) Central-Difference Accuracy (CFL = 0.8)")
             ax1.grid(axis="y", linestyle=":", alpha=0.35)
             ax1.legend(loc="upper left")
 
-        # Panel (b): O(dt^2) CFL convergence on 01_alum_144k
+        # Panel (b): CFL convergence on 01_alum_144k
         if conv:
             conv_s = sorted(conv, key=lambda r: float(r["cfl"]))
             cfls = np.array([float(r["cfl"]) for r in conv_s], dtype=float)
@@ -1469,7 +1476,7 @@ def _plot_fig4_accuracy(
                 markersize=6,
                 label="$f$–$k$ spectrum $L_2$ (%)",
             )
-            # Exact O(dt^2) reference slope anchored cleanly above waveform curve
+            # Reference slope for an undamped second-order scheme.
             ref_x = np.array([cfls[0] * 0.9, cfls[-1] * 1.1])
             ref_y = wf_e[-1] * (ref_x / cfls[-1]) ** 2 * 1.65
             ax2.loglog(
@@ -1478,7 +1485,7 @@ def _plot_fig4_accuracy(
                 "--",
                 color=_C_GRAY,
                 linewidth=1.2,
-                label="Exact $O(\\Delta t^2)$ slope",
+                label="Second-order reference",
             )
             for cfl, we, fe in zip(cfls, wf_e, fk_e, strict=True):
                 ax2.annotate(
@@ -1509,8 +1516,8 @@ def _plot_fig4_accuracy(
             )
             dur_us = float(conv_s[0].get("duration_us", 125.0))
             ax2.set_xlabel(f"CFL factor ({dur_us:.0f} µs window)")
-            ax2.set_ylabel("Relative $L_2$ error vs exact RK4 (%)")
-            ax2.set_title(r"(b) $\mathcal{O}(\Delta t^2)$ Convergence (01 Alum)")
+            ax2.set_ylabel("Relative $L_2$ error vs RK4 reference (%)")
+            ax2.set_title("(b) Time refinement (01 Alum)")
             ax2.grid(True, which="major", linestyle=":", alpha=0.35)
             ax2.legend(loc="upper left")
 
@@ -1601,7 +1608,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--include-accuracy",
         action="store_true",
-        help="Also run central_diff vs exact RK4 accuracy & O(dt^2) CFL convergence check",
+        help="Also run central_diff vs RK4 reference accuracy & CFL convergence check",
     )
     p.add_argument(
         "--formats",
@@ -1694,7 +1701,9 @@ def main(argv: list[str] | None = None) -> int:
 
     accuracy = None
     if args.include_accuracy:
-        print("  Running central_diff vs exact RK4 accuracy & convergence suite ...", flush=True)
+        print(
+            "  Running central_diff vs RK4 reference accuracy & convergence suite ...", flush=True
+        )
         dev = (
             "cuda"
             if any(BENCHMARK_MODES[m].device.startswith("cuda") for m in mode_keys)

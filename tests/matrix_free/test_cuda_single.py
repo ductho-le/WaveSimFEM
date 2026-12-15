@@ -147,7 +147,7 @@ def test_cuda_disk_history_and_record_energy_toggle(tmp_path):
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
 def test_cuda_fp32_lanczos_runs_on_gpu_and_matches_fp64_bounds(tmp_path, monkeypatch):
-    import wavesimfem.matrix_free.bounds as mf_bounds
+    import wavesimfem.matrix_free.model as mf_model
     from wavesimfem.device import select_device
     from wavesimfem.matrix_free import MatrixFreeCUDAExecutor
 
@@ -159,18 +159,18 @@ def test_cuda_fp32_lanczos_runs_on_gpu_and_matches_fp64_bounds(tmp_path, monkeyp
     b_g = matrix_free_gershgorin_bounds(model)
     b_64 = matrix_free_lanczos_bounds(model, cuda_executor=ex64)
 
-    # Ensure FP32 GPU Lanczos does NOT fall back to CPU operator evaluation
+    # Ensure FP32 GPU bounds do NOT invoke iterative CPU physical operator evaluation
     def _forbid_cpu(*_args, **_kwargs):
-        raise AssertionError("FP32 GPU Lanczos unexpectedly fell back to CPU operator!")
+        raise AssertionError("matrix_free_lanczos_bounds unexpectedly called CPU operator!")
 
-    monkeypatch.setattr(mf_bounds, "_apply_solid_phys_op", _forbid_cpu)
-    monkeypatch.setattr(mf_bounds, "_apply_fluid_phys_op", _forbid_cpu)
+    monkeypatch.setattr(mf_model, "_apply_solid_phys_op", _forbid_cpu)
+    monkeypatch.setattr(mf_model, "_apply_fluid_phys_op", _forbid_cpu)
     b_32 = matrix_free_lanczos_bounds(model, cuda_executor=ex32)
 
     assert b_32["dt_limit"] > 1.25 * b_g["dt_limit"]
     assert b_32["stiffness"] <= b_g["stiffness"] * (1.0 + 1e-12)
     assert b_32["damping"] <= b_g["damping"] * (1.0 + 1e-12)
-    assert b_32["dt_limit"] == pytest.approx(b_64["dt_limit"], rel=1e-4)
+    assert b_32["dt_limit"] == pytest.approx(b_64["dt_limit"], rel=1e-12)
 
 
 @pytest.mark.skipif(
