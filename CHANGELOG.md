@@ -5,6 +5,24 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-18 — sparse CUDA Graphs, certified unstructured step bounds
+
+### Added
+
+- **Fused sparse CUDA Graph RK4 for irregular meshes**: unstructured (and layered CSR) explicit RK4 on CuPy now captures zero-allocation fused sub-warp CSR matrix–vector and RK4 update kernels in multi-step CUDA Graphs on a non-blocking stream (`cuda_graphs: true`, default). This removes the per-step host launch floor of the previous CSR path (≈0.64 ms/step on coupled meshes); `cuda_graphs: false` restores direct launches, and both paths agree to round-off.
+- **Certified element-level step bounds on unstructured meshes**: assembly now records the largest local Rayleigh quotient `max_e λ_max(M_{e,L}^{-1/2} A_e M_{e,L}^{-1/2})` of every element stiffness and volume-damping matrix (radiation damping added by Weyl's inequality). The certified bound takes the minimum of these element bounds, the row-chunked sparse-product norm certificate, and Gershgorin, so graded, curved, and cracked meshes obtain larger provably stable steps without Krylov iterations.
+- `step_bound: certified` (CLI `--step-bound certified`) is the documented name of the certified bound. The legacy spelling `lanczos` remains accepted as an alias and is normalized to `certified` in resolved configurations and run metadata.
+
+### Changed
+
+- The coupled RK4 radius now uses `γ = hypot(B_D, g_Γ)` in place of `B_D + g_Γ` (Proposition 1, shared helper `wavesimfem.numerics.coupled_spectral_radius`). This is tighter and remains rigorous; coupled damped models obtain slightly larger Gershgorin steps than in 1.1.3.
+- Live `run_simulation` calls no longer print preflight-only explicit-`dt` caveats, because the assembled operator immediately computes and enforces the certified bound; `--dry-run` still reports them.
+- Removed the obsolete Lanczos workspace term from preflight memory estimates.
+
+### Verification
+
+- CPU suite on Linux x86_64 (Python 3.15, NumPy 2.5, SciPy 1.18): all runnable tests pass; GPU tests and Gmsh-dependent tests require a CUDA host and system OpenGL libraries respectively. `ruff check` and `ruff format --check` clean.
+
 ## [1.1.3] — 2026-12-15 — certified element bounds, irregular mesh, scattering & validation fixes
 
 ### Fixed

@@ -36,6 +36,7 @@ from wavesimfem.matrix_free.model import (
     build_matrix_free_model,
 )
 from wavesimfem.matrix_free.runner import _resolve_mf_device, solve_matrix_free
+from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import warn
 from wavesimfem.storage import HISTORY_CHUNK_BYTES, all_finite_history
 
@@ -1778,7 +1779,7 @@ def run_batched_sweep(
         built_models.append(model)
         prec_i = str(resolved.get("precision", "double"))
         integ_i = str(resolved.get("integrator", "rk4")).lower().strip().replace("-", "_")
-        sb_i = str(resolved.get("step_bound", "gershgorin")).lower().strip()
+        sb_i = normalize_step_bound(resolved.get("step_bound", "gershgorin"))
         rec_e_i = bool(resolved.get("record_energy", True))
         cg_i = bool(resolved.get("cuda_graphs", True))
         run_opts.append((prec_i, integ_i, sb_i, rec_e_i, cg_i))
@@ -1818,8 +1819,7 @@ def run_batched_sweep(
         prec_g, integ_g, sb_g, rec_e_g, cg_g = run_opts[idxs[0]]
         if integ_g not in ("rk4", "central_diff"):
             raise ValueError(f"Unknown integrator {integ_g!r}; choose 'rk4' or 'central_diff'")
-        if sb_g not in ("gershgorin", "lanczos"):
-            raise ValueError(f"Unknown step_bound {sb_g!r}; choose 'gershgorin' or 'lanczos'")
+        sb_g = normalize_step_bound(sb_g)
 
         # Query VRAM and gridDim.z budgets safely
         with cp.cuda.Device(dev_id):

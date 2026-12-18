@@ -18,7 +18,13 @@ from typing import Any
 
 import numpy as np
 
-from wavesimfem.numerics import RK4_STABILITY_RADIUS, sample_stride, time_grid, validate_tensor
+from wavesimfem.numerics import (
+    RK4_STABILITY_RADIUS,
+    normalize_step_bound,
+    sample_stride,
+    time_grid,
+    validate_tensor,
+)
 from wavesimfem.reporting import format_banner_box, log, warn
 from wavesimfem.sources import describe_source, source_duration
 from wavesimfem.storage import HISTORY_CHUNK_BYTES
@@ -1213,8 +1219,18 @@ def restricted_field_dof_counts(
     }
 
 
-def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
-    """Report the configured mesh and estimate time steps, DOFs, and memory."""
+def preflight_estimate(
+    cfg: dict[str, Any],
+    rank: int = 0,
+    *,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Report the configured mesh and estimate time steps, DOFs, and memory.
+
+    When ``dry_run=False`` (live ``run_simulation``), preflight-only ``dt``
+    caveats are suppressed because the solver immediately computes and enforces
+    the certified assembled/matrix-free stability bound.
+    """
     summary = structure_from_config(cfg)
     if str(cfg.get("mesh_source", "layered")) != "layered":
         stype = str(cfg.get("solver_type", "explicit")).upper()
@@ -1259,13 +1275,13 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         effective_precision = "double"
     else:
         integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
-        step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+        step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
         effective_precision = precision if precision in ("single", "double") else "double"
         if requested_engine in ("csr", "matrix_free"):
             engine_est = requested_engine
         elif mf_eligible and (
             requested_device.startswith("cuda")
-            or step_bound == "lanczos"
+            or step_bound == "certified"
             or integrator == "central_diff"
         ):
             engine_est = "matrix_free"
@@ -1273,6 +1289,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
             engine_est = "csr"
 
     duration_basis, warnings = duration_sizing_notes(cfg, summary)
+    dt_caveat_warnings: list[str] = []
     element_dt_limit = None
     dt_status = "not_applicable"
     if stype == "implicit":
@@ -1296,7 +1313,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                 if integrator == "central_diff"
                 else "advisory uncoupled estimate; coupled assembly required"
             )
-            warnings.append(
+            dt_caveat_warnings.append(
                 "Acoustic preflight omits interface coupling and does not certify explicit "
                 "stability or a conservative step count. The assembled coupled operator "
                 "determines the actual timestep."
@@ -1308,7 +1325,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                 dt_status = "requires_assembled_check"
                 dt_est = conservative_dt
                 dt_note = f"conservative resource estimate, {integ_tag}, CFL={cfl}"
-                warnings.append(
+                dt_caveat_warnings.append(
                     f"Requested explicit dt={fmt_time(requested_dt)} exceeds the conservative "
                     f"element stability certificate ({fmt_time(element_dt_limit)}). Preflight "
                     "cannot certify this request; the assembled-operator check may reject it. "
@@ -1319,6 +1336,8 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                 dt_est, dt_note = requested_dt, f"user maximum, certified by {integ_tag}"
             else:
                 dt_est, dt_note = conservative_dt, f"{integ_tag}, CFL={cfl}"
+    if dry_run:
+        warnings.extend(dt_caveat_warnings)
     dt_val, nsteps_est, stride = sampled_time_grid(cfg, layout, dt_est)
 
     n_samples = nsteps_est // stride + 1
@@ -1341,8 +1360,7 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
         else:
             n_state_vecs = 11.0 if observable == "particle_velocity" else 10.0
         total_mem_est_mb = vec_mem_mb * n_state_vecs
-        lanczos_ws_mb = (3.0 * ndofs_est * 8 / 1024**2) if step_bound == "lanczos" else 0.0
-        solver_overhead_mb = max(0.5 * vec_mem_mb, lanczos_ws_mb)
+        solver_overhead_mb = 0.5 * vec_mem_mb
     else:
         vec_mem_mb = ndofs_est * 8 / 1024**2
         nnz_per_row = ((2 * degree + 1) ** 2) * dim
@@ -1475,10 +1493,10 @@ def preflight_estimate(cfg: dict[str, Any], rank: int = 0) -> dict[str, Any]:
                 ]
             )
         if stype == "explicit":
-            if engine_est == "matrix_free" and step_bound == "lanczos":
+            if engine_est == "matrix_free" and step_bound == "certified":
                 lines.append(
-                    "Explicit Δt is finalized from the matrix-free Lanczos spectral bound "
-                    "(typically larger than element/Gershgorin)."
+                    "Explicit Δt is finalized from the certified matrix-free spectral bound "
+                    "(typically larger than Gershgorin)."
                 )
             elif engine_est == "matrix_free":
                 lines.append("Explicit Δt is finalized from the matrix-free operator bound.")

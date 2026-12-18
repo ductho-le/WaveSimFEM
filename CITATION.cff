@@ -13,8 +13,10 @@ abstract: >-
   path with multi-step CUDA Graphs and concurrent batched sweeps, while general
   unstructured meshes use Tri3/Tri6/Quad4/Quad9 isoparametric sparse-matrix
   operators for GPU explicit RK4 alongside CPU explicit and implicit
-  consistent-mass Newmark-beta integration. The package includes a pressure-impulse coupled
-  RK4 stability bound, norm-certified sparse Lanczos tightening, absorbing
+  consistent-mass Newmark-beta integration, with fused sparse CUDA Graph RK4 on
+  GPUs. The package includes a pressure-impulse coupled RK4 stability bound,
+  certified element-level and sparse-norm step tightening without Krylov
+  iterations, absorbing
   sponges, exact point sensors, native ParaView (.vtr/.vtu/.pvd) export,
   layered 2D f-k dispersion analysis, and analytical scattering helpers.
 authors:
@@ -22,8 +24,8 @@ authors:
     given-names: "Ductho"
     orcid: "https://orcid.org/0000-0002-3073-1416"
     affiliation: "School of Biomedical Engineering, International University, Viet Nam National University Ho Chi Minh City"
-version: 1.1.3
-date-released: 2026-12-15
+version: 1.2.0
+date-released: 2026-12-18
 doi: "10.5281/zenodo.24423592"
 license: MIT
 repository-code: "https://github.com/ductho-le/WaveSimFEM"

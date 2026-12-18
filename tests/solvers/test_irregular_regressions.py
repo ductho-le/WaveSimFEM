@@ -480,7 +480,7 @@ def test_unstructured_prescribed_pressure_particle_velocity_explicit_and_implici
 ):
     pytest.importorskip("gmsh")
     base = _plate_config(fluid=True)
-    base["solver"].update(duration=3.0e-6, CFL=0.6, steps_per_period=24)
+    base["solver"].update(duration=5.0e-6, CFL=0.6, steps_per_period=24)
     base["structure"]["parametric"].update(length=0.012, thickness=0.006, h_mesh=0.002)
     base["excitation"].update(
         source_kind="acoustic_pressure",
@@ -846,3 +846,37 @@ def test_multimaterial_sensor_provenance_survives_replay(tmp_path):
     replay_archive, _ = run_simulation(cfg=replay)
     with np.load(replay_archive, allow_pickle=False) as data:
         np.testing.assert_allclose(data["sensor_data_y"], original, rtol=1e-10, atol=1e-18)
+
+
+@pytest.mark.parametrize("fluid", [False, True])
+def test_unstructured_element_bounds_certify_assembled_spectrum(fluid):
+    pytest.importorskip("gmsh")
+    from scipy.sparse.linalg import eigsh
+
+    from wavesimfem.sparse_ops import coupled_bounds_from_sparse
+
+    cfg = _plate_config(fluid=fluid)
+    cfg["mesh"].update(element_type="quad", degree=2)
+    cfg["structure"]["parametric"].update(h_mesh=0.0025)
+    if fluid:
+        cfg["excitation"].update(source_kind="acoustic_normal_acceleration", source_amplitude=1.0)
+        cfg["acoustic_boundaries"] = {"right": "radiation"}
+    model = build_problem(parse_and_resolve_config(custom_cfg=cfg))
+    ops = assemble_unstructured_operators(model)
+    assert ops.element_bounds is not None
+    b_g = coupled_bounds_from_sparse(ops)
+    b_c = coupled_lanczos_bounds_from_sparse(ops)
+    assert b_c["dt_limit"] > 1.1 * b_g["dt_limit"]
+    for csr, mass, key in (
+        (ops.K_s, ops.M_s_lump, "stiffness_solid"),
+        (ops.D_s, ops.M_s_lump, "damping_solid"),
+        (ops.K_p, ops.M_p_lump, "stiffness_fluid"),
+        (ops.D_p, ops.M_p_lump, "damping_fluid"),
+    ):
+        if csr.nnz == 0:
+            continue
+        inv = sp.diags(1.0 / np.sqrt(mass))
+        sym = (inv @ csr @ inv).tocsr()
+        exact = float(eigsh(sym, k=1, which="LA", return_eigenvectors=False)[0])
+        assert ops.element_bounds[key] >= exact * (1.0 - 1e-12)
+        assert b_c[key] >= exact * (1.0 - 1e-12)

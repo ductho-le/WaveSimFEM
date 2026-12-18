@@ -314,3 +314,39 @@ def test_operator_bound_unified_validation_and_dense():
         num_bound(dense, np.array([1.0]))
     with pytest.raises(ValueError, match="two-dimensional"):
         num_bound(np.array([1.0, 2.0]), np.array([1.0, 1.0]))
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (None, "gershgorin"),
+        ("Gershgorin", "gershgorin"),
+        ("certified", "certified"),
+        (" CERTIFIED ", "certified"),
+        ("lanczos", "certified"),  # legacy alias from releases <= 1.1.3
+    ],
+)
+def test_normalize_step_bound(value, expected):
+    from wavesimfem.numerics import normalize_step_bound
+
+    assert normalize_step_bound(value) == expected
+
+
+def test_normalize_step_bound_rejects_unknown():
+    from wavesimfem.numerics import normalize_step_bound
+
+    with pytest.raises(ValueError, match="step_bound must be one of"):
+        normalize_step_bound("arnoldi")
+
+
+@pytest.mark.parametrize("alias", ["certified", "lanczos"])
+def test_config_step_bound_alias_resolves_to_certified(alias):
+    from pathlib import Path
+
+    from wavesimfem.config import flatten_config
+
+    path = Path(__file__).resolve().parents[2] / "configs" / "01_plate_aluminum_lamb.yaml"
+    raw = flatten_config(load_config(str(path)))
+    raw["step_bound"] = alias
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    assert cfg["step_bound"] == "certified"

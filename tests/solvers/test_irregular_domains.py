@@ -775,7 +775,7 @@ def test_crack_notch_msh_cad_brep_and_cli_inspect(tmp_path):
     # 3. Shipped Faran YAML config validates cleanly in dry-run!
     cfg_faran = parse_and_resolve_config(str(FARAN_CONFIG))
     assert cfg_faran["mesh_source"] == "parametric_defect"
-    assert cfg_faran["step_bound"] == "lanczos"
+    assert cfg_faran["step_bound"] == "certified"
 
 
 def test_irregular_cuda_gpu_parity_and_lanczos(tmp_path):
@@ -853,9 +853,21 @@ def test_irregular_cuda_gpu_parity_and_lanczos(tmp_path):
 
     res_cpu = solve_explicit_csr(model_cpu, ops=ops, device="cpu", quiet=True)
     res_gpu64 = solve_explicit_csr(model_cpu, ops=ops, device=dev_gpu, quiet=True)
+    assert res_gpu64.runtime["cuda_graphs"] is True
     p_cpu = res_cpu.histories["sensor_data_pressure"]
     p_gpu64 = res_gpu64.histories["sensor_data_pressure"]
     assert np.linalg.norm(p_gpu64 - p_cpu) / np.linalg.norm(p_cpu) < 1e-12
+
+    # Verify CSR CUDA Graph output matches direct (cuda_graphs=False) CUDA execution
+    orig_cg = model_cpu.cfg.get("cuda_graphs", True)
+    try:
+        model_cpu.cfg["cuda_graphs"] = False
+        res_gpu64_ng = solve_explicit_csr(model_cpu, ops=ops, device=dev_gpu, quiet=True)
+    finally:
+        model_cpu.cfg["cuda_graphs"] = orig_cg
+    assert res_gpu64_ng.runtime["cuda_graphs"] is False
+    p_gpu64_ng = res_gpu64_ng.histories["sensor_data_pressure"]
+    assert np.linalg.norm(p_gpu64 - p_gpu64_ng) / np.linalg.norm(p_gpu64_ng) < 1e-12
 
     cfg_fp32 = parse_and_resolve_config(
         custom_cfg={

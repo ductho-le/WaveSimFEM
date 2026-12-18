@@ -18,6 +18,7 @@ the RK4 stability region (:data:`RK4_STABILITY_RADIUS`).
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 from typing import Any, TypeVar
 
@@ -180,6 +181,49 @@ def operator_bound(matrix: Any, mass: np.ndarray) -> float:
             return 0.0
         sums = np.sum(np.abs(arr), axis=1)
     return float(np.max(sums / mass_arr, initial=0.0))
+
+
+STEP_BOUNDS: tuple[str, ...] = ("gershgorin", "certified")
+"""Supported explicit step-bound methods.
+
+``gershgorin`` uses mass-scaled absolute row sums. ``certified`` takes the minimum of
+element-level Rayleigh-quotient bounds, analytic or row-chunked sparse norm certificates,
+and Gershgorin; it never relies on Krylov iterations.
+"""
+
+_STEP_BOUND_ALIASES: dict[str, str] = {"lanczos": "certified"}
+
+
+def normalize_step_bound(value: Any) -> str:
+    """Return the canonical step-bound name, accepting the legacy ``lanczos`` alias.
+
+    Releases up to v1.1.3 exposed the certified bound as ``lanczos`` after an earlier
+    Krylov implementation; that spelling is still accepted and mapped to ``certified``.
+    """
+    name = str("gershgorin" if value is None else value).lower().strip().replace("-", "_")
+    name = _STEP_BOUND_ALIASES.get(name, name)
+    if name not in STEP_BOUNDS:
+        raise ValueError(
+            f"step_bound must be one of {STEP_BOUNDS} (legacy alias 'lanczos' accepted), got {value!r}"
+        )
+    return name
+
+
+def coupled_spectral_radius(k_max: float, d_max: float, g_coupling: float) -> float:
+    """Upper bound on nonzero coupled eigenvalues (Proposition 1).
+
+    For ``λ² + λ(d + i s) + k = 0`` with real ``d ∈ [0, d_max]``, ``k ∈ [0, k_max]``,
+    and real skew term ``|s| ≤ g_coupling``, ``|d + i s| ≤ sqrt(d_max² + g_coupling²)``
+    tightens the linear term relative to ``d_max + g_coupling`` at zero cost.
+    When ``g_coupling == 0``, real roots satisfy the sharper ``max(√k_max, d_max)``.
+    """
+    k_val = max(0.0, float(k_max))
+    d_val = max(0.0, float(d_max))
+    g_val = max(0.0, float(g_coupling))
+    if g_val == 0.0:
+        return max(math.sqrt(k_val), d_val)
+    gamma = math.hypot(d_val, g_val)
+    return 0.5 * (gamma + math.hypot(gamma, 2.0 * math.sqrt(k_val)))
 
 
 def time_grid(duration: float, requested_dt: float) -> tuple[float, int]:

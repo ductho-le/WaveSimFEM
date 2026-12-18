@@ -13,7 +13,7 @@ from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
     _ref_1d_basis,
 )
-from wavesimfem.numerics import RK4_STABILITY_RADIUS
+from wavesimfem.numerics import RK4_STABILITY_RADIUS, coupled_spectral_radius
 
 if TYPE_CHECKING:
     from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
@@ -485,11 +485,7 @@ def matrix_free_gershgorin_bounds(model: StructuredWaveModel) -> dict[str, float
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if g_coupling == 0.0:
-        # Uncoupled formula (Proposition 1: max(sqrt(B_K), B_D))
-        radius = max(math.sqrt(k_max), d_max)
-    else:
-        radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
+    radius = coupled_spectral_radius(k_max, d_max, g_coupling)
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
     return {
         "stiffness": float(k_max),
@@ -689,10 +685,7 @@ def matrix_free_lanczos_bounds(
     g_coupling = _coupling_norm_bound(model, gersh["coupling"])
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if g_coupling == 0.0:
-        radius = max(math.sqrt(k_max), d_max)
-    else:
-        radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
+    radius = coupled_spectral_radius(k_max, d_max, g_coupling)
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
     return {
         "stiffness": float(k_max),

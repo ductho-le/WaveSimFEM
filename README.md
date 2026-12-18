@@ -435,7 +435,7 @@ the model against a converged reference.
 | Implicit Newmark (`type: implicit`) | CPU, consistent mass | CPU, consistent mass |
 | `engine: matrix_free` | Q1/Q2 structured grids | Not supported |
 | `integrator: central_diff` | Matrix-free only, second order without damping | Not supported |
-| `step_bound: lanczos` | Certified local element and interface bounds capped by Gershgorin | CSR with sparse product and row-sum bounds |
+| `step_bound: certified` | Certified local element and interface bounds capped by Gershgorin | Element, row-chunked sparse-product, and row-sum bounds |
 | CUDA Graphs / concurrent batched sweeps | Matrix-free optimizations | Not the unstructured CSR path |
 
 `engine: auto` selects the appropriate path. `--device cuda` explicitly requires
@@ -453,11 +453,12 @@ wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --device cpu
 ```
 
 The default explicit stability bound is `gershgorin`. The alternative
-`--step-bound lanczos` may allow larger time steps, depending on the model.
-On layered meshes it uses certified local element spectra and an analytic
-interface bound (capped by Gershgorin) without iterative Krylov matvecs. The
-resulting time step can be slightly smaller than in 1.1.2 on some meshes.
-Check convergence in both mesh size and time step.
+`--step-bound certified` usually allows larger time steps. It takes the minimum
+of certified local element spectra, an analytic (layered) or row-chunked sparse
+(irregular) interface bound, and Gershgorin, without iterative Krylov matvecs,
+so every step it approves is provably stable. The legacy spelling
+`--step-bound lanczos` is still accepted as an alias. Check convergence in both
+mesh size and time step: a stable step is not automatically an accurate one.
 
 `central_diff` uses one force evaluation per step. Its damping force uses the
 previous half-step velocity, which can reduce temporal accuracy to first order
@@ -586,7 +587,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.1.3},
+  version   = {1.2.0},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

@@ -139,6 +139,12 @@ def test_uncertified_explicit_request_warns_and_costs_conservatively(monkeypatch
     assert "assembled-operator check may reject" in output
     assert "does not prove instability" in output
 
+    # Live run_simulation passes dry_run=False and suppresses redundant preflight-only dt caveats.
+    live_estimates = preflight_estimate(cfg, dry_run=False)
+    assert live_estimates["dt_stability_status"] == "requires_assembled_check"
+    assert not any("assembled-operator check may reject" in w for w in live_estimates["warnings"])
+    assert "assembled-operator check may reject" not in capsys.readouterr().out
+
 
 def test_implicit_request_does_not_apply_explicit_certificate(monkeypatch):
     def must_not_run(*_args):

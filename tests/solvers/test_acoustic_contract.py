@@ -154,6 +154,10 @@ def test_preflight_counts_restricted_fields_and_never_certifies_uncoupled_acoust
     assert estimate["sensor_components_est"] == 1
     assert estimate["dt_element_limit"] is None
     assert estimate["dt_stability_status"] == "advisory_uncoupled_requires_assembled_check"
+    assert any("Acoustic preflight omits interface coupling" in w for w in estimate["warnings"])
+    live_est = preflight_estimate(cfg, rank=1, dry_run=False)
+    assert live_est["dt_stability_status"] == "advisory_uncoupled_requires_assembled_check"
+    assert not any("Acoustic preflight omits interface coupling" in w for w in live_est["warnings"])
 
 
 def test_old_archive_stays_legacy_and_new_acoustic_archive_has_no_regularization_warning():

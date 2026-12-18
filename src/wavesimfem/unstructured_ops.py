@@ -33,6 +33,7 @@ from scipy.spatial import cKDTree
 
 from wavesimfem.geometry_spec import IrregularGeometrySpec, SpongeSpec
 from wavesimfem.meshing import UnstructuredMesh
+from wavesimfem.numerics import operator_bound
 from wavesimfem.sparse_ops import SparseWaveOperators
 
 __all__ = [
@@ -531,17 +532,24 @@ def _phys_grads(
     return dN_dx, dN_dy
 
 
+def _max_elem_eig(elem_mats: np.ndarray, inv_sqrt_m: np.ndarray) -> float:
+    """Maximum local Rayleigh quotient ``max_e λ_max(M_{e,L}^{-1/2} A_e M_{e,L}^{-1/2})``."""
+    scaled = elem_mats * (inv_sqrt_m[:, :, None] * inv_sqrt_m[:, None, :])
+    scaled = 0.5 * (scaled + scaled.swapaxes(1, 2))
+    return float(np.max(np.linalg.eigvalsh(scaled)[:, -1], initial=0.0))
+
+
 def _assemble_solid_matrices(
     model: UnstructuredWaveModel,
     sponge_eval: Any,
     sponge_region_tags: set[int],
-) -> tuple[sp.csr_matrix, np.ndarray, sp.csr_matrix, sp.csr_matrix]:
-    """Assemble full-solid ``(M_s, M_s_lump, K_s, D_s)`` in pure vectorized NumPy."""
+) -> tuple[sp.csr_matrix, np.ndarray, sp.csr_matrix, sp.csr_matrix, float, float]:
+    """Assemble full-solid ``(M_s, M_s_lump, K_s, D_s, elem_bk_s, elem_bd_s)``."""
     n_s_nodes = len(model.solid_node_ids)
     ns_all = 2 * n_s_nodes
     if ns_all == 0:
         z = sp.csr_matrix((0, 0), dtype=np.float64)
-        return z, np.zeros(0, dtype=np.float64), z.copy(), z.copy()
+        return z, np.zeros(0, dtype=np.float64), z.copy(), z.copy(), 0.0, 0.0
 
     mesh = model.mesh
     ct = mesh.cell_type
@@ -574,6 +582,8 @@ def _assemble_solid_matrices(
     K_s: sp.csr_matrix | None = None
     D_s: sp.csr_matrix | None = None
     m_lump_node = np.zeros(n_s_nodes, dtype=np.float64)
+    elem_bk_s = 0.0
+    elem_bd_s = 0.0
 
     # Group solid cells by 2D Physical Group tag (constant material per group)
     solid_tags = np.unique(mesh.cell_tags[model.solid_cells])
@@ -634,6 +644,8 @@ def _assemble_solid_matrices(
 
             DB = np.einsum("ij,eqja->eqia", D_mat, B)
             Ke = np.einsum("eq,eqia,eqib->eab", wdet, B, DB)  # (E, 2*n_loc, 2*n_loc)
+            inv_sqrt_m = np.repeat(1.0 / np.sqrt(ml_e), 2, axis=1)
+            elem_bk_s = max(elem_bk_s, _max_elem_eig(Ke, inv_sqrt_m))
 
             # Block-diagonal consistent mass without explicit x-y zeros, reduced per chunk
             s_rr = np.repeat(s_nodes, n_loc, axis=1).ravel()
@@ -679,6 +691,7 @@ def _assemble_solid_matrices(
                         De[:, 1::2, 1::2] += De_m
                     if beta_sp > 0.0:
                         De += np.einsum("eq,eqia,eqib->eab", beta_sp * g_q * wdet, B, DB)
+                elem_bd_s = max(elem_bd_s, _max_elem_eig(De, inv_sqrt_m))
                 d_chunk = sp.coo_matrix((De.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
                 d_chunk.eliminate_zeros()
                 D_s = d_chunk if D_s is None else D_s + d_chunk
@@ -693,19 +706,19 @@ def _assemble_solid_matrices(
         D_s.eliminate_zeros()
 
     M_s_lump = np.repeat(m_lump_node, 2)
-    return M_s, M_s_lump, K_s, D_s
+    return M_s, M_s_lump, K_s, D_s, elem_bk_s, elem_bd_s
 
 
 def _assemble_fluid_matrices(
     model: UnstructuredWaveModel,
     sponge_eval: Any,
     sponge_region_tags: set[int],
-) -> tuple[sp.csr_matrix, np.ndarray, sp.csr_matrix, sp.csr_matrix]:
-    """Assemble full-fluid ``(M_p_full, M_p_lump_full, K_p_full, D_p_full)``."""
+) -> tuple[sp.csr_matrix, np.ndarray, sp.csr_matrix, sp.csr_matrix, float, float]:
+    """Assemble full-fluid ``(M_p_full, M_p_lump_full, K_p_full, D_p_full, elem_bk_p, elem_bd_p)``."""
     nf_all = len(model.fluid_node_ids)
     if nf_all == 0:
         z = sp.csr_matrix((0, 0), dtype=np.float64)
-        return z, np.zeros(0, dtype=np.float64), z.copy(), z.copy()
+        return z, np.zeros(0, dtype=np.float64), z.copy(), z.copy(), 0.0, 0.0
 
     mesh = model.mesh
     ct = mesh.cell_type
@@ -737,7 +750,10 @@ def _assemble_fluid_matrices(
     M_p: sp.csr_matrix | None = None
     K_p: sp.csr_matrix | None = None
     D_p: sp.csr_matrix | None = None
+    D_p_rad: sp.csr_matrix | None = None
     m_lump = np.zeros(nf_all, dtype=np.float64)
+    elem_bk_p = 0.0
+    elem_bd_p = 0.0
 
     fluid_tags = np.unique(mesh.cell_tags[model.fluid_cells])
     chunk_size = 2048
@@ -784,6 +800,8 @@ def _assemble_fluid_matrices(
                     f"on cell_type='{ct}' (min={float(np.min(ml_e)):g})"
                 )
             np.add.at(m_lump, f_nodes, ml_e)
+            inv_sqrt_m = 1.0 / np.sqrt(ml_e)
+            elem_bk_p = max(elem_bk_p, _max_elem_eig(Ke, inv_sqrt_m))
 
             rr = np.repeat(f_nodes, n_loc, axis=1).ravel()
             cc = np.tile(f_nodes, (1, n_loc)).ravel()
@@ -806,6 +824,7 @@ def _assemble_fluid_matrices(
                     De += np.einsum("eq,eqa,eqb->eab", gw, dN_dx, dN_dx) + np.einsum(
                         "eq,eqa,eqb->eab", gw, dN_dy, dN_dy
                     )
+                elem_bd_p = max(elem_bd_p, _max_elem_eig(De, inv_sqrt_m))
                 d_chunk = sp.coo_matrix((De.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
                 d_chunk.eliminate_zeros()
                 D_p = d_chunk if D_p is None else D_p + d_chunk
@@ -854,6 +873,7 @@ def _assemble_fluid_matrices(
         d_chunk = sp.coo_matrix((De_rad.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
         d_chunk.eliminate_zeros()
         D_p = d_chunk if D_p is None else D_p + d_chunk
+        D_p_rad = d_chunk if D_p_rad is None else D_p_rad + d_chunk
 
     if M_p is None:
         M_p = sp.csr_matrix((nf_all, nf_all), dtype=np.float64)
@@ -863,8 +883,11 @@ def _assemble_fluid_matrices(
         D_p = sp.csr_matrix((nf_all, nf_all), dtype=np.float64)
     else:
         D_p.eliminate_zeros()
+    if D_p_rad is not None and D_p_rad.nnz > 0:
+        # Weyl upper bound: λ_max(D_vol + D_rad) <= λ_max(D_vol) + λ_max(D_rad)
+        elem_bd_p += operator_bound(D_p_rad, m_lump)
 
-    return M_p, m_lump, K_p, D_p
+    return M_p, m_lump, K_p, D_p, elem_bk_p, elem_bd_p
 
 
 def _assemble_curved_interface_coupling(model: UnstructuredWaveModel) -> sp.csr_matrix:
@@ -1665,10 +1688,10 @@ def assemble_unstructured_operators(model: UnstructuredWaveModel) -> SparseWaveO
     region_tags = {reg["name"]: tag for tag, reg in model.cell_tag_to_region.items()}
     sponge_eval, sponge_tags = _build_sponge_evaluator(model.spec.sponge, model.mesh, region_tags)
 
-    M_s_full, M_s_lump_full, K_s_full, D_s_full = _assemble_solid_matrices(
+    M_s_full, M_s_lump_full, K_s_full, D_s_full, elem_bk_s, elem_bd_s = _assemble_solid_matrices(
         model, sponge_eval, sponge_tags
     )
-    M_p_full, M_p_lump_full, K_p_full, D_p_full = _assemble_fluid_matrices(
+    M_p_full, M_p_lump_full, K_p_full, D_p_full, elem_bk_p, elem_bd_p = _assemble_fluid_matrices(
         model, sponge_eval, sponge_tags
     )
     C_full = _assemble_curved_interface_coupling(model)
@@ -1747,4 +1770,10 @@ def assemble_unstructured_operators(model: UnstructuredWaveModel) -> SparseWaveO
         x_coords=np.zeros(0, dtype=np.float64),
         y_solid=np.zeros(0, dtype=np.float64),
         y_fluid=np.zeros(0, dtype=np.float64),
+        element_bounds={
+            "stiffness_solid": elem_bk_s,
+            "damping_solid": elem_bd_s,
+            "stiffness_fluid": elem_bk_p,
+            "damping_fluid": elem_bd_p,
+        },
     )

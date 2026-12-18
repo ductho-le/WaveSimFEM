@@ -65,7 +65,7 @@ def test_cuda_auto_engine_and_lanczos_on_gpu(tmp_path):
     p_gpu, _ = run_simulation(cfg=cfg_gpu)
     saved = load_config(str(tmp_path / "gpu" / "simulation_config.yaml"))
     assert saved["runtime"]["engine"] == "matrix_free_cuda"
-    assert saved["runtime"]["step_bound"] == "lanczos"
+    assert saved["runtime"]["step_bound"] == "certified"
     assert saved["runtime"]["cuda_graphs"] is True
     with np.load(p_gpu) as data:
         assert np.isfinite(data["sensor_data_vy"]).all()
@@ -193,7 +193,7 @@ def test_cuda_cli_matrix_free_fast_path(tmp_path):
     assert proc.returncode == 0, proc.stderr
     saved = load_config(str(out_dir / "simulation_config.yaml"))
     assert saved["runtime"]["engine"] == "matrix_free_cuda"
-    assert saved["runtime"]["step_bound"] == "lanczos"
+    assert saved["runtime"]["step_bound"] == "certified"
     assert saved["runtime"]["cuda_graphs"] is True
     assert (out_dir / "sensor_data.npz").is_file()
 

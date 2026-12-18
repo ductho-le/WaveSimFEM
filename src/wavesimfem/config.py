@@ -32,6 +32,7 @@ from wavesimfem.materials import (
     sizing_wavelength,
     structure_from_config,
 )
+from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import warn
 from wavesimfem.sources import DEFAULT_N_CYCLES, SOURCE_TYPES
 from wavesimfem.storage import atomic_output
@@ -185,7 +186,7 @@ DEFAULTS: dict[str, Any] = {
     "precision": "double",
     "engine": "auto",  # auto | matrix_free | csr
     "integrator": "rk4",  # rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
-    "step_bound": "gershgorin",  # gershgorin (row-sum) | lanczos (certified element/sparse spectral bound)
+    "step_bound": "gershgorin",  # gershgorin (row-sum) | certified (element/sparse norm bound; alias: lanczos)
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
     "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
     "CFL": None,  # required for explicit: user-selected fraction of the stability certificate
@@ -723,7 +724,7 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
     solver = cfg["solver_type"]
     engine = cfg["engine"]
     integrator = cfg["integrator"]
-    step_bound = cfg["step_bound"]
+    step_bound = normalize_step_bound(cfg["step_bound"])
     if solver == "implicit":
         if engine in ("matrix_free", "csr"):
             raise ValueError(
@@ -733,9 +734,9 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
             raise ValueError(
                 "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
             )
-        if step_bound == "lanczos":
+        if step_bound == "certified":
             raise ValueError(
-                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+                "step_bound='certified' applies to explicit runs only; implicit runs use Newmark."
             )
     elif is_unstructured:
         if engine == "matrix_free":
@@ -747,8 +748,8 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
                 "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4'."
             )
     elif engine == "csr":
-        if step_bound == "lanczos":
-            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if step_bound == "certified":
+            raise ValueError("step_bound='certified' requires engine='matrix_free' (or 'auto').")
         if integrator == "central_diff":
             raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
@@ -1419,11 +1420,7 @@ def parse_and_resolve_config(
         raise ValueError(
             f"integrator must be 'rk4' or 'central_diff', got '{resolved['integrator']}'"
         )
-    resolved["step_bound"] = str(resolved["step_bound"]).lower().strip()
-    if resolved["step_bound"] not in ("gershgorin", "lanczos"):
-        raise ValueError(
-            f"step_bound must be 'gershgorin' or 'lanczos', got '{resolved['step_bound']}'"
-        )
+    resolved["step_bound"] = normalize_step_bound(resolved["step_bound"])
     _bool(resolved, "record_energy")
     _bool(resolved, "cuda_graphs")
     resolved["structure_mode"] = canonicalize_mode(resolved["structure_mode"])
@@ -1490,7 +1487,7 @@ solver:
   precision: "double"           # Explicit precision: "double" or "single"
   engine: "auto"                # Explicit engine: auto | matrix_free | csr
   integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
-  step_bound: "gershgorin"      # Explicit bound: gershgorin (row-sum) | lanczos (certified element/sparse)
+  step_bound: "gershgorin"      # Explicit bound: gershgorin (row-sum) | certified (element/sparse norm bound)
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
   cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
 

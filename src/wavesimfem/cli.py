@@ -12,6 +12,7 @@ from wavesimfem import __version__
 from wavesimfem.config import generate_template_config, parse_and_resolve_config
 from wavesimfem.device import DEVICE_CHOICES_HELP, DeviceUnavailableError
 from wavesimfem.materials import STRUCTURE_MODES, preflight_estimate
+from wavesimfem.numerics import STEP_BOUNDS, normalize_step_bound
 from wavesimfem.reporting import log, logger, set_verbosity, warn
 from wavesimfem.units import parse_quantity
 
@@ -73,6 +74,14 @@ def _frequency_arg(text: str) -> float:
 def _normalized_choice(text: str) -> str:
     """Normalize hyphenated/mixed-case CLI choice values (e.g. ``matrix-free``)."""
     return text.lower().strip().replace("-", "_")
+
+
+def _step_bound_choice(text: str) -> str:
+    """Normalize ``--step-bound`` values, mapping the legacy ``lanczos`` alias to ``certified``."""
+    try:
+        return normalize_step_bound(text)
+    except ValueError:
+        return _normalized_choice(text)  # let argparse report the invalid choice
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -141,10 +150,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--step-bound",
-        type=_normalized_choice,
-        choices=["gershgorin", "lanczos"],
+        type=_step_bound_choice,
+        choices=list(STEP_BOUNDS),
         default=None,
-        help="Explicit stability bound method (gershgorin | lanczos)",
+        help="Explicit stability bound method (gershgorin | certified; legacy alias: lanczos)",
     )
     parser.add_argument(
         "--record-energy",

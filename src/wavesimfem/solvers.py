@@ -46,6 +46,7 @@ from wavesimfem.materials import (
 )
 from wavesimfem.matrix_free.model import StructuredWaveModel, build_matrix_free_model
 from wavesimfem.matrix_free.runner import solve_matrix_free
+from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import format_banner_box, log, print_structure_table, warn
 from wavesimfem.solvers_gpu import (
     integrate_coupled_explicit_rk4,
@@ -118,7 +119,7 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
     """Resolve the execution engine (``'matrix_free'``, ``'csr'``, or ``'scipy'`` for implicit)."""
     is_unstructured = str(cfg.get("mesh_source", "layered")).strip().lower() != "layered"
     requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
-    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
     if stype == "implicit":
         if requested in ("matrix_free", "csr"):
@@ -129,9 +130,9 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
             raise ValueError(
                 "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
             )
-        if step_bound == "lanczos":
+        if step_bound == "certified":
             raise ValueError(
-                "step_bound='lanczos' applies to explicit runs only; implicit runs use Newmark."
+                "step_bound='certified' applies to explicit runs only; implicit runs use Newmark."
             )
         return "scipy"
     if is_unstructured:
@@ -147,8 +148,8 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
             )
         return "csr"
     if requested == "csr":
-        if step_bound == "lanczos":
-            raise ValueError("step_bound='lanczos' requires engine='matrix_free' (or 'auto').")
+        if step_bound == "certified":
+            raise ValueError("step_bound='certified' requires engine='matrix_free' (or 'auto').")
         if integrator == "central_diff":
             raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
         return "csr"
@@ -158,10 +159,10 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
         raise ValueError(
             f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
         )
-    # requested == "auto": matrix-free on CUDA GPUs, Lanczos, or central_diff;
+    # requested == "auto": matrix-free on CUDA GPUs, certified bounds, or central_diff;
     # compiled-C++ pure-SciPy CSR on CPU for default RK4 + Gershgorin.
     if device is not None and (
-        device.is_gpu or step_bound == "lanczos" or integrator == "central_diff"
+        device.is_gpu or step_bound == "certified" or integrator == "central_diff"
     ):
         return "matrix_free"
     return "csr"
@@ -212,14 +213,15 @@ def solve_explicit_csr(
     cfg = model.cfg
     is_unstruct = bool(getattr(model, "is_unstructured", False))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
-    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     if integrator == "central_diff":
         raise ValueError(
             "engine='csr' supports RK4 only; use engine='matrix_free' or 'auto' for integrator='central_diff'."
         )
-    if step_bound == "lanczos" and not is_unstruct:
+    if step_bound == "certified" and not is_unstruct:
         raise ValueError(
-            "engine='csr' uses Gershgorin bounds only; use engine='matrix_free' or 'auto' for step_bound='lanczos'."
+            "engine='csr' uses Gershgorin bounds only on layered grids; use engine='matrix_free' "
+            "or 'auto' for step_bound='certified'."
         )
 
     if isinstance(device, DeviceInfo):
@@ -240,7 +242,7 @@ def solve_explicit_csr(
     else:
         sparse_ops = assemble_sparse_operators(model)
     backend = make_backend(dev, cfg["precision"], None if quiet else log)
-    if step_bound == "lanczos":
+    if step_bound == "certified":
         bounds = coupled_lanczos_bounds_from_sparse(sparse_ops, backend=backend)
     else:
         bounds = coupled_bounds_from_sparse(sparse_ops)
@@ -387,6 +389,7 @@ def solve_explicit_csr(
             report_interval=report_every,
             log_func=None if quiet else log,
             history_chunk_bytes=_storage.HISTORY_CHUNK_BYTES,
+            cuda_graphs=bool(cfg.get("cuda_graphs", True)),
         )
 
     if (
@@ -409,7 +412,7 @@ def solve_explicit_csr(
             "device": dev.device,
             "precision": backend.dtype.name,
             "step_bound": step_bound,
-            "cuda_graphs": False,
+            "cuda_graphs": bool(res_c.used_cuda_graphs),
             "record_energy": record_energy,
             "stiffness_bound": float(bounds["stiffness"]),
             "damping_bound": float(bounds["damping"]),
@@ -496,12 +499,7 @@ def run_simulation(
         )
     )
     print_structure_table(summary, rank=0, f0=resolved["f_center"])
-    if summary.get("has_legacy_fluid"):
-        warn(
-            "Explicitly selected regularized_elastic fluid regions retain artificial shear and "
-            "continuous elastic displacement; results in those regions remain a legacy approximation."
-        )
-    preflight_estimate({**resolved, "engine": engine, "device": dev_label}, rank=0)
+    preflight_estimate({**resolved, "engine": engine, "device": dev_label}, rank=0, dry_run=False)
 
     t_build = pytime.perf_counter()
     model = build_problem(resolved, summary)

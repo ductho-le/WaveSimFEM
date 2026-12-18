@@ -165,6 +165,288 @@ class _CupyBackend(_NumpyLikeBackend):
     def add_scaled(self, acc: Any, a: float, y: Any, scratch: Any = None) -> None:
         self._add_scaled_kernel(self.dtype.type(a), y, acc)
 
+    def _csr_graph_kernels(self) -> dict[str, Any]:
+        """Compile and cache zero-allocation fused CSR RK4 kernels for CUDA Graphs."""
+        cached = getattr(self, "_graph_kernels", None)
+        if cached is not None:
+            return cached
+        cp = self.xp
+        t = "float" if self.dtype == np.dtype(np.float32) else "double"
+        suf = "f32" if t == "float" else "f64"
+        code = f"""
+        extern "C" {{
+        __global__ void wavesim_csr_solid_rhs_{suf}(
+            const int* __restrict__ s_indptr,
+            const int* __restrict__ s_indices,
+            const {t}* __restrict__ s_data,
+            const {t}* __restrict__ stage_sp,
+            const {t}* __restrict__ stage_v,
+            const {t}* __restrict__ fs,
+            const {t}* __restrict__ src_table,
+            const int* __restrict__ d_step,
+            int s_off, int stage_idx, int src_cols, int has_snnz, int has_fs,
+            {t}* __restrict__ du_d,
+            {t}* __restrict__ dv_d,
+            int ns
+        ) {{
+            int row = (blockIdx.x << 5) + (threadIdx.x >> 3);
+            int lane = threadIdx.x & 7;
+            if (row >= ns) return;
+            {t} sum = ({t})0.0;
+            if (has_snnz) {{
+                int r0 = s_indptr[row];
+                int r1 = s_indptr[row + 1];
+                for (int k = r0 + lane; k < r1; k += 8) {{
+                    sum -= s_data[k] * stage_sp[s_indices[k]];
+                }}
+            }}
+            unsigned submask = 0xFFu << (threadIdx.x & 24);
+            sum += __shfl_down_sync(submask, sum, 4, 8);
+            sum += __shfl_down_sync(submask, sum, 2, 8);
+            sum += __shfl_down_sync(submask, sum, 1, 8);
+            if (lane == 0) {{
+                du_d[row] = stage_v[row];
+                if (has_fs) {{
+                    long long base = ((long long)d_step[0] + (long long)s_off)
+                                     * (4LL * (long long)src_cols)
+                                     + (long long)stage_idx * (long long)src_cols;
+                    sum += src_table[base] * fs[row];
+                }}
+                dv_d[row] = sum;
+            }}
+        }}
+
+        __global__ void wavesim_csr_fluid_rhs_{suf}(
+            const int* __restrict__ p_indptr,
+            const int* __restrict__ p_indices,
+            const {t}* __restrict__ p_data,
+            const {t}* __restrict__ stage_pw,
+            const {t}* __restrict__ stage_w,
+            const int* __restrict__ c_indptr,
+            const int* __restrict__ c_indices,
+            const {t}* __restrict__ c_data,
+            const {t}* __restrict__ dv_d,
+            const {t}* __restrict__ fp0,
+            const {t}* __restrict__ fpd,
+            const {t}* __restrict__ src_table,
+            const int* __restrict__ d_step,
+            int s_off, int stage_idx, int src_cols,
+            int has_pnnz, int has_coup, int has_fp0, int has_fpd,
+            {t}* __restrict__ dp_d,
+            {t}* __restrict__ dpdot_d,
+            int np_
+        ) {{
+            int row = (blockIdx.x << 5) + (threadIdx.x >> 3);
+            int lane = threadIdx.x & 7;
+            if (row >= np_) return;
+            {t} sum = ({t})0.0;
+            if (has_pnnz) {{
+                int p0 = p_indptr[row];
+                int p1 = p_indptr[row + 1];
+                for (int k = p0 + lane; k < p1; k += 8) {{
+                    sum -= p_data[k] * stage_pw[p_indices[k]];
+                }}
+            }}
+            if (has_coup) {{
+                int c0 = c_indptr[row];
+                int c1 = c_indptr[row + 1];
+                for (int k = c0 + lane; k < c1; k += 8) {{
+                    sum += c_data[k] * dv_d[c_indices[k]];
+                }}
+            }}
+            unsigned submask = 0xFFu << (threadIdx.x & 24);
+            sum += __shfl_down_sync(submask, sum, 4, 8);
+            sum += __shfl_down_sync(submask, sum, 2, 8);
+            sum += __shfl_down_sync(submask, sum, 1, 8);
+            if (lane == 0) {{
+                dp_d[row] = stage_w[row];
+                if (has_fp0 || has_fpd) {{
+                    long long base = ((long long)d_step[0] + (long long)s_off)
+                                     * (4LL * (long long)src_cols)
+                                     + (long long)stage_idx * (long long)src_cols;
+                    if (has_fp0) sum += src_table[base] * fp0[row];
+                    if (has_fpd && src_cols > 1) sum += src_table[base + 1LL] * fpd[row];
+                }}
+                dpdot_d[row] = sum;
+            }}
+        }}
+
+        __global__ void wavesim_csr_pint_update_{suf}(
+            {t}* __restrict__ p_int,
+            {t}* __restrict__ p_int_total,
+            const {t}* __restrict__ stage_p,
+            int stage_idx, {t} dt_sixth, int np_
+        ) {{
+            int i = blockDim.x * blockIdx.x + threadIdx.x;
+            if (i >= np_) return;
+            {t} p = stage_p[i];
+            if (stage_idx == 0) {{
+                p_int_total[i] = p;
+            }} else if (stage_idx < 3) {{
+                p_int_total[i] += ({t})2.0 * p;
+            }} else {{
+                p_int[i] += dt_sixth * (p_int_total[i] + p);
+            }}
+        }}
+
+        __global__ void wavesim_csr_rk4_update_{suf}(
+            {t}* __restrict__ z,
+            {t}* __restrict__ z_stage,
+            {t}* __restrict__ z_total,
+            const {t}* __restrict__ z_deriv,
+            int stage_idx, {t} h, {t} dt_sixth, int n
+        ) {{
+            int i = blockDim.x * blockIdx.x + threadIdx.x;
+            if (i >= n) return;
+            {t} k = z_deriv[i];
+            if (stage_idx == 0) {{
+                z_total[i] = k;
+                z_stage[i] = z[i] + h * k;
+            }} else if (stage_idx < 3) {{
+                z_total[i] += ({t})2.0 * k;
+                z_stage[i] = z[i] + h * k;
+            }} else {{
+                z[i] += dt_sixth * (z_total[i] + k);
+            }}
+        }}
+
+        __global__ void wavesim_csr_write_sample_{suf}(
+            const int* __restrict__ s_indptr,
+            const int* __restrict__ s_indices,
+            const {t}* __restrict__ s_data,
+            const {t}* __restrict__ sens_state,
+            const {t}* __restrict__ s_pres,
+            const {t}* __restrict__ pres_steps,
+            const int* __restrict__ d_step,
+            const int* __restrict__ d_row,
+            int step_off, int row_off, int has_nnz, int has_pres,
+            {t}* __restrict__ ring,
+            int n_rows
+        ) {{
+            int row = blockDim.x * blockIdx.x + threadIdx.x;
+            if (row >= n_rows) return;
+            {t} val = ({t})0.0;
+            if (has_nnz) {{
+                int r0 = s_indptr[row];
+                int r1 = s_indptr[row + 1];
+                for (int k = r0; k < r1; ++k) {{
+                    val += s_data[k] * sens_state[s_indices[k]];
+                }}
+            }}
+            if (has_pres) {{
+                long long idx = (long long)d_step[0] + (long long)step_off;
+                val += pres_steps[idx] * s_pres[row];
+            }}
+            long long out_row = (long long)d_row[0] + (long long)row_off;
+            ring[out_row * (long long)n_rows + (long long)row] = val;
+        }}
+
+        __global__ void wavesim_csr_zero_energy_{suf}(
+            const int* __restrict__ d_row,
+            int row_off,
+            {t}* __restrict__ e_ring
+        ) {{
+            if (blockIdx.x == 0 && threadIdx.x == 0) {{
+                long long out_row = (long long)d_row[0] + (long long)row_off;
+                e_ring[out_row * 2LL] = ({t})0.0;
+                e_ring[out_row * 2LL + 1LL] = ({t})0.0;
+            }}
+        }}
+
+        __global__ void wavesim_csr_energy_accum_{suf}(
+            const int* __restrict__ mp_indptr,
+            const int* __restrict__ mp_indices,
+            const {t}* __restrict__ mp_data,
+            const int* __restrict__ kp_indptr,
+            const int* __restrict__ kp_indices,
+            const {t}* __restrict__ kp_data,
+            const {t}* __restrict__ p_vec,
+            const {t}* __restrict__ p_int,
+            const int* __restrict__ d_row,
+            int row_off, int has_mpnnz, int has_kpnnz,
+            {t}* __restrict__ e_ring,
+            int np_
+        ) {{
+            __shared__ {t} sh_ep[32];
+            __shared__ {t} sh_ek[32];
+            int row = (blockIdx.x << 5) + (threadIdx.x >> 3);
+            int lane = threadIdx.x & 7;
+            int sw = threadIdx.x >> 3;
+            {t} my_ep = ({t})0.0;
+            {t} my_ek = ({t})0.0;
+            if (row < np_) {{
+                {t} ep_sum = ({t})0.0;
+                if (has_mpnnz) {{
+                    int r0 = mp_indptr[row];
+                    int r1 = mp_indptr[row + 1];
+                    for (int k = r0 + lane; k < r1; k += 8) {{
+                        ep_sum += mp_data[k] * p_vec[mp_indices[k]];
+                    }}
+                }}
+                {t} ek_sum = ({t})0.0;
+                if (has_kpnnz) {{
+                    int r0 = kp_indptr[row];
+                    int r1 = kp_indptr[row + 1];
+                    for (int k = r0 + lane; k < r1; k += 8) {{
+                        ek_sum += kp_data[k] * p_int[kp_indices[k]];
+                    }}
+                }}
+                unsigned submask = 0xFFu << (threadIdx.x & 24);
+                ep_sum += __shfl_down_sync(submask, ep_sum, 4, 8);
+                ep_sum += __shfl_down_sync(submask, ep_sum, 2, 8);
+                ep_sum += __shfl_down_sync(submask, ep_sum, 1, 8);
+                ek_sum += __shfl_down_sync(submask, ek_sum, 4, 8);
+                ek_sum += __shfl_down_sync(submask, ek_sum, 2, 8);
+                ek_sum += __shfl_down_sync(submask, ek_sum, 1, 8);
+                if (lane == 0) {{
+                    my_ep = ({t})0.5 * p_vec[row] * ep_sum;
+                    my_ek = ({t})0.5 * p_int[row] * ek_sum;
+                }}
+            }}
+            if (lane == 0) {{
+                sh_ep[sw] = my_ep;
+                sh_ek[sw] = my_ek;
+            }}
+            __syncthreads();
+            if (threadIdx.x == 0) {{
+                {t} bep = ({t})0.0;
+                {t} bek = ({t})0.0;
+                for (int s = 0; s < 32; ++s) {{
+                    bep += sh_ep[s];
+                    bek += sh_ek[s];
+                }}
+                long long out_row = (long long)d_row[0] + (long long)row_off;
+                atomicAdd(&e_ring[out_row * 2LL], bep);
+                atomicAdd(&e_ring[out_row * 2LL + 1LL], bek);
+            }}
+        }}
+
+        __global__ void wavesim_csr_bump_{suf}(
+            int* __restrict__ d_step,
+            int* __restrict__ d_row,
+            int delta_steps, int delta_rows
+        ) {{
+            if (blockIdx.x == 0 && threadIdx.x == 0) {{
+                d_step[0] += delta_steps;
+                d_row[0] += delta_rows;
+            }}
+        }}
+        }}
+        """
+        mod = cp.RawModule(code=code, options=("--std=c++11",))
+        cached = {
+            "solid_rhs": mod.get_function(f"wavesim_csr_solid_rhs_{suf}"),
+            "fluid_rhs": mod.get_function(f"wavesim_csr_fluid_rhs_{suf}"),
+            "pint_update": mod.get_function(f"wavesim_csr_pint_update_{suf}"),
+            "rk4_update": mod.get_function(f"wavesim_csr_rk4_update_{suf}"),
+            "write_sample": mod.get_function(f"wavesim_csr_write_sample_{suf}"),
+            "zero_energy": mod.get_function(f"wavesim_csr_zero_energy_{suf}"),
+            "energy_accum": mod.get_function(f"wavesim_csr_energy_accum_{suf}"),
+            "bump": mod.get_function(f"wavesim_csr_bump_{suf}"),
+        }
+        self._graph_kernels = cached
+        return cached
+
     def force_balance(self, out: Any, f: float, load: Any, r: Any, inv_mass: Any) -> None:
         if f == 0.0:
             self._force_balance_zero_kernel(r, inv_mass, out)
@@ -505,6 +787,7 @@ class CoupledExplicitRK4Result:
     histories: list[np.ndarray]
     fluid_energy: np.ndarray
     loop_seconds: float
+    used_cuda_graphs: bool = False
 
 
 def integrate_coupled_explicit_rk4(
@@ -521,6 +804,7 @@ def integrate_coupled_explicit_rk4(
     report_interval: int = 0,
     log_func: Callable[[str], None] | None = None,
     history_chunk_bytes: int = DEFAULT_HISTORY_CHUNK_BYTES,
+    cuda_graphs: bool = True,
 ) -> CoupledExplicitRK4Result:
     """Mass-normalized explicit RK4 on :class:`SparseWaveOperators` (CPU SciPy or CUDA CuPy).
 
@@ -867,6 +1151,423 @@ def integrate_coupled_explicit_rk4(
 
         check_every = report_interval if report_interval > 0 else max(1, n_steps // 10)
         log = log_func or (lambda _msg: None)
+        used_cuda_graphs = False
+
+        def _is_int32_csr(mat: Any) -> bool:
+            if mat is None:
+                return True
+            return bool(mat.indptr.dtype == np.int32 and mat.indices.dtype == np.int32)
+
+        # Multi-step zero-allocation fused CSR CUDA Graph path (eliminates launch floor)
+        can_use_gpu_graph = (
+            isinstance(backend, _CupyBackend)
+            and bool(cuda_graphs)
+            and not (want_energy and ops.pres_vec is not None)
+            and _is_int32_csr(solid_op)
+            and _is_int32_csr(pressure_op)
+            and _is_int32_csr(coupling_t)
+            and _is_int32_csr(sensor_op)
+            and _is_int32_csr(mp_op)
+            and _is_int32_csr(kp_op)
+        )
+        if can_use_gpu_graph:
+            from wavesimfem.reporting import warn
+
+            assert isinstance(backend, _CupyBackend)
+            kernels = backend._csr_graph_kernels()
+            threads = 256
+            grid_s_sw = ((ns + 31) // 32,) if ns > 0 else (1,)
+            grid_p_sw = ((np_ + 31) // 32,) if np_ > 0 else (1,)
+            grid_p = ((np_ + threads - 1) // threads,) if np_ > 0 else (1,)
+            grid_tot = ((n_total + threads - 1) // threads,) if n_total > 0 else (1,)
+            grid_sens = ((n_sensor_rows + threads - 1) // threads,) if n_sensor_rows > 0 else (1,)
+
+            src_cols = int(src_table.shape[2])
+            d_src_table = backend.from_host(src_table.reshape(-1))
+            d_step = xp.zeros(1, dtype=xp.int32)
+            d_row = xp.zeros(1, dtype=xp.int32)
+            dummy_vec = backend.zeros(1)
+            dummy_i32 = xp.zeros(1, dtype=xp.int32)
+
+            def _csr_args(mat: Any) -> tuple[Any, Any, Any, int]:
+                if mat is None or mat.nnz == 0:
+                    return dummy_i32, dummy_i32, dummy_vec, 0
+                return mat.indptr, mat.indices, mat.data, 1
+
+            s_indptr, s_indices, s_data, has_snnz = _csr_args(solid_op)
+            p_indptr, p_indices, p_data, has_pnnz = _csr_args(pressure_op)
+            c_indptr, c_indices, c_data, has_coup = _csr_args(coupling_t)
+            sens_indptr, sens_indices, sens_data, has_sens_nnz = _csr_args(sensor_op)
+            mp_indptr, mp_indices, mp_data, has_mpnnz = _csr_args(mp_op)
+            kp_indptr, kp_indices, kp_data, has_kpnnz = _csr_args(kp_op)
+            sens_state_arg = sens_state if sens_state.size > 0 else dummy_vec
+
+            fs_arg = fs_dev if fs_dev is not None else dummy_vec
+            fp0_arg = fp0_dev if fp0_dev is not None else dummy_vec
+            fpd_arg = fpd_dev if fpd_dev is not None else dummy_vec
+            s_pres_arg = s_pres_dev if s_pres_dev is not None else dummy_vec
+            pres_steps_host = (
+                pres_g_steps
+                if obs == "pressure"
+                else (pres_I_steps if obs == "particle_velocity" else None)
+            )
+            has_pres_sens = int(s_pres_dev is not None and pres_steps_host is not None)
+            d_pres_steps = (
+                backend.from_host(pres_steps_host)
+                if (has_pres_sens and pres_steps_host is not None)
+                else dummy_vec
+            )
+            dt_sixth_val = dt_scalar(dt / 6.0)
+            h_vals = (dt_scalar(0.5 * dt), dt_scalar(0.5 * dt), dt_scalar(dt), dt_scalar(0.0))
+
+            # Ensure default-stream uploads complete before launching on the non-blocking stream
+            backend.synchronize()
+            active_stream = xp.cuda.Stream(non_blocking=True)
+            with active_stream:
+
+                def _launch_one_step(s_off: int) -> None:
+                    stage = z
+                    for s_i in range(4):
+                        if ns > 0:
+                            kernels["solid_rhs"](
+                                grid_s_sw,
+                                (threads,),
+                                (
+                                    s_indptr,
+                                    s_indices,
+                                    s_data,
+                                    stage[: 2 * ns + np_],
+                                    stage[ns : 2 * ns],
+                                    fs_arg,
+                                    d_src_table,
+                                    d_step,
+                                    np.int32(s_off),
+                                    np.int32(s_i),
+                                    np.int32(src_cols),
+                                    np.int32(has_snnz),
+                                    np.int32(1 if fs_dev is not None else 0),
+                                    du_d,
+                                    dv_d,
+                                    np.int32(ns),
+                                ),
+                            )
+                        if np_ > 0:
+                            kernels["fluid_rhs"](
+                                grid_p_sw,
+                                (threads,),
+                                (
+                                    p_indptr,
+                                    p_indices,
+                                    p_data,
+                                    stage[2 * ns :],
+                                    stage[2 * ns + np_ :],
+                                    c_indptr,
+                                    c_indices,
+                                    c_data,
+                                    dv_d,
+                                    fp0_arg,
+                                    fpd_arg,
+                                    d_src_table,
+                                    d_step,
+                                    np.int32(s_off),
+                                    np.int32(s_i),
+                                    np.int32(src_cols),
+                                    np.int32(has_pnnz),
+                                    np.int32(has_coup),
+                                    np.int32(1 if fp0_dev is not None else 0),
+                                    np.int32(1 if fpd_dev is not None else 0),
+                                    dp_d,
+                                    dpdot_d,
+                                    np.int32(np_),
+                                ),
+                            )
+                        if need_p_int and p_int is not None and p_int_total is not None:
+                            # Read stage_p BEFORE rk4_update overwrites z_stage or z
+                            kernels["pint_update"](
+                                grid_p,
+                                (threads,),
+                                (
+                                    p_int,
+                                    p_int_total,
+                                    stage[2 * ns : 2 * ns + np_],
+                                    np.int32(s_i),
+                                    dt_sixth_val,
+                                    np.int32(np_),
+                                ),
+                            )
+                        kernels["rk4_update"](
+                            grid_tot,
+                            (threads,),
+                            (
+                                z,
+                                z_stage,
+                                z_total,
+                                z_deriv,
+                                np.int32(s_i),
+                                h_vals[s_i],
+                                dt_sixth_val,
+                                np.int32(n_total),
+                            ),
+                        )
+                        stage = z_stage
+
+                def _launch_record(step_off: int, row_off: int) -> None:
+                    if sensor_op is not None and ring is not None and n_sensor_rows > 0:
+                        kernels["write_sample"](
+                            grid_sens,
+                            (threads,),
+                            (
+                                sens_indptr,
+                                sens_indices,
+                                sens_data,
+                                sens_state_arg,
+                                s_pres_arg,
+                                d_pres_steps,
+                                d_step,
+                                d_row,
+                                np.int32(step_off),
+                                np.int32(row_off),
+                                np.int32(has_sens_nnz),
+                                np.int32(has_pres_sens),
+                                ring,
+                                np.int32(n_sensor_rows),
+                            ),
+                        )
+                    if want_energy and e_ring is not None:
+                        kernels["zero_energy"](
+                            (1,),
+                            (1,),
+                            (d_row, np.int32(row_off), e_ring),
+                        )
+                        if (
+                            mp_op is not None
+                            and kp_op is not None
+                            and p_int is not None
+                            and np_ > 0
+                        ):
+                            kernels["energy_accum"](
+                                grid_p_sw,
+                                (threads,),
+                                (
+                                    mp_indptr,
+                                    mp_indices,
+                                    mp_data,
+                                    kp_indptr,
+                                    kp_indices,
+                                    kp_data,
+                                    z[2 * ns : 2 * ns + np_],
+                                    p_int,
+                                    d_row,
+                                    np.int32(row_off),
+                                    np.int32(has_mpnnz),
+                                    np.int32(has_kpnnz),
+                                    e_ring,
+                                    np.int32(np_),
+                                ),
+                            )
+
+                def _launch_bump(delta_steps: int, delta_rows: int) -> None:
+                    kernels["bump"](
+                        (1,),
+                        (1,),
+                        (d_step, d_row, np.int32(delta_steps), np.int32(delta_rows)),
+                    )
+
+                def _flush_gpu() -> None:
+                    if pending == 0:
+                        return
+                    active_stream.synchronize()
+                    _flush()
+                    d_row.fill(0)
+
+                # Warm up kernels on active_stream, then reset state to zero before capture
+                _launch_one_step(0)
+                if n_samples > 1:
+                    _launch_record(1, 0)
+                _launch_bump(1, 1)
+                active_stream.synchronize()
+                z.fill(0)
+                z_stage.fill(0)
+                z_total.fill(0)
+                z_deriv.fill(0)
+                if p_int is not None:
+                    p_int.fill(0)
+                if p_int_total is not None:
+                    p_int_total.fill(0)
+                d_step.fill(0)
+                d_row.fill(0)
+                active_stream.synchronize()
+
+                # Capture single-sample and multi-sample CUDA Graphs (cap nodes <= 4096)
+                sample_graph = None
+                batch_graph = None
+                batch_samples = 1
+                total_rec_samples = n_samples - 1
+                nodes_per_step = 4 * (
+                    (1 if ns > 0 else 0) + (1 if np_ > 0 else 0) + 1 + (1 if need_p_int else 0)
+                )
+                nodes_per_sample = (
+                    sample_every * max(1, nodes_per_step) + 2 + (2 if want_energy else 0)
+                )
+                if total_rec_samples > 0 and nodes_per_sample <= 4096:
+                    capturing = False
+                    try:
+                        max_batch = max(1, 4096 // nodes_per_sample)
+                        target_batch = max(
+                            1,
+                            min(
+                                chunk_rows,
+                                total_rec_samples,
+                                max(1, 128 // max(1, sample_every)),
+                                max_batch,
+                            ),
+                        )
+                        active_stream.begin_capture()
+                        capturing = True
+                        for s_off in range(sample_every):
+                            _launch_one_step(s_off)
+                        _launch_record(sample_every, 0)
+                        _launch_bump(sample_every, 1)
+                        sample_graph = active_stream.end_capture()
+                        capturing = False
+
+                        if target_batch > 1:
+                            batch_samples = target_batch
+                            active_stream.begin_capture()
+                            capturing = True
+                            for r_off in range(batch_samples):
+                                base_off = r_off * sample_every
+                                for k in range(sample_every):
+                                    _launch_one_step(base_off + k)
+                                _launch_record(base_off + sample_every, r_off)
+                            _launch_bump(batch_samples * sample_every, batch_samples)
+                            batch_graph = active_stream.end_capture()
+                            capturing = False
+                    except Exception as exc:
+                        if capturing:
+                            with contextlib.suppress(Exception):
+                                active_stream.end_capture()
+                        warn(
+                            f"CSR CUDA Graph capture unavailable ({exc}); "
+                            "falling back to direct CSR CUDA launches."
+                        )
+                        sample_graph = None
+                        batch_graph = None
+                        batch_samples = 1
+
+                next_vtk_step = save_every if vtk_writer is not None else n_steps + 1
+                last_vtk_step = 0
+                next_check = check_every
+                samples_done = 0
+
+                active_stream.synchronize()
+                t_loop = pytime.perf_counter()
+
+                while samples_done < total_rec_samples:
+                    remaining_total = total_rec_samples - samples_done
+                    remaining_ring = chunk_rows - pending
+                    step_base = samples_done * sample_every
+                    steps_to_vtk = next_vtk_step - step_base
+                    if (
+                        batch_graph is not None
+                        and remaining_total >= batch_samples
+                        and remaining_ring >= batch_samples
+                        and (vtk_writer is None or steps_to_vtk >= batch_samples * sample_every)
+                    ):
+                        batch_graph.launch(stream=active_stream)
+                        used_cuda_graphs = True
+                        samples_done += batch_samples
+                        pending += batch_samples
+                    elif sample_graph is not None and (
+                        vtk_writer is None or steps_to_vtk >= sample_every
+                    ):
+                        sample_graph.launch(stream=active_stream)
+                        used_cuda_graphs = True
+                        samples_done += 1
+                        pending += 1
+                    else:
+                        for s_off in range(sample_every):
+                            _launch_one_step(s_off)
+                            step_cur = step_base + s_off + 1
+                            if vtk_writer is not None and step_cur == next_vtk_step:
+                                active_stream.synchronize()
+                                gk_cur = (
+                                    float(pres_g_steps[step_cur])
+                                    if pres_g_steps is not None
+                                    else 0.0
+                                )
+                                _emit_vtk(step_cur, gk_cur)
+                                last_vtk_step = step_cur
+                                next_vtk_step += save_every
+                        _launch_record(sample_every, 0)
+                        _launch_bump(sample_every, 1)
+                        samples_done += 1
+                        pending += 1
+
+                    step_now = samples_done * sample_every
+                    if vtk_writer is not None and step_now == next_vtk_step:
+                        active_stream.synchronize()
+                        gk_now = float(pres_g_steps[step_now]) if pres_g_steps is not None else 0.0
+                        _emit_vtk(step_now, gk_now)
+                        last_vtk_step = step_now
+                        next_vtk_step += save_every
+                    if pending >= chunk_rows:
+                        _flush_gpu()
+                    if step_now >= next_check or samples_done == total_rec_samples:
+                        _flush_gpu()
+                        active_stream.synchronize()
+                        if not backend.all_finite(z) or (
+                            p_int is not None and not backend.all_finite(p_int)
+                        ):
+                            raise FloatingPointError(
+                                f"Non-finite coupled CSR state at step {step_now}/{n_steps}"
+                            )
+                        if report_interval > 0 and step_now >= next_check:
+                            elapsed = pytime.perf_counter() - t_loop
+                            eta = elapsed / step_now * (n_steps - step_now)
+                            log(
+                                f"  [{100.0 * step_now / n_steps:5.1f}%]  "
+                                f"step {step_now}/{n_steps}  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                            )
+                        while next_check <= step_now:
+                            next_check += check_every
+
+                tail_base = total_rec_samples * sample_every
+                tail_steps = n_steps - tail_base
+                for t_off in range(tail_steps):
+                    _launch_one_step(t_off)
+                    step_cur = tail_base + t_off + 1
+                    if vtk_writer is not None and step_cur == next_vtk_step:
+                        active_stream.synchronize()
+                        gk_cur = float(pres_g_steps[step_cur]) if pres_g_steps is not None else 0.0
+                        _emit_vtk(step_cur, gk_cur)
+                        last_vtk_step = step_cur
+                        next_vtk_step += save_every
+                if tail_steps > 0:
+                    _launch_bump(tail_steps, 0)
+                    active_stream.synchronize()
+                    if not backend.all_finite(z) or (
+                        p_int is not None and not backend.all_finite(p_int)
+                    ):
+                        raise FloatingPointError(
+                            f"Non-finite coupled CSR state at step {n_steps}/{n_steps}"
+                        )
+                if vtk_writer is not None and last_vtk_step != n_steps:
+                    active_stream.synchronize()
+                    gk_end = float(pres_g_steps[n_steps]) if pres_g_steps is not None else 0.0
+                    _emit_vtk(n_steps, gk_end)
+                _flush_gpu()
+                active_stream.synchronize()
+                loop_seconds = pytime.perf_counter() - t_loop
+
+            return CoupledExplicitRK4Result(
+                times=times,
+                histories=histories,
+                fluid_energy=fluid_energy,
+                loop_seconds=loop_seconds,
+                used_cuda_graphs=used_cuda_graphs,
+            )
+
         backend.synchronize()
         t_loop = pytime.perf_counter()
 

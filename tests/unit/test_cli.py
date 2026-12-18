@@ -123,6 +123,30 @@ def test_cli_device_and_precision_args(capsys, monkeypatch):
     assert seen_cfg["device"] == "cpu" and seen_cfg["precision"] == "single"
 
 
+@pytest.mark.parametrize("flag_value", ["certified", "lanczos"])
+def test_cli_step_bound_accepts_certified_and_legacy_alias(flag_value, capsys, monkeypatch):
+    from wavesimfem import cli
+
+    seen_cfg: dict = {}
+    orig_preflight = cli.preflight_estimate
+
+    def capture_preflight(cfg, *args, **kwargs):
+        seen_cfg.update(cfg)
+        return orig_preflight(cfg, *args, **kwargs)
+
+    monkeypatch.setattr(cli, "preflight_estimate", capture_preflight)
+    main(["-c", str(CONFIG_01), "--dry-run", "--device", "cpu", "--step-bound", flag_value])
+    assert "Dry run complete" in capsys.readouterr().out
+    assert seen_cfg["step_bound"] == "certified"
+
+
+def test_cli_step_bound_rejects_unknown(capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        main(["-c", str(CONFIG_01), "--dry-run", "--step-bound", "arnoldi"])
+    assert exc_info.value.code == 2
+    assert "invalid choice" in capsys.readouterr().err
+
+
 def test_cli_invalid_device_rejected(capsys):
     with pytest.raises(SystemExit) as exc_info:
         main(["-c", str(CONFIG_01), "--dry-run", "--device", "gpu0"])

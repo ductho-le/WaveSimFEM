@@ -212,7 +212,7 @@ def test_lanczos_bound_tighter_than_gershgorin_and_certified_above_exact_rho(tmp
     # Verify RK4 with step_bound="lanczos" runs stably with fewer steps and matches Gershgorin!
     res_g = solve_matrix_free(model, device="cpu", quiet=True)
     cfg_l = parse_and_resolve_config(
-        custom_cfg={**_trilayer_coupled_cfg(tmp_path / "l", degree=2), "step_bound": "lanczos"}
+        custom_cfg={**_trilayer_coupled_cfg(tmp_path / "l", degree=2), "step_bound": "certified"}
     )
     res_l = solve_matrix_free(build_matrix_free_model(cfg_l), device="cpu", quiet=True)
     assert res_l.n_steps < res_g.n_steps
@@ -331,7 +331,7 @@ def test_preflight_estimate_matrix_free_and_central_diff(tmp_path, capsys):
     assert est_mf_rk4_64["engine_est"] == "matrix_free"
     assert est_mf_cd2_32["engine_est"] == "matrix_free"
     assert est_mf_cd2_32["integrator"] == "central_diff"
-    assert est_mf_cd2_32["step_bound"] == "lanczos"
+    assert est_mf_cd2_32["step_bound"] == "certified"
     assert est_mf_cd2_32["precision"] == "single"
 
     # Zero assembled matrices and realistic memory reduction
@@ -346,8 +346,8 @@ def test_preflight_estimate_matrix_free_and_central_diff(tmp_path, capsys):
     assert est_mf_cd2_32["nsteps_est"] > est_mf_rk4_64["nsteps_est"]
 
     # Banner displays engine/integrator/step_bound and Lanczos note cleanly
-    assert "matrix_free (central_diff, lanczos, single" in banner
-    assert "Lanczos spectral bound" in banner
+    assert "matrix_free (central_diff, certified, single" in banner
+    assert "certified matrix-free spectral bound" in banner
 
 
 def test_matrix_free_bounds_uncoupled_nullspace_dtype_and_mesh_source_guards(tmp_path):
@@ -455,3 +455,24 @@ def test_matrix_free_lanczos_rejects_invalid_controls(tmp_path, key, value):
     model = build_matrix_free_model(_base_plate_cfg(tmp_path))
     with pytest.raises(ValueError, match=key):
         matrix_free_lanczos_bounds(model, **{key: value})
+
+
+def test_coupled_spectral_radius_hypot_tightening_bounds_all_roots():
+    from wavesimfem.numerics import coupled_spectral_radius
+
+    rng = np.random.default_rng(7)
+    for k_max, d_max, g in [(1.0, 2.0, 2.0), (1e14, 1e6, 2e6), (0.0, 3.0, 4.0), (10.0, 0.0, 5.0)]:
+        rad = coupled_spectral_radius(k_max, d_max, g)
+        old = 0.5 * (d_max + g + np.hypot(d_max + g, 2.0 * np.sqrt(k_max)))
+        if d_max > 0.0 and g > 0.0:
+            assert rad < old
+        else:
+            assert rad == pytest.approx(old)
+        # Verify every root of λ^2 + (d + i s) λ + k = 0 lies inside |λ| <= rad, Re λ <= 0
+        ds = rng.uniform(0.0, d_max, size=200)
+        ss = rng.uniform(-g, g, size=200)
+        ks = rng.uniform(0.0, k_max, size=200)
+        for d, s, k in zip(ds, ss, ks, strict=True):
+            roots = np.roots([1.0, complex(d, s), k])
+            assert np.all(roots.real <= 1e-12 * max(1.0, rad))
+            assert np.all(np.abs(roots) <= rad * (1.0 + 1e-12))

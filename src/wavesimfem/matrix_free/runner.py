@@ -29,6 +29,7 @@ from wavesimfem.matrix_free.bounds import (
 from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
 from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
 from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
+from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import log, warn
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
@@ -75,7 +76,7 @@ def solve_matrix_free(
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
     if integrator not in ("rk4", "central_diff"):
         raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
-    step_bound = str(cfg.get("step_bound", "gershgorin")).lower().strip()
+    step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     record_energy = bool(cfg.get("record_energy", True))
     cuda_graphs = bool(cfg.get("cuda_graphs", True))
 
@@ -88,7 +89,7 @@ def solve_matrix_free(
 
     if _precomputed_bounds is not None:
         bounds = {k: float(v) for k, v in _precomputed_bounds.items()}
-    elif step_bound == "lanczos":
+    elif step_bound == "certified":
         bounds = matrix_free_lanczos_bounds(
             model,
             cuda_executor=executor if isinstance(executor, MatrixFreeCUDAExecutor) else None,
@@ -96,7 +97,7 @@ def solve_matrix_free(
     elif step_bound == "gershgorin":
         bounds = matrix_free_gershgorin_bounds(model)
     else:
-        raise ValueError(f"Unknown step_bound {step_bound!r}; choose 'gershgorin' or 'lanczos'")
+        raise ValueError(f"Unknown step_bound {step_bound!r}; choose 'gershgorin' or 'certified'")
 
     if integrator == "central_diff":
         dt_limit = _central_diff_dt_limit(bounds, coupled=bool(model.field_layout))

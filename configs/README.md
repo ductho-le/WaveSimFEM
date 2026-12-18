@@ -85,7 +85,7 @@ recording times used for a result.
 ### GPU and CPU execution
 
 Pass `--device cuda` to run on an NVIDIA GPU using the structured matrix-free CUDA
-engine (defaulting to CUDA Graphs; add `--step-bound lanczos` and/or
+engine (defaulting to CUDA Graphs; add `--step-bound certified` and/or
 `--precision single` for higher throughput). On CPU, `wavesim -c ...` runs directly
 with NumPy and SciPy.
 

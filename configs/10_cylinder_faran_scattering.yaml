@@ -8,7 +8,7 @@
 solver:
   type: explicit
   CFL: 0.8
-  step_bound: lanczos
+  step_bound: certified
   duration: 30.0e-6
   device: auto
   precision: double

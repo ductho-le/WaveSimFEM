@@ -197,7 +197,7 @@ def test_cli_matrix_free_flags_and_standalone_path(tmp_path):
     )
     saved = load_config(str(out_dir / "simulation_config.yaml"))
     assert saved["runtime"]["engine"] == "matrix_free_cpu"
-    assert saved["runtime"]["step_bound"] == "lanczos"
+    assert saved["runtime"]["step_bound"] == "certified"  # legacy alias normalized
     assert saved["runtime"]["record_energy"] is False
     assert saved["runtime"]["cuda_graphs"] is False
     assert (out_dir / "sensor_data.npz").is_file()
@@ -222,10 +222,10 @@ def test_engine_and_option_validation_errors(tmp_path):
     run_matrix_free_simulation(cfg_vtk)
     assert (tmp_path / "vtk" / "solid_wavefield.pvd").is_file()
 
-    # step_bound="lanczos" + engine="csr" rejected
+    # step_bound="lanczos" (legacy alias of "certified") + engine="csr" rejected
     cfg_bad_l = _base_plate_cfg(tmp_path / "bad_l", degree=2)
     cfg_bad_l.update(engine="csr", step_bound="lanczos")
-    with pytest.raises(ValueError, match="step_bound='lanczos'"):
+    with pytest.raises(ValueError, match="step_bound='certified'"):
         run_simulation(cfg=cfg_bad_l)
 
 

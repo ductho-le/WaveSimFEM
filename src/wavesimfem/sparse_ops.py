@@ -35,7 +35,12 @@ import numpy as np
 import scipy.sparse as sp
 
 from wavesimfem.matrix_free.model import StructuredWaveModel, _eval_lagrange_1d, _ref_1d_basis
-from wavesimfem.numerics import RK4_STABILITY_RADIUS, csr_row_abs_sums, operator_bound
+from wavesimfem.numerics import (
+    RK4_STABILITY_RADIUS,
+    coupled_spectral_radius,
+    csr_row_abs_sums,
+    operator_bound,
+)
 
 __all__ = [
     "SparseWaveOperators",
@@ -100,6 +105,9 @@ class SparseWaveOperators:
     x_coords: np.ndarray  # (Nx,)
     y_solid: np.ndarray  # (Ny_s,)
     y_fluid: np.ndarray  # (Ny_f,)
+
+    # Optional certified element-level Rayleigh-quotient bounds (assembled on unstructured meshes)
+    element_bounds: dict[str, float] | None = None
 
     @property
     def n_solid_dofs(self) -> int:
@@ -1010,10 +1018,7 @@ def coupled_bounds_from_sparse(ops: SparseWaveOperators) -> dict[str, float]:
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if g_coupling == 0.0:
-        radius = max(math.sqrt(k_max), d_max)
-    else:
-        radius = 0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max)))
+    radius = coupled_spectral_radius(k_max, d_max, g_coupling)
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
     return {
         "stiffness": float(k_max),
@@ -1082,21 +1087,26 @@ def coupled_lanczos_bounds_from_sparse(
                 max_sum = max(max_sum, float(np.max(csr_row_abs_sums(block.indptr, block.data))))
         return max_sum
 
-    def _sym_norm(mat: sp.csr_matrix, inv_m: np.ndarray, cap: float) -> float:
+    elem_bounds = getattr(ops, "element_bounds", None)
+
+    def _sym_norm(mat: sp.csr_matrix, inv_m: np.ndarray, cap: float, key: str) -> float:
         if mat.nnz == 0 or cap <= 0.0:
             return 0.0
         normalized = _norm_mat(mat, inv_m, inv_m)
         sym_inf = float(np.max(csr_row_abs_sums(normalized.indptr, normalized.data), initial=0.0))
         tight_cap = min(float(cap), sym_inf)
+        if elem_bounds is not None and key in elem_bounds:
+            # Certified local Rayleigh-quotient bound: sum_e K_e <= max_e(lam_e) sum_e M_{e,L}
+            tight_cap = min(tight_cap, float(elem_bounds[key]) * (1.0 + 1e-12))
         certificate = _product_certificate(normalized, normalized)
         if certificate is None:
             return tight_cap
         return float(min(tight_cap, safety * math.sqrt(certificate)))
 
-    bk_s = _sym_norm(ops.K_s, inv_s, gersh["stiffness_solid"])
-    bd_s = _sym_norm(ops.D_s, inv_s, gersh["damping_solid"])
-    bk_p = _sym_norm(ops.K_p, inv_p, gersh["stiffness_fluid"])
-    bd_p = _sym_norm(ops.D_p, inv_p, gersh["damping_fluid"])
+    bk_s = _sym_norm(ops.K_s, inv_s, gersh["stiffness_solid"], "stiffness_solid")
+    bd_s = _sym_norm(ops.D_s, inv_s, gersh["damping_solid"], "damping_solid")
+    bk_p = _sym_norm(ops.K_p, inv_p, gersh["stiffness_fluid"], "stiffness_fluid")
+    bd_p = _sym_norm(ops.D_p, inv_p, gersh["damping_fluid"], "damping_fluid")
 
     g_coupling = 0.0
     if ops.n_solid_dofs > 0 and ops.n_fluid_dofs > 0 and ops.C.nnz > 0 and gersh["coupling"] > 0.0:
@@ -1111,13 +1121,7 @@ def coupled_lanczos_bounds_from_sparse(
 
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
-    if g_coupling == 0.0:
-        radius = min(gersh["radius"], max(math.sqrt(k_max), d_max))
-    else:
-        radius = min(
-            gersh["radius"],
-            0.5 * (d_max + g_coupling + math.hypot(d_max + g_coupling, 2.0 * math.sqrt(k_max))),
-        )
+    radius = min(gersh["radius"], coupled_spectral_radius(k_max, d_max, g_coupling))
     dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
     return {
         "stiffness": float(k_max),
