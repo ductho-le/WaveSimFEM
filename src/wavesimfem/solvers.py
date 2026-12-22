@@ -34,7 +34,7 @@ from wavesimfem._publishing import (
     publish_archive,
     publish_simulation_result,
 )
-from wavesimfem.config import parse_and_resolve_config
+from wavesimfem.config import normalize_subcycling, parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
 from wavesimfem.implicit import solve_implicit as _solve_implicit_native
 from wavesimfem.materials import (
@@ -50,6 +50,7 @@ from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import format_banner_box, log, print_structure_table, warn
 from wavesimfem.solvers_gpu import (
     integrate_coupled_explicit_rk4,
+    integrate_coupled_explicit_rk4_lts,
     integrate_explicit_rk4,
     make_backend,
 )
@@ -121,6 +122,7 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
     requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
     if stype == "implicit":
         if requested in ("matrix_free", "csr"):
             raise ValueError(
@@ -134,7 +136,15 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
             raise ValueError(
                 "step_bound='certified' applies to explicit runs only; implicit runs use Newmark."
             )
+        if subcycling != "off":
+            raise ValueError(
+                "solver.subcycling applies to explicit RK4 runs only; implicit runs use Newmark."
+            )
         return "scipy"
+    if subcycling != "off" and integrator == "central_diff":
+        raise ValueError(
+            "solver.subcycling requires integrator='rk4' (not supported with 'central_diff')."
+        )
     if is_unstructured:
         if requested == "matrix_free":
             raise ValueError(
@@ -214,6 +224,7 @@ def solve_explicit_csr(
     is_unstruct = bool(getattr(model, "is_unstructured", False))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
     step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
+    subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
     if integrator == "central_diff":
         raise ValueError(
             "engine='csr' supports RK4 only; use engine='matrix_free' or 'auto' for integrator='central_diff'."
@@ -246,7 +257,21 @@ def solve_explicit_csr(
         bounds = coupled_lanczos_bounds_from_sparse(sparse_ops, backend=backend)
     else:
         bounds = coupled_bounds_from_sparse(sparse_ops)
-    dt_limit = float(bounds["dt_limit"])
+
+    lts_part = None
+    if subcycling != "off":
+        from wavesimfem.lts import build_lts_partition
+
+        lts_part = build_lts_partition(sparse_ops, bounds, subcycling, step_bound=step_bound)
+        if lts_part is None and subcycling != "auto" and not quiet:
+            warn(
+                f"solver.subcycling={subcycling} could not separate coarse/fine zones on this mesh; "
+                "falling back to single-rate RK4."
+            )
+
+    dt_limit = (
+        float(lts_part.dt_coarse_limit) if lts_part is not None else float(bounds["dt_limit"])
+    )
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
         raise ValueError(
@@ -283,10 +308,16 @@ def solve_explicit_csr(
                 "the wave-speed limit. Reduce absorbing_boundaries.beta (stiffness-"
                 "proportional sponge damping) or viscous Cv, or use the implicit solver."
             )
+        if lts_part is not None:
+            log(
+                f"  CSR LTS-RK4: p={lts_part.p}, coarse_dofs={lts_part.n_coarse}, "
+                f"fine_dofs={lts_part.n_fine}, est_work_reduction={lts_part.work_reduction:.2f}x"
+            )
         log(f"  Time step: {dt_val:.6g} s; steps: {n_steps}; record stride: {stride}")
+        integ_banner = f"LTS-RK4 p={lts_part.p}" if lts_part is not None else "RK4"
         log(
-            f"\n{'═' * 58}\n  Starting EXPLICIT CSR time-stepping on {dev.summary()} "
-            f"({n_steps} steps)\n{'═' * 58}"
+            f"\n{'═' * 58}\n  Starting EXPLICIT CSR ({integ_banner}) time-stepping on "
+            f"{dev.summary()} ({n_steps} steps)\n{'═' * 58}"
         )
 
     save_every = max(1, n_steps // int(cfg["target_snapshots"]))
@@ -302,6 +333,57 @@ def solve_explicit_csr(
             out_dir = cfg.get("output_dir") or "results_wavesim_explicit"
             writer_cls = UnstructuredVTKWriter if is_unstruct else StructuredVTKWriter
             active_vtk = vtk_stack.enter_context(writer_cls(out_dir, model))
+
+        if lts_part is not None:
+            res_c = integrate_coupled_explicit_rk4_lts(
+                sparse_ops,
+                dt_val,
+                n_steps,
+                lts_part,
+                backend,
+                sample_every=stride,
+                save_every=save_every,
+                record_energy=record_energy,
+                history_store=history_store,
+                vtk_writer=active_vtk,
+                report_interval=report_every,
+                log_func=None if quiet else log,
+                history_chunk_bytes=_storage.HISTORY_CHUNK_BYTES,
+                cuda_graphs=bool(cfg.get("cuda_graphs", True)),
+            )
+            if (
+                not all(all_finite_history(h) for h in res_c.histories)
+                or not np.isfinite(res_c.fluid_energy).all()
+            ):
+                raise FloatingPointError("Non-finite CSR LTS explicit sensor histories")
+            return package_solve_result(
+                model,
+                times=res_c.times,
+                histories=res_c.histories,
+                dt=dt_val,
+                n_steps=n_steps,
+                setup_seconds=setup_seconds,
+                loop_seconds=res_c.loop_seconds,
+                runtime={
+                    "integrator": "LTS-RK4",
+                    "engine": backend.name,
+                    "device": dev.device,
+                    "precision": backend.dtype.name,
+                    "step_bound": step_bound,
+                    "cuda_graphs": bool(res_c.used_cuda_graphs),
+                    "record_energy": record_energy,
+                    "subcycling_ratio": int(lts_part.p),
+                    "lts_coarse_dofs": int(lts_part.n_coarse),
+                    "lts_fine_dofs": int(lts_part.n_fine),
+                    "lts_work_reduction": float(lts_part.work_reduction),
+                    "stiffness_bound": float(bounds["stiffness"]),
+                    "damping_bound": float(bounds["damping"]),
+                    "dt_limit": dt_limit,
+                    "sample_stride": stride,
+                },
+                fluid_energy=res_c.fluid_energy,
+                coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
+            )
 
         if not model.field_layout:
             source_fn = compile_source(

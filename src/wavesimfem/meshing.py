@@ -67,7 +67,7 @@ class UnstructuredMesh:
     """Standalone pure-NumPy unstructured 2D finite element mesh."""
 
     nodes: np.ndarray  # (N_nodes, 2) float64
-    cell_type: str  # "quad4" | "quad9" | "tri3" | "tri6"
+    cell_type: str  # "quad4" | "quad9" | "tri3" | "tri6" | "tri7"
     degree: int  # 1 | 2
     cells: np.ndarray  # (N_cells, n_loc) int64, positively oriented
     cell_tags: np.ndarray  # (N_cells,) int32, 2D Physical Group tags
@@ -259,6 +259,10 @@ _NODAL_CHECK_PTS: dict[str, tuple[np.ndarray, np.ndarray]] = {
         np.array([-1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
     ),
     "tri6": (
+        np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64),
+        np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64),
+    ),
+    "tri7": (
         np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64),
         np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64),
     ),

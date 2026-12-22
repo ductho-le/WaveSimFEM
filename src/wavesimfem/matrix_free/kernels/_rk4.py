@@ -251,6 +251,11 @@ __global__ void fluid_rk4_stage(
     int has_any_damping
 #if BATCHED
     , int ny_f_cells, int n_ifaces, long long src_b_stride
+#else
+    , int row_lo, int row_hi, REAL* __restrict__ collar_k_out, int collar_row_lo, int collar_n_rows,
+    const REAL* __restrict__ poly_c0, int poly_row0,
+    const REAL* __restrict__ poly_c1, int poly_row1,
+    REAL poly_s_frac
 #endif
 ) {
 #if BATCHED
@@ -293,6 +298,11 @@ __global__ void fluid_rk4_stage(
     rad_horiz += _b * (size_t)Ny_f;
     rad_left += _b * _ncf;
     rad_right += _b * _ncf;
+    const int j_row_lo = 0;
+    const int j_row_hi = Ny_f;
+#else
+    const int j_row_lo = row_lo;
+    const int j_row_hi = row_hi;
 #endif
 """
     + FLUID_TWO_PASS_BODY
@@ -308,7 +318,7 @@ __global__ void fluid_rk4_stage(
 
     for (int oy = ty; oy < BY; oy += TILE_NY) {
         const int gj = j0 + oy;
-        if (gj >= Ny_f) continue;
+        if (gj >= j_row_hi) continue;
         const REAL inv_wy = inv_sqrt_wy_p[gj];
 #if HAS_F_RAD
         const REAL rad_h = has_any_damping ? rad_horiz[gj] : (REAL)0.0;
@@ -324,8 +334,49 @@ __global__ void fluid_rk4_stage(
             if (gi >= Nx) continue;
 
             const int goff = gj * Nx + gi;
+#if !BATCHED
+            if ((poly_c0 != 0 && gj == poly_row0) || (poly_c1 != 0 && gj == poly_row1)) {
+                const REAL* pc = (poly_c0 != 0 && gj == poly_row0) ? poly_c0 : poly_c1;
+                const size_t n = (size_t)Nx;
+                const REAL kp = pc[0 * n + (size_t)gi]
+                    + poly_s_frac * (pc[2 * n + (size_t)gi] + poly_s_frac * pc[4 * n + (size_t)gi]);
+                const REAL kw = pc[1 * n + (size_t)gi]
+                    + poly_s_frac * (pc[3 * n + (size_t)gi] + poly_s_frac * pc[5 * n + (size_t)gi]);
+                if (stage_idx == 0) {
+                    acc_p[goff] = kp;
+                    acc_w[goff] = kw;
+                    const REAL h = (REAL)0.5 * dt;
+                    P_out[goff] = P_base[goff] + h * kp;
+                    W_out[goff] = W_base[goff] + h * kw;
+                } else if (stage_idx == 1) {
+                    acc_p[goff] += (REAL)2.0 * kp;
+                    acc_w[goff] += (REAL)2.0 * kw;
+                    const REAL h = (REAL)0.5 * dt;
+                    P_out[goff] = P_base[goff] + h * kp;
+                    W_out[goff] = W_base[goff] + h * kw;
+                } else if (stage_idx == 2) {
+                    acc_p[goff] += (REAL)2.0 * kp;
+                    acc_w[goff] += (REAL)2.0 * kw;
+                    P_out[goff] = P_base[goff] + dt * kp;
+                    W_out[goff] = W_base[goff] + dt * kw;
+                } else {
+                    const REAL c6 = dt / (REAL)6.0;
+                    P_base[goff] += c6 * (acc_p[goff] + kp);
+                    W_base[goff] += c6 * (acc_w[goff] + kw);
+                }
+                continue;
+            }
+#endif
 #if HAS_F_DIR
             if (!free_mask[goff]) {
+#if !BATCHED
+                if (collar_k_out != 0 && gj >= collar_row_lo && gj < collar_row_lo + collar_n_rows) {
+                    const size_t ck_stride = (size_t)collar_n_rows * (size_t)Nx;
+                    const size_t ck_idx = (size_t)(gj - collar_row_lo) * (size_t)Nx + (size_t)gi;
+                    collar_k_out[((size_t)stage_idx * 2 + 0) * ck_stride + ck_idx] = (REAL)0.0;
+                    collar_k_out[((size_t)stage_idx * 2 + 1) * ck_stride + ck_idx] = (REAL)0.0;
+                }
+#endif
                 if (stage_idx == 0) {
                     acc_p[goff] = (REAL)0.0;
                     acc_w[goff] = (REAL)0.0;
@@ -373,6 +424,14 @@ __global__ void fluid_rk4_stage(
             }
 
             const REAL ws = W_in[goff];
+#if !BATCHED
+            if (collar_k_out != 0 && gj >= collar_row_lo && gj < collar_row_lo + collar_n_rows) {
+                const size_t ck_stride = (size_t)collar_n_rows * (size_t)Nx;
+                const size_t ck_idx = (size_t)(gj - collar_row_lo) * (size_t)Nx + (size_t)gi;
+                collar_k_out[((size_t)stage_idx * 2 + 0) * ck_stride + ck_idx] = ws;
+                collar_k_out[((size_t)stage_idx * 2 + 1) * ck_stride + ck_idx] = ap;
+            }
+#endif
             if (stage_idx == 0) {
                 const REAL ps = P_in[goff];
                 acc_p[goff] = ws;
@@ -403,6 +462,105 @@ __global__ void fluid_rk4_stage(
         }
     }
 }
+
+#if !BATCHED
+// ---------------------------------------------------------------------------
+// 2-Level Horizontal-Slab LTS-RK4 Fluid Collar Helpers (1 vertex row per cut)
+// ---------------------------------------------------------------------------
+__global__ void fluid_collar_save_y0(
+    const REAL* __restrict__ P_base,
+    const REAL* __restrict__ W_base,
+    REAL* __restrict__ collar_y0,
+    int collar_row, int Nx
+) {
+    const int gi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= Nx) return;
+    const size_t goff = (size_t)collar_row * (size_t)Nx + (size_t)gi;
+    collar_y0[gi] = P_base[goff];
+    collar_y0[(size_t)Nx + (size_t)gi] = W_base[goff];
+}
+
+__global__ void fluid_collar_prepare(
+    REAL* __restrict__ P_base,
+    REAL* __restrict__ W_base,
+    const REAL* __restrict__ collar_y0,
+    REAL* __restrict__ collar_y1,
+    const REAL* __restrict__ collar_k,
+    REAL* __restrict__ collar_c,
+    int collar_row, int Nx
+) {
+    const int gi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= Nx) return;
+    const size_t n = (size_t)Nx;
+    const size_t goff = (size_t)collar_row * n + (size_t)gi;
+    collar_y1[gi] = P_base[goff];
+    collar_y1[n + (size_t)gi] = W_base[goff];
+    P_base[goff] = collar_y0[gi];
+    W_base[goff] = collar_y0[n + (size_t)gi];
+    #pragma unroll
+    for (int comp = 0; comp < 2; ++comp) {
+        const REAL k0 = collar_k[(0 * 2 + comp) * n + (size_t)gi];
+        const REAL k1 = collar_k[(1 * 2 + comp) * n + (size_t)gi];
+        const REAL k2 = collar_k[(2 * 2 + comp) * n + (size_t)gi];
+        const REAL k3 = collar_k[(3 * 2 + comp) * n + (size_t)gi];
+        collar_c[(0 * 2 + comp) * n + (size_t)gi] = k0;
+        collar_c[(1 * 2 + comp) * n + (size_t)gi] = (REAL)(-3.0) * k0 + (REAL)2.0 * (k1 + k2) - k3;
+        collar_c[(2 * 2 + comp) * n + (size_t)gi] = (REAL)2.0 * (k0 - k1 - k2 + k3);
+    }
+}
+
+__global__ void fluid_collar_poly_step(
+    REAL* __restrict__ P_base, REAL* __restrict__ W_base,
+    REAL* __restrict__ P_out,  REAL* __restrict__ W_out,
+    REAL* __restrict__ acc_p,  REAL* __restrict__ acc_w,
+    const REAL* __restrict__ collar_c,
+    int collar_row, int Nx, int stage_idx, REAL s_frac, REAL dt_f
+) {
+    const int gi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= Nx) return;
+    const size_t n = (size_t)Nx;
+    const REAL kp = collar_c[0 * n + (size_t)gi]
+        + s_frac * (collar_c[2 * n + (size_t)gi] + s_frac * collar_c[4 * n + (size_t)gi]);
+    const REAL kw = collar_c[1 * n + (size_t)gi]
+        + s_frac * (collar_c[3 * n + (size_t)gi] + s_frac * collar_c[5 * n + (size_t)gi]);
+    const size_t goff = (size_t)collar_row * n + (size_t)gi;
+    if (stage_idx == 0) {
+        acc_p[goff] = kp;
+        acc_w[goff] = kw;
+        const REAL h = (REAL)0.5 * dt_f;
+        P_out[goff] = P_base[goff] + h * kp;
+        W_out[goff] = W_base[goff] + h * kw;
+    } else if (stage_idx == 1) {
+        acc_p[goff] += (REAL)2.0 * kp;
+        acc_w[goff] += (REAL)2.0 * kw;
+        const REAL h = (REAL)0.5 * dt_f;
+        P_out[goff] = P_base[goff] + h * kp;
+        W_out[goff] = W_base[goff] + h * kw;
+    } else if (stage_idx == 2) {
+        acc_p[goff] += (REAL)2.0 * kp;
+        acc_w[goff] += (REAL)2.0 * kw;
+        P_out[goff] = P_base[goff] + dt_f * kp;
+        W_out[goff] = W_base[goff] + dt_f * kw;
+    } else {
+        const REAL c6 = dt_f / (REAL)6.0;
+        P_base[goff] += c6 * (acc_p[goff] + kp);
+        W_base[goff] += c6 * (acc_w[goff] + kw);
+    }
+}
+
+__global__ void fluid_collar_restore(
+    REAL* __restrict__ P_base,
+    REAL* __restrict__ W_base,
+    const REAL* __restrict__ collar_y1,
+    int collar_row, int Nx
+) {
+    const int gi = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gi >= Nx) return;
+    const size_t goff = (size_t)collar_row * (size_t)Nx + (size_t)gi;
+    P_base[goff] = collar_y1[gi];
+    W_base[goff] = collar_y1[(size_t)Nx + (size_t)gi];
+}
+#endif
 
 """
 )

@@ -22,6 +22,8 @@ _EXPORTS: dict[str, str] = {
     "plot_full_analysis": "analysis",
     "plot_quick_overview": "analysis",
     "bandpass_filter": "analysis",
+    # autograd
+    "DifferentiableWaveSolver": "autograd",
     # characterisation
     "measure_packets": "characterisation",
     "write_characterisation": "characterisation",
@@ -42,6 +44,8 @@ _EXPORTS: dict[str, str] = {
     # lamb
     "separate_fundamentals": "lamb",
     "write_lamb_report": "lamb",
+    # lts
+    "LTSPartition": "lts",
     # materials
     "compute_rayleigh_speed": "materials",
     "preflight_estimate": "materials",
@@ -130,8 +134,10 @@ __all__ = [
     "AcousticSolveResult",
     "DeviceInfo",
     "DeviceUnavailableError",
+    "DifferentiableWaveSolver",
     "ImplicitNewmarkStepper",
     "IrregularGeometrySpec",
+    "LTSPartition",
     "MatrixFreeAcousticResult",
     "MatrixFreeSolveResult",
     "SolveResult",
@@ -227,6 +233,7 @@ def __dir__() -> list[str]:
 
 if TYPE_CHECKING:  # pragma: no cover - static analysers only
     from wavesimfem.analysis import bandpass_filter, plot_full_analysis, plot_quick_overview
+    from wavesimfem.autograd import DifferentiableWaveSolver
     from wavesimfem.characterisation import measure_packets, write_characterisation
     from wavesimfem.config import (
         dump_config,
@@ -245,6 +252,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
     from wavesimfem.geometry_spec import IrregularGeometrySpec
     from wavesimfem.implicit import ImplicitNewmarkStepper
     from wavesimfem.lamb import separate_fundamentals, write_lamb_report
+    from wavesimfem.lts import LTSPartition
     from wavesimfem.materials import (
         compute_rayleigh_speed,
         preflight_estimate,

@@ -1768,6 +1768,11 @@ def run_batched_sweep(
         resolved = parse_and_resolve_config(custom_cfg=merged)
         if resolved["solver_type"] != "explicit":
             raise ValueError("run_batched_sweep supports solver.type='explicit' only")
+        if resolved.get("subcycling", "off") != "off":
+            raise ValueError(
+                "solver.subcycling is not supported by run_batched_sweep; "
+                "use single-run solve_matrix_free() or solve_explicit_csr()."
+            )
         if resolved.get("write_vtk", False) or resolved.get("write_vtx", False):
             raise ValueError(
                 "write_vtk=True is not supported by run_batched_sweep; "

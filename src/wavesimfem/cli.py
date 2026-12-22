@@ -9,7 +9,11 @@ from collections.abc import Sequence
 from typing import Any, NoReturn
 
 from wavesimfem import __version__
-from wavesimfem.config import generate_template_config, parse_and_resolve_config
+from wavesimfem.config import (
+    generate_template_config,
+    normalize_subcycling,
+    parse_and_resolve_config,
+)
 from wavesimfem.device import DEVICE_CHOICES_HELP, DeviceUnavailableError
 from wavesimfem.materials import STRUCTURE_MODES, preflight_estimate
 from wavesimfem.numerics import STEP_BOUNDS, normalize_step_bound
@@ -82,6 +86,14 @@ def _step_bound_choice(text: str) -> str:
         return normalize_step_bound(text)
     except ValueError:
         return _normalized_choice(text)  # let argparse report the invalid choice
+
+
+def _subcycling_arg(text: str) -> str | int:
+    """Parse ``--subcycling`` values (``off``, ``auto``, or integer ``>= 2``)."""
+    try:
+        return normalize_subcycling(text)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -166,6 +178,13 @@ def build_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="Enable or disable CUDA Graph capture on GPU matrix-free runs",
+    )
+    parser.add_argument(
+        "--subcycling",
+        type=_subcycling_arg,
+        default=None,
+        metavar="MODE",
+        help="2-level LTS-RK4 local time stepping override (off | auto | N>=2)",
     )
     parser.add_argument(
         "--write-vtk",

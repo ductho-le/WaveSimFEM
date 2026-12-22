@@ -248,6 +248,8 @@ __global__ void fluid_cd2_step(
     rad_left += _b * _ncf;
     rad_right += _b * _ncf;
 #endif
+    const int j_row_lo = 0;
+    const int j_row_hi = Ny_f;
 """
     + FLUID_TWO_PASS_BODY
     + r"""

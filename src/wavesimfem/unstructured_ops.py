@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -221,6 +221,53 @@ def eval_reference_basis(
         )
         return N, dN_xi, dN_eta
 
+    if cell_type == "tri7":
+        l0 = 1.0 - xi - eta
+        l1 = xi
+        l2 = eta
+        b = 27.0 * l0 * l1 * l2
+        db_xi = 27.0 * l2 * (l0 - l1)
+        db_eta = 27.0 * l1 * (l0 - l2)
+        c_v = 1.0 / 9.0
+        c_e = 4.0 / 9.0
+        N = np.stack(
+            [
+                l0 * (2.0 * l0 - 1.0) + c_v * b,
+                l1 * (2.0 * l1 - 1.0) + c_v * b,
+                l2 * (2.0 * l2 - 1.0) + c_v * b,
+                4.0 * l0 * l1 - c_e * b,
+                4.0 * l1 * l2 - c_e * b,
+                4.0 * l2 * l0 - c_e * b,
+                b,
+            ],
+            axis=-1,
+        )
+        dN_xi = np.stack(
+            [
+                1.0 - 4.0 * l0 + c_v * db_xi,
+                4.0 * l1 - 1.0 + c_v * db_xi,
+                c_v * db_xi,
+                4.0 * (l0 - l1) - c_e * db_xi,
+                4.0 * l2 - c_e * db_xi,
+                -4.0 * l2 - c_e * db_xi,
+                db_xi,
+            ],
+            axis=-1,
+        )
+        dN_eta = np.stack(
+            [
+                1.0 - 4.0 * l0 + c_v * db_eta,
+                c_v * db_eta,
+                4.0 * l2 - 1.0 + c_v * db_eta,
+                -4.0 * l1 - c_e * db_eta,
+                4.0 * l1 - c_e * db_eta,
+                4.0 * (l0 - l2) - c_e * db_eta,
+                db_eta,
+            ],
+            axis=-1,
+        )
+        return N, dN_xi, dN_eta
+
     raise ValueError(f"Unsupported 2D cell_type {cell_type!r}")
 
 
@@ -278,6 +325,24 @@ def reference_quadrature(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.nda
         )
         return xi, eta, w
 
+    if cell_type == "tri7":
+        # 12-point degree-6 Dunavant rule on the unit reference triangle (exact for P6, covers b^2)
+        a1, b1, w1 = 0.87382197101701919, 0.063089014491490431, 0.050844906370189964
+        a2, b2, w2 = 0.50142650965808411, 0.24928674517095797, 0.11678627572630296
+        c1, c2, c3, w3 = (
+            0.63650249912140777,
+            0.31035245103374437,
+            0.053145049844847858,
+            0.082851075618420186,
+        )
+        xi = np.array([a1, b1, b1, a2, b2, b2, c1, c2, c1, c3, c2, c3], dtype=np.float64)
+        eta = np.array([b1, a1, b1, b2, a2, b2, c2, c1, c3, c1, c3, c2], dtype=np.float64)
+        w = 0.5 * np.array(
+            [w1, w1, w1, w2, w2, w2, w3, w3, w3, w3, w3, w3],
+            dtype=np.float64,
+        )
+        return xi, eta, w
+
     raise ValueError(f"Unsupported 2D cell_type {cell_type!r}")
 
 
@@ -297,6 +362,36 @@ def _quad_gll_nodes_weights(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.
         )
         return xi, eta, w
     raise ValueError(f"GLL nodal quadrature only applies to quads, got {cell_type!r}")
+
+
+def _tri7_cjt_nodes_weights() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return P3-exact CJT nodal quadrature ``(xi, eta, w)`` aligned with local ``tri7`` nodes."""
+    xi = np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64)
+    eta = np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64)
+    w = 0.5 * np.array([3.0, 3.0, 3.0, 8.0, 8.0, 8.0, 27.0], dtype=np.float64) / 60.0
+    return xi, eta, w
+
+
+def _enrich_tri6_to_tri7(mesh: UnstructuredMesh) -> UnstructuredMesh:
+    """Append one curved isoparametric centroid node per ``tri6`` cell to form ``tri7``."""
+    if mesh.cell_type != "tri6":
+        raise ValueError(f"_enrich_tri6_to_tri7 expects cell_type='tri6', got {mesh.cell_type!r}")
+    c_xy = mesh.nodes[mesh.cells]  # (E, 6, 2)
+    x6 = (-1.0 / 9.0) * (c_xy[:, 0] + c_xy[:, 1] + c_xy[:, 2]) + (4.0 / 9.0) * (
+        c_xy[:, 3] + c_xy[:, 4] + c_xy[:, 5]
+    )
+    n_old = mesh.n_nodes
+    new_ids = np.arange(n_old, n_old + mesh.n_cells, dtype=np.int64)
+    nodes_7 = np.ascontiguousarray(np.vstack([mesh.nodes, x6]), dtype=np.float64)
+    cells_7 = np.ascontiguousarray(np.column_stack([mesh.cells, new_ids]), dtype=np.int64)
+    bbox = (
+        float(np.min(nodes_7[:, 0])),
+        float(np.max(nodes_7[:, 0])),
+        float(np.min(nodes_7[:, 1])),
+        float(np.max(nodes_7[:, 1])),
+    )
+    quality_7 = replace(mesh.quality, cell_type="tri7", n_nodes=len(nodes_7), bbox=bbox)
+    return replace(mesh, nodes=nodes_7, cell_type="tri7", cells=cells_7, quality=quality_7)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +473,7 @@ def _cell_local_edges(cell_type: str) -> tuple[tuple[int, ...], ...]:
         return ((0, 1, 4), (1, 2, 5), (2, 3, 6), (3, 0, 7))
     if cell_type == "tri3":
         return ((0, 1), (1, 2), (2, 0))
-    if cell_type == "tri6":
+    if cell_type in ("tri6", "tri7"):
         return ((0, 1, 3), (1, 2, 4), (2, 0, 5))
     raise ValueError(f"Unsupported cell_type {cell_type!r}")
 
@@ -555,14 +650,20 @@ def _assemble_solid_matrices(
     ct = mesh.cell_type
     lumping = model.spec.lumping
     if lumping == "auto":
-        lumping = "gll" if ct.startswith("quad") else ("row_sum" if ct == "tri3" else "hrz")
+        lumping = (
+            "gll"
+            if ct.startswith("quad")
+            else ("row_sum" if ct == "tri3" else ("cjt" if ct == "tri7" else "hrz"))
+        )
     if lumping == "gll" and not ct.startswith("quad"):
         raise ValueError(
             f"GLL mass lumping applies to quadrilateral elements only, not cell_type={ct!r}"
         )
-    if lumping == "row_sum" and ct == "tri6":
+    if lumping == "cjt" and ct != "tri7":
+        raise ValueError(f"CJT mass lumping requires cell_type='tri7', got cell_type={ct!r}")
+    if lumping == "row_sum" and ct in ("tri6", "tri7"):
         raise ValueError(
-            "Row-sum mass lumping is invalid on P2 triangles (tri6); use 'hrz' or 'auto'"
+            f"Row-sum mass lumping is invalid on P2 triangles ({ct}); use 'hrz', 'cjt', or 'auto'"
         )
 
     xi_q, eta_q, w_q = reference_quadrature(ct)
@@ -570,10 +671,13 @@ def _assemble_solid_matrices(
     n_loc = N_q.shape[1]
 
     if ct.startswith("quad") and lumping == "gll":
-        xi_gll, eta_gll, w_gll = _quad_gll_nodes_weights(ct)
-        _, dN_xi_gll, dN_eta_gll = eval_reference_basis(ct, xi_gll, eta_gll)
+        xi_nod, eta_nod, w_nod = _quad_gll_nodes_weights(ct)
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
+    elif ct == "tri7" and lumping == "cjt":
+        xi_nod, eta_nod, w_nod = _tri7_cjt_nodes_weights()
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
     else:
-        w_gll = dN_xi_gll = dN_eta_gll = None
+        w_nod = dN_xi_nod = dN_eta_nod = None
 
     alpha_sp = float(model.cfg["absorb_alpha"])
     beta_sp = float(model.cfg["absorb_beta"])
@@ -613,10 +717,10 @@ def _assemble_solid_matrices(
             Me_scalar = np.einsum("eq,qa,qb->eab", rho * wdet, N_q, N_q)
 
             # Lumped scalar mass per node
-            if lumping == "gll":
-                assert w_gll is not None and dN_xi_gll is not None and dN_eta_gll is not None
-                detJ_gll, *_ = _element_jacobians(coords_e, dN_xi_gll, dN_eta_gll)
-                ml_e = rho * detJ_gll * w_gll[None, :]  # (E, n_loc)
+            if lumping in ("gll", "cjt"):
+                assert w_nod is not None and dN_xi_nod is not None and dN_eta_nod is not None
+                detJ_nod, *_ = _element_jacobians(coords_e, dN_xi_nod, dN_eta_nod)
+                ml_e = rho * detJ_nod * w_nod[None, :]  # (E, n_loc)
             elif lumping == "row_sum":
                 ml_e = np.sum(Me_scalar, axis=2)  # (E, n_loc)
             elif lumping == "hrz":
@@ -724,14 +828,20 @@ def _assemble_fluid_matrices(
     ct = mesh.cell_type
     lumping = model.spec.lumping
     if lumping == "auto":
-        lumping = "gll" if ct.startswith("quad") else ("row_sum" if ct == "tri3" else "hrz")
+        lumping = (
+            "gll"
+            if ct.startswith("quad")
+            else ("row_sum" if ct == "tri3" else ("cjt" if ct == "tri7" else "hrz"))
+        )
     if lumping == "gll" and not ct.startswith("quad"):
         raise ValueError(
             f"GLL mass lumping applies to quadrilateral elements only, not cell_type={ct!r}"
         )
-    if lumping == "row_sum" and ct == "tri6":
+    if lumping == "cjt" and ct != "tri7":
+        raise ValueError(f"CJT mass lumping requires cell_type='tri7', got cell_type={ct!r}")
+    if lumping == "row_sum" and ct in ("tri6", "tri7"):
         raise ValueError(
-            "Row-sum mass lumping is invalid on P2 triangles (tri6); use 'hrz' or 'auto'"
+            f"Row-sum mass lumping is invalid on P2 triangles ({ct}); use 'hrz', 'cjt', or 'auto'"
         )
 
     xi_q, eta_q, w_q = reference_quadrature(ct)
@@ -739,10 +849,13 @@ def _assemble_fluid_matrices(
     n_loc = N_q.shape[1]
 
     if ct.startswith("quad") and lumping == "gll":
-        xi_gll, eta_gll, w_gll = _quad_gll_nodes_weights(ct)
-        _, dN_xi_gll, dN_eta_gll = eval_reference_basis(ct, xi_gll, eta_gll)
+        xi_nod, eta_nod, w_nod = _quad_gll_nodes_weights(ct)
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
+    elif ct == "tri7" and lumping == "cjt":
+        xi_nod, eta_nod, w_nod = _tri7_cjt_nodes_weights()
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
     else:
-        w_gll = dN_xi_gll = dN_eta_gll = None
+        w_nod = dN_xi_nod = dN_eta_nod = None
 
     alpha_sp = float(model.cfg["absorb_alpha"])
     beta_sp = float(model.cfg["absorb_beta"])
@@ -780,10 +893,10 @@ def _assemble_fluid_matrices(
                 "eq,eqa,eqb->eab", inv_rho * wdet, dN_dy, dN_dy
             )
 
-            if lumping == "gll":
-                assert w_gll is not None and dN_xi_gll is not None and dN_eta_gll is not None
-                detJ_gll, *_ = _element_jacobians(coords_e, dN_xi_gll, dN_eta_gll)
-                ml_e = inv_K * detJ_gll * w_gll[None, :]
+            if lumping in ("gll", "cjt"):
+                assert w_nod is not None and dN_xi_nod is not None and dN_eta_nod is not None
+                detJ_nod, *_ = _element_jacobians(coords_e, dN_xi_nod, dN_eta_nod)
+                ml_e = inv_K * detJ_nod * w_nod[None, :]
             elif lumping == "row_sum":
                 ml_e = np.sum(Me, axis=2)
             elif lumping == "hrz":
@@ -1493,6 +1606,8 @@ def build_unstructured_model(
     mesh: UnstructuredMesh,
 ) -> UnstructuredWaveModel:
     """Bind material regions, BCs, and sensors onto ``mesh`` into an :class:`UnstructuredWaveModel`."""
+    if mesh.cell_type == "tri6" and spec.lumping == "cjt":
+        mesh = _enrich_tri6_to_tri7(mesh)
     region_tags: dict[str, int] = {}
     cell_tag_to_region: dict[int, dict[str, Any]] = {}
     for rspec in spec.regions:
@@ -1776,4 +1891,342 @@ def assemble_unstructured_operators(model: UnstructuredWaveModel) -> SparseWaveO
             "stiffness_fluid": elem_bk_p,
             "damping_fluid": elem_bd_p,
         },
+    )
+
+
+def assemble_unstructured_region_basis(model: UnstructuredWaveModel) -> Any:
+    """Assemble per-region & per-Voigt operator basis on an :class:`UnstructuredWaveModel`."""
+    from wavesimfem.sparse_ops import FluidRegionBasis, RegionOperatorBasis, SolidRegionBasis
+
+    ops = assemble_unstructured_operators(model)
+    mesh = model.mesh
+    ct = mesh.cell_type
+    lumping = model.spec.lumping
+    if lumping == "auto":
+        lumping = (
+            "gll"
+            if ct.startswith("quad")
+            else ("row_sum" if ct == "tri3" else ("cjt" if ct == "tri7" else "hrz"))
+        )
+
+    xi_q, eta_q, w_q = reference_quadrature(ct)
+    N_q, dN_xi, dN_eta = eval_reference_basis(ct, xi_q, eta_q)
+    n_loc = N_q.shape[1]
+    if ct.startswith("quad") and lumping == "gll":
+        xi_nod, eta_nod, w_nod = _quad_gll_nodes_weights(ct)
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
+    elif ct == "tri7" and lumping == "cjt":
+        xi_nod, eta_nod, w_nod = _tri7_cjt_nodes_weights()
+        _, dN_xi_nod, dN_eta_nod = eval_reference_basis(ct, xi_nod, eta_nod)
+    else:
+        w_nod = dN_xi_nod = dN_eta_nod = None
+
+    region_tags = {reg["name"]: tag for tag, reg in model.cell_tag_to_region.items()}
+    sponge_eval, sponge_region_tags = _build_sponge_evaluator(
+        model.spec.sponge, model.mesh, region_tags
+    )
+    alpha_sp = float(model.cfg["absorb_alpha"])
+    beta_sp = float(model.cfg["absorb_beta"])
+    voigt_mats = tuple(_voigt_3x3(np.eye(6)[c]) for c in range(6))
+
+    fs = model.free_s_idx
+    fp = model.free_p_idx
+    ns_all = model.n_solid_all_dofs
+    nf_all = model.n_fluid_all_dofs
+    ns = model.n_solid_dofs
+    np_ = model.n_fluid_dofs
+    chunk_size = 2048
+
+    def _slice_s(mat: sp.csr_matrix | None) -> sp.csr_matrix:
+        if mat is None or mat.nnz == 0:
+            return sp.csr_matrix((ns, ns), dtype=np.float64)
+        out = mat[fs, :][:, fs].tocsr() if ns != ns_all else mat.tocsr()
+        out.eliminate_zeros()
+        return out
+
+    def _slice_p(mat: sp.csr_matrix | None) -> sp.csr_matrix:
+        if mat is None or mat.nnz == 0:
+            return sp.csr_matrix((np_, np_), dtype=np.float64)
+        out = mat[fp, :][:, fp].tocsr() if np_ != nf_all else mat.tocsr()
+        out.eliminate_zeros()
+        return out
+
+    # Order tags to match model.spec.regions (cell_tag_to_region preserves spec.regions order)
+    solid_present = (
+        set(map(int, np.unique(mesh.cell_tags[model.solid_cells])))
+        if len(model.solid_cells)
+        else set()
+    )
+    fluid_present = (
+        set(map(int, np.unique(mesh.cell_tags[model.fluid_cells])))
+        if len(model.fluid_cells)
+        else set()
+    )
+    solid_tags = [tag for tag in model.cell_tag_to_region if tag in solid_present]
+    fluid_tags = [tag for tag in model.cell_tag_to_region if tag in fluid_present]
+
+    solid_regions: list[SolidRegionBasis] = []
+    for tag in solid_tags:
+        reg = model.cell_tag_to_region[int(tag)]
+        rho = float(reg["rho"])
+        D_mat = _region_elastic_3x3(reg)
+        D_base = np.array(
+            [D_mat[0, 0], D_mat[0, 1], D_mat[0, 2], D_mat[1, 1], D_mat[1, 2], D_mat[2, 2]],
+            dtype=np.float64,
+        )
+        Dv_mat = _region_visco_3x3(reg)
+        has_visco = Dv_mat is not None and bool(np.any(Dv_mat != 0.0))
+        allow_sponge = (not sponge_region_tags) or (int(tag) in sponge_region_tags)
+
+        m_lump_node = np.zeros(len(model.solid_node_ids), dtype=np.float64)
+        K_r: sp.csr_matrix | None = None
+        K_v: list[sp.csr_matrix | None] = [None] * 6
+        D_visc_r: sp.csr_matrix | None = None
+        D_ms_r: sp.csr_matrix | None = None
+        D_ks_r: sp.csr_matrix | None = None
+        D_ksv: list[sp.csr_matrix | None] = [None] * 6
+
+        c_indices = model.solid_cells[mesh.cell_tags[model.solid_cells] == tag]
+        for start in range(0, len(c_indices), chunk_size):
+            batch = c_indices[start : start + chunk_size]
+            E = len(batch)
+            g_nodes = mesh.cells[batch]
+            s_nodes = model.global_to_solid[g_nodes]
+            coords_e = mesh.nodes[g_nodes]
+            detJ, j00, j01, j10, j11 = _element_jacobians(coords_e, dN_xi, dN_eta)
+            dN_dx, dN_dy = _phys_grads(dN_xi, dN_eta, j00, j01, j10, j11)
+            wdet = detJ * w_q[None, :]
+
+            if lumping in ("gll", "cjt"):
+                assert w_nod is not None and dN_xi_nod is not None and dN_eta_nod is not None
+                detJ_nod, *_ = _element_jacobians(coords_e, dN_xi_nod, dN_eta_nod)
+                ml_e = rho * detJ_nod * w_nod[None, :]
+            elif lumping == "row_sum":
+                Me_s = np.einsum("eq,qa,qb->eab", rho * wdet, N_q, N_q)
+                ml_e = np.sum(Me_s, axis=2)
+            else:
+                Me_s = np.einsum("eq,qa,qb->eab", rho * wdet, N_q, N_q)
+                m_tot = np.sum(Me_s, axis=(1, 2))
+                m_diag = np.diagonal(Me_s, axis1=1, axis2=2)
+                ml_e = m_diag * (m_tot / np.sum(m_diag, axis=1))[:, None]
+            np.add.at(m_lump_node, s_nodes, ml_e)
+
+            B = np.zeros((E, len(w_q), 3, 2 * n_loc), dtype=np.float64)
+            B[:, :, 0, 0::2] = dN_dx
+            B[:, :, 1, 1::2] = dN_dy
+            B[:, :, 2, 0::2] = dN_dy
+            B[:, :, 2, 1::2] = dN_dx
+
+            dofs = np.empty((E, 2 * n_loc), dtype=np.int64)
+            dofs[:, 0::2] = 2 * s_nodes
+            dofs[:, 1::2] = 2 * s_nodes + 1
+            rr = np.repeat(dofs, 2 * n_loc, axis=1).ravel()
+            cc = np.tile(dofs, (1, 2 * n_loc)).ravel()
+
+            DB = np.einsum("ij,eqja->eqia", D_mat, B)
+            Ke = np.einsum("eq,eqia,eqib->eab", wdet, B, DB)
+            kc = sp.coo_matrix((Ke.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+            K_r = kc if K_r is None else K_r + kc
+
+            for c in range(6):
+                DBc = np.einsum("ij,eqja->eqia", voigt_mats[c], B)
+                Kec = np.einsum("eq,eqia,eqib->eab", wdet, B, DBc)
+                kcc = sp.coo_matrix((Kec.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+                K_v[c] = kcc if K_v[c] is None else K_v[c] + kcc
+
+            if has_visco and Dv_mat is not None:
+                DvB = np.einsum("ij,eqja->eqia", Dv_mat, B)
+                Dve = np.einsum("eq,eqia,eqib->eab", wdet, B, DvB)
+                dc = sp.coo_matrix((Dve.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+                D_visc_r = dc if D_visc_r is None else D_visc_r + dc
+
+            g_q = (
+                sponge_eval(np.einsum("qa,ead->eqd", N_q, coords_e))
+                if allow_sponge
+                else np.zeros((E, len(w_q)), dtype=np.float64)
+            )
+            if np.any(g_q != 0.0):
+                if alpha_sp > 0.0:
+                    De_m = np.einsum("eq,qa,qb->eab", alpha_sp * rho * g_q * wdet, N_q, N_q)
+                    s_rr = np.repeat(s_nodes, n_loc, axis=1).ravel()
+                    s_cc = np.tile(s_nodes, (1, n_loc)).ravel()
+                    mf = De_m.ravel()
+                    dmc = sp.coo_matrix(
+                        (
+                            np.concatenate([mf, mf]),
+                            (
+                                np.concatenate([2 * s_rr, 2 * s_rr + 1]),
+                                np.concatenate([2 * s_cc, 2 * s_cc + 1]),
+                            ),
+                        ),
+                        shape=(ns_all, ns_all),
+                    ).tocsr()
+                    D_ms_r = dmc if D_ms_r is None else D_ms_r + dmc
+                if beta_sp > 0.0:
+                    De_k = np.einsum("eq,eqia,eqib->eab", beta_sp * g_q * wdet, B, DB)
+                    dkc = sp.coo_matrix((De_k.ravel(), (rr, cc)), shape=(ns_all, ns_all)).tocsr()
+                    D_ks_r = dkc if D_ks_r is None else D_ks_r + dkc
+                    for c in range(6):
+                        DBc = np.einsum("ij,eqja->eqia", voigt_mats[c], B)
+                        De_kc = np.einsum("eq,eqia,eqib->eab", beta_sp * g_q * wdet, B, DBc)
+                        dkcc = sp.coo_matrix(
+                            (De_kc.ravel(), (rr, cc)), shape=(ns_all, ns_all)
+                        ).tocsr()
+                        D_ksv[c] = dkcc if D_ksv[c] is None else D_ksv[c] + dkcc
+
+        M_L_full = np.repeat(m_lump_node, 2)
+        M_L_r = M_L_full[fs].copy() if ns != ns_all else M_L_full
+        D_ks_sliced = _slice_s(D_ks_r)
+        solid_regions.append(
+            SolidRegionBasis(
+                name=str(reg.get("name", f"solid_{int(tag)}")),
+                M_L=M_L_r,
+                K=_slice_s(K_r),
+                D_base=D_base,
+                K_voigt_unit=tuple(_slice_s(m) for m in K_v),
+                D_visc=_slice_s(D_visc_r),
+                D_msponge=_slice_s(D_ms_r),
+                D_ksponge=D_ks_sliced,
+                D_ksponge_voigt_unit=(
+                    tuple(_slice_s(m) for m in D_ksv) if D_ks_sliced.nnz > 0 else None
+                ),
+            )
+        )
+
+    # Pre-accumulate radiation BCs grouped by adjacent fluid cell tag
+    rad_by_tag: dict[int, sp.csr_matrix] = {}
+    if fluid_tags:
+        xi_1d, w_1d = leggauss(6)
+        N_1d, dN_1d = _eval_edge_basis_1d(mesh.degree, xi_1d)
+        n_edge = N_1d.shape[1]
+        for bc in model.spec.fluid_boundaries:
+            if bc.kind != "radiation":
+                continue
+            f_idx = mesh.facet_indices(bc.physical_group)
+            if len(f_idx) == 0:
+                continue
+            facets = mesh.facets[f_idx]
+            adj_cells = _facet_adjacent_cells(mesh, facets, model.fluid_cells)
+            valid = adj_cells >= 0
+            if not np.any(valid):
+                continue
+            facets = facets[valid]
+            adj_cells = adj_cells[valid]
+            adj_tags = mesh.cell_tags[adj_cells]
+            for tag in np.unique(adj_tags):
+                mask = adj_tags == tag
+                ft = facets[mask]
+                reg = model.cell_tag_to_region[int(tag)]
+                inv_zc = 1.0 / (float(reg["rho"]) * float(reg.get("c_fluid", reg.get("c_L"))))
+                f_nodes = model.global_to_fluid[ft]
+                coords_f = mesh.nodes[ft]
+                ds_q = np.linalg.norm(np.einsum("qa,ead->eqd", dN_1d, coords_f), axis=2)
+                De_rad = np.einsum("eq,qa,qb->eab", inv_zc * ds_q * w_1d[None, :], N_1d, N_1d)
+                rr = np.repeat(f_nodes, n_edge, axis=1).ravel()
+                cc = np.tile(f_nodes, (1, n_edge)).ravel()
+                d_chunk = sp.coo_matrix((De_rad.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+                d_chunk.eliminate_zeros()
+                t_int = int(tag)
+                rad_by_tag[t_int] = (
+                    d_chunk if t_int not in rad_by_tag else rad_by_tag[t_int] + d_chunk
+                )
+
+    fluid_regions: list[FluidRegionBasis] = []
+    for tag in fluid_tags:
+        reg = model.cell_tag_to_region[int(tag)]
+        inv_K = 1.0 / float(reg["K"])
+        inv_rho = 1.0 / float(reg["rho"])
+        allow_sponge = (not sponge_region_tags) or (int(tag) in sponge_region_tags)
+
+        m_lump = np.zeros(nf_all, dtype=np.float64)
+        K_r = None
+        D_ms_r = None
+        D_ks_r = None
+
+        c_indices = model.fluid_cells[mesh.cell_tags[model.fluid_cells] == tag]
+        for start in range(0, len(c_indices), chunk_size):
+            batch = c_indices[start : start + chunk_size]
+            g_nodes = mesh.cells[batch]
+            f_nodes = model.global_to_fluid[g_nodes]
+            coords_e = mesh.nodes[g_nodes]
+            detJ, j00, j01, j10, j11 = _element_jacobians(coords_e, dN_xi, dN_eta)
+            dN_dx, dN_dy = _phys_grads(dN_xi, dN_eta, j00, j01, j10, j11)
+            wdet = detJ * w_q[None, :]
+
+            Ke = np.einsum("eq,eqa,eqb->eab", inv_rho * wdet, dN_dx, dN_dx) + np.einsum(
+                "eq,eqa,eqb->eab", inv_rho * wdet, dN_dy, dN_dy
+            )
+            if lumping in ("gll", "cjt"):
+                assert w_nod is not None and dN_xi_nod is not None and dN_eta_nod is not None
+                detJ_nod, *_ = _element_jacobians(coords_e, dN_xi_nod, dN_eta_nod)
+                ml_e = inv_K * detJ_nod * w_nod[None, :]
+            elif lumping == "row_sum":
+                Me = np.einsum("eq,qa,qb->eab", inv_K * wdet, N_q, N_q)
+                ml_e = np.sum(Me, axis=2)
+            else:
+                Me = np.einsum("eq,qa,qb->eab", inv_K * wdet, N_q, N_q)
+                m_tot = np.sum(Me, axis=(1, 2))
+                m_diag = np.diagonal(Me, axis1=1, axis2=2)
+                ml_e = m_diag * (m_tot / np.sum(m_diag, axis=1))[:, None]
+            np.add.at(m_lump, f_nodes, ml_e)
+
+            rr = np.repeat(f_nodes, n_loc, axis=1).ravel()
+            cc = np.tile(f_nodes, (1, n_loc)).ravel()
+            kc = sp.coo_matrix((Ke.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+            K_r = kc if K_r is None else K_r + kc
+
+            g_q = (
+                sponge_eval(np.einsum("qa,ead->eqd", N_q, coords_e))
+                if allow_sponge
+                else np.zeros((len(batch), len(w_q)), dtype=np.float64)
+            )
+            if np.any(g_q != 0.0):
+                if alpha_sp > 0.0:
+                    Dem = np.einsum("eq,qa,qb->eab", alpha_sp * inv_K * g_q * wdet, N_q, N_q)
+                    dmc = sp.coo_matrix((Dem.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+                    D_ms_r = dmc if D_ms_r is None else D_ms_r + dmc
+                if beta_sp > 0.0:
+                    gw = beta_sp * inv_rho * g_q * wdet
+                    Dek = np.einsum("eq,eqa,eqb->eab", gw, dN_dx, dN_dx) + np.einsum(
+                        "eq,eqa,eqb->eab", gw, dN_dy, dN_dy
+                    )
+                    dkc = sp.coo_matrix((Dek.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
+                    D_ks_r = dkc if D_ks_r is None else D_ks_r + dkc
+
+        M_L_r = m_lump[fp].copy() if np_ != nf_all else m_lump
+        fluid_regions.append(
+            FluidRegionBasis(
+                name=str(reg.get("name", f"fluid_{int(tag)}")),
+                M_L=M_L_r,
+                K=_slice_p(K_r),
+                D_msponge=_slice_p(D_ms_r),
+                D_ksponge=_slice_p(D_ks_r),
+                D_rad=_slice_p(rad_by_tag.get(int(tag))),
+            )
+        )
+
+    sens_f_idx: int | None = None
+    sens_f_indices: tuple[int, ...] | None = None
+    if model.observable == "particle_velocity" and fluid_regions:
+        name_to_fidx = {fr.name: i for i, fr in enumerate(fluid_regions)}
+        s_names = getattr(model, "sensor_regions", None)
+        if s_names is not None and len(s_names) == len(model.sensor_x):
+            if len(s_names) == 0:
+                sens_f_indices = ()
+            elif all(name in name_to_fidx for name in s_names):
+                sens_f_indices = tuple(name_to_fidx[name] for name in s_names)
+                if len(set(sens_f_indices)) == 1:
+                    sens_f_idx = sens_f_indices[0]
+        elif model.sensor_region is not None:
+            s_name = model.sensor_region.get("name")
+            if s_name in name_to_fidx:
+                sens_f_idx = name_to_fidx[s_name]
+                sens_f_indices = (sens_f_idx,) * len(model.sensor_x)
+
+    return RegionOperatorBasis(
+        ops=ops,
+        solid_regions=tuple(solid_regions),
+        fluid_regions=tuple(fluid_regions),
+        sensor_fluid_region_idx=sens_f_idx,
+        sensor_fluid_region_indices=sens_f_indices,
     )

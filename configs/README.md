@@ -27,11 +27,12 @@ Material properties are
 representative application inputs; calibrate them to the specimen or site when
 comparing with measurements. References in each file provide physical context.
 
-### Irregular-domain workflow (1.1.1)
+### Irregular-domain workflow (1.1.1+)
 
 Examples 01–08 use structured layered meshes. Example 10 uses a standalone
 unstructured mesh; install `python -m pip install "wavesimfem[gmsh]"` or, for
-an editable NVIDIA checkout, `python -m pip install -e ".[cuda,gmsh,dev]"`.
+an editable NVIDIA checkout with differentiable inversion,
+`python -m pip install -e ".[cuda,gmsh,torch,dev]"`.
 
 ```sh
 wavesim -c configs/10_cylinder_faran_scattering.yaml --device cpu --write-vtk
@@ -44,10 +45,13 @@ Physical Groups or CAD entity tags. CAD `mesh.region_surfaces` and
 `mesh.boundary_curves` map original entity tags to material/boundary names;
 `physical_tag` is a Physical Group identifier, not a CAD entity tag.
 
-Unstructured explicit runs use CPU/CuPy CSR RK4; implicit runs use CPU Newmark.
+Unstructured explicit runs use CPU/CuPy CSR RK4 (with fused sparse CUDA Graphs
+and optional 2-level `solver.subcycling` `LTS-RK4`); implicit runs use CPU Newmark.
 Matrix-free integration, central differences, and concurrent matrix-free batched
-sweeps are structured-grid features. Use degree 1 or 2 with homogeneous Tri3/Tri6
-or Quad4/Quad9 cells. Do not use row-sum mass lumping for Tri6.
+sweeps are structured-grid features (with optional horizontal-slab `LTS-RK4` via
+`solver.subcycling`). Use degree 1 or 2 with homogeneous Tri3/Tri6/Tri7 or
+Quad4/Quad9 cells. Do not use row-sum mass lumping for Tri6; select `lumping: cjt`
+with `element_type: triangle` and `degree: 2` for bubble-enriched `Tri7` mass lumping.
 
 Use point/line/circle/arc receivers and analyze their `.npz` histories in Python;
 layered dispersion/Lamb plotting is skipped for custom domains. VTK snapshots

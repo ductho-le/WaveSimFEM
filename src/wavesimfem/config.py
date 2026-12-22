@@ -59,6 +59,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         "step_bound": "step_bound",
         "record_energy": "record_energy",
         "cuda_graphs": "cuda_graphs",
+        "subcycling": "subcycling",
         "min_group_velocity": "min_group_velocity",
     },
     "geometry": {"sensing_length": "sensing_length", "absorb_length": "absorb_length"},
@@ -189,6 +190,7 @@ DEFAULTS: dict[str, Any] = {
     "step_bound": "gershgorin",  # gershgorin (row-sum) | certified (element/sparse norm bound; alias: lanczos)
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
     "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
+    "subcycling": "off",  # off | auto | int >= 2 (2-level LTS-RK4 local time stepping)
     "CFL": None,  # required for explicit: user-selected fraction of the stability certificate
     "steps_per_period": DEFAULT_STEPS_PER_PERIOD,  # implicit: steps per max_frequency period
     "time_factor": 1.2,
@@ -719,12 +721,43 @@ def _validate_common_numerics(cfg: dict[str, Any], source: str, *, degree_msg: s
         raise ValueError(degree_msg.format(cfg["degree"]))
 
 
+def normalize_subcycling(value: Any) -> str | int:
+    """Normalize ``solver.subcycling`` to ``'off'``, ``'auto'``, or an integer ``>= 2``."""
+    if value is None or value is False or (isinstance(value, np.bool_) and not bool(value)):
+        return "off"
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("off", "false", "none"):
+            return "off"
+        if text == "auto":
+            return "auto"
+        try:
+            n = int(text)
+        except ValueError:
+            raise ValueError(
+                f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}"
+            ) from None
+        if n < 2:
+            raise ValueError(f"solver.subcycling integer ratio must be >= 2, got {n}")
+        return n
+    if isinstance(value, (int, np.integer)):
+        n = int(value)
+        if n < 2:
+            raise ValueError(f"solver.subcycling integer ratio must be >= 2, got {n}")
+        return n
+    raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
+
+
 def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> None:
     """Validate explicit/implicit engine, integrator, step-bound, and Newmark stability."""
     solver = cfg["solver_type"]
     engine = cfg["engine"]
     integrator = cfg["integrator"]
     step_bound = normalize_step_bound(cfg["step_bound"])
+    subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
+    cfg["subcycling"] = subcycling
     if solver == "implicit":
         if engine in ("matrix_free", "csr"):
             raise ValueError(
@@ -737,6 +770,10 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
         if step_bound == "certified":
             raise ValueError(
                 "step_bound='certified' applies to explicit runs only; implicit runs use Newmark."
+            )
+        if subcycling != "off":
+            raise ValueError(
+                "solver.subcycling applies to explicit RK4 runs only; implicit runs use Newmark."
             )
     elif is_unstructured:
         if engine == "matrix_free":
@@ -752,6 +789,10 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
             raise ValueError("step_bound='certified' requires engine='matrix_free' (or 'auto').")
         if integrator == "central_diff":
             raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
+    if subcycling != "off" and integrator == "central_diff":
+        raise ValueError(
+            "solver.subcycling requires integrator='rk4' (not supported with 'central_diff')."
+        )
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
     if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
@@ -1288,6 +1329,7 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         "step_bound": "step_bound",
         "record_energy": "record_energy",
         "cuda_graphs": "cuda_graphs",
+        "subcycling": "subcycling",
         "write_vtk": "write_vtk",
         "usetex": "usetex",
     }
@@ -1421,6 +1463,7 @@ def parse_and_resolve_config(
             f"integrator must be 'rk4' or 'central_diff', got '{resolved['integrator']}'"
         )
     resolved["step_bound"] = normalize_step_bound(resolved["step_bound"])
+    resolved["subcycling"] = normalize_subcycling(resolved["subcycling"])
     _bool(resolved, "record_energy")
     _bool(resolved, "cuda_graphs")
     resolved["structure_mode"] = canonicalize_mode(resolved["structure_mode"])
@@ -1490,6 +1533,7 @@ solver:
   step_bound: "gershgorin"      # Explicit bound: gershgorin (row-sum) | certified (element/sparse norm bound)
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
   cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
+  subcycling: "off"             # 2-level LTS-RK4 local time stepping: off | auto | int >= 2
 
 geometry:
   sensing_length: 0.08          # [m] Pristine observation region length

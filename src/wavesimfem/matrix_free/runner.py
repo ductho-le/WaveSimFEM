@@ -18,8 +18,9 @@ from wavesimfem._publishing import (
     MatrixFreeSolveResult,
     package_solve_result,
 )
-from wavesimfem.config import parse_and_resolve_config
+from wavesimfem.config import normalize_subcycling, parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.lts import build_slab_lts_partition
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.bounds import (
     _central_diff_dt_limit,
@@ -77,6 +78,9 @@ def solve_matrix_free(
     if integrator not in ("rk4", "central_diff"):
         raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
     step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
+    subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
+    if subcycling != "off" and integrator == "central_diff":
+        raise ValueError("solver.subcycling is only supported with integrator='rk4'")
     record_energy = bool(cfg.get("record_energy", True))
     cuda_graphs = bool(cfg.get("cuda_graphs", True))
 
@@ -99,13 +103,24 @@ def solve_matrix_free(
     else:
         raise ValueError(f"Unknown step_bound {step_bound!r}; choose 'gershgorin' or 'certified'")
 
-    if integrator == "central_diff":
+    slab_part = (
+        build_slab_lts_partition(model, bounds, subcycling, step_bound=step_bound)
+        if subcycling != "off"
+        else None
+    )
+    if slab_part is not None:
+        dt_limit = float(slab_part.dt_coarse_limit)
+    elif integrator == "central_diff":
         dt_limit = _central_diff_dt_limit(bounds, coupled=bool(model.field_layout))
     else:
         dt_limit = float(bounds["dt_limit"])
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
-        integ_label = "central-difference" if integrator == "central_diff" else "RK4"
+        integ_label = (
+            "LTS-RK4"
+            if slab_part is not None
+            else ("central-difference" if integrator == "central_diff" else "RK4")
+        )
         raise ValueError(
             f"Requested dt={requested_dt:g} exceeds the {integ_label} stability limit {dt_limit:g}"
         )
@@ -143,9 +158,16 @@ def solve_matrix_free(
                 "the wave-speed limit. Reduce absorbing_boundaries.beta (stiffness-"
                 "proportional sponge damping) or viscous Cv, or use the implicit solver."
             )
+        if slab_part is not None:
+            log(
+                f"  Slab LTS-RK4: p={slab_part.p}, coarse_rows={slab_part.n_coarse_rows}, "
+                f"fine_fluid_rows={slab_part.n_fine_fluid_rows}, "
+                f"est_work_reduction={slab_part.work_reduction:.2f}x"
+            )
         log(f"  Time step: {dt_val:.6g} s; steps: {n_steps}; record stride: {stride}")
+        integ_banner = f"LTS-RK4 p={slab_part.p}" if slab_part is not None else integrator
         log(
-            f"\n{'═' * 58}\n  Starting MATRIX-FREE EXPLICIT ({integrator}) time-stepping on "
+            f"\n{'═' * 58}\n  Starting MATRIX-FREE EXPLICIT ({integ_banner}) time-stepping on "
             f"{dev.summary()} ({n_steps} steps)\n{'═' * 58}"
         )
 
@@ -161,7 +183,6 @@ def solve_matrix_free(
             )
             active_vtk = vtk_stack.enter_context(StructuredVTKWriter(out_dir, model))
         run_kwargs: dict[str, Any] = {
-            "integrator": integrator,
             "record_energy": record_energy,
             "history_store": history_store,
             "report_every": max(1, n_steps // (10 if model.field_layout else 20)),
@@ -171,15 +192,24 @@ def solve_matrix_free(
         }
         if isinstance(executor, MatrixFreeCUDAExecutor) and stream is not None:
             run_kwargs["stream"] = stream
-        times, raw_histories, fluid_energy, loop_seconds = executor.run(
-            dt_val, n_steps, stride, **run_kwargs
-        )
+        if slab_part is not None:
+            times, raw_histories, fluid_energy, loop_seconds = executor.run_lts(
+                dt_val, n_steps, stride, slab_part, **run_kwargs
+            )
+        else:
+            times, raw_histories, fluid_energy, loop_seconds = executor.run(
+                dt_val, n_steps, stride, integrator=integrator, **run_kwargs
+            )
 
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
         raise FloatingPointError("Non-finite sensor histories: matrix-free simulation failed")
 
     runtime: dict[str, Any] = {
-        "integrator": "central_diff" if integrator == "central_diff" else "RK4",
+        "integrator": (
+            "LTS-RK4"
+            if slab_part is not None
+            else ("central_diff" if integrator == "central_diff" else "RK4")
+        ),
         "engine": executor.engine_name,
         "device": dev.device,
         "precision": executor.dtype.name,
@@ -191,6 +221,11 @@ def solve_matrix_free(
         "dt_limit": dt_limit,
         "sample_stride": stride,
     }
+    if slab_part is not None:
+        runtime["subcycling_ratio"] = int(slab_part.p)
+        runtime["lts_coarse_rows"] = int(slab_part.n_coarse_rows)
+        runtime["lts_fine_fluid_rows"] = int(slab_part.n_fine_fluid_rows)
+        runtime["lts_work_reduction"] = float(slab_part.work_reduction)
 
     return package_solve_result(
         model,

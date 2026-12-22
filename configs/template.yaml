@@ -103,6 +103,10 @@ solver:
   # Capture multi-step CUDA Graphs on the GPU matrix-free engine (true by default).
   cuda_graphs: true
 
+  # 2-level local time stepping (LTS-RK4): "off" (default), "auto", or integer >= 2.
+  # Accelerates multi-scale meshes and stiff-plate/fluid-halfspace waveguides.
+  subcycling: "off"
+
 geometry:
   # Required positive observation-region length [m], excluding lateral sponges.
   # Make room for the source clearance, receiver offset and full array aperture.
@@ -293,7 +297,7 @@ mesh:
   # the heuristic is not an accuracy guarantee for every mode or material.
   # Optional irregular/CAD/Gmsh mesh settings (default source: layered):
   # source: layered | msh | cad | parametric_defect; file: path/to/mesh.msh|.step
-  # element_type: quad | triangle; lumping: auto | gll | row_sum | hrz
+  # element_type: quad | triangle; lumping: auto | gll | row_sum | hrz | cjt
   # cad_units: M; unit_scale: 1.0; mesh_size: 1.0e-3; defect_mesh_size: 0.5e-3; save_mesh: false
   # CAD entity tags from --inspect-mesh (before fragmentation), mapped to physical names:
   # region_surfaces: {solid: [1]}; boundary_curves: {loaded: [2], clamped: [4]}

@@ -466,6 +466,372 @@ class MatrixFreeCPUExecutor:
         self._last_P_int = p_int
         return times, histories, fluid_energy, loop_seconds
 
+    def _solid_only_rhs(
+        self,
+        u1: np.ndarray,
+        u2: np.ndarray,
+        v1: np.ndarray,
+        v2: np.ndarray,
+        p: np.ndarray,
+        s_row: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+        m = self.model
+        dt_t = self.dtype
+        assert self._inv_s is not None and self._inv_p is not None
+        inv_s = self._inv_s
+        u1_ph = (u1 * inv_s).astype(np.float64, copy=False)
+        u2_ph = (u2 * inv_s).astype(np.float64, copy=False)
+        r1, r2 = _apply_solid_phys_op(m, u1_ph, u2_ph, include_k=True, include_d=False)
+        if m.solid_has_damping:
+            v1_ph = (v1 * inv_s).astype(np.float64, copy=False)
+            v2_ph = (v2 * inv_s).astype(np.float64, copy=False)
+            d1, d2 = _apply_solid_phys_op(m, v1_ph, v2_ph, include_k=False, include_d=True)
+            r1 += d1
+            r2 += d2
+        for _, s_r, f_r, sign in m.interfaces:
+            p_row_ph = (p[f_r] * self._inv_p[f_r]).astype(np.float64, copy=False)
+            r2[s_r] += sign * _apply_1d_mass_x(p_row_ph, m.degree, m.nx, m.hx)
+        a1 = (-r1.astype(dt_t, copy=False)) * inv_s
+        a2 = (-r2.astype(dt_t, copy=False)) * inv_s
+        sf = dt_t.type(s_row[0])
+        if sf != 0.0:
+            if self._load_u1 is not None:
+                a1 = a1 + sf * self._load_u1
+            if self._load_u2 is not None:
+                a2 = a2 + sf * self._load_u2
+        au2_ifaces = {
+            slot: (a2[s_r] * inv_s[s_r]).astype(np.float64, copy=False)
+            for slot, s_r, _, _ in m.interfaces
+        }
+        return a1, a2, au2_ifaces
+
+    def _fluid_only_rhs(
+        self,
+        p: np.ndarray,
+        w: np.ndarray,
+        s_row: np.ndarray,
+        au2_phys_ifaces: dict[int, np.ndarray],
+    ) -> np.ndarray:
+        m = self.model
+        dt_t = self.dtype
+        assert self._inv_p is not None and self._free_p is not None
+        inv_p = self._inv_p
+        p_ph = (p * inv_p).astype(np.float64, copy=False)
+        rp = _apply_fluid_phys_op(m, p_ph, include_k=True, include_d=False)
+        if m.fluid_has_damping:
+            w_ph = (w * inv_p).astype(np.float64, copy=False)
+            rp += _apply_fluid_phys_op(m, w_ph, include_k=False, include_d=True)
+        for slot, _, f_r, sign in m.interfaces:
+            if slot in au2_phys_ifaces:
+                rp[f_r] -= sign * _apply_1d_mass_x(au2_phys_ifaces[slot], m.degree, m.nx, m.hx)
+        ap = ((-rp.astype(dt_t, copy=False)) * inv_p) * self._free_p
+        s0 = dt_t.type(s_row[0])
+        if self._load_p0 is not None and s0 != 0.0:
+            ap = ap + s0 * self._load_p0
+        if len(s_row) > 1 and self._load_dp is not None:
+            s1 = dt_t.type(s_row[1])
+            if s1 != 0.0:
+                ap = ap + s1 * self._load_dp
+        ap *= self._free_p
+        return ap
+
+    def run_lts(
+        self,
+        dt_c: float,
+        n_coarse: int,
+        stride: int,
+        partition: Any,
+        *,
+        record_energy: bool = True,
+        history_store: HistoryStore | None = None,
+        report_every: int | None = None,
+        log_func: Callable[[str], None] | None = None,
+        vtk_writer: Any | None = None,
+        save_every: int = 1,
+    ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
+        """Run 2-level horizontal-slab LTS-RK4 on CPU with exact CUDA parity."""
+        from wavesimfem.lts import precompute_lts_source_tables
+
+        m = self.model
+        p_ratio = int(partition.p)
+        dt_f = float(dt_c) / p_ratio
+        self.used_cuda_graphs = False
+        dt_t = self.dtype
+        two = dt_t.type(2.0)
+        three_neg = dt_t.type(-3.0)
+        h_c = (dt_t.type(0.5 * dt_c), dt_t.type(0.5 * dt_c), dt_t.type(dt_c), dt_t.type(0.0))
+        h_f = (dt_t.type(0.5 * dt_f), dt_t.type(0.5 * dt_f), dt_t.type(dt_f), dt_t.type(0.0))
+        dt_c6 = dt_t.type(dt_c / 6.0)
+        dt_f6 = dt_t.type(dt_f / 6.0)
+        c_st = (0.0, 0.5, 0.5, 1.0)
+
+        src_coarse, src_fine, pres_g_steps, pres_I_steps = precompute_lts_source_tables(
+            m.cfg, dt_c, n_coarse, p_ratio, m.field_layout
+        )
+        n_samples = n_coarse // stride + 1
+        times = np.arange(n_samples, dtype=np.float64) * (stride * dt_c)
+        ncomp = 1 if m.observable == "pressure" else 2
+        n_sensors = len(m.sensor_x)
+        alloc = history_store.zeros if history_store is not None else np.zeros
+        histories = [alloc((n_samples, n_sensors), dtype=dt_t) for _ in range(ncomp)]
+        fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
+
+        u1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+        u2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+        v1 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+        v2 = np.zeros((m.Ny_s, m.Nx), dtype=dt_t)
+        u1_a = np.zeros_like(u1)
+        u2_a = np.zeros_like(u2)
+        v1_a = np.zeros_like(v1)
+        v2_a = np.zeros_like(v2)
+        u1_b = np.zeros_like(u1)
+        u2_b = np.zeros_like(u2)
+        v1_b = np.zeros_like(v1)
+        v2_b = np.zeros_like(v2)
+        acc_u1 = np.zeros_like(u1)
+        acc_u2 = np.zeros_like(u2)
+        acc_v1 = np.zeros_like(v1)
+        acc_v2 = np.zeros_like(v2)
+
+        p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t)
+        w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t)
+        p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t)
+        p_a = np.zeros_like(p)
+        w_a = np.zeros_like(w)
+        p_b = np.zeros_like(p)
+        w_b = np.zeros_like(w)
+        acc_p = np.zeros_like(p)
+        acc_w = np.zeros_like(w)
+        acc_I = np.zeros_like(p_int)
+        assert self._free_p is not None
+
+        n_cuts = len(partition.cuts)
+        collar_y0 = [np.zeros((2, m.Nx), dtype=dt_t) for _ in range(n_cuts)]
+        collar_y1 = [np.zeros((2, m.Nx), dtype=dt_t) for _ in range(n_cuts)]
+        collar_k = [np.zeros((4, 2, m.Nx), dtype=dt_t) for _ in range(n_cuts)]
+        collar_c = [np.zeros((3, 2, m.Nx), dtype=dt_t) for _ in range(n_cuts)]
+
+        g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
+        I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
+        init_vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, g0, I0)
+        for c_i in range(ncomp):
+            histories[c_i][0] = init_vals[c_i]
+        if record_energy:
+            fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
+        self._emit_vtk_snapshot(vtk_writer, 0, dt_c, g0, u1, u2, v1, v2, p)
+
+        save_every_use = max(1, int(save_every))
+        rep = report_every if report_every is not None else max(1, n_coarse // 10)
+        t_loop = pytime.perf_counter()
+
+        for step_idx in range(n_coarse):
+            # 1. Save y^n on each collar row
+            for ci, cut in enumerate(partition.cuts):
+                r_c = cut.collar_row
+                collar_y0[ci][0] = p[r_c]
+                collar_y0[ci][1] = w[r_c]
+
+            # 2. Four coarse RK4 stages on shrinking H U C slabs
+            st_c = src_coarse[step_idx]
+            for s_i in range(4):
+                if s_i == 0:
+                    pin, win, pout, wout = p, w, p_a, w_a
+                elif s_i == 1:
+                    pin, win, pout, wout = p_a, w_a, p_b, w_b
+                elif s_i == 2:
+                    pin, win, pout, wout = p_b, w_b, p_a, w_a
+                else:
+                    pin, win, pout, wout = p_a, w_a, None, None
+                ap = self._fluid_only_rhs(pin, win, st_c[s_i], {})
+                for ci, cut in enumerate(partition.cuts):
+                    r_lo, r_hi = cut.coarse_stage_range(s_i)
+                    ws_sl = win[r_lo:r_hi] * self._free_p[r_lo:r_hi]
+                    ap_sl = ap[r_lo:r_hi]
+                    ps_sl = pin[r_lo:r_hi] * self._free_p[r_lo:r_hi]
+                    r_c = cut.collar_row
+                    collar_k[ci][s_i, 0] = win[r_c] * self._free_p[r_c]
+                    collar_k[ci][s_i, 1] = ap[r_c]
+                    if s_i == 0:
+                        acc_p[r_lo:r_hi] = ws_sl
+                        acc_w[r_lo:r_hi] = ap_sl
+                        acc_I[r_lo:r_hi] = ps_sl
+                        assert pout is not None and wout is not None
+                        pout[r_lo:r_hi] = ps_sl + h_c[0] * ws_sl
+                        wout[r_lo:r_hi] = ws_sl + h_c[0] * ap_sl
+                    elif s_i < 3:
+                        acc_p[r_lo:r_hi] += two * ws_sl
+                        acc_w[r_lo:r_hi] += two * ap_sl
+                        acc_I[r_lo:r_hi] += two * ps_sl
+                        assert pout is not None and wout is not None
+                        pout[r_lo:r_hi] = p[r_lo:r_hi] + h_c[s_i] * ws_sl
+                        wout[r_lo:r_hi] = w[r_lo:r_hi] + h_c[s_i] * ap_sl
+                    else:
+                        p[r_lo:r_hi] = (
+                            p[r_lo:r_hi] + dt_c6 * (acc_p[r_lo:r_hi] + ws_sl)
+                        ) * self._free_p[r_lo:r_hi]
+                        w[r_lo:r_hi] = (
+                            w[r_lo:r_hi] + dt_c6 * (acc_w[r_lo:r_hi] + ap_sl)
+                        ) * self._free_p[r_lo:r_hi]
+                        p_int[r_lo:r_hi] = (
+                            p_int[r_lo:r_hi] + dt_c6 * (acc_I[r_lo:r_hi] + ps_sl)
+                        ) * self._free_p[r_lo:r_hi]
+
+            # 3. Save y^{n+1}|_{dC}, restore y^n|_{dC}, compute cubic collar derivative
+            for ci, cut in enumerate(partition.cuts):
+                r_c = cut.collar_row
+                collar_y1[ci][0] = p[r_c]
+                collar_y1[ci][1] = w[r_c]
+                p[r_c] = collar_y0[ci][0]
+                w[r_c] = collar_y0[ci][1]
+                k0, k1, k2, k3 = collar_k[ci][0], collar_k[ci][1], collar_k[ci][2], collar_k[ci][3]
+                collar_c[ci][0] = k0
+                collar_c[ci][1] = three_neg * k0 + two * (k1 + k2) - k3
+                collar_c[ci][2] = two * (k0 - k1 - k2 + k3)
+
+            # 4. p fine RK4 sub-steps on solid + fine fluid ranges + collar polynomial
+            st_f_macro = src_fine[step_idx]
+            for sub_m in range(p_ratio):
+                for s_i in range(4):
+                    if s_i == 0:
+                        su_in, su_out = (u1, u2, v1, v2), (u1_a, u2_a, v1_a, v2_a)
+                        pin, win, pout, wout = p, w, p_a, w_a
+                    elif s_i == 1:
+                        su_in, su_out = (u1_a, u2_a, v1_a, v2_a), (u1_b, u2_b, v1_b, v2_b)
+                        pin, win, pout, wout = p_a, w_a, p_b, w_b
+                    elif s_i == 2:
+                        su_in, su_out = (u1_b, u2_b, v1_b, v2_b), (u1_a, u2_a, v1_a, v2_a)
+                        pin, win, pout, wout = p_b, w_b, p_a, w_a
+                    else:
+                        su_in, su_out = (u1_a, u2_a, v1_a, v2_a), None
+                        pin, win, pout, wout = p_a, w_a, None, None
+
+                    st_f = st_f_macro[sub_m, s_i]
+                    a1, a2, au2_ifaces = self._solid_only_rhs(
+                        su_in[0], su_in[1], su_in[2], su_in[3], pin, st_f
+                    )
+                    ap = self._fluid_only_rhs(pin, win, st_f, au2_ifaces)
+
+                    if s_i == 0:
+                        acc_u1[:] = su_in[2]
+                        acc_u2[:] = su_in[3]
+                        acc_v1[:] = a1
+                        acc_v2[:] = a2
+                        assert su_out is not None
+                        su_out[0][:] = su_in[0] + h_f[0] * su_in[2]
+                        su_out[1][:] = su_in[1] + h_f[0] * su_in[3]
+                        su_out[2][:] = su_in[2] + h_f[0] * a1
+                        su_out[3][:] = su_in[3] + h_f[0] * a2
+                    elif s_i < 3:
+                        acc_u1 += two * su_in[2]
+                        acc_u2 += two * su_in[3]
+                        acc_v1 += two * a1
+                        acc_v2 += two * a2
+                        assert su_out is not None
+                        su_out[0][:] = u1 + h_f[s_i] * su_in[2]
+                        su_out[1][:] = u2 + h_f[s_i] * su_in[3]
+                        su_out[2][:] = v1 + h_f[s_i] * a1
+                        su_out[3][:] = v2 + h_f[s_i] * a2
+                    else:
+                        u1 += dt_f6 * (acc_u1 + su_in[2])
+                        u2 += dt_f6 * (acc_u2 + su_in[3])
+                        v1 += dt_f6 * (acc_v1 + a1)
+                        v2 += dt_f6 * (acc_v2 + a2)
+
+                    for f_lo, f_hi in partition.fine_fluid_ranges:
+                        ws_sl = win[f_lo:f_hi] * self._free_p[f_lo:f_hi]
+                        ap_sl = ap[f_lo:f_hi]
+                        ps_sl = pin[f_lo:f_hi] * self._free_p[f_lo:f_hi]
+                        if s_i == 0:
+                            acc_p[f_lo:f_hi] = ws_sl
+                            acc_w[f_lo:f_hi] = ap_sl
+                            acc_I[f_lo:f_hi] = ps_sl
+                            assert pout is not None and wout is not None
+                            pout[f_lo:f_hi] = ps_sl + h_f[0] * ws_sl
+                            wout[f_lo:f_hi] = ws_sl + h_f[0] * ap_sl
+                        elif s_i < 3:
+                            acc_p[f_lo:f_hi] += two * ws_sl
+                            acc_w[f_lo:f_hi] += two * ap_sl
+                            acc_I[f_lo:f_hi] += two * ps_sl
+                            assert pout is not None and wout is not None
+                            pout[f_lo:f_hi] = p[f_lo:f_hi] + h_f[s_i] * ws_sl
+                            wout[f_lo:f_hi] = w[f_lo:f_hi] + h_f[s_i] * ap_sl
+                        else:
+                            p[f_lo:f_hi] = (
+                                p[f_lo:f_hi] + dt_f6 * (acc_p[f_lo:f_hi] + ws_sl)
+                            ) * self._free_p[f_lo:f_hi]
+                            w[f_lo:f_hi] = (
+                                w[f_lo:f_hi] + dt_f6 * (acc_w[f_lo:f_hi] + ap_sl)
+                            ) * self._free_p[f_lo:f_hi]
+                            p_int[f_lo:f_hi] = (
+                                p_int[f_lo:f_hi] + dt_f6 * (acc_I[f_lo:f_hi] + ps_sl)
+                            ) * self._free_p[f_lo:f_hi]
+
+                    sf = dt_t.type((sub_m + c_st[s_i]) / p_ratio)
+                    for ci, cut in enumerate(partition.cuts):
+                        r_c = cut.collar_row
+                        cc = collar_c[ci]
+                        kp = cc[0, 0] + sf * (cc[1, 0] + sf * cc[2, 0])
+                        kw = cc[0, 1] + sf * (cc[1, 1] + sf * cc[2, 1])
+                        if s_i == 0:
+                            acc_p[r_c] = kp
+                            acc_w[r_c] = kw
+                            assert pout is not None and wout is not None
+                            pout[r_c] = p[r_c] + h_f[0] * kp
+                            wout[r_c] = w[r_c] + h_f[0] * kw
+                        elif s_i < 3:
+                            acc_p[r_c] += two * kp
+                            acc_w[r_c] += two * kw
+                            assert pout is not None and wout is not None
+                            pout[r_c] = p[r_c] + h_f[s_i] * kp
+                            wout[r_c] = w[r_c] + h_f[s_i] * kw
+                        else:
+                            p[r_c] += dt_f6 * (acc_p[r_c] + kp)
+                            w[r_c] += dt_f6 * (acc_w[r_c] + kw)
+
+            # 5. Restore exact y^{n+1}|_{dC} on every collar row
+            for ci, cut in enumerate(partition.cuts):
+                r_c = cut.collar_row
+                p[r_c] = collar_y1[ci][0]
+                w[r_c] = collar_y1[ci][1]
+
+            step = step_idx + 1
+            gk_step = float(pres_g_steps[step]) if pres_g_steps is not None else 0.0
+            if step % stride == 0:
+                row = step // stride
+                Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
+                vals = self.sample_sensors(u1, u2, v1, v2, p, p_int, gk_step, Ik)
+                for c_i in range(ncomp):
+                    histories[c_i][row] = vals[c_i]
+                if record_energy:
+                    fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
+
+            if vtk_writer is not None and (step % save_every_use == 0 or step == n_coarse):
+                self._emit_vtk_snapshot(vtk_writer, step, dt_c, gk_step, u1, u2, v1, v2, p)
+
+            if step % rep == 0 or step == n_coarse:
+                for arr in (u1, u2, v1, v2, p, w, p_int):
+                    if not np.isfinite(arr).all():
+                        raise FloatingPointError(
+                            f"Non-finite slab LTS state at step {step}/{n_coarse}"
+                        )
+                if log_func is not None and step % rep == 0:
+                    elapsed = pytime.perf_counter() - t_loop
+                    eta = elapsed / step * (n_coarse - step)
+                    log_func(
+                        f"  [{100.0 * step / n_coarse:5.1f}%]  step {step}/{n_coarse} "
+                        f"(LTS p={p_ratio})  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                    )
+
+        loop_seconds = pytime.perf_counter() - t_loop
+        self._last_U1 = u1
+        self._last_U2 = u2
+        self._last_V1 = v1
+        self._last_V2 = v2
+        self._last_P = p
+        self._last_W = w
+        self._last_P_int = p_int
+        return times, histories, fluid_energy, loop_seconds
+
     def _run_central_diff(
         self,
         dt: float,

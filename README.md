@@ -70,6 +70,7 @@ Choose the installation that matches your model and hardware:
 | NVIDIA GPU, layered models | `python -m pip install "wavesimfem[cuda]"` |
 | CPU, including CAD and irregular domains | `python -m pip install "wavesimfem[gmsh]"` |
 | NVIDIA GPU, including CAD and irregular domains | `python -m pip install "wavesimfem[cuda,gmsh]"` |
+| Differentiable inversion (`PyTorch` adjoint) | `python -m pip install "wavesimfem[cuda,gmsh,torch]"` |
 
 - **NVIDIA:** install a driver compatible with the bundled CUDA 12.x libraries.
   Check the driver with `nvidia-smi`. The `cuda` extra installs
@@ -271,10 +272,13 @@ Install the `gmsh` extra first. Use `structure.mode: custom_mesh` and choose a s
 | `cad` | `mesh.file`: a planar STEP/IGES/BREP model with explicit surface/curve mappings |
 
 Use triangular or quadrilateral elements (`element_type: triangle` or `quad`),
-with `degree: 1` or `2`. A mesh must use one supported element family: Tri3/Tri6
+with `degree: 1` or `2`. A mesh must use one supported element family: Tri3/Tri6/Tri7
 or Quad4/Quad9. Use degree 2 for curved isoparametric edges and refine the mesh
 to resolve both the geometry and the wavelengths of interest. Keep
-`lumping: auto` unless you need a specific mass-lumping rule.
+`lumping: auto` unless you need a specific mass-lumping rule; set `lumping: cjt`
+with `element_type: triangle` and `degree: 2` to enrich curved Tri6 cells with a
+centroid bubble node (`Tri7`) for third-order accurate diagonal mass lumping on
+triangles (exported natively as VTK cell type `34`).
 For custom meshes, `--dry-run` validates the configuration but does not generate
 the mesh: exact DOFs and the stability limit are computed during assembly.
 
@@ -436,7 +440,8 @@ the model against a converged reference.
 | `engine: matrix_free` | Q1/Q2 structured grids | Not supported |
 | `integrator: central_diff` | Matrix-free only, second order without damping | Not supported |
 | `step_bound: certified` | Certified local element and interface bounds capped by Gershgorin | Element, row-chunked sparse-product, and row-sum bounds |
-| CUDA Graphs / concurrent batched sweeps | Matrix-free optimizations | Not the unstructured CSR path |
+| `subcycling: auto` or `<int>` | 2-level horizontal-slab `LTS-RK4` on CPU/CUDA Graphs | 2-level CSR `LTS-RK4` on CPU/CUDA Graphs |
+| CUDA Graphs / concurrent batched sweeps | Matrix-free CUDA Graphs & 3D-grid batching | Fused sparse CUDA Graphs (single run) |
 
 `engine: auto` selects the appropriate path. `--device cuda` explicitly requires
 an available GPU; `--device auto` may choose CPU. Implicit solves use SciPy on CPU.
@@ -444,6 +449,9 @@ an available GPU; `--device auto` may choose CPU. Implicit solves use SciPy on C
 ```sh
 # Layered GPU run in single precision
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --precision single
+
+# Layered GPU run with certified local time stepping (LTS-RK4)
+wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --step-bound certified --subcycling auto
 
 # Layered matrix-free leapfrog: faster, but a different time discretization
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --integrator central_diff
@@ -554,6 +562,27 @@ ws.plot_full_analysis(archive_path, output_dir=output_dir, usetex=False)
 The same `run_simulation` entry point accepts custom-mesh configurations.
 For parameter studies on compatible structured meshes, use `ws.run_batched_sweep`.
 
+### Differentiable waveform inversion (`PyTorch`)
+
+With the `torch` extra installed (`pip install "wavesimfem[torch]"`),
+`ws.DifferentiableWaveSolver` exposes exact checkpointed discrete-RK4 gradients
+over solid scalar/Voigt stiffness, solid density, Kelvin–Voigt damping, fluid
+bulk/density scales, and source waveforms via zero-copy `DLPack` on CUDA (or
+NumPy on CPU) with Proposition 1 stability validation on every trial step:
+
+```python
+import torch
+import wavesimfem as ws
+
+cfg = ws.parse_and_resolve_config("configs/02_plate_cfrp.yaml")
+model = ws.build_problem(cfg)
+solver = ws.DifferentiableWaveSolver(model, device="auto", precision="double")
+
+scale = torch.ones(solver.n_solid_regions, dtype=torch.float64, requires_grad=True)
+pred = solver(stiffness_scale=scale)  # (n_samples, n_sensors, 2)
+pred.pow(2).mean().backward()  # exact discrete RK4 adjoint in scale.grad
+```
+
 ## Troubleshooting
 
 | Symptom | What to do |
@@ -587,7 +616,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.2.0},
+  version   = {1.3.0},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

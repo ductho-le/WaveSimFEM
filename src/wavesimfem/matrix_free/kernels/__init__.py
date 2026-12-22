@@ -163,4 +163,12 @@ def compile_cuda_module(
             "zero_energy_row_kernel",
         ):
             mod.get_function(name)
+        if not batched:
+            for name in (
+                "fluid_collar_save_y0",
+                "fluid_collar_prepare",
+                "fluid_collar_poly_step",
+                "fluid_collar_restore",
+            ):
+                mod.get_function(name)
     return mod

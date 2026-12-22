@@ -573,9 +573,10 @@ FLUID_TWO_PASS_BODY = r"""
     const int tx = tid & TILE_TX_MASK;
     const int ty = tid >> TILE_TY_SHIFT;
     const int i0 = blockIdx.x * BX;
-    const int j0 = blockIdx.y * BY;
+    const int j0 = j_row_lo + blockIdx.y * BY;
+    if (j0 >= j_row_hi) return;
     const int i_end = (i0 + BX < Nx) ? (i0 + BX - 1) : (Nx - 1);
-    const int j_end = (j0 + BY < Ny_f) ? (j0 + BY - 1) : (Ny_f - 1);
+    const int j_end = (j0 + BY < j_row_hi) ? (j0 + BY - 1) : (j_row_hi - 1);
 
     const int ex_b0 = (i0 % DEG == 0) ? ((i0 > 0) ? (i0 / DEG - 1) : 0) : (i0 / DEG);
     const int ex_b1 = (i_end % DEG == 0) ? ((i_end / DEG < nx) ? (i_end / DEG) : (nx - 1)) : (i_end / DEG);

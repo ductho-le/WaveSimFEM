@@ -54,6 +54,7 @@ _CELL_TYPE_TO_VTK: dict[str, int] = {
     "quad4": 9,  # VTK_QUAD
     "tri6": 22,  # VTK_QUADRATIC_TRIANGLE
     "quad9": 28,  # VTK_BIQUADRATIC_QUAD
+    "tri7": 34,  # VTK_BIQUADRATIC_TRIANGLE
 }
 
 

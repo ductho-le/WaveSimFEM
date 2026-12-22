@@ -5,6 +5,18 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.3.0] — 2026-12-22 — Tri7 CJT mass lumping, 2-level LTS-RK4 subcycling, PyTorch adjoint
+
+### Added
+
+- **Curved isoparametric `Tri7` (Cohen–Joly–Tordjman) mass lumping**: setting `mesh.lumping: cjt` on `element_type: triangle, degree: 2` enriches curved `Tri6` triangles with an interior centroid bubble node (`Tri7`), exact 12-point degree-6 Dunavant stiffness/damping quadrature, positive 7-node CJT nodal mass lumping (`1/20, 2/15, 9/20`), Proposition 1 element/sparse step certification, and native ParaView `VTK_BIQUADRATIC_TRIANGLE` (`34`) export.
+- **Certified 2-level collar-only Grote–Mitkova `LTS-RK4` (`solver.subcycling`)**: opt-in local time stepping (`solver.subcycling: off | auto | <int>`, CLI `--subcycling`) decouples stiff/graded regions from coarser domains on both CSR meshes (CPU SciPy + fused sparse CUDA Graphs with 4-hop `[F_in | H | dC | C_in]` slow buffer) and structured layered Matrix-Free horizontal slabs (CPU + CUDA Graphs with fused collar-polynomial updates). Coarse and fine sub-step limits are certified separately via Proposition 1, and dual-rate `p_int` keeps `particle_velocity` and fluid energy synchronized.
+- **Checkpointed PyTorch discrete RK4 adjoint (`DifferentiableWaveSolver`)**: installable via `pip install "wavesimfem[torch]"` and exported at top level (`wavesimfem.DifferentiableWaveSolver`). Assembles per-region and per-Voigt physical-coordinate operator bases (`assemble_region_basis`) across structured and unstructured (`Tri3`/`Tri6`/`Tri7`/`Quad4`/`Quad9`) models, wraps exact checkpointed RK4 reverse-mode sensitivities via zero-copy `DLPack` (CUDA) / NumPy (CPU) `torch.autograd.Function`, supports scalar/Voigt stiffness (`stiffness_scale`, `voigt_scale`, `voigt_C`), solid density, viscoelastic damping, fluid bulk/density scales (including multi-region `particle_velocity` and radiation impedance), and `source_waveform` gradients, and enforces Proposition 1 stability on every trial step.
+
+### Verification
+
+- Verified on Windows x86_64 with NVIDIA RTX 3060 Ti (CUDA/CuPy + PyTorch + Gmsh): `ruff check src tests` clean (0 errors), 27/27 targeted v1.3 + template tests passed, and full repository suite green (`1,133 passed, 4 skipped, 0 failed`), including `Tri7` curved Faran convergence, CSR & Matrix-Free `LTS-RK4` parity/speed tests, and `torch.autograd.gradcheck` (`rtol=1e-9, atol=1e-11`) plus L-BFGS orthotropic CFRP modulus recovery.
+
 ## [1.2.0] — 2026-12-18 — sparse CUDA Graphs, certified unstructured step bounds
 
 ### Added

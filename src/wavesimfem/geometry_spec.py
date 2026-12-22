@@ -14,7 +14,7 @@ import numpy as np
 
 MESH_SOURCES = ("layered", "msh", "cad", "parametric_defect")
 ELEMENT_TYPES = ("quad", "triangle")
-LUMPING_MODES = ("auto", "gll", "row_sum", "hrz")
+LUMPING_MODES = ("auto", "gll", "row_sum", "hrz", "cjt")
 SOLID_BC_KINDS = ("free", "fixed", "roller_x", "roller_y")
 FLUID_BC_KINDS = ("rigid", "pressure_release", "radiation")
 SPONGE_TYPES = ("none", "box", "radial", "regions")
@@ -108,7 +108,7 @@ class IrregularGeometrySpec:
     mesh_file: str | None
     element_type: str  # "quad" | "triangle"
     degree: int  # 1 | 2
-    lumping: str  # "auto" | "gll" | "row_sum" | "hrz"
+    lumping: str  # "auto" | "gll" | "row_sum" | "hrz" | "cjt"
     cad_units: str  # "M" | "MM" | "CM" | ""
     unit_scale: float
     mesh_size: float | None
@@ -468,7 +468,12 @@ def parse_irregular_spec(
     if element_type == "triangle" and lumping == "gll":
         raise ValueError(
             "GLL mass lumping applies to quadrilateral elements only; "
-            "use mesh.lumping='hrz', 'row_sum' (P1), or 'auto' for triangles."
+            "use mesh.lumping='hrz', 'cjt' (P2), 'row_sum' (P1), or 'auto' for triangles."
+        )
+    if lumping == "cjt" and not (element_type == "triangle" and degree == 2):
+        raise ValueError(
+            "CJT mass lumping requires triangle elements with degree=2 "
+            f"(got element_type={element_type!r}, degree={degree})."
         )
 
     cad_units = str(cfg.get("cad_units", "M")).strip().upper()
