@@ -156,9 +156,29 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--integrator",
         type=_normalized_choice,
-        choices=["rk4", "central_diff"],
+        choices=["rk4", "central_diff", "rkl2_split"],
         default=None,
-        help="Explicit time integrator override (rk4 | central_diff)",
+        help="Explicit time integrator override (rk4 | central_diff | rkl2_split)",
+    )
+    parser.add_argument(
+        "--degree",
+        type=int,
+        choices=[1, 2, 3, 4, 5],
+        default=None,
+        help="Structured element polynomial degree override (1..5)",
+    )
+    parser.add_argument(
+        "--quadrature",
+        type=_normalized_choice,
+        choices=["auto", "exact", "gll"],
+        default=None,
+        help="Structured element quadrature override (auto | exact | gll)",
+    )
+    parser.add_argument(
+        "--rho-inf",
+        type=float,
+        default=None,
+        help="Generalized-alpha spectral radius for implicit runs ([0, 1])",
     )
     parser.add_argument(
         "--step-bound",

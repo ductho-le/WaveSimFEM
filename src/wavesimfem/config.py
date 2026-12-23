@@ -28,6 +28,7 @@ from wavesimfem.materials import (
     canonicalize_mode,
     mesh_resolution,
     mesh_vertical_tolerance,
+    resolve_quadrature,
     resolve_sensor_region,
     sizing_wavelength,
     structure_from_config,
@@ -50,6 +51,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         "time_factor": "time_factor",
         "beta": "beta_val",
         "gamma": "gamma_val",
+        "rho_inf": "rho_inf",
         "dt": "dt",
         "duration": "duration",
         "device": "device",
@@ -113,6 +115,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
                 "nx",
                 "ny_per_region",
                 "degree",
+                "quadrature",
                 "max_frequency",
                 "min_frequency",
                 "min_wavelength",
@@ -186,7 +189,7 @@ DEFAULTS: dict[str, Any] = {
     "device": "auto",
     "precision": "double",
     "engine": "auto",  # auto | matrix_free | csr
-    "integrator": "rk4",  # rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
+    "integrator": "rk4",  # rk4 | central_diff | rkl2_split (Proposition 2 Strang(RKL2, Wave-RK4, RKL2))
     "step_bound": "gershgorin",  # gershgorin (row-sum) | certified (element/sparse norm bound; alias: lanczos)
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
     "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
@@ -196,6 +199,7 @@ DEFAULTS: dict[str, Any] = {
     "time_factor": 1.2,
     "beta_val": 0.25,
     "gamma_val": 0.5,
+    "rho_inf": None,  # implicit only: null = Newmark-beta; [0, 1] = Chung-Hulbert Generalized-alpha
     "dt": None,
     "duration": None,
     "structure_mode": "N_layers",
@@ -244,6 +248,7 @@ DEFAULTS: dict[str, Any] = {
     "nx": None,  # required exact longitudinal element count
     "ny_per_region": None,  # required exact counts in bottom-to-top region order
     "degree": 2,
+    "quadrature": "auto",  # auto (exact GL for Q1/Q2, collocated GLL for Q3-Q5) | exact | gll
     "max_frequency": None,
     "min_frequency": None,  # arrival-sizing lower edge (default f_center / 5; no filtering)
     "min_wavelength": None,  # conservative wavelength bound across retained band [m]
@@ -679,7 +684,13 @@ _SOURCE_UNITS: dict[str, str] = {
 }
 
 
-def _validate_common_numerics(cfg: dict[str, Any], source: str, *, degree_msg: str) -> None:
+def _validate_common_numerics(
+    cfg: dict[str, Any],
+    source: str,
+    *,
+    degree_msg: str,
+    allowed_degrees: tuple[int, ...] = (1, 2),
+) -> None:
     """Validate frequency, time-stepping, and polynomial degree shared by all meshes."""
     if cfg.get("f_center") is None:
         raise ValueError(f"Configuration '{source}' must specify 'f_center'.")
@@ -717,7 +728,7 @@ def _validate_common_numerics(cfg: dict[str, Any], source: str, *, degree_msg: s
         cfg["sensor_sample_rate"] = rate
     _int(cfg, "target_snapshots", 1)
     _int(cfg, "degree", 1)
-    if cfg["degree"] not in (1, 2):
+    if cfg["degree"] not in allowed_degrees:
         raise ValueError(degree_msg.format(cfg["degree"]))
 
 
@@ -750,22 +761,56 @@ def normalize_subcycling(value: Any) -> str | int:
     raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
 
 
-def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> None:
-    """Validate explicit/implicit engine, integrator, step-bound, and Newmark stability."""
+def _validate_solver_options(
+    cfg: dict[str, Any],
+    *,
+    is_unstructured: bool,
+    explicit_beta: bool = False,
+    explicit_gamma: bool = False,
+) -> None:
+    """Validate explicit/implicit engine, integrator, step-bound, and Newmark / Generalized-alpha stability."""
     solver = cfg["solver_type"]
     engine = cfg["engine"]
     integrator = cfg["integrator"]
     step_bound = normalize_step_bound(cfg["step_bound"])
     subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
     cfg["subcycling"] = subcycling
+    rho_inf = cfg.get("rho_inf")
+    if rho_inf is not None:
+        if solver != "implicit":
+            raise ValueError(
+                "solver.rho_inf applies to implicit runs only; omit or set rho_inf: null for explicit runs."
+            )
+        r = _float(cfg, "rho_inf")
+        if not (0.0 <= r <= 1.0):
+            raise ValueError(f"solver.rho_inf must be in [0, 1], got {r}")
+        alpha_m = (2.0 * r - 1.0) / (r + 1.0)
+        alpha_f = r / (r + 1.0)
+        gamma_ga = 0.5 - alpha_m + alpha_f
+        beta_ga = 0.25 * (1.0 - alpha_m + alpha_f) ** 2
+        if explicit_beta and not np.isclose(_float(cfg, "beta_val"), beta_ga, rtol=0.0, atol=1e-12):
+            raise ValueError(
+                "solver.rho_inf (Generalized-alpha) sets beta and gamma automatically; "
+                "omit or set solver.beta and solver.gamma to null when using solver.rho_inf."
+            )
+        if explicit_gamma and not np.isclose(
+            _float(cfg, "gamma_val"), gamma_ga, rtol=0.0, atol=1e-12
+        ):
+            raise ValueError(
+                "solver.rho_inf (Generalized-alpha) sets beta and gamma automatically; "
+                "omit or set solver.beta and solver.gamma to null when using solver.rho_inf."
+            )
+        cfg["beta_val"] = beta_ga
+        cfg["gamma_val"] = gamma_ga
+
     if solver == "implicit":
         if engine in ("matrix_free", "csr"):
             raise ValueError(
                 f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
             )
-        if integrator == "central_diff":
+        if integrator in ("central_diff", "rkl2_split"):
             raise ValueError(
-                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+                f"integrator='{integrator}' applies to explicit runs only; implicit runs use Newmark / Generalized-alpha."
             )
         if step_bound == "certified":
             raise ValueError(
@@ -782,19 +827,23 @@ def _validate_solver_options(cfg: dict[str, Any], *, is_unstructured: bool) -> N
             )
         if integrator == "central_diff":
             raise ValueError(
-                "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4'."
+                "integrator='central_diff' is supported on layered matrix_free runs; use 'rk4' or 'rkl2_split'."
             )
     elif engine == "csr":
         if step_bound == "certified":
             raise ValueError("step_bound='certified' requires engine='matrix_free' (or 'auto').")
         if integrator == "central_diff":
             raise ValueError("integrator='central_diff' requires engine='matrix_free' (or 'auto').")
-    if subcycling != "off" and integrator == "central_diff":
+    if subcycling != "off" and integrator != "rk4":
         raise ValueError(
-            "solver.subcycling requires integrator='rk4' (not supported with 'central_diff')."
+            f"solver.subcycling requires integrator='rk4' (not supported with '{integrator}')."
         )
     beta, gamma = _float(cfg, "beta_val"), _float(cfg, "gamma_val")
-    if solver == "implicit" and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12):
+    if (
+        solver == "implicit"
+        and rho_inf is None
+        and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12)
+    ):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
 
 
@@ -1073,13 +1122,26 @@ def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) ->
         cfg["n_sensors"] = count
 
 
-def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
+def _validate_unstructured_simulation(
+    cfg: dict[str, Any],
+    source: str,
+    *,
+    explicit_beta: bool = False,
+    explicit_gamma: bool = False,
+) -> dict[str, Any]:
     """Validate an unstructured/CAD/Gmsh/parametric configuration without layered assumptions."""
     from wavesimfem.geometry_spec import parse_irregular_spec
 
     _validate_common_numerics(
         cfg, source, degree_msg="'degree' must be 1 or 2 for unstructured meshes, got {!r}"
     )
+    quad_raw = str(cfg.get("quadrature", "auto")).lower().strip()
+    if quad_raw != "auto":
+        raise ValueError(
+            "mesh.quadrature applies to structured layered meshes only; "
+            "use mesh.lumping for unstructured meshes."
+        )
+    cfg["quadrature"] = quad_raw
     for key in ("dt", "duration", "excitation_width"):
         if cfg.get(key) is not None:
             _float(cfg, key, positive=True)
@@ -1174,7 +1236,12 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
                 f"sensors.observable='{obs}' is incompatible with solid region {sens_reg!r}"
             )
 
-    _validate_solver_options(cfg, is_unstructured=True)
+    _validate_solver_options(
+        cfg,
+        is_unstructured=True,
+        explicit_beta=explicit_beta,
+        explicit_gamma=explicit_gamma,
+    )
 
     # Fill frequency-scaled sponge weights if omitted
     f0 = cfg["f_center"]
@@ -1188,11 +1255,19 @@ def _validate_unstructured_simulation(cfg: dict[str, Any], source: str) -> dict[
     return summary
 
 
-def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
+def _validate_simulation(
+    cfg: dict[str, Any],
+    source: str,
+    *,
+    explicit_beta: bool = False,
+    explicit_gamma: bool = False,
+) -> dict[str, Any]:
     mesh_source = str(cfg.get("mesh_source") or "layered").strip().lower().replace("-", "_")
     cfg["mesh_source"] = mesh_source
     if mesh_source != "layered":
-        return _validate_unstructured_simulation(cfg, source)
+        return _validate_unstructured_simulation(
+            cfg, source, explicit_beta=explicit_beta, explicit_gamma=explicit_gamma
+        )
 
     # These inputs change the physical problem or mesh discretization. Ignoring
     # them on a layered grid would silently run a different model.
@@ -1251,8 +1326,12 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
     _validate_common_numerics(
         cfg,
         source,
-        degree_msg="'degree' must be 1 or 2 (structured Q1/Q2 elements), got {!r}",
+        allowed_degrees=(1, 2, 3, 4, 5),
+        degree_msg="'degree' must be 1..5 (structured Q1-Q5 elements), got {!r}",
     )
+    quad_raw = str(cfg.get("quadrature", "auto")).lower().strip()
+    resolve_quadrature(cfg["degree"], quad_raw)
+    cfg["quadrature"] = quad_raw
 
     _float(cfg, "sensing_length", positive=True)
     _float(cfg, "absorb_length", nonneg=True)
@@ -1274,7 +1353,12 @@ def _validate_simulation(cfg: dict[str, Any], source: str) -> dict[str, Any]:
         if cfg[key] is not None:
             _float(cfg, key, nonneg=True)
 
-    _validate_solver_options(cfg, is_unstructured=False)
+    _validate_solver_options(
+        cfg,
+        is_unstructured=False,
+        explicit_beta=explicit_beta,
+        explicit_gamma=explicit_gamma,
+    )
 
     length = 2 * cfg["absorb_length"] + cfg["sensing_length"]
     sensor_start = cfg["source_x"] + cfg["sensor_offset"]
@@ -1330,6 +1414,9 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         "record_energy": "record_energy",
         "cuda_graphs": "cuda_graphs",
         "subcycling": "subcycling",
+        "degree": "degree",
+        "quadrature": "quadrature",
+        "rho_inf": "rho_inf",
         "write_vtk": "write_vtk",
         "usetex": "usetex",
     }
@@ -1420,6 +1507,9 @@ def parse_and_resolve_config(
     if args is not None:
         _apply_cli_overrides(resolved, args)
 
+    explicit_beta = resolved.get("beta_val") is not None
+    explicit_gamma = resolved.get("gamma_val") is not None
+
     for key, value in DEFAULTS.items():
         if resolved.get(key) is None:
             resolved[key] = (
@@ -1458,9 +1548,9 @@ def parse_and_resolve_config(
             f"engine must be one of ('auto', 'matrix_free', 'csr'), got '{resolved['engine']}'"
         )
     resolved["integrator"] = str(resolved["integrator"]).lower().strip().replace("-", "_")
-    if resolved["integrator"] not in ("rk4", "central_diff"):
+    if resolved["integrator"] not in ("rk4", "central_diff", "rkl2_split"):
         raise ValueError(
-            f"integrator must be 'rk4' or 'central_diff', got '{resolved['integrator']}'"
+            f"integrator must be 'rk4', 'central_diff', or 'rkl2_split', got '{resolved['integrator']}'"
         )
     resolved["step_bound"] = normalize_step_bound(resolved["step_bound"])
     resolved["subcycling"] = normalize_subcycling(resolved["subcycling"])
@@ -1476,7 +1566,12 @@ def parse_and_resolve_config(
         raise ValueError("postprocess.lamb_modes must be boolean")
     resolved["lamb_modes"] = bool(resolved["lamb_modes"])
     if validate_simulation:
-        summary = _validate_simulation(resolved, config_source)
+        summary = _validate_simulation(
+            resolved,
+            config_source,
+            explicit_beta=explicit_beta,
+            explicit_gamma=explicit_gamma,
+        )
         if resolved["run_postprocess"] and resolved["mesh_source"] == "layered":
             if resolved["lamb_modes"]:
                 # Fail before the solve rather than after hours of compute.
@@ -1524,12 +1619,13 @@ solver:
   # guarantee higher-mode arrivals near cutoffs. Set duration or this bound.
   beta: 0.25                    # Newmark-beta (implicit only)
   gamma: 0.5                    # Newmark-gamma (implicit only)
+  rho_inf: null                 # Implicit only: null = Newmark-beta; [0, 1] = Generalized-alpha
   dt: null                      # Optional maximum time step [s]; explicit stability checked at setup
   duration: null                # Optional duration [s]; overrides time_factor
   device: "auto"                # Explicit compute device: auto | cpu | cuda | cuda:N
   precision: "double"           # Explicit precision: "double" or "single"
   engine: "auto"                # Explicit engine: auto | matrix_free | csr
-  integrator: "rk4"             # Explicit integrator: rk4 (4th-order) | central_diff (2nd order without damping, generally 1st with damping)
+  integrator: "rk4"             # Explicit integrator: rk4 | central_diff | rkl2_split
   step_bound: "gershgorin"      # Explicit bound: gershgorin (row-sum) | certified (element/sparse norm bound)
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
   cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
@@ -1585,7 +1681,8 @@ excitation:
 mesh:
   nx: 640                      # Required exact longitudinal element count; verify mesh convergence
   ny_per_region: [6]           # Required exact counts, bottom-to-top (including any halfspaces)
-  degree: 2                     # Structured Lagrange polynomial order (1 or 2 for Q1/Q2 quadrilaterals)
+  degree: 2                     # Structured Lagrange/GLL order (1..5 for Q1-Q5 quadrilaterals)
+  quadrature: "auto"            # auto (exact GL for Q1/Q2, collocated GLL for Q3-Q5) | exact | gll
   # Frequency and wavelength controls below support time stepping, arrival
   # estimates, source/sensor defaults, and plots; they never change mesh counts.
   max_frequency: null           # [Hz] Analysis/time-step band edge (null = 3 * f_center)

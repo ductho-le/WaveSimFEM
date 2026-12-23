@@ -561,7 +561,7 @@ def _fluid_cell_row_bounds(
 
     deg = model.degree
     hx = model.hx
-    _, gll, m1, k1, _ = _ref_1d_basis(deg)
+    _, gll, m1, k1, _ = _ref_1d_basis(deg, model.quadrature)
     lateral = int(np.any(model.col_has_gx))
 
     # Reference 1D row-sum upper factors for Gershgorin fallback
@@ -579,7 +579,7 @@ def _fluid_cell_row_bounds(
         c0, c1 = rs.cell_row_start, rs.cell_row_end
 
         if certified:
-            w, _, B_full = _element_integrands(hx, hy, deg)
+            w, _, B_full = _element_integrands(hx, hy, deg, quadrature=model.quadrature)
             m = hx * hy * np.outer(gll, gll).ravel() * inv_K
             B = np.stack((B_full[:, 0, 0::2], B_full[:, 1, 1::2]), axis=1)
             scaled = B / np.sqrt(m)[None, None, :]

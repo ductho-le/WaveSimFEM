@@ -1,4 +1,4 @@
-"""Pure-NumPy/SciPy vectorized sparse operator assembly on structured Q1/Q2 grids.
+"""Pure-NumPy/SciPy vectorized sparse operator assembly on structured Q1-Q5 grids.
 
 Constructs the exact finite element mass, stiffness, damping, interface
 coupling, Dirichlet-lifting, and point-sensor CSR matrices directly from
@@ -34,7 +34,12 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
-from wavesimfem.matrix_free.model import StructuredWaveModel, _eval_lagrange_1d, _ref_1d_basis
+from wavesimfem.matrix_free.model import (
+    StructuredWaveModel,
+    _cell_gll_coords_1d,
+    _eval_lagrange_1d,
+    _ref_1d_basis,
+)
 from wavesimfem.numerics import (
     RK4_STABILITY_RADIUS,
     coupled_spectral_radius,
@@ -127,13 +132,15 @@ class SparseWaveOperators:
 
 
 def node_coordinates(model: StructuredWaveModel) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return 1D structured coordinates ``(x_coords, y_solid, y_fluid)``."""
-    x_coords = np.linspace(0.0, float(model.layout.plate_length), model.Nx, dtype=np.float64)
+    """Return 1D structured GLL nodal coordinates ``(x_coords, y_solid, y_fluid)``."""
+    deg = model.degree
+    x_starts = np.arange(model.nx, dtype=np.float64) * model.hx
+    x_coords = _cell_gll_coords_1d(deg, x_starts, np.full(model.nx, model.hx, dtype=np.float64))
     y_solid = np.empty(model.Ny_s, dtype=np.float64)
     y_fluid = np.empty(model.Ny_f, dtype=np.float64)
     for rs in model.regions:
-        n_rows = rs.node_row_end - rs.node_row_start + 1
-        vals = np.linspace(rs.y_bot, rs.y_top, n_rows, dtype=np.float64)
+        y_starts = rs.y_bot + np.arange(rs.ny, dtype=np.float64) * rs.hy
+        vals = _cell_gll_coords_1d(deg, y_starts, np.full(rs.ny, rs.hy, dtype=np.float64))
         if rs.is_fluid:
             y_fluid[rs.node_row_start : rs.node_row_end + 1] = vals
         else:
@@ -354,7 +361,7 @@ def _assemble_solid_operators(
     Ny_s = model.Ny_s
     n_nodes = Ny_s * Nx
     ny_c = model.ny_s_cells
-    _, _, m1, k1, g1 = _ref_1d_basis(deg)
+    _, _, m1, k1, g1 = _ref_1d_basis(deg, model.quadrature)
     g1t = g1.T
 
     yb = model.s_cell_node_base
@@ -608,7 +615,7 @@ def _assemble_fluid_operators(
     nx, Nx, hx = model.nx, model.Nx, model.hx
     Ny_f = model.Ny_f
     ny_c = model.ny_f_cells
-    _, _, m1, k1, _ = _ref_1d_basis(deg)
+    _, _, m1, k1, _ = _ref_1d_basis(deg, model.quadrature)
 
     yb = model.f_cell_node_base
     hy = model.f_cell_hy
@@ -737,7 +744,7 @@ def _assemble_interface_coupling(model: StructuredWaveModel) -> sp.csr_matrix:
     deg = model.degree
     p1 = deg + 1
     nx, Nx, hx = model.nx, model.Nx, model.hx
-    _, _, m1, _, _ = _ref_1d_basis(deg)
+    _, _, m1, _, _ = _ref_1d_basis(deg, model.quadrature)
     x_all = np.arange(nx, dtype=np.int32) * np.int32(deg)
     a_tab = np.arange(p1, dtype=np.int32)
 
@@ -876,7 +883,7 @@ def assemble_sparse_operators(model: StructuredWaveModel) -> SparseWaveOperators
     deg = model.degree
     p1 = deg + 1
     nx, Nx, hx = model.nx, model.Nx, model.hx
-    _, _, m1, k1, g1 = _ref_1d_basis(deg)
+    _, _, m1, k1, g1 = _ref_1d_basis(deg, model.quadrature)
 
     # Shared 1D x-direction CSR pattern & operators (reused across solid and fluid)
     x_bases = np.arange(nx, dtype=np.int32) * np.int32(deg)
@@ -1203,7 +1210,7 @@ def _assemble_structured_solid_region_k(
     if len(cells) == 0 or n_nodes == 0:
         return sp.csr_matrix((2 * n_nodes, 2 * n_nodes), dtype=np.float64)
     p1 = model.degree + 1
-    _, _, m1, k1, g1 = _ref_1d_basis(model.degree)
+    _, _, m1, k1, g1 = _ref_1d_basis(model.degree, model.quadrature)
     g1t = g1.T
     yb = model.s_cell_node_base[cells]
     hy = model.s_cell_hy[cells]
@@ -1276,7 +1283,7 @@ def _assemble_structured_solid_region_ksponge(
     if beta == 0.0 or len(cells) == 0 or n_nodes == 0:
         return sp.csr_matrix((n_dofs, n_dofs), dtype=np.float64)
     p1 = model.degree + 1
-    _, _, m1, k1, g1 = _ref_1d_basis(model.degree)
+    _, _, m1, k1, g1 = _ref_1d_basis(model.degree, model.quadrature)
     g1t = g1.T
     parts: list[sp.csr_matrix] = []
 
@@ -1430,7 +1437,7 @@ def assemble_region_basis(model: Any) -> RegionOperatorBasis:
     deg = model.degree
     p1 = deg + 1
     nx, Nx, hx = model.nx, model.Nx, model.hx
-    _, gll, m1, k1, g1 = _ref_1d_basis(deg)
+    _, gll, m1, k1, g1 = _ref_1d_basis(deg, model.quadrature)
     alpha, beta = model.alpha_sp, model.beta_sp
 
     x_bases = np.arange(nx, dtype=np.int32) * np.int32(deg)

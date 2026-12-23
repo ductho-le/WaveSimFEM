@@ -119,11 +119,14 @@ def _factor_or_iterative(
 
 
 class ImplicitNewmarkStepper:
-    """Reusable pure-SciPy consistent-mass Newmark-beta time stepper.
+    """Reusable pure-SciPy consistent-mass Newmark-beta / Generalized-alpha time stepper.
 
     Handles pure solid, pure fluid, and coupled fluid-solid models identically.
-    Default ``beta=0.25, gamma=0.5`` is the unconditionally stable, second-order,
-    energy-conserving average-acceleration scheme.
+    Default ``beta=0.25, gamma=0.5, rho_inf=None`` is the unconditionally stable,
+    second-order, energy-conserving average-acceleration Newmark scheme. Setting
+    ``rho_inf`` in ``[0, 1]`` enables Chung-Hulbert Generalized-alpha high-frequency
+    numerical dissipation while preserving unconditional stability and second-order
+    accuracy across coupled fluid-solid systems.
     """
 
     def __init__(
@@ -136,28 +139,50 @@ class ImplicitNewmarkStepper:
         initial: Mapping[str, np.ndarray] | None = None,
         beta: float = 0.25,
         gamma: float = 0.5,
+        rho_inf: float | None = None,
     ) -> None:
         if isinstance(dt, (bool, np.bool_)) or not np.isfinite(dt) or dt <= 0.0:
             raise ValueError("Implicit Newmark time step must be finite and positive")
-        if (
-            isinstance(beta, (bool, np.bool_))
-            or isinstance(gamma, (bool, np.bool_))
-            or not np.isfinite(beta)
-            or not np.isfinite(gamma)
-            or gamma < 0.5
-            or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12
-        ):
-            raise ValueError(
-                "Implicit Newmark requires finite gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
-                f"(got beta={beta!r}, gamma={gamma!r})"
-            )
+        if rho_inf is not None:
+            if (
+                isinstance(rho_inf, (bool, np.bool_))
+                or not np.isfinite(rho_inf)
+                or float(rho_inf) < 0.0
+                or float(rho_inf) > 1.0
+            ):
+                raise ValueError(
+                    f"Generalized-alpha rho_inf must be finite in [0, 1], got {rho_inf!r}"
+                )
+            ri = float(rho_inf)
+            self.rho_inf: float | None = ri
+            self.alpha_m = (2.0 * ri - 1.0) / (ri + 1.0)
+            self.alpha_f = ri / (ri + 1.0)
+            self.gamma = 0.5 - self.alpha_m + self.alpha_f
+            self.beta = 0.25 * (1.0 - self.alpha_m + self.alpha_f) ** 2
+        else:
+            if (
+                isinstance(beta, (bool, np.bool_))
+                or isinstance(gamma, (bool, np.bool_))
+                or not np.isfinite(beta)
+                or not np.isfinite(gamma)
+                or gamma < 0.5
+                or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12
+            ):
+                raise ValueError(
+                    "Implicit Newmark requires finite gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
+                    f"(got beta={beta!r}, gamma={gamma!r})"
+                )
+            self.rho_inf = None
+            self.alpha_m = 0.0
+            self.alpha_f = 0.0
+            self.beta = float(beta)
+            self.gamma = float(gamma)
 
         self.ops = ops
         self.dt = float(dt)
-        self.beta = float(beta)
-        self.gamma = float(gamma)
-        self._a0 = 1.0 / (self.beta * self.dt * self.dt)
-        self._a1 = self.gamma / (self.beta * self.dt)
+        self._inv_beta_dt2 = 1.0 / (self.beta * self.dt * self.dt)
+        self._a0 = (1.0 - self.alpha_m) * self._inv_beta_dt2
+        self._a1 = (1.0 - self.alpha_f) * self.gamma / (self.beta * self.dt)
 
         self._ns = ops.n_solid_dofs
         self._np = ops.n_fluid_dofs
@@ -249,11 +274,13 @@ class ImplicitNewmarkStepper:
     def _setup_effective_solver(self) -> None:
         ops = self.ops
         a0, a1 = self._a0, self._a1
+        one_m_af = 1.0 - self.alpha_f
 
         k_eff_s: sp.csr_matrix | None = None
         k_eff_p: sp.csr_matrix | None = None
         if self._ns > 0:
-            k_eff_s = (ops.K_s + a0 * ops.M_s).tocsr()
+            ks_scaled = ops.K_s if self.alpha_f == 0.0 else one_m_af * ops.K_s
+            k_eff_s = (ks_scaled + a0 * ops.M_s).tocsr()
             if self._has_ds:
                 k_eff_s = (k_eff_s + a1 * ops.D_s).tocsr()
             diag_s = k_eff_s.diagonal()
@@ -264,7 +291,8 @@ class ImplicitNewmarkStepper:
             self._scale_s = np.empty(0, dtype=np.float64)
 
         if self._np > 0:
-            k_eff_p = (ops.K_p + a0 * ops.M_p).tocsr()
+            kp_scaled = ops.K_p if self.alpha_f == 0.0 else one_m_af * ops.K_p
+            k_eff_p = (kp_scaled + a0 * ops.M_p).tocsr()
             if self._has_dp:
                 k_eff_p = (k_eff_p + a1 * ops.D_p).tocsr()
             diag_p = k_eff_p.diagonal()
@@ -277,13 +305,18 @@ class ImplicitNewmarkStepper:
         if self._ns > 0 and self._np > 0:
             assert k_eff_s is not None and k_eff_p is not None
             # Symmetrize & diagonally equilibrate the coupled saddle-point block matrix
-            self._scale_p = self._scale_p * math.sqrt(a0)
-            self._neg_inv_a0_scale_p = (-1.0 / a0) * self._scale_p
+            fluid_scale = (-1.0 / a0) if self.alpha_f == 0.0 else (-one_m_af / a0)
+            self._scale_p = self._scale_p * math.sqrt(-1.0 / fluid_scale)
+            self._neg_inv_a0_scale_p = fluid_scale * self._scale_p
             ds_mat = sp.diags(self._scale_s)
             dp_mat = sp.diags(self._scale_p)
             As = ds_mat @ k_eff_s @ ds_mat
-            Ap = (-1.0 / a0) * (dp_mat @ k_eff_p @ dp_mat)
-            C_eq = ds_mat @ ops.C @ dp_mat
+            Ap = fluid_scale * (dp_mat @ k_eff_p @ dp_mat)
+            C_eq = (
+                (ds_mat @ ops.C @ dp_mat)
+                if self.alpha_f == 0.0
+                else (one_m_af * (ds_mat @ ops.C @ dp_mat))
+            )
             A_monolithic = sp.bmat([[As, C_eq], [C_eq.T, Ap]], format="csc")
             self._solve_fn, self.linear_solver_description = _factor_or_iterative(
                 A_monolithic, label_prefix="coupled"
@@ -307,37 +340,60 @@ class ImplicitNewmarkStepper:
             self._rhs_buf = np.empty(self._np, dtype=np.float64)
 
     def step(self, t: float, dt: float | None = None) -> None:
-        """Advance state from ``t`` to ``t + dt`` by one consistent-mass Newmark-beta step."""
+        """Advance state from ``t`` to ``t + dt`` by one Newmark-beta or Generalized-alpha step."""
         step_dt = self.dt if dt is None else float(dt)
         if not np.isclose(step_dt, self.dt, rtol=1e-12, atol=0.0):
             raise ValueError("ImplicitNewmarkStepper has a fixed dt; rebuild to change dt")
         dt = step_dt
         ops = self.ops
         a0, a1 = self._a0, self._a1
+        af, am = self.alpha_f, self.alpha_m
+        one_m_af = 1.0 - af
+        is_gen_alpha = self.rho_inf is not None
         c_acc = dt * dt * (0.5 - self.beta)
         c_vel = dt * (1.0 - self.gamma)
 
         p_old = self.p.copy() if self._np > 0 else None
-        fs, fp = self._eval_forcing(t + dt)
+        t_eval = t + one_m_af * dt if is_gen_alpha else t + dt
+        fs, fp = self._eval_forcing(t_eval)
 
         if self._ns > 0:
             u_pred = self.u + dt * self.v + c_acc * self.a
             v_pred = self.v + c_vel * self.a
-            rs = fs + a0 * (ops.M_s @ u_pred)
-            if self._has_ds:
-                rs += ops.D_s @ (a1 * u_pred - v_pred)
+            if not is_gen_alpha:
+                rs = fs + a0 * (ops.M_s @ u_pred)
+                if self._has_ds:
+                    rs += ops.D_s @ (a1 * u_pred - v_pred)
+            else:
+                rs = fs + ops.M_s @ (a0 * u_pred - am * self.a)
+                if self._has_ds:
+                    rs += ops.D_s @ (a1 * u_pred - one_m_af * v_pred - af * self.v)
+                if af != 0.0:
+                    rs -= af * (ops.K_s @ self.u)
+                    if self._has_c:
+                        rs -= af * (ops.C @ self.p)
         else:
             u_pred = v_pred = rs = None
 
         if self._np > 0:
             p_pred = self.p + dt * self.pdot + c_acc * self.pddot
             pdot_pred = self.pdot + c_vel * self.pddot
-            rp = fp + a0 * (ops.M_p @ p_pred)
-            if self._has_dp:
-                rp += ops.D_p @ (a1 * p_pred - pdot_pred)
-            if self._has_c:
-                assert u_pred is not None
-                rp -= a0 * (ops.C.T @ u_pred)
+            if not is_gen_alpha:
+                rp = fp + a0 * (ops.M_p @ p_pred)
+                if self._has_dp:
+                    rp += ops.D_p @ (a1 * p_pred - pdot_pred)
+                if self._has_c:
+                    assert u_pred is not None
+                    rp -= a0 * (ops.C.T @ u_pred)
+            else:
+                rp = fp + ops.M_p @ (a0 * p_pred - am * self.pddot)
+                if self._has_dp:
+                    rp += ops.D_p @ (a1 * p_pred - one_m_af * pdot_pred - af * self.pdot)
+                if af != 0.0:
+                    rp -= af * (ops.K_p @ self.p)
+                if self._has_c:
+                    assert u_pred is not None
+                    rp -= ops.C.T @ (a0 * u_pred - am * self.a)
         else:
             p_pred = pdot_pred = rp = None
 
@@ -359,14 +415,15 @@ class ImplicitNewmarkStepper:
             sol = self._solve_fn(self._rhs_buf)
             self.p[:] = sol * self._scale_p
 
+        inv_beta_dt2 = self._inv_beta_dt2
         if self._ns > 0:
             assert u_pred is not None and v_pred is not None
-            self.a[:] = a0 * (self.u - u_pred)
+            self.a[:] = inv_beta_dt2 * (self.u - u_pred)
             self.v[:] = v_pred + self.gamma * dt * self.a
 
         if self._np > 0:
             assert p_pred is not None and pdot_pred is not None and p_old is not None
-            self.pddot[:] = a0 * (self.p - p_pred)
+            self.pddot[:] = inv_beta_dt2 * (self.p - p_pred)
             self.pdot[:] = pdot_pred + self.gamma * dt * self.pddot
             self.pressure_integral += 0.5 * dt * (p_old + self.p)
 
@@ -476,6 +533,8 @@ def solve_implicit(
     cfg = model.cfg
     beta_val = float(cfg["beta_val"])
     gamma_val = float(cfg["gamma_val"])
+    rho_inf_cfg = cfg.get("rho_inf")
+    rho_inf = float(rho_inf_cfg) if rho_inf_cfg is not None else None
     dt_req = float(
         cfg["dt"] or implicit_time_step(model.layout.mesh_frequency, float(cfg["steps_per_period"]))
     )
@@ -490,7 +549,9 @@ def solve_implicit(
         sparse_ops = assemble_unstructured_operators(model)  # type: ignore[arg-type]
     else:
         sparse_ops = assemble_sparse_operators(model)
-    stepper = ImplicitNewmarkStepper(sparse_ops, dt_val, beta=beta_val, gamma=gamma_val)
+    stepper = ImplicitNewmarkStepper(
+        sparse_ops, dt_val, beta=beta_val, gamma=gamma_val, rho_inf=rho_inf
+    )
     setup_seconds = pytime.perf_counter() - t_setup
 
     record_energy = bool(cfg.get("record_energy", True))
@@ -539,6 +600,11 @@ def solve_implicit(
 
     if not quiet:
         periods = 1.0 / (dt_val * model.layout.mesh_frequency)
+        scheme_banner = (
+            f"IMPLICIT Generalized-α (ρ∞={rho_inf:g})"
+            if rho_inf is not None
+            else "IMPLICIT Newmark-β"
+        )
         log(f"  Solver: {stepper.linear_solver_description}")
         log(f"  Matrix assembled & factorised in {setup_seconds:.2f} s")
         log(
@@ -546,9 +612,7 @@ def solve_implicit(
         )
         log(f"  Total time T   = {fmt_time(model.layout.duration)}")
         log(f"  Number of steps: {n_steps}; record stride: {stride}")
-        log(
-            f"\n{'═' * 58}\n  Starting IMPLICIT Newmark-β time-stepping ({n_steps} steps)\n{'═' * 58}"
-        )
+        log(f"\n{'═' * 58}\n  Starting {scheme_banner} time-stepping ({n_steps} steps)\n{'═' * 58}")
 
     save_every = max(1, n_steps // int(cfg["target_snapshots"]))
     report_every = max(1, n_steps // (10 if model.field_layout else 20))
@@ -561,7 +625,12 @@ def solve_implicit(
         step = i + 1
         t_now = step * dt_val
         if is_prescribed:
-            p_scale = float(getattr(stepper, "_last_c0", 0.0))
+            if rho_inf is not None and stepper._source_coeffs is not None:
+                # Forcing in step() is evaluated at t + (1 - alpha_f)*dt; sample
+                # the prescribed boundary value at the exact nodal time t_now.
+                p_scale = float(stepper._source_coeffs(t_now)[0])
+            else:
+                p_scale = float(getattr(stepper, "_last_c0", 0.0))
             boundary_integral += 0.5 * dt_val * (p_scale_prev + p_scale)
             p_scale_prev = p_scale
         else:
@@ -596,7 +665,7 @@ def solve_implicit(
         raise FloatingPointError("Non-finite implicit Newmark sensor histories")
 
     runtime: dict[str, Any] = {
-        "integrator": "Newmark",
+        "integrator": "Generalized-alpha" if rho_inf is not None else "Newmark",
         "engine": "scipy",
         "device": "cpu",
         "precision": "float64",
@@ -605,6 +674,8 @@ def solve_implicit(
         "record_energy": record_energy,
         "dt_limit": None,
     }
+    if rho_inf is not None:
+        runtime["rho_inf"] = rho_inf
     return package_solve_result(
         model,
         times=times,

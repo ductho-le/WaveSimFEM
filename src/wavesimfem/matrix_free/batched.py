@@ -82,9 +82,16 @@ class BatchedMatrixFreeCUDAExecutor:
         self.B = len(self.models)
         self.m0 = self.models[0]
         m0 = self.m0
+        # shortcut: 3D-grid batched CUDA kernels cover exact-GL Q1/Q2 RK4/CD2 only; extend if batched Q3-Q5 or RKL2 sweeps are needed
+        if m0.degree not in (1, 2) or m0.quadrature != "exact":
+            raise ValueError(
+                "BatchedMatrixFreeCUDAExecutor supports exact-GL Q1/Q2 models only; "
+                f"got Q{m0.degree} ({m0.quadrature}). Use solve_matrix_free for Q3-Q5 or GLL."
+            )
         for idx_m, m in enumerate(self.models[1:], start=1):
             if (
                 m.degree != m0.degree
+                or m.quadrature != m0.quadrature
                 or m.nx != m0.nx
                 or m.Ny_s != m0.Ny_s
                 or m.Ny_f != m0.Ny_f
@@ -448,6 +455,12 @@ class BatchedMatrixFreeCUDAExecutor:
         """Run all ``B`` models concurrently on GPU with CUDA Graphs."""
         if integrator == "central_diff":
             return self._run_central_diff(dt, n_steps, stride, record_energy=record_energy)
+        if integrator == "rkl2_split":
+            # shortcut: batched 3D-grid CUDA path covers RK4 and central_diff only
+            raise ValueError(
+                "BatchedMatrixFreeCUDAExecutor does not support integrator='rkl2_split'; "
+                "use solve_matrix_free for RKL2-split sweeps."
+            )
         if integrator != "rk4":
             raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
         import cupy as cp
@@ -1822,6 +1835,12 @@ def run_batched_sweep(
             continue
 
         prec_g, integ_g, sb_g, rec_e_g, cg_g = run_opts[idxs[0]]
+        if integ_g == "rkl2_split":
+            # shortcut: batched 3D-grid CUDA path covers exact-GL Q1/Q2 RK4/CD2 only
+            raise ValueError(
+                "BatchedMatrixFreeCUDAExecutor does not support integrator='rkl2_split'; "
+                "use solve_matrix_free for RKL2-split sweeps."
+            )
         if integ_g not in ("rk4", "central_diff"):
             raise ValueError(f"Unknown integrator {integ_g!r}; choose 'rk4' or 'central_diff'")
         sb_g = normalize_step_bound(sb_g)

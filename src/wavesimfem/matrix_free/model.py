@@ -1,4 +1,4 @@
-"""Structured Q1/Q2 finite-element model, 1D Lagrange tables, forcing, and physical operators."""
+"""Structured Q1-Q5 finite-element / GLL spectral-element model, 1D Lagrange tables, forcing, and physical operators."""
 
 from __future__ import annotations
 
@@ -16,8 +16,10 @@ from numpy.polynomial.legendre import leggauss
 from wavesimfem.config import parse_and_resolve_config
 from wavesimfem.materials import (
     MeshLayout,
+    _gll_1d,
     compute_mesh_layout,
     mesh_vertical_tolerance,
+    resolve_quadrature,
     resolve_sensor_region,
     structure_from_config,
 )
@@ -33,15 +35,26 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------------
-# Reference 1D Lagrange Basis and Exact FFCx Gauss-Legendre Quadrature
+# Reference 1D Lagrange Basis (Exact GL for Q1/Q2, Collocated GLL for Q1-Q5)
 # ---------------------------------------------------------------------------
-@lru_cache(maxsize=4)
-def _ref_1d_basis(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Return ``(nodes, gll_w, M1, K1, G1)`` on ``[0, 1]`` for Q1 or Q2.
+@lru_cache(maxsize=16)
+def _ref_1d_basis(
+    degree: int, quadrature: str = "exact"
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(nodes, gll_w, M1, K1, G1)`` on ``[0, 1]`` for Q1-Q5.
 
     ``M1[a, b] = int L_a L_b``, ``K1[a, b] = int L_a' L_b'``,
     ``G1[a, b] = int L_a L_b'`` (test ``a``, trial ``b``).
+    For ``quadrature='gll'``, ``M1 = diag(gll_w)`` while ``K1`` and ``G1`` are
+    evaluated with collocated GLL weights and differentiation matrix ``D1``.
     """
+    quad = resolve_quadrature(degree, quadrature)
+    if quad == "gll":
+        nodes, gll_w, d1 = _gll_1d(degree)
+        m1 = np.diag(gll_w)
+        k1 = (d1.T * gll_w) @ d1
+        g1 = gll_w[:, None] * d1
+        return nodes, gll_w, m1, k1, g1
     if degree == 1:
         nodes = np.array([0.0, 1.0], dtype=np.float64)
         gll_w = np.array([0.5, 0.5], dtype=np.float64)
@@ -74,11 +87,26 @@ def _ref_1d_basis(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.n
             / 6.0
         )
         return nodes, gll_w, m1, k1, g1
-    raise ValueError(f"Matrix-free engine supports Q1 and Q2 elements only, got degree={degree}")
+    raise ValueError(f"Exact Gauss-Legendre basis supports Q1 and Q2 only, got degree={degree}")
+
+
+def _cell_gll_coords_1d(
+    degree: int, cell_starts: np.ndarray, cell_widths: np.ndarray
+) -> np.ndarray:
+    """Exact 1D physical GLL node coordinates along a contiguous cell sequence."""
+    n_cells = len(cell_starts)
+    if n_cells == 0:
+        return np.empty(0, dtype=np.float64)
+    nodes, _, _ = _gll_1d(degree)
+    coords = np.empty(degree * n_cells + 1, dtype=np.float64)
+    for a in range(degree):
+        coords[a : degree * n_cells : degree] = cell_starts + cell_widths * nodes[a]
+    coords[-1] = cell_starts[-1] + cell_widths[-1]
+    return coords
 
 
 def _eval_lagrange_1d(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate 1D Lagrange basis ``L`` and derivatives ``dL/dxi`` at ``xi`` on ``[0, 1]``."""
+    """Evaluate 1D GLL Lagrange basis ``L`` and derivatives ``dL/dxi`` at ``xi`` on ``[0, 1]``."""
     xi_arr = np.asarray(xi, dtype=np.float64)
     if degree == 1:
         L = np.stack([1.0 - xi_arr, xi_arr], axis=-1)
@@ -92,10 +120,28 @@ def _eval_lagrange_1d(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.ndarr
         dL1 = 4.0 - 8.0 * xi_arr
         dL2 = 4.0 * xi_arr - 1.0
         return np.stack([L0, L1, L2], axis=-1), np.stack([dL0, dL1, dL2], axis=-1)
-    raise ValueError(f"Matrix-free engine supports Q1 and Q2 elements only, got degree={degree}")
+    if degree < 1:
+        raise ValueError(f"Element degree must be >= 1, got degree={degree}")
+    nodes, _, _ = _gll_1d(degree)
+    n1 = len(nodes)
+    L = np.ones((*xi_arr.shape, n1), dtype=np.float64)
+    dL = np.zeros((*xi_arr.shape, n1), dtype=np.float64)
+    for i in range(n1):
+        for j in range(n1):
+            if j != i:
+                L[..., i] *= (xi_arr - nodes[j]) / (nodes[i] - nodes[j])
+        for k in range(n1):
+            if k == i:
+                continue
+            prod = np.full(xi_arr.shape, 1.0 / (nodes[i] - nodes[k]), dtype=np.float64)
+            for j in range(n1):
+                if j != i and j != k:
+                    prod *= (xi_arr - nodes[j]) / (nodes[i] - nodes[j])
+            dL[..., i] += prod
+    return L, dL
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
 def _quadrature_1d(degree: int, nq: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Gauss-Legendre rule on ``[0, 1]``: ``(tq, wq, L_q, dL_q)``."""
     xi_ref, w_ref = leggauss(nq)
@@ -110,8 +156,10 @@ def _build_1d_weighted_tables(
     cell_starts: np.ndarray,
     cell_widths: np.ndarray,
     weight_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    quadrature: str = "exact",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute per-cell ``(has_w, sm, sk, sg)`` using exact FFCx ``nq = 4 + degree`` GL quadrature.
+    """Compute per-cell ``(has_w, sm, sk, sg)`` using exact GL or collocated GLL quadrature.
 
     Returns
     -------
@@ -126,6 +174,26 @@ def _build_1d_weighted_tables(
     if n_cells == 0:
         empty = np.zeros((0, p1, p1), dtype=np.float64)
         return np.zeros(0, dtype=np.int8), empty, empty.copy(), empty.copy()
+
+    quad = resolve_quadrature(degree, quadrature)
+    if quad == "gll":
+        nodes, wq, d1 = _gll_1d(degree)
+        x_q = cell_starts[:, None] + cell_widths[:, None] * nodes[None, :]
+        val_q = np.asarray(weight_fn(x_q), dtype=np.float64)
+        active = np.any(val_q != 0.0, axis=1)
+        has_w = active.astype(np.int8)
+        sm = np.zeros((n_cells, p1, p1), dtype=np.float64)
+        sk = np.zeros((n_cells, p1, p1), dtype=np.float64)
+        sg = np.zeros((n_cells, p1, p1), dtype=np.float64)
+        if np.any(active):
+            w_eff = val_q[active] * wq[None, :]  # (n_active, p1)
+            idx = np.arange(p1)
+            sm_act = np.zeros((w_eff.shape[0], p1, p1), dtype=np.float64)
+            sm_act[:, idx, idx] = w_eff
+            sm[active] = sm_act
+            sk[active] = np.einsum("eq,qa,qb->eab", w_eff, d1, d1)
+            sg[active] = w_eff[:, :, None] * d1[None, :, :]
+        return has_w, sm, sk, sg
 
     nq = 4 + degree
     tq, wq, L_q, dL_q = _quadrature_1d(degree, nq)
@@ -167,14 +235,28 @@ def _build_1d_gaussian_load(
 # Pure-NumPy Source Waveforms (vectorized implementation lives in sources.py)
 # ---------------------------------------------------------------------------
 def _precompute_source_table(
-    cfg: Mapping[str, Any], dt: float, n_steps: int, field_layout: bool, *, n_stages: int = 4
+    cfg: Mapping[str, Any],
+    dt: float,
+    n_steps: int,
+    field_layout: bool,
+    *,
+    n_stages: int = 4,
+    impulse_mode: bool = False,
 ) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     """Precompute ``(src_table, pres_g_steps, pres_I_steps)`` for explicit stepping.
 
-    Stores only active forcing terms: shape ``(n_steps, n_stages, 2)`` holding
-    ``(amp * g, -amp * g')`` for ``acoustic_pressure`` (where explicit diagonal
-    lumping omits ``M_{p,fD} * g''``), and ``(n_steps, n_stages, 1)`` holding
-    ``(amp * g,)`` for all other source kinds.
+    When ``impulse_mode=False`` (standard RK4 / central_diff):
+      - ``acoustic_pressure`` stores ``(amp * g, -amp * g')`` (2 columns).
+      - All other source kinds store ``(amp * g,)`` (1 column).
+
+    When ``impulse_mode=True`` (Proposition 2 pressure-impulse ``rkl2_split``):
+      - ``traction`` / ``body_force`` stores ``(amp * g,)`` (1 column).
+      - ``acoustic_volume`` / ``acoustic_normal_acceleration`` stores
+        ``(amp * g, amp * I_g)`` (2 columns; fluid uses col 1).
+      - ``acoustic_pressure`` stores ``(amp * g, amp * I_g, -amp * (g - g(0)))``
+        (3 columns; solid uses col 0, fluid ``load_p0`` uses col 1, fluid
+        ``load_dp`` uses col 2), where ``I_g(t) = int_0^t g(tau) dtau`` is
+        integrated per half-step with 4-point Gauss-Legendre quadrature.
     """
     steps = np.arange(n_steps, dtype=np.float64)
     c_stage = (
@@ -197,6 +279,53 @@ def _precompute_source_table(
         return g[:, :, None], None, None
 
     amp = float(cfg["source_amplitude"])
+
+    def _cumulative_halfstep_integral() -> np.ndarray:
+        """Exact 4-point GL integral of ``amp * g(tau)`` at every ``0.5 * m * dt``."""
+        out = np.zeros(2 * n_steps + 1, dtype=np.float64)
+        if amp == 0.0 or n_steps == 0:
+            return out
+        xi_gl, w_gl = leggauss(4)
+        tq = 0.5 * (1.0 + xi_gl)
+        wq = 0.5 * w_gl
+        h = 0.5 * dt
+        starts = np.arange(2 * n_steps, dtype=np.float64) * h
+        t_quad = starts[:, None] + h * tq[None, :]  # (2*n_steps, 4)
+        g_quad, _, _ = _acoustic_waveform_vec(t_quad, cfg)
+        inc = (amp * h) * (g_quad @ wq)
+        out[1:] = np.cumsum(inc)
+        return out
+
+    if impulse_mode:
+        I_half = _cumulative_halfstep_integral()
+        if n_stages == 4:
+            I_stages = np.stack(
+                [I_half[0:-2:2], I_half[1:-1:2], I_half[1:-1:2], I_half[2::2]], axis=1
+            )
+        else:
+            I_stages = I_half[0:-1:2][:, None]
+        if source_kind != "acoustic_pressure":
+            table = np.zeros((n_steps, n_stages, 2), dtype=np.float64)
+            if amp != 0.0:
+                g, _, _ = _acoustic_waveform_vec(t_stages, cfg)
+                table[:, :, 0] = amp * g
+                table[:, :, 1] = I_stages
+            return table, None, None
+
+        table = np.zeros((n_steps, n_stages, 3), dtype=np.float64)
+        t_nodes = np.arange(n_steps + 1, dtype=np.float64) * dt
+        if amp != 0.0:
+            g, _, _ = _acoustic_waveform_vec(t_stages, cfg)
+            g_nodes = amp * _acoustic_waveform_vec(t_nodes, cfg)[0]
+            g0 = float(g_nodes[0])
+            table[:, :, 0] = amp * g
+            table[:, :, 1] = I_stages
+            table[:, :, 2] = -(amp * g - g0)
+        else:
+            g_nodes = np.zeros(n_steps + 1, dtype=np.float64)
+        pres_I = I_half[0::2].copy()
+        return table, g_nodes, pres_I
+
     if source_kind != "acoustic_pressure":
         table = np.zeros((n_steps, n_stages, 1), dtype=np.float64)
         if amp != 0.0:
@@ -269,13 +398,14 @@ class SlabSlice:
 
 @dataclass
 class StructuredWaveModel:
-    """Complete matrix-free representation of a structured Q1/Q2 layered model."""
+    """Complete matrix-free representation of a structured Q1-Q5 layered model."""
 
     cfg: dict[str, Any]
     summary: dict[str, Any]
     layout: MeshLayout
     field_layout: bool
     degree: int
+    quadrature: str  # "exact" or "gll"
     nx: int
     Nx: int
     hx: float
@@ -335,6 +465,9 @@ class StructuredWaveModel:
     sx_m: np.ndarray  # (nx, P1, P1)
     sx_k: np.ndarray  # (nx, P1, P1)
     sx_g: np.ndarray  # (nx, P1, P1)
+    gx_node: np.ndarray  # (Nx,) float64 pointwise sponge indicator at GLL x-nodes
+    s_gy_node: np.ndarray  # (Ny_s,) float64 pointwise sponge indicator at solid GLL y-nodes
+    f_gy_node: np.ndarray  # (Ny_f,) float64 pointwise sponge indicator at fluid GLL y-nodes
     solid_has_damping: bool
     fluid_has_damping: bool
 
@@ -530,9 +663,11 @@ def _scatter_slab_cells(
             out_slab[ay : ay + y_span : degree, ax : ax + x_span : degree] += cell_res[:, :, ay, ax]
 
 
-def _apply_1d_mass_x(vec: np.ndarray, degree: int, nx: int, hx: float) -> np.ndarray:
-    """Apply consistent 1D mass matrix ``hx * M_1D`` to a length-``Nx`` row vector."""
-    _, _, m1, _, _ = _ref_1d_basis(degree)
+def _apply_1d_mass_x(
+    vec: np.ndarray, degree: int, nx: int, hx: float, *, quadrature: str = "exact"
+) -> np.ndarray:
+    """Apply 1D mass matrix ``hx * M_1D`` to a length-``Nx`` row vector."""
+    _, _, m1, _, _ = _ref_1d_basis(degree, quadrature)
     p1 = degree + 1
     cells = sliding_window_view(vec, p1)[::degree]  # (nx, P1)
     res = hx * (cells @ m1.T)
@@ -544,10 +679,10 @@ def _apply_1d_mass_x(vec: np.ndarray, degree: int, nx: int, hx: float) -> np.nda
 
 
 def _apply_1d_mass_y_slab(
-    col: np.ndarray, weights: np.ndarray, degree: int, ny_slab: int
+    col: np.ndarray, weights: np.ndarray, degree: int, ny_slab: int, *, quadrature: str = "exact"
 ) -> np.ndarray:
-    """Apply weighted consistent 1D mass along a slab column ``weights[ey] * M_1D``."""
-    _, _, m1, _, _ = _ref_1d_basis(degree)
+    """Apply weighted 1D mass along a slab column ``weights[ey] * M_1D``."""
+    _, _, m1, _, _ = _ref_1d_basis(degree, quadrature)
     p1 = degree + 1
     cells = sliding_window_view(col, p1)[::degree]  # (ny_slab, P1)
     res = weights[:, None] * (cells @ m1.T)
@@ -567,10 +702,11 @@ def _apply_fluid_phys_op(
 ) -> np.ndarray:
     """Apply physical-coordinate ``K_p`` and/or ``D_p`` (including sponges & radiation) to ``field``."""
     deg = model.degree
+    quad = model.quadrature
     p1 = deg + 1
     nx = model.nx
     hx = model.hx
-    _, _, m1, k1, _ = _ref_1d_basis(deg)
+    _, _, m1, k1, _ = _ref_1d_basis(deg, quad)
     out = np.zeros_like(field)
     if model.Ny_f == 0:
         return out
@@ -635,14 +771,20 @@ def _apply_fluid_phys_op(
             # Vertical radiation BCs on left/right edges of this slab
             rl = model.rad_left[c0:c1]
             if np.any(rl != 0.0):
-                o_slab[:, 0] += _apply_1d_mass_y_slab(f_slab[:, 0], rl * hy, deg, ny_s)
+                o_slab[:, 0] += _apply_1d_mass_y_slab(
+                    f_slab[:, 0], rl * hy, deg, ny_s, quadrature=quad
+                )
             rr = model.rad_right[c0:c1]
             if np.any(rr != 0.0):
-                o_slab[:, -1] += _apply_1d_mass_y_slab(f_slab[:, -1], rr * hy, deg, ny_s)
+                o_slab[:, -1] += _apply_1d_mass_y_slab(
+                    f_slab[:, -1], rr * hy, deg, ny_s, quadrature=quad
+                )
 
     if include_d:
         for gj in np.flatnonzero(model.rad_horiz != 0.0):
-            out[gj, :] += model.rad_horiz[gj] * _apply_1d_mass_x(field[gj, :], deg, nx, hx)
+            out[gj, :] += model.rad_horiz[gj] * _apply_1d_mass_x(
+                field[gj, :], deg, nx, hx, quadrature=quad
+            )
 
     return out
 
@@ -657,10 +799,11 @@ def _apply_solid_phys_op(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Apply physical-coordinate ``K_s`` and/or ``D_s`` (visco + sponges) to ``(u1, u2)``."""
     deg = model.degree
+    quad = model.quadrature
     p1 = deg + 1
     nx = model.nx
     hx = model.hx
-    _, _, m1, k1, g1 = _ref_1d_basis(deg)
+    _, _, m1, k1, g1 = _ref_1d_basis(deg, quad)
     r1_out = np.zeros_like(u1)
     r2_out = np.zeros_like(u2)
     if model.Ny_s == 0:
@@ -783,10 +926,11 @@ def build_matrix_free_model(
         raise ValueError("engine='matrix_free' supports structured layered meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
     degree = int(cfg_dict["degree"])
-    if degree not in (1, 2):
+    if degree not in (1, 2, 3, 4, 5):
         raise ValueError(
-            f"engine='matrix_free' supports Q1 and Q2 elements (degree 1 or 2); got degree={degree}"
+            f"engine='matrix_free' supports Q1-Q5 elements (degree 1..5); got degree={degree}"
         )
+    quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"))
 
     layout = compute_mesh_layout(cfg_dict, summary_dict)
     field_layout = _uses_field_layout_mf(cfg_dict, summary_dict)
@@ -796,7 +940,7 @@ def build_matrix_free_model(
     Nx = degree * nx + 1
     hx = layout.h_x
     p1 = degree + 1
-    _, gll_w, _, _, _ = _ref_1d_basis(degree)
+    _, gll_w, _, _, _ = _ref_1d_basis(degree, quadrature)
 
     # 1. Partition regions into contiguous solid slabs and fluid slabs
     regions: list[RegionSlice] = []
@@ -1014,15 +1158,29 @@ def build_matrix_free_model(
                 out[mask] += ((yq[mask] - edge) / top_depth) ** 5
         return out
 
+    x_cell_starts = np.arange(nx, dtype=np.float64) * hx
+    x_cell_widths = np.full(nx, hx, dtype=np.float64)
     col_has_gx, sx_m, sx_k, sx_g = _build_1d_weighted_tables(
-        degree, np.arange(nx, dtype=np.float64) * hx, np.full(nx, hx), _gx_fn
+        degree, x_cell_starts, x_cell_widths, _gx_fn, quadrature=quadrature
     )
     s_cell_has_gy, s_sy_m, s_sy_k, s_sy_g = _build_1d_weighted_tables(
-        degree, s_cell_y0, s_cell_hy, _gy_fn
+        degree, s_cell_y0, s_cell_hy, _gy_fn, quadrature=quadrature
     )
     f_cell_has_gy, f_sy_m, f_sy_k, _ = _build_1d_weighted_tables(
-        degree, f_cell_y0, f_cell_hy, _gy_fn
+        degree, f_cell_y0, f_cell_hy, _gy_fn, quadrature=quadrature
     )
+    x_nodes_phys = _cell_gll_coords_1d(degree, x_cell_starts, x_cell_widths)
+    gx_node = _gx_fn(x_nodes_phys)
+    s_gy_node = np.zeros(Ny_s, dtype=np.float64)
+    for slab in solid_slabs:
+        c0, c1 = slab.cell_row_start, slab.cell_row_end
+        r0, r1 = slab.node_row_start, slab.node_row_end + 1
+        s_gy_node[r0:r1] = _gy_fn(_cell_gll_coords_1d(degree, s_cell_y0[c0:c1], s_cell_hy[c0:c1]))
+    f_gy_node = np.zeros(Ny_f, dtype=np.float64)
+    for slab in fluid_slabs:
+        c0, c1 = slab.cell_row_start, slab.cell_row_end
+        r0, r1 = slab.node_row_start, slab.node_row_end + 1
+        f_gy_node[r0:r1] = _gy_fn(_cell_gll_coords_1d(degree, f_cell_y0[c0:c1], f_cell_hy[c0:c1]))
 
     # 5. Fluid-solid interfaces
     s_iface_fluid_row = np.full(Ny_s, -1, dtype=np.int32)
@@ -1104,6 +1262,7 @@ def build_matrix_free_model(
         layout=layout,
         field_layout=field_layout,
         degree=degree,
+        quadrature=quadrature,
         nx=nx,
         Nx=Nx,
         hx=hx,
@@ -1154,6 +1313,9 @@ def build_matrix_free_model(
         sx_m=sx_m,
         sx_k=sx_k,
         sx_g=sx_g,
+        gx_node=gx_node,
+        s_gy_node=s_gy_node,
+        f_gy_node=f_gy_node,
         solid_has_damping=solid_has_damping,
         fluid_has_damping=fluid_has_damping,
         n_ifaces=len(interfaces),
@@ -1307,7 +1469,7 @@ def build_matrix_free_model(
             # acoustic_pressure: Dirichlet boundary lifting
             pres_field = np.zeros((Ny_f, Nx), dtype=np.float64)
             drive = np.zeros((Ny_f, Nx), dtype=bool)
-            x_nodes = np.linspace(0.0, plate_len, Nx)
+            x_nodes = x_nodes_phys
             if source_face in ("top", "bottom"):
                 rs = eligible[0]
                 f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
@@ -1328,7 +1490,7 @@ def build_matrix_free_model(
             for _, s_row, f_row, sign in interfaces:
                 if np.any(pres_field[f_row, :] != 0.0):
                     raw_ls2[s_row, :] -= sign * _apply_1d_mass_x(
-                        pres_field[f_row, :], degree, nx, hx
+                        pres_field[f_row, :], degree, nx, hx, quadrature=quadrature
                     )
             lift_kp = _apply_fluid_phys_op(model, pres_field, include_k=True, include_d=False)
             raw_lp -= lift_kp

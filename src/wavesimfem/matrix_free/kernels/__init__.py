@@ -32,6 +32,12 @@ from wavesimfem.matrix_free.kernels._cd2 import CD2_KERNELS
 from wavesimfem.matrix_free.kernels._cell_ops import CELL_OPS
 from wavesimfem.matrix_free.kernels._common import HEADER_PRELUDE, SCATTER_AND_IFACE_OPS
 from wavesimfem.matrix_free.kernels._rk4 import RK4_KERNELS
+from wavesimfem.matrix_free.kernels._sem_gll import (
+    SEM_GLL_CELLS_PER_BLOCK,
+    compile_sem_gll_module,
+    get_sem_gll_cuda_source,
+    sem_gll_block_size,
+)
 
 # Thread-block sizes: standard 256-thread (8 warps x 32 lanes, up to 32x8 cells)
 # and thin-slab 64-thread (2 warps, 16x4 cells) for thin waveguides / high-SM GPUs.
@@ -50,9 +56,13 @@ _KERNELS_BODY = (
 __all__ = [
     "BLOCK_THREADS",
     "BLOCK_THREADS_THIN",
+    "SEM_GLL_CELLS_PER_BLOCK",
     "block_threads",
     "compile_cuda_module",
+    "compile_sem_gll_module",
     "get_cuda_source",
+    "get_sem_gll_cuda_source",
+    "sem_gll_block_size",
     "tile_dims",
 ]
 
@@ -169,6 +179,9 @@ def compile_cuda_module(
                 "fluid_collar_prepare",
                 "fluid_collar_poly_step",
                 "fluid_collar_restore",
+                "rkl2_axpby_kernel",
+                "wave_rk4_solid_update_exact",
+                "wave_rk4_fluid_update_exact",
             ):
                 mod.get_function(name)
     return mod

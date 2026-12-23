@@ -435,29 +435,33 @@ the model against a converged reference.
 
 | Option | Layered models | Irregular models |
 | :-- | :-- | :-- |
-| Explicit RK4 (`type: explicit`) | CPU/GPU; matrix-free or CSR | CPU/GPU CSR |
-| Implicit Newmark (`type: implicit`) | CPU, consistent mass | CPU, consistent mass |
-| `engine: matrix_free` | Q1/Q2 structured grids | Not supported |
-| `integrator: central_diff` | Matrix-free only, second order without damping | Not supported |
+| Explicit RK4 (`type: explicit`) | CPU/GPU; matrix-free (`Q1–Q5`) or CSR | CPU/GPU CSR |
+| Implicit Newmark / Generalized-α (`type: implicit`, `rho_inf`) | CPU, consistent mass (`rho_inf: null` or `[0, 1]`) | CPU, consistent mass |
+| `engine: matrix_free` | `Q1–Q5` structured grids (`exact` for `Q1/Q2`, collocated `gll` for `Q3–Q5`) | Not supported |
+| `integrator: rkl2_split` | Matrix-free & CSR (CPU/CUDA Graphs); lifts stiff damping CFL limits | CPU/GPU CSR CUDA Graphs |
+| `integrator: central_diff` | Matrix-free only (`Q1–Q5`), second order without damping | Not supported |
 | `step_bound: certified` | Certified local element and interface bounds capped by Gershgorin | Element, row-chunked sparse-product, and row-sum bounds |
-| `subcycling: auto` or `<int>` | 2-level horizontal-slab `LTS-RK4` on CPU/CUDA Graphs | 2-level CSR `LTS-RK4` on CPU/CUDA Graphs |
-| CUDA Graphs / concurrent batched sweeps | Matrix-free CUDA Graphs & 3D-grid batching | Fused sparse CUDA Graphs (single run) |
+| `subcycling: auto` or `<int>` | 2-level horizontal-slab `LTS-RK4` (`Q1–Q5`) on CPU/CUDA Graphs | 2-level CSR `LTS-RK4` on CPU/CUDA Graphs |
+| CUDA Graphs / concurrent batched sweeps | Matrix-free CUDA Graphs (`Q1–Q5`) & 3D-grid batching (`Q1/Q2` RK4/CD2) | Fused sparse CUDA Graphs (single run) |
 
 `engine: auto` selects the appropriate path. `--device cuda` explicitly requires
 an available GPU; `--device auto` may choose CPU. Implicit solves use SciPy on CPU.
 
 ```sh
-# Layered GPU run in single precision
-wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --precision single
+# Layered GPU run with high-order Q4 GLL spectral elements
+wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --degree 4 --step-bound certified
 
-# Layered GPU run with certified local time stepping (LTS-RK4)
-wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --step-bound certified --subcycling auto
+# Layered GPU run in single precision with certified local time stepping (LTS-RK4)
+wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --precision single --step-bound certified --subcycling auto
+
+# Stiff viscoelastic / high-beta damping: Proposition 2 RKL2-split explicit integrator
+wavesim -c configs/05_layers_bone_qus.yaml --device cuda --integrator rkl2_split --step-bound certified
 
 # Layered matrix-free leapfrog: faster, but a different time discretization
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --integrator central_diff
 
-# CPU implicit solve: stable large steps still need accuracy checks
-wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --device cpu
+# CPU implicit Generalized-alpha solve with tunable high-frequency dissipation (rho_inf in [0, 1])
+wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --rho-inf 0.8 --device cpu
 ```
 
 The default explicit stability bound is `gershgorin`. The alternative
@@ -616,7 +620,7 @@ the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.3.0},
+  version   = {1.4.0},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

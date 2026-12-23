@@ -4,31 +4,33 @@ title: "WaveSimFEM: A GPU-accelerated finite element framework for coupled acous
 type: software
 abstract: >-
   WaveSimFEM is a pip-installable Python finite element framework built on
-  NumPy, SciPy, and optional CuPy and Gmsh for linear 2D coupled
+  NumPy, SciPy, and optional CuPy, Gmsh, and PyTorch for linear 2D coupled
   acoustic-elastic wave propagation and scattering. It models isotropic,
   anisotropic, and Kelvin-Voigt viscoelastic solids coupled to inviscid
   pressure fluids across general planar geometries, from flat layered
   waveguides to curved Gmsh, planar CAD, and zero-thickness crack meshes.
-  Structured layered models use a specialized matrix-free Q1/Q2 CPU/CUDA fast
-  path with multi-step CUDA Graphs and concurrent batched sweeps, while general
-  unstructured meshes use Tri3/Tri6/Tri7/Quad4/Quad9 isoparametric sparse-matrix
-  operators (including curved Cohen-Joly-Tordjman Tri7 mass lumping) for GPU
-  explicit RK4 alongside CPU explicit and implicit consistent-mass Newmark-beta
-  integration, with fused sparse CUDA Graph RK4 on GPUs. The package includes a
-  pressure-impulse coupled RK4 stability bound, certified element-level and
-  sparse-norm step tightening without Krylov iterations, certified 2-level
-  collar-only Grote-Mitkova local time stepping (LTS-RK4) on both CSR and
-  structured matrix-free CUDA Graphs, a checkpointed zero-copy DLPack PyTorch
-  discrete RK4 adjoint solver (DifferentiableWaveSolver) for gradient-based
-  waveform inversion, absorbing sponges, exact point sensors, native ParaView
-  (.vtr/.vtu/.pvd) export, layered 2D f-k dispersion analysis, and analytical
-  scattering helpers.
+  Structured layered models use a specialized matrix-free CPU/CUDA fast path
+  supporting exact Gauss-Legendre Q1/Q2 tiles (with concurrent 3D-grid batched
+  sweeps) and collocated Gauss-Lobatto-Legendre (GLL) high-order spectral
+  elements up to Q5 via deterministic 4-color node-per-thread CUDA Graphs,
+  while general unstructured meshes use Tri3/Tri6/Tri7/Quad4/Quad9 isoparametric
+  sparse-matrix operators (including curved Cohen-Joly-Tordjman Tri7 mass
+  lumping) with fused sparse CUDA Graphs on GPUs. Explicit time integration
+  provides certified-bound RK4, 2-level collar-only Grote-Mitkova local time
+  stepping (LTS-RK4), central-difference leapfrog, and Proposition 2 monotonic
+  pressure-impulse Strang(RKL2, Wave-RK4, RKL2) splitting (rkl2_split) to lift
+  damping-dominated CFL limits; implicit CPU integration provides consistent-mass
+  Newmark-beta and Chung-Hulbert Generalized-alpha (rho_inf) high-frequency
+  dissipation. The package also includes a checkpointed zero-copy DLPack PyTorch
+  discrete RK4 adjoint solver (DifferentiableWaveSolver), absorbing sponges,
+  exact point sensors, native ParaView (.vtr/.vtu/.pvd) export, layered 2D f-k
+  dispersion analysis, and analytical scattering helpers.
 authors:
   - family-names: "Le"
     given-names: "Ductho"
     orcid: "https://orcid.org/0000-0002-3073-1416"
     affiliation: "School of Biomedical Engineering, International University, Viet Nam National University Ho Chi Minh City"
-version: 1.3.1
+version: 1.4.0
 date-released: 2026-12-22
 doi: "10.5281/zenodo.24423592"
 license: MIT

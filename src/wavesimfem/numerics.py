@@ -33,6 +33,13 @@ ArrayT = TypeVar("ArrayT")
 #: :func:`rk4_half_disk_radius`); it is rounded down for a safety margin.
 RK4_STABILITY_RADIUS = 2.6
 
+#: Exact imaginary-axis stability limit of classical RK4 (``|R(iy)| ≤ 1`` for
+#: ``|y| ≤ 2√2``), used by the lossless wave propagator in Proposition 2.
+RK4_IMAG_RADIUS = 2.0 * math.sqrt(2.0)
+
+#: Default safety margin applied when sizing odd-stage RKL2 damping half-steps.
+RKL2_SAFETY_MARGIN = 0.98
+
 
 def rk4_amplification(z: complex | np.ndarray) -> complex | np.ndarray:
     """RK4 amplification factor ``R(z) = 1 + z + z²/2 + z³/6 + z⁴/24``."""
@@ -224,6 +231,84 @@ def coupled_spectral_radius(k_max: float, d_max: float, g_coupling: float) -> fl
         return max(math.sqrt(k_val), d_val)
     gamma = math.hypot(d_val, g_val)
     return 0.5 * (gamma + math.hypot(gamma, 2.0 * math.sqrt(k_val)))
+
+
+def strang_split_dt_limit(k_max: float, g_coupling: float) -> float:
+    """Certified wave-step limit for Proposition 2 ``Strang(RKL2, Wave-RK4, RKL2)``.
+
+    Because the lossless pressure-impulse wave generator ``G_0`` is skew-symmetric,
+    its eigenvalues are purely imaginary with magnitude bounded by
+    ``Ω_0 = g_Γ/2 + sqrt(g_Γ²/4 + B_K)``, permitting ``Δt ≤ 2√2 / Ω_0``.
+    """
+    omega0 = coupled_spectral_radius(k_max, 0.0, g_coupling)
+    return float(RK4_IMAG_RADIUS / omega0) if omega0 > 0.0 else float("inf")
+
+
+def rkl2_stage_count(
+    dt: float,
+    b_d: float,
+    *,
+    safety: float = RKL2_SAFETY_MARGIN,
+) -> int:
+    """Odd stage count ``s ≥ 3`` for one RKL2 damping half-step ``Δt/2`` (Proposition 2).
+
+    Returns ``0`` when ``b_d ≤ 0`` (lossless phase skipped). Otherwise chooses the
+    smallest odd ``s ≥ 3`` such that ``(s² + s - 2) / 2 ≥ (Δt / 2) * b_d / safety``.
+    Enforcing odd ``s`` ensures ``R_s(-x_max) = 2 / (s(s+1)) ≤ 1/6`` rather than
+    the undamped ``+1`` spike occurring at even ``s``.
+    """
+    if isinstance(dt, (bool, np.bool_)) or not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError(f"dt must be finite and positive, got {dt!r}")
+    if isinstance(b_d, (bool, np.bool_)) or not math.isfinite(b_d) or b_d < 0.0:
+        raise ValueError(f"b_d must be finite and nonnegative, got {b_d!r}")
+    if (
+        isinstance(safety, (bool, np.bool_))
+        or not math.isfinite(safety)
+        or not (0.0 < safety <= 1.0)
+    ):
+        raise ValueError(f"safety must be in (0, 1], got {safety!r}")
+    if b_d == 0.0:
+        return 0
+    x_eff = float(dt) * float(b_d) / float(safety)
+    s = max(3, math.ceil(0.5 * (-1.0 + math.sqrt(1.0 + 4.0 * (2.0 + x_eff)))))
+    if s % 2 == 0:
+        s += 1
+    return s
+
+
+def rkl2_coefficients(
+    s: int,
+) -> tuple[float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Meyer-Balsara-Aslam (2014) RKL2 Legendre recurrence coefficients for ``s ≥ 2`` stages.
+
+    Returns ``(mu_tilde_1, mu, nu, mu_tilde, gamma_tilde)`` where each array has
+    length ``s - 1`` corresponding to stages ``j = 2, ..., s``.
+    """
+    if isinstance(s, (bool, np.bool_)) or not isinstance(s, (int, np.integer)) or int(s) < 2:
+        raise ValueError(f"RKL2 stage count s must be an integer >= 2, got {s!r}")
+    s_int = int(s)
+
+    def _b(j: int) -> float:
+        return (1.0 / 3.0) if j < 2 else float(j * j + j - 2) / float(2 * j * (j + 1))
+
+    w1 = 4.0 / float(s_int * s_int + s_int - 2)
+    mu_tilde_1 = _b(1) * w1
+    mu = np.empty(s_int - 1, dtype=np.float64)
+    nu = np.empty(s_int - 1, dtype=np.float64)
+    mu_tilde = np.empty(s_int - 1, dtype=np.float64)
+    gamma_tilde = np.empty(s_int - 1, dtype=np.float64)
+    for idx, j in enumerate(range(2, s_int + 1)):
+        bj = _b(j)
+        bj1 = _b(j - 1)
+        bj2 = _b(j - 2)
+        mu_j = ((2.0 * j - 1.0) / float(j)) * (bj / bj1)
+        nu_j = -((j - 1.0) / float(j)) * (bj / bj2)
+        mt_j = mu_j * w1
+        mu[idx] = mu_j
+        nu[idx] = nu_j
+        mu_tilde[idx] = mt_j
+        gamma_tilde[idx] = -(1.0 - bj1) * mt_j
+    return mu_tilde_1, mu, nu, mu_tilde, gamma_tilde
 
 
 def time_grid(duration: float, requested_dt: float) -> tuple[float, int]:

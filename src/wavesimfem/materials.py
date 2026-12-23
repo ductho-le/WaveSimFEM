@@ -22,6 +22,7 @@ from wavesimfem.numerics import (
     RK4_STABILITY_RADIUS,
     normalize_step_bound,
     sample_stride,
+    strang_split_dt_limit,
     time_grid,
     validate_tensor,
 )
@@ -1013,18 +1014,73 @@ def _voigt_stiffness(region: Mapping[str, Any]) -> np.ndarray:
     return np.asarray(region["C_mat"], dtype=float)
 
 
+def resolve_quadrature(degree: int, quadrature: str | None = "auto") -> str:
+    """Resolve element quadrature mode to ``'exact'`` or ``'gll'``.
+
+    ``'auto'`` preserves exact Gauss-Legendre integration for Q1/Q2 (bit-identical
+    to v1.3.1) and selects collocated GLL spectral elements for Q3-Q5.
+    """
+    deg = int(degree)
+    if deg < 1:
+        raise ValueError(f"Element degree must be >= 1, got {degree}")
+    q = "auto" if quadrature is None else str(quadrature).lower().strip()
+    if q not in ("auto", "exact", "gll"):
+        raise ValueError(f"quadrature must be 'auto', 'exact', or 'gll', got {quadrature!r}")
+    if q == "auto":
+        return "exact" if deg <= 2 else "gll"
+    if q == "exact" and deg >= 3:
+        raise ValueError(
+            f"quadrature='exact' is only supported for Q1/Q2 (degree <= 2); "
+            f"Q{deg} requires collocated GLL quadrature ('gll' or 'auto')"
+        )
+    return q
+
+
+@lru_cache(maxsize=16)
+def _gll_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """1D Gauss-Lobatto-Legendre nodes, weights, and differentiation matrix on ``[0, 1]``.
+
+    Returns ``(nodes, weights, D1)`` where ``D1[q, b] = dL_b/dxi(nodes[q])`` on ``[0, 1]``.
+    """
+    from numpy.polynomial.legendre import Legendre
+
+    deg = int(degree)
+    if deg < 1:
+        raise ValueError(f"Element degree must be >= 1, got {degree}")
+    if deg == 1:
+        nodes = np.array([0.0, 1.0], dtype=np.float64)
+        weights = np.array([0.5, 0.5], dtype=np.float64)
+        d1 = np.array([[-1.0, 1.0], [-1.0, 1.0]], dtype=np.float64)
+        return nodes, weights, d1
+
+    p_leg = Legendre.basis(deg)
+    interior = np.sort(p_leg.deriv().roots().real)
+    xi = np.concatenate(([-1.0], interior, [1.0]))
+    nodes = 0.5 * (1.0 + xi)
+    nodes[0] = 0.0
+    nodes[-1] = 1.0
+    p_vals = p_leg(xi)
+    weights = 1.0 / (deg * (deg + 1) * (p_vals**2))
+    # Enforce exact symmetry and unit sum
+    weights = 0.5 * (weights + weights[::-1])
+    weights /= float(np.sum(weights))
+
+    n1 = deg + 1
+    d1 = np.zeros((n1, n1), dtype=np.float64)
+    for q in range(n1):
+        for b in range(n1):
+            if q != b:
+                d1[q, b] = (p_vals[q] / p_vals[b]) / (nodes[q] - nodes[b])
+        d1[q, q] = -float(np.sum(d1[q]))
+    return nodes, weights, d1
+
+
 @lru_cache(maxsize=16)
 def _gll_reference_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """1D Gauss-Legendre weights and GLL Lagrange basis/derivatives on ``[0, 1]``."""
-    from numpy.polynomial.legendre import Legendre, leggauss
+    from numpy.polynomial.legendre import leggauss
 
-    if degree < 1:
-        raise ValueError(f"Element degree must be >= 1, got {degree}")
-    if degree == 1:
-        nodes = np.array([0.0, 1.0], dtype=float)
-    else:
-        interior = np.sort(Legendre.basis(degree).deriv().roots().real)
-        nodes = np.concatenate(([0.0], 0.5 * (1.0 + interior), [1.0]))
+    nodes, _, _ = _gll_1d(degree)
     xi_q, w_q = leggauss(degree + 1)
     tq = 0.5 * (1.0 + xi_q)
     wq = 0.5 * w_q
@@ -1048,15 +1104,19 @@ def _gll_reference_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _element_integrands(
-    hx: float, hy: float, degree: int
+    hx: float, hy: float, degree: int, *, quadrature: str = "exact"
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Quadrature weights, scalar shape values and strain operators on an ``hx × hy`` cell.
 
-    Uses tensor-product Gauss-Lobatto-Legendre (GLL) Lagrange nodes and
-    ``2 * degree + 1`` Gauss-Legendre quadrature on ``Q_p`` quadrilateral elements
-    using Gauss-Lobatto-Legendre nodal coordinates in pure NumPy.
+    Supports exact Gauss-Legendre integration (``quadrature='exact'``) and
+    collocated Gauss-Lobatto-Legendre spectral quadrature (``quadrature='gll'``).
     """
-    wq, basis, dbasis = _gll_reference_1d(int(degree))
+    quad = resolve_quadrature(degree, quadrature)
+    if quad == "gll":
+        _, wq, dbasis = _gll_1d(int(degree))
+        basis = np.eye(len(wq), dtype=float)
+    else:
+        wq, basis, dbasis = _gll_reference_1d(int(degree))
     nq1, n1 = basis.shape
     weights = np.outer(wq, wq).ravel() * (hx * hy)
     shape = np.einsum("ai,bj->abij", basis, basis).reshape(nq1 * nq1, n1 * n1)
@@ -1099,13 +1159,16 @@ def element_operator_bounds(
         Bounds of ``ρ(M_L⁻¹K)`` [rad²/s²] and ``ρ(M_L⁻¹C)`` [1/s].
     """
     degree = int(cfg.get("degree", 2))
+    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"))
     alpha = float(cfg.get("absorb_alpha") or 0.0)
     beta = float(cfg.get("absorb_beta") or 0.0)
     hx = layout.plate_length / layout.nx
     bound_k = bound_c = 0.0
     regions = summary["all_regions"]
     for region, ny in zip(regions, layout.ny_per_region, strict=True):
-        weights, shape, strain = _element_integrands(hx, region["thickness"] / ny, degree)
+        weights, shape, strain = _element_integrands(
+            hx, region["thickness"] / ny, degree, quadrature=quadrature
+        )
         if region.get("is_acoustic", False):
             factor = 1.0 / float(region["K"])
             mass_rows = factor * np.einsum("q,qi,qj->i", weights, shape, shape)
@@ -1140,9 +1203,10 @@ def explicit_time_step_estimate(
 ) -> float:
     """Pre-assembly explicit step from element bounds.
 
-    Uses ``CFL · R_RK4 / max(√B_K, B_C)`` for ``integrator="rk4"`` and the
-    Jury bound ``CFL · 2 / (hypot(√B_K, B_C / 2) + B_C / 2)`` for
-    ``integrator="central_diff"``.
+    Uses ``CFL · R_RK4 / max(√B_K, B_C)`` for ``integrator="rk4"``, the Jury
+    bound ``CFL · 2 / (hypot(√B_K, B_C / 2) + B_C / 2)`` for
+    ``integrator="central_diff"``, and ``CFL · 2√2 / √B_K`` for
+    ``integrator="rkl2_split"`` (damping handled unconditionally by RKL2).
 
     For elastic-only models this is a conservative certificate. Acoustic models
     require a coupled assembled check; this estimate has no stability guarantee.
@@ -1153,6 +1217,8 @@ def explicit_time_step_estimate(
         w0 = float(np.sqrt(max(0.0, bound_k)))
         denom = float(np.hypot(w0, 0.5 * bound_c) + 0.5 * bound_c)
         return float(cfg["CFL"]) * (2.0 / denom) if denom > 0.0 else float("inf")
+    if integrator == "rkl2_split":
+        return float(cfg["CFL"]) * strang_split_dt_limit(bound_k, 0.0)
     return float(cfg["CFL"]) * RK4_STABILITY_RADIUS / max(np.sqrt(bound_k), bound_c)
 
 
@@ -1258,6 +1324,7 @@ def preflight_estimate(
         }
     layout = compute_mesh_layout(cfg, summary)
     degree = int(cfg.get("degree", 2))
+    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"))
     dim = 2
     field_dofs = restricted_field_dof_counts(summary, layout, degree)
     ndofs_est = sum(field_dofs.values())
@@ -1267,10 +1334,10 @@ def preflight_estimate(
     requested_engine = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     requested_device = str(cfg.get("device", "auto")).lower().strip()
     precision = str(cfg.get("precision", "double")).lower().strip()
-    mf_eligible = degree in (1, 2)
+    mf_eligible = degree in (1, 2, 3, 4, 5)
     if stype == "implicit":
         engine_est = "scipy"
-        integrator = "newmark"
+        integrator = "generalized_alpha" if cfg.get("rho_inf") is not None else "newmark"
         step_bound = "not_applicable"
         effective_precision = "double"
     else:
@@ -1280,9 +1347,10 @@ def preflight_estimate(
         if requested_engine in ("csr", "matrix_free"):
             engine_est = requested_engine
         elif mf_eligible and (
-            requested_device.startswith("cuda")
+            degree >= 3
+            or requested_device.startswith("cuda")
             or step_bound == "certified"
-            or integrator == "central_diff"
+            or integrator in ("central_diff", "rkl2_split")
         ):
             engine_est = "matrix_free"
         else:
@@ -1303,7 +1371,9 @@ def preflight_estimate(
         cfl = float(cfg["CFL"])
         conservative_dt = explicit_time_step_estimate(cfg, summary, layout)
         integ_tag = (
-            "central_diff element bound" if integrator == "central_diff" else "element bound"
+            "central_diff element bound"
+            if integrator == "central_diff"
+            else ("rkl2_split element bound" if integrator == "rkl2_split" else "element bound")
         )
         if summary["has_acoustic"]:
             dt_status = "advisory_uncoupled_requires_assembled_check"
@@ -1311,7 +1381,11 @@ def preflight_estimate(
             dt_note = (
                 "advisory uncoupled central_diff estimate; coupled check required"
                 if integrator == "central_diff"
-                else "advisory uncoupled estimate; coupled assembly required"
+                else (
+                    "advisory uncoupled rkl2_split estimate; coupled check required"
+                    if integrator == "rkl2_split"
+                    else "advisory uncoupled estimate; coupled assembly required"
+                )
             )
             dt_caveat_warnings.append(
                 "Acoustic preflight omits interface coupling and does not certify explicit "
@@ -1411,6 +1485,7 @@ def preflight_estimate(
         "sensor_components_est": n_components,
         "engine_est": engine_est,
         "integrator": integrator,
+        "quadrature": quadrature,
         "step_bound": step_bound,
         "precision": effective_precision,
         "duration": layout.duration,
@@ -1445,7 +1520,10 @@ def preflight_estimate(
         )
         source_type = str(cfg.get("source_type") or "ricker")
         if stype == "implicit":
-            engine_desc = "scipy (Newmark-β SuperLU, double)"
+            if cfg.get("rho_inf") is not None:
+                engine_desc = f"scipy (Generalized-α ρ∞={float(cfg['rho_inf']):g}, SuperLU, double)"
+            else:
+                engine_desc = "scipy (Newmark-β SuperLU, double)"
         elif engine_est == "matrix_free":
             engine_desc = (
                 f"matrix_free ({integrator}, {step_bound}, {effective_precision}; "

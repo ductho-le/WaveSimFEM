@@ -107,12 +107,12 @@ def _group_x_columns(
         ex_r = (g_vtx // deg).astype(np.intp)
         ex_l = ex_r - 1
         groups.append((g_vtx, [(ex_l, deg, 0), (ex_r, 0, deg)]))
-    # 4. Q2 midpoints: gi % deg == 1 (touch 1 x-cell)
-    if deg == 2:
-        g_mid = x_cols[mid_mask & ((x_cols % deg) != 0)]
-        if len(g_mid):
-            ex_m = (g_mid // deg).astype(np.intp)
-            groups.append((g_mid, [(ex_m, 1, deg - 1)]))
+    # 4. Interior cell nodes: ax = 1 .. deg - 1 (each touches 1 x-cell)
+    for ax in range(1, deg):
+        g_int = x_cols[mid_mask & ((x_cols % deg) == ax)]
+        if len(g_int):
+            ex_m = (g_int // deg).astype(np.intp)
+            groups.append((g_int, [(ex_m, ax, deg - ax)]))
     return groups
 
 
@@ -129,13 +129,14 @@ def _distinct_x_columns(model: StructuredWaveModel, *, include_sponge: bool) -> 
         for ex in np.flatnonzero(model.col_has_gx):
             for a in range(deg + 1):
                 cols.add(int(ex * deg + a))
-    # Ensure at least one interior vertex and one interior midpoint (Q2)
+    # Ensure at least one interior vertex and every interior GLL offset (1 .. deg - 1)
     mid = Nx // 2
     vtx = mid - (mid % deg)
     if 0 <= vtx < Nx:
         cols.add(vtx)
-    if deg == 2 and vtx + 1 < Nx:
-        cols.add(vtx + 1)
+    for ax in range(1, deg):
+        if vtx + ax < Nx:
+            cols.add(vtx + ax)
     return np.array(sorted(cols), dtype=np.int32)
 
 
@@ -156,8 +157,9 @@ def _distinct_y_rows_solid(model: StructuredWaveModel, *, include_sponge: bool) 
         vtx = r0 + ((mid - r0) // deg) * deg
         if r0 <= vtx <= r1:
             rows.add(vtx)
-        if deg == 2 and vtx + 1 <= r1:
-            rows.add(vtx + 1)
+        for ay in range(1, deg):
+            if vtx + ay <= r1:
+                rows.add(vtx + ay)
     if include_sponge:
         for ey in np.flatnonzero(model.s_cell_has_gy):
             base = int(model.s_cell_node_base[ey])
@@ -183,8 +185,9 @@ def _distinct_y_rows_fluid(model: StructuredWaveModel, *, include_sponge: bool) 
         vtx = r0 + ((mid - r0) // deg) * deg
         if r0 <= vtx <= r1:
             rows.add(vtx)
-        if deg == 2 and vtx + 1 <= r1:
-            rows.add(vtx + 1)
+        for ay in range(1, deg):
+            if vtx + ay <= r1:
+                rows.add(vtx + ay)
     if include_sponge:
         for ey in np.flatnonzero(model.f_cell_has_gy):
             base = int(model.f_cell_node_base[ey])
@@ -206,7 +209,7 @@ def matrix_free_gershgorin_bounds(model: StructuredWaveModel) -> dict[str, float
     p1 = deg + 1
     sten = 2 * deg + 1
     nx, Nx, hx = model.nx, model.Nx, model.hx
-    _, _, m1, k1, g1 = _ref_1d_basis(deg)
+    _, _, m1, k1, g1 = _ref_1d_basis(deg, model.quadrature)
     alpha, beta = model.alpha_sp, model.beta_sp
 
     # --- Solid Ks & Ds bounds (vectorized over x-column groups) ---
@@ -622,14 +625,14 @@ def _element_spectral_bounds(model: StructuredWaveModel) -> tuple[float, float, 
     """
     ks = ds = kp = dp = 0.0
     hx = model.hx
-    _, gll, *_ = _ref_1d_basis(model.degree)
+    _, gll, *_ = _ref_1d_basis(model.degree, model.quadrature)
     lateral = int(np.any(model.col_has_gx))
     for rs in model.regions:
         if rs.is_fluid and not model.n_fluid_dofs:
             continue
         reg = rs.region
         hy = rs.hy
-        w, _, B = _element_integrands(hx, hy, model.degree)
+        w, _, B = _element_integrands(hx, hy, model.degree, quadrature=model.quadrature)
         m = hx * hy * np.outer(gll, gll).ravel()
         rows = slice(rs.cell_row_start, rs.cell_row_end)
         if rs.is_fluid:

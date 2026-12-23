@@ -161,11 +161,11 @@ def test_audit_hardenings_upfront_validation_hyphen_normalization_and_benchmark_
     assert "BatchedMatrixFreeCUDAExecutor" in mf.__all__
 
     # Upfront rejection in run_matrix_free_simulation must not create output_dir
-    out_q3 = tmp_path / "should_not_exist_q3"
-    cfg_q3 = _base_plate_cfg(out_q3, degree=3, nx=12, ny=2)
-    with pytest.raises(ValueError, match="1 or 2"):
-        mf.run_matrix_free_simulation(cfg_q3, device="cpu")
-    assert not out_q3.exists()
+    out_q6 = tmp_path / "should_not_exist_q6"
+    cfg_q6 = _base_plate_cfg(out_q6, degree=6, nx=12, ny=2)
+    with pytest.raises(ValueError, match=r"1\.\.5"):
+        mf.run_matrix_free_simulation(cfg_q6, device="cpu")
+    assert not out_q6.exists()
 
     # Hyphenated engine / integrator names must normalize consistently outside parse_and_resolve_config
     raw_ok = parse_and_resolve_config(

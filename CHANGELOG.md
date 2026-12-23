@@ -5,6 +5,29 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.4.0] — 2026-12-22 — High-order GLL spectral elements (Q1–Q5), Proposition 2 RKL2-split, Generalized-α
+
+### Added
+
+- **Structured collocated GLL spectral elements `Q1–Q5` (`mesh.degree: 1..5`, `mesh.quadrature: auto | exact | gll`, CLI `--degree`, `--quadrature`)**:
+  - `quadrature: auto` preserves bit-identical exact Gauss–Legendre `Q1/Q2` behavior and activates collocated Gauss–Lobatto–Legendre (GLL) spectral quadrature for `Q3–Q5` (explicit `quadrature: gll` also supported on `Q1/Q2`).
+  - Deterministic 4-color node-per-thread batched-cell CUDA kernels (`matrix_free/kernels/_sem_gll.py`) with full CUDA Graph capture for `rk4`, `central_diff`, horizontal-slab `LTS-RK4`, and `rkl2_split` across FP64 and FP32, matching pure-NumPy CPU and Kronecker CSR assembly (`sparse_ops.py`, including `assemble_region_basis`) to `< 1e-12`.
+  - Exact non-equidistant GLL nodal coordinates propagated through `node_coordinates`, `pres_field` Dirichlet lifting, and ParaView `.vtr` export, together with exact GLL element/Gershgorin/Slab-LTS stability certification across all interior offsets `1..p-1`.
+- **Proposition 2 monotonic pressure-impulse `Strang(RKL2, Wave-RK4, RKL2)` (`solver.integrator: rkl2_split`, CLI `--integrator rkl2_split`)**:
+  - Decouples stiff Kelvin–Voigt viscoelastic and stiffness-proportional sponge damping from the wave-speed CFL limit via odd-stage ($s \ge 3$) Meyer–Balsara–Aslam RKL2 damping half-steps bracketing an undamped coupled pressure-impulse Wave-RK4 core (`numerics.py`).
+  - Implemented across Matrix-Free CPU/CUDA Graphs (`exact` and `gll`) and CSR CPU/CUDA Graphs (structured and unstructured meshes), supporting all four `source_kind`s (with 4-point Gauss–Legendre half-step integrated fluid forcing), all four sensor observables, `fluid_energy`, and exact $\mathbf{H}_0$ initialization for nonzero `initial_p`.
+- **Implicit Chung–Hulbert Generalized-$\alpha$ (`solver.rho_inf: null | [0, 1]`, CLI `--rho-inf`)**:
+  - Adds tunable high-frequency numerical dissipation to `ImplicitNewmarkStepper` and `solve_implicit` while keeping `rho_inf: null` bit-identical (`0.0` diff) to classic consistent-mass Newmark-$\beta$, with symmetric equilibrated coupled factorization, exact $t + (1 - \alpha_f)\Delta t$ forcing, and exact nodal $t_{n+1}$ `acoustic_pressure` boundary evaluation.
+
+### Fixed
+
+- Guarded `DifferentiableWaveSolver` against non-`rk4` / implicit configurations with a clear `ValueError`, normalized `initial_p` inputs in Matrix-Free executors to accept both full-grid and free-DOF arrays with strict `free_p_mask` enforcement, and eliminated `__restrict__` pointer-aliasing UB on the final stage of GPU RKL2 kernels.
+
+### Verification
+
+- Verified locally on Windows x86_64 with NVIDIA RTX 3060 Ti (CuPy 14.2 + PyTorch + Gmsh): `ruff check` & `ruff format --check` clean (111 files), `tools/check_release.py --tag v1.4.0` clean, `python -m build` + `twine check --strict` clean, and full test suite green (`1,191 passed, 4 skipped, 0 failed`), including 57 new tests in `test_high_order_sem.py`, `test_rkl2_split.py`, and `test_generalized_alpha.py`.
+- Local RTX 3060 Ti benchmarks confirmed 3.37× wall-time speedup and 4.8× DOF reduction for `Q4 GLL` vs `Q2 exact` at ~0.11% waveform error, 2.60× speedup for `Q4 GLL + Slab LTS` on Case-08-scale coupled fluid–solid models, 4–18× speedups for `rkl2_split` under stiff damping, and >1,200× Nyquist ringing suppression at `rho_inf=0.5`.
+
 ## [1.3.1] — 2026-12-22 — PyTorch 2.x / CuPy 14 CUDA stream compatibility
 
 ### Fixed

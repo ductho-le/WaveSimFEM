@@ -57,6 +57,11 @@ solver:
   beta: 0.25
   gamma: 0.5
 
+  # Generalized-alpha spectral radius (implicit only): null selects Newmark-beta;
+  # [0, 1] selects Chung-Hulbert Generalized-alpha with controlled high-frequency
+  # numerical dissipation (omit or null beta and gamma when rho_inf is set).
+  rho_inf: null
+
   # Optional positive maximum step [s], replacing the automatic step request.
   # Explicit requests are checked against the assembled stability certificate;
   # an unstable request is rejected. Actual dt may shrink to align the time grid.
@@ -86,8 +91,8 @@ solver:
   engine: auto
 
   # rk4 is classical fourth-order Runge-Kutta. Matrix-free central_diff uses
-  # one RHS evaluation per step. It is second order without damping and can
-  # be first order with damping because it uses a lagged velocity.
+  # one RHS evaluation per step. rkl2_split uses Proposition 2 monotonic
+  # pressure-impulse Strang(RKL2, Wave-RK4, RKL2) to lift stiff damping CFL limits.
   integrator: rk4
 
   # Explicit spectral-bound method: gershgorin (default, row-sum) or
@@ -311,10 +316,13 @@ mesh:
   # Interior Gaussian sources require source_center (or both source_x and source_y).
   nx: 640                      # Active case: 140 mm total length / 640
   ny_per_region: [6]            # Six Q2 rows across the 1 mm plate
-  # Lagrange degree, 1 (Q1) or 2 (Q2, default).
-  # Start at 2. Higher degree adds DOFs and tightens explicit stability limits;
-  # changing degree does not change element counts.
+  # Lagrange / GLL spectral-element degree, 1..5 (Q1-Q5; default Q2).
+  # Start at 2, or use Q3-Q5 collocated GLL spectral elements for reduced phase
+  # dispersion per DOF. Changing degree does not change element counts.
   degree: 2
+  # Structured element quadrature: auto (exact GL for Q1/Q2, collocated GLL for
+  # Q3-Q5), exact (Q1/Q2 only), or gll (collocated GLL spectral elements Q1-Q5).
+  quadrature: auto
   # Positive analysis/accuracy band edge [Hz], null = 3*f_center.
   # Choose the highest meaningful source/mode frequency, not just the source peak.
   # Controls implicit dt, automatic sampling and sizing estimates, NOT mesh counts

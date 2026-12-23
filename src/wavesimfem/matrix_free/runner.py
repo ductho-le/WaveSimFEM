@@ -30,7 +30,11 @@ from wavesimfem.matrix_free.bounds import (
 from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
 from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
 from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
-from wavesimfem.numerics import normalize_step_bound
+from wavesimfem.numerics import (
+    normalize_step_bound,
+    rkl2_stage_count,
+    strang_split_dt_limit,
+)
 from wavesimfem.reporting import log, warn
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
@@ -75,11 +79,13 @@ def solve_matrix_free(
     dev = _resolve_mf_device(cfg, device, quiet=quiet)
     precision = _normalize_precision(str(cfg.get("precision", "double")))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
-    if integrator not in ("rk4", "central_diff"):
-        raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
+    if integrator not in ("rk4", "central_diff", "rkl2_split"):
+        raise ValueError(
+            f"Unknown integrator {integrator!r}; choose 'rk4', 'central_diff', or 'rkl2_split'"
+        )
     step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
-    if subcycling != "off" and integrator == "central_diff":
+    if subcycling != "off" and integrator != "rk4":
         raise ValueError("solver.subcycling is only supported with integrator='rk4'")
     record_energy = bool(cfg.get("record_energy", True))
     cuda_graphs = bool(cfg.get("cuda_graphs", True))
@@ -112,6 +118,10 @@ def solve_matrix_free(
         dt_limit = float(slab_part.dt_coarse_limit)
     elif integrator == "central_diff":
         dt_limit = _central_diff_dt_limit(bounds, coupled=bool(model.field_layout))
+    elif integrator == "rkl2_split":
+        dt_limit = strang_split_dt_limit(
+            bounds["stiffness"], bounds["coupling"] if model.field_layout else 0.0
+        )
     else:
         dt_limit = float(bounds["dt_limit"])
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
@@ -119,12 +129,23 @@ def solve_matrix_free(
         integ_label = (
             "LTS-RK4"
             if slab_part is not None
-            else ("central-difference" if integrator == "central_diff" else "RK4")
+            else (
+                "central-difference"
+                if integrator == "central_diff"
+                else ("RKL2-split" if integrator == "rkl2_split" else "RK4")
+            )
         )
         raise ValueError(
             f"Requested dt={requested_dt:g} exceeds the {integ_label} stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
+    s_solid = 0
+    s_fluid = 0
+    if integrator == "rkl2_split":
+        if model.Ny_s > 0 and model.solid_has_damping:
+            s_solid = rkl2_stage_count(dt_val, bounds["damping_solid"])
+        if model.Ny_f > 0 and model.fluid_has_damping:
+            s_fluid = rkl2_stage_count(dt_val, bounds["damping_fluid"])
     setup_seconds = pytime.perf_counter() - t_setup
 
     omega_max = math.sqrt(bounds["stiffness"])
@@ -147,17 +168,30 @@ def solve_matrix_free(
             log(f"  Frequency upper bound ({step_bound}) = {omega_max:.2e} rad/s")
             log(f"  Damping spectral bound = {damping_bound:.2e} 1/s")
             lim_label = (
-                "CD2 stability limit  " if integrator == "central_diff" else "RK4 stability limit  "
+                "CD2 stability limit  "
+                if integrator == "central_diff"
+                else (
+                    "RKL2-split dt limit  "
+                    if integrator == "rkl2_split"
+                    else "RK4 stability limit  "
+                )
             )
             log(f"  {lim_label} = {fmt_time(dt_limit)}")
             step_control = f"user dt={fmt_time(cfg['dt'])}" if cfg["dt"] else f"CFL={cfg['CFL']}"
             log(f"  Δt ({step_control}) = {fmt_time(dt_val)}")
-        if omega_max > 0.0 and damping_bound > DAMPING_LIMITED_RATIO * omega_max:
+        if (
+            integrator != "rkl2_split"
+            and omega_max > 0.0
+            and damping_bound > DAMPING_LIMITED_RATIO * omega_max
+        ):
             warn(
                 f"Damping limits the explicit step {damping_bound / omega_max:.0f}x below "
                 "the wave-speed limit. Reduce absorbing_boundaries.beta (stiffness-"
-                "proportional sponge damping) or viscous Cv, or use the implicit solver."
+                "proportional sponge damping) or viscous Cv, use integrator='rkl2_split', "
+                "or use the implicit solver."
             )
+        if integrator == "rkl2_split":
+            log(f"  Strang(RKL2, Wave-RK4, RKL2): stages s_solid={s_solid}, s_fluid={s_fluid}")
         if slab_part is not None:
             log(
                 f"  Slab LTS-RK4: p={slab_part.p}, coarse_rows={slab_part.n_coarse_rows}, "
@@ -165,7 +199,13 @@ def solve_matrix_free(
                 f"est_work_reduction={slab_part.work_reduction:.2f}x"
             )
         log(f"  Time step: {dt_val:.6g} s; steps: {n_steps}; record stride: {stride}")
-        integ_banner = f"LTS-RK4 p={slab_part.p}" if slab_part is not None else integrator
+        integ_banner = (
+            f"LTS-RK4 p={slab_part.p}"
+            if slab_part is not None
+            else (
+                f"RKL2-split s=({s_solid},{s_fluid})" if integrator == "rkl2_split" else integrator
+            )
+        )
         log(
             f"\n{'═' * 58}\n  Starting MATRIX-FREE EXPLICIT ({integ_banner}) time-stepping on "
             f"{dev.summary()} ({n_steps} steps)\n{'═' * 58}"
@@ -197,6 +237,9 @@ def solve_matrix_free(
                 dt_val, n_steps, stride, slab_part, **run_kwargs
             )
         else:
+            if integrator == "rkl2_split":
+                run_kwargs["s_solid"] = s_solid
+                run_kwargs["s_fluid"] = s_fluid
             times, raw_histories, fluid_energy, loop_seconds = executor.run(
                 dt_val, n_steps, stride, integrator=integrator, **run_kwargs
             )
@@ -208,11 +251,16 @@ def solve_matrix_free(
         "integrator": (
             "LTS-RK4"
             if slab_part is not None
-            else ("central_diff" if integrator == "central_diff" else "RK4")
+            else (
+                "central_diff"
+                if integrator == "central_diff"
+                else ("RKL2-split" if integrator == "rkl2_split" else "RK4")
+            )
         ),
         "engine": executor.engine_name,
         "device": dev.device,
         "precision": executor.dtype.name,
+        "quadrature": model.quadrature,
         "step_bound": step_bound,
         "cuda_graphs": bool(executor.used_cuda_graphs),
         "record_energy": record_energy,
@@ -221,6 +269,9 @@ def solve_matrix_free(
         "dt_limit": dt_limit,
         "sample_stride": stride,
     }
+    if integrator == "rkl2_split":
+        runtime["rkl2_stages_solid"] = int(s_solid)
+        runtime["rkl2_stages_fluid"] = int(s_fluid)
     if slab_part is not None:
         runtime["subcycling_ratio"] = int(slab_part.p)
         runtime["lts_coarse_rows"] = int(slab_part.n_coarse_rows)
@@ -254,9 +305,9 @@ def run_matrix_free_simulation(
         raise ValueError("engine='matrix_free' supports structured layered meshes only")
     if cfg_dict["solver_type"] != "explicit":
         raise ValueError("engine='matrix_free' supports solver.type='explicit' only")
-    if int(cfg_dict["degree"]) not in (1, 2):
+    if int(cfg_dict["degree"]) not in (1, 2, 3, 4, 5):
         raise ValueError(
-            f"engine='matrix_free' supports Q1 and Q2 elements (degree 1 or 2); "
+            f"engine='matrix_free' supports Q1-Q5 elements (degree 1..5); "
             f"got degree={int(cfg_dict['degree'])}"
         )
     dev = _resolve_mf_device(cfg_dict, device)

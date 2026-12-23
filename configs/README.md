@@ -45,12 +45,14 @@ Physical Groups or CAD entity tags. CAD `mesh.region_surfaces` and
 `mesh.boundary_curves` map original entity tags to material/boundary names;
 `physical_tag` is a Physical Group identifier, not a CAD entity tag.
 
-Unstructured explicit runs use CPU/CuPy CSR RK4 (with fused sparse CUDA Graphs
-and optional 2-level `solver.subcycling` `LTS-RK4`); implicit runs use CPU Newmark.
-Matrix-free integration, central differences, and concurrent matrix-free batched
-sweeps are structured-grid features (with optional horizontal-slab `LTS-RK4` via
+Unstructured explicit runs use CPU/CuPy CSR RK4 (with fused sparse CUDA Graphs,
+optional Proposition 2 `integrator: rkl2_split` for stiff damping, and optional
+2-level `solver.subcycling` `LTS-RK4` with `rk4`); implicit runs use CPU Newmark
+or Generalized-α (`solver.rho_inf`).
+Matrix-free integration (`Q1–Q5`), central differences, and concurrent matrix-free batched
+sweeps (`Q1/Q2` RK4/CD2) are structured-grid features (with optional horizontal-slab `LTS-RK4` via
 `solver.subcycling`). Use degree 1 or 2 with homogeneous Tri3/Tri6/Tri7 or
-Quad4/Quad9 cells. Do not use row-sum mass lumping for Tri6; select `lumping: cjt`
+Quad4/Quad9 cells on irregular domains. Do not use row-sum mass lumping for Tri6; select `lumping: cjt`
 with `element_type: triangle` and `degree: 2` for bubble-enriched `Tri7` mass lumping.
 
 Use point/line/circle/arc receivers and analyze their `.npz` histories in Python;
@@ -305,7 +307,12 @@ wavesim -c configs/01_plate_aluminum_lamb.yaml \
 
 ### Spatial discretisation
 
-All configurations use quadratic quadrilateral elements (Q2). `nx` is the number
+The bundled examples default to quadratic quadrilateral elements (`mesh.degree: 2`).
+Structured layered meshes support polynomial degrees `1..5` (`Q1–Q5`, CLI `--degree`)
+and `mesh.quadrature: auto | exact | gll` (CLI `--quadrature`): `auto` selects exact
+Gauss–Legendre quadrature for `Q1/Q2` and collocated Gauss–Lobatto–Legendre (GLL)
+spectral elements for `Q3–Q5` (reducing DOF counts and numerical dispersion substantially
+at high frequencies). `nx` is the number
 of elements across the entire horizontal domain, including both lateral sponges.
 `ny_per_region` lists element counts bottom-to-top: substrate, finite layers, and
 superstrate where present. Sponge depths do not create additional regions.
@@ -337,14 +344,21 @@ the desired spacing, for example `nx = ceil(Lx / dx)`.
 The explicit examples use lumped-mass RK4 with `CFL: 0.8`. CFL is a fraction of
 the assembled stiffness/damping stability certificate, not simply `c * dt / dx`.
 The final step also depends on time-grid and sampling alignment. Halve CFL or a
-specified `dt` to assess temporal sensitivity.
+specified `dt` to assess temporal sensitivity. For stiff Kelvin–Voigt viscoelasticity
+or strong stiffness-proportional sponge damping (`absorbing_boundaries.beta`), set
+`solver.integrator: rkl2_split` (CLI `--integrator rkl2_split`) to use Proposition 2
+pressure-impulse `Strang(RKL2, Wave-RK4, RKL2)` splitting, which steps at the
+undamped wave-speed CFL limit (incompatible with `solver.subcycling`).
 
 Example 02 uses explicit RK4 for the elastic CFRP laminate. Refine the cells
 through each ply and reduce the time step independently when comparing its
 anisotropic dispersion with a layered reference. Implicit Newmark remains
 available for separate studies, with average-acceleration defaults
-`beta: 0.25` and `gamma: 0.5`. Compare 40 and 80 steps per period to assess
-temporal sensitivity; unconditional stability does not establish accuracy.
+`beta: 0.25` and `gamma: 0.5`; set `solver.rho_inf` in `[0, 1]` (CLI `--rho-inf`,
+for example `0.8` or `0.5`) to enable Chung–Hulbert Generalized-α high-frequency
+dissipation while keeping `beta` and `gamma` unset (`null`). Compare 40 and 80
+steps per period to assess temporal sensitivity; unconditional stability does not
+establish accuracy.
 
 ### Frequency band and duration
 

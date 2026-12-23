@@ -224,6 +224,18 @@ class DifferentiableWaveSolver:
 
         self.model = model
         self.cfg = model.cfg
+        # shortcut: DifferentiableWaveSolver implements single-rate explicit RK4 adjoint only
+        solver_type = str(self.cfg.get("solver_type", "explicit")).lower().strip()
+        if solver_type != "explicit":
+            raise ValueError(
+                f"DifferentiableWaveSolver requires solver.type='explicit', got {solver_type!r}"
+            )
+        integrator = str(self.cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        if integrator != "rk4":
+            raise ValueError(
+                f"DifferentiableWaveSolver supports explicit integrator='rk4' only, "
+                f"got {integrator!r}"
+            )
         self.precision = str(precision).lower().strip()
         self.out_of_box_mode = out_of_box_mode
         self.step_bound = step_bound

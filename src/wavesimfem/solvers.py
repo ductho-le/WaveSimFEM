@@ -41,16 +41,22 @@ from wavesimfem.materials import (
     AUTO_SAMPLES_PER_MESH_PERIOD,
     MIN_POSTPROCESS_SAMPLES,
     preflight_estimate,
+    resolve_quadrature,
     sampled_time_grid,
     structure_from_config,
 )
 from wavesimfem.matrix_free.model import StructuredWaveModel, build_matrix_free_model
 from wavesimfem.matrix_free.runner import solve_matrix_free
-from wavesimfem.numerics import normalize_step_bound
+from wavesimfem.numerics import (
+    normalize_step_bound,
+    rkl2_stage_count,
+    strang_split_dt_limit,
+)
 from wavesimfem.reporting import format_banner_box, log, print_structure_table, warn
 from wavesimfem.solvers_gpu import (
     integrate_coupled_explicit_rk4,
     integrate_coupled_explicit_rk4_lts,
+    integrate_coupled_rkl2_split,
     integrate_explicit_rk4,
     make_backend,
 )
@@ -128,9 +134,9 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
             raise ValueError(
                 f"engine '{requested}' applies to explicit runs only; implicit runs use SciPy Newmark."
             )
-        if integrator == "central_diff":
+        if integrator in ("central_diff", "rkl2_split"):
             raise ValueError(
-                "integrator='central_diff' applies to explicit runs only; implicit runs use Newmark."
+                f"integrator='{integrator}' applies to explicit runs only; implicit runs use Newmark / Generalized-alpha."
             )
         if step_bound == "certified":
             raise ValueError(
@@ -141,9 +147,9 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
                 "solver.subcycling applies to explicit RK4 runs only; implicit runs use Newmark."
             )
         return "scipy"
-    if subcycling != "off" and integrator == "central_diff":
+    if subcycling != "off" and integrator != "rk4":
         raise ValueError(
-            "solver.subcycling requires integrator='rk4' (not supported with 'central_diff')."
+            f"solver.subcycling requires integrator='rk4' (not supported with '{integrator}')."
         )
     if is_unstructured:
         if requested == "matrix_free":
@@ -154,7 +160,7 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
         if integrator == "central_diff":
             raise ValueError(
                 "integrator='central_diff' is currently supported on layered matrix_free runs; "
-                "use integrator='rk4' for unstructured meshes."
+                "use integrator='rk4' or 'rkl2_split' for unstructured meshes."
             )
         return "csr"
     if requested == "csr":
@@ -169,10 +175,16 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
         raise ValueError(
             f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
         )
-    # requested == "auto": matrix-free on CUDA GPUs, certified bounds, or central_diff;
-    # compiled-C++ pure-SciPy CSR on CPU for default RK4 + Gershgorin.
+    # requested == "auto": matrix-free on CUDA GPUs, Q3-Q5 / collocated GLL, certified bounds,
+    # central_diff, or rkl2_split; compiled-C++ pure-SciPy CSR on CPU for default Q1/Q2 RK4 + Gershgorin.
+    deg = int(cfg.get("degree", 2))
+    quad = resolve_quadrature(deg, cfg.get("quadrature", "auto"))
     if device is not None and (
-        device.is_gpu or step_bound == "certified" or integrator == "central_diff"
+        device.is_gpu
+        or deg >= 3
+        or quad == "gll"
+        or step_bound == "certified"
+        or integrator in ("central_diff", "rkl2_split")
     ):
         return "matrix_free"
     return "csr"
@@ -227,8 +239,12 @@ def solve_explicit_csr(
     subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
     if integrator == "central_diff":
         raise ValueError(
-            "engine='csr' supports RK4 only; use engine='matrix_free' or 'auto' for integrator='central_diff'."
+            "engine='csr' supports RK4 and rkl2_split only; use engine='matrix_free' or 'auto' for integrator='central_diff'."
         )
+    if integrator not in ("rk4", "rkl2_split"):
+        raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'rkl2_split'")
+    if subcycling != "off" and integrator != "rk4":
+        raise ValueError("solver.subcycling is only supported with integrator='rk4'")
     if step_bound == "certified" and not is_unstruct:
         raise ValueError(
             "engine='csr' uses Gershgorin bounds only on layered grids; use engine='matrix_free' "
@@ -269,15 +285,28 @@ def solve_explicit_csr(
                 "falling back to single-rate RK4."
             )
 
-    dt_limit = (
-        float(lts_part.dt_coarse_limit) if lts_part is not None else float(bounds["dt_limit"])
-    )
+    if lts_part is not None:
+        dt_limit = float(lts_part.dt_coarse_limit)
+    elif integrator == "rkl2_split":
+        dt_limit = strang_split_dt_limit(
+            bounds["stiffness"], bounds["coupling"] if model.field_layout else 0.0
+        )
+    else:
+        dt_limit = float(bounds["dt_limit"])
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
+        integ_label = "RKL2-split" if integrator == "rkl2_split" else "RK4"
         raise ValueError(
-            f"Requested dt={requested_dt:g} exceeds the RK4 stability limit {dt_limit:g}"
+            f"Requested dt={requested_dt:g} exceeds the {integ_label} stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
+    s_solid = 0
+    s_fluid = 0
+    if integrator == "rkl2_split":
+        if sparse_ops.n_solid_dofs > 0 and sparse_ops.D_s.nnz > 0:
+            s_solid = rkl2_stage_count(dt_val, bounds["damping_solid"])
+        if sparse_ops.n_fluid_dofs > 0 and sparse_ops.D_p.nnz > 0:
+            s_fluid = rkl2_stage_count(dt_val, bounds["damping_fluid"])
     setup_seconds = pytime.perf_counter() - t_setup
 
     omega_max = math.sqrt(bounds["stiffness"])
@@ -299,22 +328,36 @@ def solve_explicit_csr(
         else:
             log(f"  Frequency upper bound = {omega_max:.2e} rad/s")
             log(f"  Damping spectral bound = {damping_bound:.2e} 1/s")
-            log(f"  RK4 stability limit   = {fmt_time(dt_limit)}")
+            lim_label = (
+                "RKL2-split dt limit   " if integrator == "rkl2_split" else "RK4 stability limit   "
+            )
+            log(f"  {lim_label}= {fmt_time(dt_limit)}")
             step_control = f"user dt={fmt_time(cfg['dt'])}" if cfg["dt"] else f"CFL={cfg['CFL']}"
             log(f"  Δt ({step_control}) = {fmt_time(dt_val)}")
-        if omega_max > 0.0 and damping_bound > DAMPING_LIMITED_RATIO * omega_max:
+        if (
+            integrator != "rkl2_split"
+            and omega_max > 0.0
+            and damping_bound > DAMPING_LIMITED_RATIO * omega_max
+        ):
             warn(
                 f"Damping limits the explicit step {damping_bound / omega_max:.0f}x below "
                 "the wave-speed limit. Reduce absorbing_boundaries.beta (stiffness-"
-                "proportional sponge damping) or viscous Cv, or use the implicit solver."
+                "proportional sponge damping) or viscous Cv, use integrator='rkl2_split', "
+                "or use the implicit solver."
             )
+        if integrator == "rkl2_split":
+            log(f"  Strang(RKL2, Wave-RK4, RKL2): stages s_solid={s_solid}, s_fluid={s_fluid}")
         if lts_part is not None:
             log(
                 f"  CSR LTS-RK4: p={lts_part.p}, coarse_dofs={lts_part.n_coarse}, "
                 f"fine_dofs={lts_part.n_fine}, est_work_reduction={lts_part.work_reduction:.2f}x"
             )
         log(f"  Time step: {dt_val:.6g} s; steps: {n_steps}; record stride: {stride}")
-        integ_banner = f"LTS-RK4 p={lts_part.p}" if lts_part is not None else "RK4"
+        integ_banner = (
+            f"LTS-RK4 p={lts_part.p}"
+            if lts_part is not None
+            else (f"RKL2-split s=({s_solid},{s_fluid})" if integrator == "rkl2_split" else "RK4")
+        )
         log(
             f"\n{'═' * 58}\n  Starting EXPLICIT CSR ({integ_banner}) time-stepping on "
             f"{dev.summary()} ({n_steps} steps)\n{'═' * 58}"
@@ -333,6 +376,56 @@ def solve_explicit_csr(
             out_dir = cfg.get("output_dir") or "results_wavesim_explicit"
             writer_cls = UnstructuredVTKWriter if is_unstruct else StructuredVTKWriter
             active_vtk = vtk_stack.enter_context(writer_cls(out_dir, model))
+
+        if integrator == "rkl2_split":
+            res_c = integrate_coupled_rkl2_split(
+                sparse_ops,
+                dt_val,
+                n_steps,
+                backend,
+                s_solid=s_solid,
+                s_fluid=s_fluid,
+                sample_every=stride,
+                save_every=save_every,
+                record_energy=record_energy,
+                history_store=history_store,
+                vtk_writer=active_vtk,
+                report_interval=report_every,
+                log_func=None if quiet else log,
+                history_chunk_bytes=_storage.HISTORY_CHUNK_BYTES,
+                cuda_graphs=bool(cfg.get("cuda_graphs", True)),
+            )
+            if (
+                not all(all_finite_history(h) for h in res_c.histories)
+                or not np.isfinite(res_c.fluid_energy).all()
+            ):
+                raise FloatingPointError("Non-finite CSR RKL2-split sensor histories")
+            return package_solve_result(
+                model,
+                times=res_c.times,
+                histories=res_c.histories,
+                dt=dt_val,
+                n_steps=n_steps,
+                setup_seconds=setup_seconds,
+                loop_seconds=res_c.loop_seconds,
+                runtime={
+                    "integrator": "RKL2-split",
+                    "engine": backend.name,
+                    "device": dev.device,
+                    "precision": backend.dtype.name,
+                    "step_bound": step_bound,
+                    "cuda_graphs": bool(res_c.used_cuda_graphs),
+                    "record_energy": record_energy,
+                    "rkl2_stages_solid": int(s_solid),
+                    "rkl2_stages_fluid": int(s_fluid),
+                    "stiffness_bound": float(bounds["stiffness"]),
+                    "damping_bound": float(bounds["damping"]),
+                    "dt_limit": dt_limit,
+                    "sample_stride": stride,
+                },
+                fluid_energy=res_c.fluid_energy,
+                coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
+            )
 
         if lts_part is not None:
             res_c = integrate_coupled_explicit_rk4_lts(
@@ -620,7 +713,12 @@ def run_simulation(
     with HistoryStore(resolved["history_storage"], directory=out_dir) as histories:
         if stype == "implicit":
             result = solve_implicit(model, history_store=histories)
-            label = "IMPLICIT, SciPy Newmark" + (", acoustic" if model.field_layout else "")
+            imp_name = (
+                "SciPy Generalized-alpha"
+                if resolved.get("rho_inf") is not None
+                else "SciPy Newmark"
+            )
+            label = f"IMPLICIT, {imp_name}" + (", acoustic" if model.field_layout else "")
             setup_label = "Assembly / setup "
         elif engine == "matrix_free":
             result = solve_matrix_free(model, device=device, history_store=histories)

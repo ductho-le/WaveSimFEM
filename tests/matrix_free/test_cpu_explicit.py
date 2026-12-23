@@ -210,11 +210,11 @@ def test_engine_and_option_validation_errors(tmp_path):
     with pytest.raises(ValueError, match="explicit runs only"):
         run_simulation(cfg=cfg_imp)
 
-    # Degree 3 rejected globally (Q1 and Q2 only)
-    cfg_q3 = _base_plate_cfg(tmp_path / "q3", degree=3)
-    cfg_q3.update(engine="matrix_free")
-    with pytest.raises(ValueError, match="1 or 2"):
-        run_simulation(cfg=cfg_q3)
+    # Degree 6 rejected globally (Q1-Q5 only)
+    cfg_q6 = _base_plate_cfg(tmp_path / "q6", degree=6)
+    cfg_q6.update(engine="matrix_free")
+    with pytest.raises(ValueError, match=r"1\.\.5"):
+        run_simulation(cfg=cfg_q6)
 
     # write_vtk=True is natively supported by engine="matrix_free"
     cfg_vtk = _base_plate_cfg(tmp_path / "vtk", degree=2, nx=8, ny=2)
@@ -427,7 +427,9 @@ def test_bottom_and_right_solid_traction_match_csr(tmp_path, source_boundary):
 
 def test_central_diff_config_validation_and_cpu_second_order_convergence(tmp_path):
     # Invalid integrator name rejected at config parse time
-    with pytest.raises(ValueError, match="integrator must be 'rk4' or 'central_diff'"):
+    with pytest.raises(
+        ValueError, match="integrator must be 'rk4', 'central_diff', or 'rkl2_split'"
+    ):
         parse_and_resolve_config(
             custom_cfg={**_base_plate_cfg(tmp_path, degree=2), "integrator": "euler"}
         )
@@ -505,7 +507,7 @@ def test_audit_batch_c_validation_dispatch_and_cli(tmp_path):
         ({"solver_type": "implicit", "step_bound": "lanczos"}, "explicit runs only"),
         ({"engine": "csr", "integrator": "central_diff"}, "engine='matrix_free'"),
         ({"engine": "csr", "step_bound": "lanczos"}, "engine='matrix_free'"),
-        ({"engine": "matrix_free", "degree": 3}, "1 or 2"),
+        ({"engine": "matrix_free", "degree": 6}, r"1\.\.5"),
         ({"engine": "petsc"}, "engine must be"),
     ):
         with pytest.raises(ValueError, match=pat):
@@ -552,7 +554,7 @@ def test_solve_explicit_csr_rejects_central_diff_and_lanczos(tmp_path):
     )
     prob_s = build_problem(cfg_s)
     prob_s.cfg["integrator"] = "central_diff"
-    with pytest.raises(ValueError, match="RK4 only"):
+    with pytest.raises(ValueError, match="RK4 and rkl2_split only"):
         solve_explicit_csr(prob_s, device=CPU_DEVICE)
     prob_s.cfg["integrator"] = "rk4"
     prob_s.cfg["step_bound"] = "lanczos"

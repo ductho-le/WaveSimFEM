@@ -158,7 +158,7 @@ def test_hierarchical_device_and_precision_are_honoured():
         ("sensors__n_sensors", 3.5, "n_sensors"),
         ("sensors__sensor_y", 0.5, "sensor_y"),
         ("mesh__degree", 0, "degree"),
-        ("mesh__degree", 3, "degree"),
+        ("mesh__degree", 6, "degree"),
         ("mesh__degree", True, "degree"),
         ("excitation__source_x", 10.0, "source_x"),
         ("postprocess__f_max_disp_MHz", -1.0, "postprocess.f_max"),

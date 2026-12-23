@@ -788,4 +788,210 @@ __global__ void zero_energy_row_kernel(
     }
 }
 
+#if !BATCHED
+// ---------------------------------------------------------------------------
+// Proposition 2 Strang(RKL2, Wave-RK4, RKL2) Nodal Helpers for Exact-GL Q1/Q2
+// ---------------------------------------------------------------------------
+// Y_out may alias Y_0 on the final RKL2 stage (j == s); omit __restrict__ on that pair.
+__global__ void rkl2_axpby_kernel(
+    const REAL* Y_0,
+    REAL* __restrict__ L_0,
+    const REAL* __restrict__ Y_jm1,
+    const REAL* __restrict__ Y_jm2,
+    const REAL* __restrict__ DY_cur,
+    REAL* Y_out,
+    int is_first_stage,
+    REAL mu_j, REAL nu_j, REAL c_y0, REAL c_lcur, REAL c_l0,
+    size_t n
+) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    if (idx >= n) return;
+    const REAL l_cur = -DY_cur[idx];
+    if (is_first_stage) {
+        L_0[idx] = l_cur;
+        Y_out[idx] = Y_0[idx] + c_lcur * l_cur;
+    } else {
+        Y_out[idx] = mu_j * Y_jm1[idx] + nu_j * Y_jm2[idx] + c_y0 * Y_0[idx]
+            + c_lcur * l_cur + c_l0 * L_0[idx];
+    }
+}
+
+__global__ void wave_rk4_solid_update_exact(
+    REAL* __restrict__ U1_base, REAL* __restrict__ U2_base,
+    REAL* __restrict__ V1_base, REAL* __restrict__ V2_base,
+    const REAL* __restrict__ U1_in, const REAL* __restrict__ U2_in,
+    const REAL* __restrict__ V1_in, const REAL* __restrict__ V2_in,
+    REAL* __restrict__ U1_out, REAL* __restrict__ U2_out,
+    REAL* __restrict__ V1_out, REAL* __restrict__ V2_out,
+    REAL* __restrict__ acc_u1, REAL* __restrict__ acc_u2,
+    REAL* __restrict__ acc_v1, REAL* __restrict__ acc_v2,
+    const REAL* __restrict__ KU1, const REAL* __restrict__ KU2,
+    const REAL* __restrict__ P_in,
+    const REAL* __restrict__ load_u1,
+    const REAL* __restrict__ load_u2,
+    int load_row_lo, int load_row_hi,
+    const REAL* __restrict__ src_table,
+    const int* __restrict__ d_step,
+    int step_offset, int src_stride_terms,
+    int stage_idx, REAL dt,
+    int Nx, int Ny_s, int nx, REAL hx,
+    const REAL* __restrict__ inv_sqrt_wx,
+    const REAL* __restrict__ inv_sqrt_wy_s,
+    const REAL* __restrict__ inv_sqrt_wy_p,
+    const int* __restrict__ s_iface_frow,
+    const REAL* __restrict__ s_iface_sign
+) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t n = (size_t)Ny_s * (size_t)Nx;
+    if (idx >= n) return;
+    const int gj = (int)(idx / (size_t)Nx);
+    const int gi = (int)(idx - (size_t)gj * (size_t)Nx);
+
+    REAL a1 = -KU1[idx];
+    REAL a2 = -KU2[idx];
+#if HAS_IFACE
+    if (P_in != 0) {
+        const int frow = s_iface_frow[gj];
+        if (frow >= 0) {
+            const REAL c_p = s_iface_sign[gj] * contract_1d_x_row(
+                P_in + (size_t)frow * (size_t)Nx, inv_sqrt_wx, inv_sqrt_wy_p[frow], gi, Nx, nx, hx
+            );
+            a2 -= c_p * (inv_sqrt_wx[gi] * inv_sqrt_wy_s[gj]);
+        }
+    }
+#endif
+    if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
+        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const REAL sf = src_table[s_base + 0];
+        if (sf != (REAL)0.0) {
+            const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
+            if (load_u1 != 0) a1 += sf * load_u1[loff];
+            if (load_u2 != 0) a2 += sf * load_u2[loff];
+        }
+    }
+
+    const REAL v1s = V1_in[idx];
+    const REAL v2s = V2_in[idx];
+    if (stage_idx == 0) {
+        acc_u1[idx] = v1s; acc_u2[idx] = v2s;
+        acc_v1[idx] = a1;  acc_v2[idx] = a2;
+        const REAL h = (REAL)0.5 * dt;
+        U1_out[idx] = U1_in[idx] + h * v1s;
+        U2_out[idx] = U2_in[idx] + h * v2s;
+        V1_out[idx] = v1s + h * a1;
+        V2_out[idx] = v2s + h * a2;
+    } else if (stage_idx == 1) {
+        acc_u1[idx] += (REAL)2.0 * v1s; acc_u2[idx] += (REAL)2.0 * v2s;
+        acc_v1[idx] += (REAL)2.0 * a1;  acc_v2[idx] += (REAL)2.0 * a2;
+        const REAL h = (REAL)0.5 * dt;
+        U1_out[idx] = U1_base[idx] + h * v1s;
+        U2_out[idx] = U2_base[idx] + h * v2s;
+        V1_out[idx] = V1_base[idx] + h * a1;
+        V2_out[idx] = V2_base[idx] + h * a2;
+    } else if (stage_idx == 2) {
+        acc_u1[idx] += (REAL)2.0 * v1s; acc_u2[idx] += (REAL)2.0 * v2s;
+        acc_v1[idx] += (REAL)2.0 * a1;  acc_v2[idx] += (REAL)2.0 * a2;
+        U1_out[idx] = U1_base[idx] + dt * v1s;
+        U2_out[idx] = U2_base[idx] + dt * v2s;
+        V1_out[idx] = V1_base[idx] + dt * a1;
+        V2_out[idx] = V2_base[idx] + dt * a2;
+    } else {
+        const REAL c6 = dt / (REAL)6.0;
+        U1_base[idx] += c6 * (acc_u1[idx] + v1s);
+        U2_base[idx] += c6 * (acc_u2[idx] + v2s);
+        V1_base[idx] += c6 * (acc_v1[idx] + a1);
+        V2_base[idx] += c6 * (acc_v2[idx] + a2);
+    }
+}
+
+__global__ void wave_rk4_fluid_update_exact(
+    REAL* __restrict__ Z_base, REAL* __restrict__ P_base,
+    const REAL* __restrict__ Z_in, const REAL* __restrict__ P_in,
+    REAL* __restrict__ Z_out, REAL* __restrict__ P_out,
+    REAL* __restrict__ acc_z, REAL* __restrict__ acc_p,
+    const REAL* __restrict__ KZ,
+    const REAL* __restrict__ V2_in,
+    const REAL* __restrict__ H0,
+    const REAL* __restrict__ load_p0,
+    const REAL* __restrict__ load_dp,
+    int load_row_lo, int load_row_hi,
+    const REAL* __restrict__ src_table,
+    const int* __restrict__ d_step,
+    int step_offset, int src_stride_terms,
+    int stage_idx, REAL dt,
+    int Nx, int Ny_f, int nx, REAL hx,
+    const REAL* __restrict__ inv_sqrt_wx,
+    const REAL* __restrict__ inv_sqrt_wy_p,
+    const REAL* __restrict__ inv_sqrt_wy_s,
+    const signed char* __restrict__ free_mask,
+    const int* __restrict__ f_iface_srow,
+    const REAL* __restrict__ f_iface_sign
+) {
+    const size_t idx = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
+    const size_t n = (size_t)Ny_f * (size_t)Nx;
+    if (idx >= n) return;
+    const int gj = (int)(idx / (size_t)Nx);
+    const int gi = (int)(idx - (size_t)gj * (size_t)Nx);
+
+#if HAS_F_DIR
+    if (!free_mask[idx]) {
+        if (stage_idx < 3) {
+            Z_out[idx] = (REAL)0.0;
+            P_out[idx] = (REAL)0.0;
+        }
+        return;
+    }
+#endif
+    REAL dp = -KZ[idx];
+#if HAS_IFACE
+    if (V2_in != 0) {
+        const int srow = f_iface_srow[gj];
+        if (srow >= 0) {
+            const REAL c_v = f_iface_sign[gj] * contract_1d_x_row(
+                V2_in + (size_t)srow * (size_t)Nx, inv_sqrt_wx, inv_sqrt_wy_s[srow], gi, Nx, nx, hx
+            );
+            dp += c_v * (inv_sqrt_wx[gi] * inv_sqrt_wy_p[gj]);
+        }
+    }
+#endif
+    if (H0 != 0) dp += H0[idx];
+    if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
+        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
+        if (load_p0 != 0 && src_stride_terms >= 2) {
+            const REAL s_ig = src_table[s_base + 1];
+            if (s_ig != (REAL)0.0) dp += s_ig * load_p0[loff];
+        }
+        if (load_dp != 0 && src_stride_terms >= 3) {
+            const REAL s_dp = src_table[s_base + 2];
+            if (s_dp != (REAL)0.0) dp += s_dp * load_dp[loff];
+        }
+    }
+
+    const REAL ps = P_in[idx];
+    if (stage_idx == 0) {
+        acc_z[idx] = ps;
+        acc_p[idx] = dp;
+        const REAL h = (REAL)0.5 * dt;
+        Z_out[idx] = Z_in[idx] + h * ps;
+        P_out[idx] = ps + h * dp;
+    } else if (stage_idx == 1) {
+        acc_z[idx] += (REAL)2.0 * ps;
+        acc_p[idx] += (REAL)2.0 * dp;
+        const REAL h = (REAL)0.5 * dt;
+        Z_out[idx] = Z_base[idx] + h * ps;
+        P_out[idx] = P_base[idx] + h * dp;
+    } else if (stage_idx == 2) {
+        acc_z[idx] += (REAL)2.0 * ps;
+        acc_p[idx] += (REAL)2.0 * dp;
+        Z_out[idx] = Z_base[idx] + dt * ps;
+        P_out[idx] = P_base[idx] + dt * dp;
+    } else {
+        const REAL c6 = dt / (REAL)6.0;
+        Z_base[idx] += c6 * (acc_z[idx] + ps);
+        P_base[idx] += c6 * (acc_p[idx] + dp);
+    }
+}
+#endif
+
 """
