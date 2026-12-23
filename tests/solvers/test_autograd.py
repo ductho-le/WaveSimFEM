@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import numpy as np
 import pytest
@@ -760,3 +761,50 @@ def test_autograd_review_regressions_acoustic_pressure_multiregion_tags_and_ckpt
         atol=1e-11,
         fast_mode=False,
     )
+
+
+def test_wrap_torch_cuda_stream_compat() -> None:
+    """Stream wrapper falls back to ExternalStream when PyTorch lacks __cuda_stream__ (<=2.9)."""
+    import types
+
+    from wavesimfem.autograd import _wrap_torch_cuda_stream
+
+    calls: list[tuple[str, Any]] = []
+
+    class _FakeStream:
+        @staticmethod
+        def from_external(obj: Any) -> tuple[str, Any]:
+            calls.append(("from_external", obj))
+            return ("from_external", obj)
+
+    class _FakeExternalStream:
+        def __init__(self, ptr: int, device_id: int = -1) -> None:
+            calls.append(("ExternalStream", (ptr, device_id)))
+            self.ptr = ptr
+            self.device_id = device_id
+
+    fake_cp = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(Stream=_FakeStream, ExternalStream=_FakeExternalStream)
+    )
+
+    # PyTorch <= 2.9 stream (no __cuda_stream__, integer cuda_stream handle only)
+    legacy_stream = types.SimpleNamespace(cuda_stream=0x1234)
+    wrapped_legacy = _wrap_torch_cuda_stream(fake_cp, legacy_stream, device_id=2)
+    assert isinstance(wrapped_legacy, _FakeExternalStream)
+    assert (wrapped_legacy.ptr, wrapped_legacy.device_id) == (0x1234, 2)
+
+    # PyTorch 2.10+ stream implementing __cuda_stream__
+    proto_stream = types.SimpleNamespace(cuda_stream=0x5678, __cuda_stream__=lambda: (0, 0x5678))
+    wrapped_proto = _wrap_torch_cuda_stream(fake_cp, proto_stream, device_id=0)
+    assert wrapped_proto == ("from_external", proto_stream)
+
+    # Live CUDA check forcing the ExternalStream fallback path on real CuPy + PyTorch
+    if HAS_CUDA:
+        import cupy as cp
+
+        real_t = torch.cuda.current_stream(0)
+        legacy_proxy = types.SimpleNamespace(cuda_stream=int(real_t.cuda_stream))
+        cp_ext = _wrap_torch_cuda_stream(cp, legacy_proxy, device_id=0)
+        with cp_ext:
+            t_out = torch.from_dlpack(cp.arange(4, dtype=cp.float64))
+            assert float(cp.from_dlpack(t_out.detach()).sum().item()) == 6.0

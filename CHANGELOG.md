@@ -5,6 +5,16 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.3.1] — 2026-12-22 — PyTorch 2.x / CuPy 14 CUDA stream compatibility
+
+### Fixed
+
+- **`DifferentiableWaveSolver` CUDA stream interoperability (`wavesimfem.autograd`)**: guard `cupy.cuda.Stream.from_external` on `hasattr(t_stream, "__cuda_stream__")` and fall back cleanly to `cupy.cuda.ExternalStream(int(t_stream.cuda_stream), device_id=...)` so CuPy 14 works seamlessly with PyTorch ≤ 2.9 streams (which expose `.cuda_stream` without the newer `__cuda_stream__` protocol).
+
+### Verification
+
+- Verified locally on Windows x86_64 with NVIDIA RTX 3060 Ti (CUDA/CuPy 14.2 + PyTorch 2.11): `ruff check` & `ruff format --check` clean, `test_autograd.py` (11/11 passed, including regression test for PyTorch ≤ 2.9 `ExternalStream` fallback and live CUDA DLPack round-trip), and `tools/check_release.py --tag v1.3.1` clean.
+
 ## [1.3.0] — 2026-12-22 — Tri7 CJT mass lumping, 2-level LTS-RK4 subcycling, PyTorch adjoint
 
 ### Added

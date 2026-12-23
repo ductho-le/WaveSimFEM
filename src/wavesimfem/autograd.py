@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import math
+import warnings
 from typing import Any
 
 import numpy as np
@@ -36,6 +37,21 @@ def _import_torch() -> Any:
             "Install it with: pip install 'wavesimfem[torch]'"
         ) from exc
     return torch
+
+
+def _wrap_torch_cuda_stream(cp: Any, t_stream: Any, device_id: int) -> Any:
+    """Wrap a PyTorch CUDA stream for CuPy across PyTorch 2.x and CuPy 13-14.
+
+    CuPy 14's ``Stream.from_external`` requires the CUDA stream protocol
+    (``__cuda_stream__``), which PyTorch added in 2.10+. Older PyTorch 2.x
+    releases (e.g., 2.9 on HPC clusters) expose only the raw ``cuda_stream``
+    pointer, which works with ``cp.cuda.ExternalStream``.
+    """
+    if hasattr(cp.cuda.Stream, "from_external") and hasattr(t_stream, "__cuda_stream__"):
+        return cp.cuda.Stream.from_external(t_stream)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        return cp.cuda.ExternalStream(int(t_stream.cuda_stream), device_id=int(device_id))
 
 
 def _voigt6_to_3x3(v: np.ndarray) -> np.ndarray:
@@ -1277,13 +1293,7 @@ class DifferentiableWaveSolver:
 
                     with solver.backend.context():
                         t_stream = torch.cuda.current_stream(solver.device_id)
-                        cp_stream = (
-                            cp.cuda.Stream.from_external(t_stream)
-                            if hasattr(cp.cuda.Stream, "from_external")
-                            else cp.cuda.ExternalStream(
-                                t_stream.cuda_stream, device_id=solver.device_id
-                            )
-                        )
+                        cp_stream = _wrap_torch_cuda_stream(cp, t_stream, solver.device_id)
                         with cp_stream:
                             out_dev, ckpts = solver._run_forward_core(
                                 voigt_eff, dens, damp, fbulk, fdens, src_table
@@ -1339,13 +1349,7 @@ class DifferentiableWaveSolver:
                     )
                     with solver.backend.context():
                         t_stream = torch.cuda.current_stream(solver.device_id)
-                        cp_stream = (
-                            cp.cuda.Stream.from_external(t_stream)
-                            if hasattr(cp.cuda.Stream, "from_external")
-                            else cp.cuda.ExternalStream(
-                                t_stream.cuda_stream, device_id=solver.device_id
-                            )
-                        )
+                        cp_stream = _wrap_torch_cuda_stream(cp, t_stream, solver.device_id)
                         with cp_stream:
                             grad_dev = cp.from_dlpack(g_t)
                             grads = solver._run_backward_core(
