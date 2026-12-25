@@ -5,6 +5,27 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.5.1] — unreleased
+
+### Changed in 1.5.0 (not previously documented)
+
+The following user-visible behaviour changes shipped in `v1.5.0` and were omitted from the `1.5.0` release notes:
+
+- **Bunge ZXZ crystal orientation convention (`constitutive_3d.py`):** `orientation_deg: [phi1, Phi, phi2]` and `bunge_zxz_rotation_matrix` apply the active crystal-to-lab Bunge ZXZ convention (`R_z(phi1) @ R_x(Phi) @ R_z(phi2)`), not ZYZ. In addition, `parse_voigt_3d` enforces scale-invariant symmetry (`|C - C^T| <= 1e-12 * max|C|`) and `validate_tensor_3d(..., positive=True)` rejects rank-deficient tensors (`lambda_min <= 1e-12 * lambda_max`).
+- **3D polarization and slowness semantics (`wave_spectra.py`):** `polarization_spectrum_3d` computes `rectilinearity` from the eigenvalues of `Re(S)` (`1.0` linear, `0.5` circular, `0.0` isotropic) and exposes complex-coherency polarization separately as `degree_of_polarization`; zero-power bins return `NaN` rather than clamping to `1e-30`. `slowness_spectrum_3d` returns `NaN` peaks on silent or constant records and raises `ValueError` on zero-aperture sensor arrays.
+- **`measure_packets` variable-length tuple return (`characterisation.py`):** passing `uz` returned a 6-tuple `(times, positions, ux, uy, envelope, uz)` instead of the 5-tuple returned without `uz`. See `Fixed` below for the new `as_record=True` dataclass API.
+- **Strict implicit Krylov failure handling (`implicit_precond.py`, `implicit.py`):** `AdaptiveImplicitLinearSolver` and `ImplicitNewmarkStepper` now raise `RuntimeError` when Krylov solvers fail to converge (replacing silent acceptance up to `1e-6`) and raise `FloatingPointError` on non-finite RHS vectors or residuals; incompatible 2D/3D solver and preconditioner combinations are rejected up front.
+- **Stricter configuration, parametric, and analytical validation (`config.py`, `geometry_spec.py`, `lamb.py`, `meshing.py`, `vtk_export.py`):** unknown keys in `structure.parametric`, layered-only keys on unstructured configs (`nx`, `nz`, `vtk_mode`, `vtk_slices`, etc.), 3D/MPI keys on 2D configs, `solver.implicit_tol` on explicit configs, `periodic` BCs on inactive phases, non-integer/non-finite `mpi_grid` specs, invalid `vtk_mode`/`vtk_slices` axes, non-free 3D plates in `lamb_modes`, and `degree > 2` in 2D `load_msh` are now rejected with `ValueError`.
+- **Differentiable solver stability exceptions and L-BFGS mode (`autograd.py`, `matrix_free/adjoint_3d.py`):** `StabilityBoundError` (subclass of `ValueError`) is exported at top level; `out_of_box_mode="inf"` returns `+inf` predictions with zero gradients for `LBFGS(line_search_fn="strong_wolfe")` backtracking. `forward_cell_field` explicitly rejects viscoelastic regions, `source_waveform.requires_grad`, and `acoustic_pressure` waveform overrides; `DifferentiableWaveSolver` explicitly rejects `UnstructuredHexModel3D` and non-trivial `mpi_grid`.
+- **Engine dispatch and unstructured curved-hex constraints (`matrix_free/unstructured_hex3d.py`, `solvers.py`, `matrix_free/mpi_3d.py`):** `UnstructuredHexModel3D` always packages Archive Schema v2 (`field_layout=True`, returning `MatrixFreeAcousticResult`), strictly rejects out-of-mesh sensors (no diagonal clamping fallback), `periodic` BCs, non-GLL lumping, and driven fluid sources on non-rigid faces. `solve_explicit` rejects mismatched engine/model pairs; `build_matrix_free_model` rejects 3D configs; `build_problem` normalizes sectioned configs automatically; MPI 3D rejects `solver.subcycling != "off"` and zero-DOF models and warns when `vtk_mode` is `"slices"` or `"surface"`.
+
+### Fixed
+
+- **Coupled implicit Krylov block-tolerance floor and PCG breakdown guard (`implicit_precond.py`):** `_coupled_block_tols` now floors each block's tolerance above float64 residual roundoff (`100 * eps * max(||b||, ||A||_inf * ||x||)`), preventing spurious `RuntimeError` stalls in coupled `MINRES` and `GMRES+spilu` refinement when one block has zero RHS and tiny/cancelled response (`||x_p|| << ||x_s||`). Added a `rz_new <= 0.0` breakdown guard inside the `preconditioned_cg` main loop.
+- **3D layered config dry-run parity (`config.py`):** `parse_and_resolve_config` now rejects `source_kind="acoustic_volume"` paired with `spatial_profile="piston"`, and rejects 3D lateral boundary sources (`left`/`right`/`back`/`front`) whose explicit `source_y` falls outside the eligible solid/fluid region interval, matching assembly validation in `model_3d.py` and `mpi_3d.py`.
+- **Curved-hex CUDA Graph capture safety (`matrix_free/unstructured_hex3d.py`):** `UnstructuredHexCUDAExecutor3D` now enforces the `_MAX_GRAPH_NODES` node cap, invokes `end_capture()` cleanup if capture fails mid-stream, and emits a warning before falling back to direct launches.
+- **Typed packet record API (`characterisation.py`):** added frozen dataclass `PacketRecord` and `measure_packets(..., as_record=True)`. Legacy tuple returns remain supported for backward compatibility, with a `DeprecationWarning` emitted whenever `measure_packets` returns the variable-length 6-tuple; `write_characterisation` uses `as_record=True` internally.
+
 ## [1.5.0] — 2026-12-24 — Production 3D Coupled Acoustic-Elastic Wave Simulation
 
 ### Added
