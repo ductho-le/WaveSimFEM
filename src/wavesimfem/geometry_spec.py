@@ -6,6 +6,7 @@ validation, ``--dry-run`` checks, and unit tests remain lightweight and fast.
 
 from __future__ import annotations
 
+import contextlib
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -227,14 +228,15 @@ def _parse_length(val: Any, label: str) -> float:
         raise ConfigError(f"{label} must be a length quantity, got {val!r}")
     if isinstance(val, str):
         text = val.strip()
+        parsed_val: float | None = None
         for suffix, scale in sorted(_LENGTH_UNITS.items(), key=lambda kv: -len(kv[0])):
             if text.endswith(suffix):
                 num_part = text[: -len(suffix)].strip()
-                try:
-                    out = float(num_part) * scale
+                with contextlib.suppress(ValueError):
+                    parsed_val = float(num_part) * scale
                     break
-                except ValueError:
-                    pass
+        if parsed_val is not None:
+            out = parsed_val
         else:
             try:
                 out = float(text)

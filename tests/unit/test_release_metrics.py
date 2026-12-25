@@ -286,3 +286,248 @@ def test_full_reports_all_sections_and_out_file(tmp_path: Path) -> None:
         == 0
     )
     assert out_md.read_text(encoding="utf-8") == out_md2.read_text(encoding="utf-8")
+
+
+def _load_tool(name: str, filename: str) -> ModuleType:
+    path = REPO_ROOT / "tools" / filename
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.ci
+def test_gate_g15_three_way_report_schema_contract(tmp_path: Path) -> None:
+    """Real full_suite.py / hpc_validate.py-shaped 4-report bundle satisfies both check_release & gen_release_metrics."""
+    gen_mod = _load_module()
+    check_mod = _load_tool("check_release_contract", "check_release.py")
+    full_mod = _load_tool("full_suite_contract", "full_suite.py")
+    hpc_mod = _load_tool("hpc_validate_contract", "hpc_validate.py")
+
+    assert hpc_mod.DEFAULT_OUT.relative_to(REPO_ROOT).as_posix() == "reports/hpc/hpc_report.json"
+
+    src_tree = "a" * 40
+    tests_tree = "b" * 40
+    git_commit = "c" * 40
+
+    # Generate pytest, coverage, and benchmark sections via tools/full_suite.py's own helpers
+    junit_xml = tmp_path / "junit.xml"
+    junit_xml.write_text(
+        '<testsuite tests="1825" failures="0" errors="0" skipped="2" time="412.5" />\n',
+        encoding="utf-8",
+    )
+    junit_counts = full_mod.parse_junit_xml(junit_xml)
+
+    cov_raw = tmp_path / "coverage.json"
+    cov_raw.write_text(
+        json.dumps(
+            {
+                "totals": {
+                    "num_statements": 10000,
+                    "covered_lines": 9250,
+                    "num_branches": 4000,
+                    "covered_branches": 3320,
+                    "percent_covered": 89.79,
+                },
+                "files": {
+                    "src/wavesimfem/config.py": {
+                        "summary": {
+                            "num_statements": 1000,
+                            "covered_lines": 950,
+                            "num_branches": 400,
+                            "covered_branches": 340,
+                        }
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    cov_section = full_mod.evaluate_coverage(
+        cov_raw, min_line_cov=90.0, min_branch_cov=80.0, enforce_gate=True
+    )
+
+    baseline_bench = {
+        "benchmarks": [
+            {
+                "key": "struct_3d_q4_cpu_fp64",
+                "device": "cpu",
+                "ms_per_step": 10.0,
+                "setup_s": 0.05,
+            },
+            {
+                "key": "struct_3d_q4_gpu_fp64",
+                "device": "cuda:0",
+                "ms_per_step": 1.20,
+                "setup_s": 0.03,
+            },
+        ]
+    }
+    current_bench = {
+        "environment": {"gpu": {"available": True}},
+        "benchmarks": [
+            {
+                "key": "struct_3d_q4_cpu_fp64",
+                "device": "cpu",
+                "ms_per_step": 2.50,
+                "setup_s": 0.04,
+            },
+            {
+                "key": "struct_3d_q4_gpu_fp64",
+                "device": "cuda:0",
+                "ms_per_step": 1.18,
+                "setup_s": 0.03,
+            },
+        ],
+    }
+    bench_section = full_mod.compare_benchmarks(
+        baseline_bench, current_bench, max_regression_pct=5.0
+    )
+
+    reports_dir = tmp_path / "reports"
+    full_dir = reports_dir / "full_suite"
+    hpc_dir = reports_dir / "hpc"
+    full_dir.mkdir(parents=True)
+    hpc_dir.mkdir(parents=True)
+
+    # Note: full_suite.default_report_path() uses platform.system().lower(), which emits
+    # darwin-<host>.json on macOS — check_release.py accepts both macos-*.json and darwin-*.json.
+    platform_files = [
+        ("windows-workstation.json", "Windows-10-10.0.22631"),
+        ("linux-cluster.json", "Linux-6.8.0-x86_64"),
+        ("darwin-macstudio.json", "macOS-14.6-arm64"),
+    ]
+    for fname, plat_str in platform_files:
+        report_payload = {
+            "schema_version": 1,
+            "report_kind": "full_suite",
+            "quick_selftest": False,
+            "timestamp_utc": "2026-12-25T12:00:00+00:00",
+            "total_duration_s": 510.25,
+            "git_commit": git_commit,
+            "git_src_tree": src_tree,
+            "git_tests_tree": tests_tree,
+            "environment": {"platform": plat_str},
+            "pytest": {
+                "passed": True,
+                "returncode": 0,
+                "duration_s": 412.5,
+                **junit_counts,
+            },
+            "coverage": cov_section,
+            "benchmarks": bench_section,
+            "docs": {"passed": True},
+            "extra_envs": {"passed": True, "runs": []},
+            "passed": True,
+        }
+        (full_dir / fname).write_text(json.dumps(report_payload, indent=2) + "\n", encoding="utf-8")
+
+    hpc_payload = {
+        "schema_version": 1,
+        "report_kind": "hpc_validate",
+        "timestamp_utc": "2026-12-25T12:05:00+00:00",
+        "git_commit": git_commit,
+        "git_src_tree": src_tree,
+        "git_tests_tree": tests_tree,
+        "config": {
+            "modes": ["off", "on", "auto"],
+            "cpu_ranks": [1, 2, 4, 6],
+            "gpu_grid": [2, 2],
+            "device": "cuda",
+            "local_test": False,
+        },
+        "environment": {"mode": "mpi", "mpi_size": 4, "mpi_grid": [2, 2], "device": "cuda"},
+        "checks": {
+            "parity": {
+                "passed": True,
+                "cases": [
+                    {"name": "rk4_fp64", "rel_linf": 1.1e-14, "passed": True},
+                    {"name": "rkl2_fp64", "rel_linf": 4.2e-14, "passed": True},
+                ],
+            },
+            "cpu_rank_sweep": {"passed": True},
+            "device_binding": {"passed": True},
+            "ucx_host_staging": {"passed": True},
+            "scaling": {"passed": True},
+            "memory_onp_and_publish": {"passed": True},
+            "clean_abort": {"passed": True},
+        },
+        "passed": True,
+    }
+    hpc_path = hpc_dir / "hpc_report.json"
+    hpc_path.write_text(json.dumps(hpc_payload, indent=2) + "\n", encoding="utf-8")
+
+    # 1. check_release.py accepts the exact 4-report bundle
+    verified = check_mod.check_release_reports(
+        tmp_path,
+        "reports",
+        expected_src_tree=src_tree,
+        expected_tests_tree=tests_tree,
+    )
+    assert set(verified.keys()) == {"windows", "linux", "macos", "hpc"}
+    assert verified["windows"] == full_dir / "windows-workstation.json"
+    assert verified["linux"] == full_dir / "linux-cluster.json"
+    assert verified["macos"] == full_dir / "darwin-macstudio.json"
+    assert verified["hpc"] == hpc_path
+
+    # 2. gen_release_metrics.py extracts every field with zero None values
+    metrics = gen_mod.collect_release_metrics(
+        reports_dir=reports_dir,
+        benchmarks_path=tmp_path / "absent_benchmarks.json",
+    )
+    assert metrics["full_suite"]["available"] is True
+    assert metrics["full_suite"]["count"] == 3
+    for rep in metrics["full_suite"]["reports"]:
+        for key, val in rep.items():
+            assert val is not None, f"full_suite report {rep['filename']} had None for {key!r}"
+        assert rep["passed"] is True
+        assert rep["quick_selftest"] is False
+        assert rep["git_src_tree"] == src_tree
+        assert rep["git_tests_tree"] == tests_tree
+        assert rep["pytest_passed_count"] == 1823
+        assert rep["pytest_tests"] == 1825
+        assert rep["line_percent"] == pytest.approx(92.5)
+        assert rep["branch_percent"] == pytest.approx(83.0)
+        assert rep["max_benchmark_delta_pct"] == pytest.approx(-1.667, abs=1e-3)
+
+    hpc = metrics["hpc"]
+    assert hpc["available"] is True
+    for key, val in hpc.items():
+        assert val is not None, f"hpc summary had None for {key!r}"
+    assert hpc["passed"] is True
+    assert hpc["local_test"] is False
+    assert hpc["parity_case_count"] == 2
+    assert hpc["parity_max_rel_err"] == pytest.approx(4.2e-14)
+    assert len(hpc["checks"]) == 7
+    assert all(hpc["checks"].values())
+
+    # 3. Rendered Markdown Full-Suite & HPC tables have zero missing-value placeholders ('—')
+    md = gen_mod.render_markdown(metrics)
+    fs_idx = md.index("### Offline Full-Suite Reports")
+    rendered_tail = md[fs_idx:]
+    assert "—" not in rendered_tail
+    assert "92.50%" in rendered_tail
+    assert "83.00%" in rendered_tail
+    assert "-1.67%" in rendered_tail
+    assert "4.20e-14" in rendered_tail
+    assert "darwin-macstudio.json" in rendered_tail
+
+    # 4. Gate G15 rejects selftest / local_test shortcuts
+    bad_win = json.loads((full_dir / "windows-workstation.json").read_text(encoding="utf-8"))
+    bad_win["quick_selftest"] = True
+    (full_dir / "windows-workstation.json").write_text(json.dumps(bad_win), encoding="utf-8")
+    with pytest.raises(ValueError, match="quick-selftest"):
+        check_mod.check_release_reports(
+            tmp_path, "reports", expected_src_tree=src_tree, expected_tests_tree=tests_tree
+        )
+    bad_win["quick_selftest"] = False
+    (full_dir / "windows-workstation.json").write_text(json.dumps(bad_win), encoding="utf-8")
+
+    bad_hpc = json.loads(hpc_path.read_text(encoding="utf-8"))
+    bad_hpc["config"]["local_test"] = True
+    hpc_path.write_text(json.dumps(bad_hpc), encoding="utf-8")
+    with pytest.raises(ValueError, match="local-test"):
+        check_mod.check_release_reports(
+            tmp_path, "reports", expected_src_tree=src_tree, expected_tests_tree=tests_tree
+        )

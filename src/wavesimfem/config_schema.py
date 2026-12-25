@@ -12,6 +12,7 @@ section and key. It drives:
 
 from __future__ import annotations
 
+import contextlib
 import difflib
 import json
 import math
@@ -1104,11 +1105,8 @@ def normalize_mpi_grid(value: Any) -> str | list[int]:
         if sep is not None:
             parts = [p.strip() for p in text.split(sep)]
             if len(parts) == 2:
-                try:
+                with contextlib.suppress(ValueError):
                     px, pz = int(parts[0]), int(parts[1])
-                except ValueError:
-                    pass
-                else:
                     if 1 <= px <= _MAX_CONFIG_INT and 1 <= pz <= _MAX_CONFIG_INT:
                         return [px, pz]
         raise ConfigError(

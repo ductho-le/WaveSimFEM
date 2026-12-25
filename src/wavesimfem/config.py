@@ -11,6 +11,7 @@ Supports:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import warnings
 from collections.abc import Mapping
@@ -1303,13 +1304,11 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
     ):
         min_f = resolved.get("min_frequency")
         if min_f is not None:
-            try:
+            with contextlib.suppress(ValueError, TypeError):
                 if parse_quantity(min_f, "frequency") >= parse_quantity(
                     resolved["max_frequency"], "frequency"
                 ):
                     resolved["min_frequency"] = None
-            except (ValueError, TypeError):
-                pass
     if getattr(args, "no_postprocess", False):
         resolved["run_postprocess"] = False
 
