@@ -24,7 +24,7 @@ from wavesimfem.storage import HistoryStore
 
 
 def run_rk4(
-    self,
+    self: Any,
     dt: float,
     n_steps: int,
     stride: int,
@@ -43,7 +43,7 @@ def run_rk4(
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
     """Run explicit integration (``'rk4'``, ``'central_diff'``, or ``'rkl2_split'``) on CUDA."""
     if integrator == "central_diff":
-        return self._run_central_diff(
+        res_cd: tuple[np.ndarray, list[np.ndarray], np.ndarray, float] = self._run_central_diff(
             dt,
             n_steps,
             stride,
@@ -56,8 +56,9 @@ def run_rk4(
             save_every=save_every,
             initial_p=initial_p,
         )
+        return res_cd
     if integrator == "rkl2_split":
-        return self._run_rkl2_split(
+        res_rkl2: tuple[np.ndarray, list[np.ndarray], np.ndarray, float] = self._run_rkl2_split(
             dt,
             n_steps,
             stride,
@@ -72,6 +73,7 @@ def run_rk4(
             s_solid=s_solid,
             s_fluid=s_fluid,
         )
+        return res_rkl2
     if integrator != "rk4":
         raise ValueError(
             f"Unknown integrator {integrator!r}; choose 'rk4', 'central_diff', or 'rkl2_split'"
@@ -131,7 +133,7 @@ def run_rk4(
                 acc_u1, acc_u2, acc_v1, acc_v2 = (cp.zeros(ns, dtype=dt_t) for _ in range(4))
                 R1_acc = cp.zeros(ns, dtype=dt_t) if self._is_gll else None
                 R2_acc = cp.zeros(ns, dtype=dt_t) if self._is_gll else None
-                solid_state_vecs = (U1, U2, V1, V2)
+                solid_state_vecs: tuple[Any, ...] = (U1, U2, V1, V2)
             else:
                 U1 = U2 = V1 = V2 = None
                 U1_a = U2_a = V1_a = V2_a = None
@@ -156,7 +158,7 @@ def run_rk4(
                 if need_p_int:
                     P_int = cp.zeros(nf, dtype=dt_t)
                     acc_I = cp.zeros(nf, dtype=dt_t)
-                    fluid_state_vecs = (P, W, P_int)
+                    fluid_state_vecs: tuple[Any, ...] = (P, W, P_int)
                 else:
                     P_int = None
                     acc_I = None
@@ -594,6 +596,7 @@ def run_rk4(
                     histories[0][0] = init_host[0::2]
                     histories[1][0] = init_host[1::2]
             if do_energy:
+                assert d_energy_ring is not None
                 fluid_energy[0] = cp.asnumpy(d_energy_ring[0])
             _emit_vtk_gpu(0)
 
@@ -702,6 +705,7 @@ def run_rk4(
                         histories[0][write_cursor:end] = vals_h[:, 0::2]
                         histories[1][write_cursor:end] = vals_h[:, 1::2]
                 if do_energy:
+                    assert d_energy_ring is not None
                     fluid_energy[write_cursor : write_cursor + pending] = cp.asnumpy(
                         d_energy_ring[:pending]
                     )

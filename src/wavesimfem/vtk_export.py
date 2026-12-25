@@ -19,7 +19,7 @@ import os
 import struct
 import xml.etree.ElementTree as ET
 import zlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +40,7 @@ _VTK_TYPE_MAP = {
     np.dtype("<i8"): "Int64",
     np.dtype("|u1"): "UInt8",
 }
-_VTK_TO_NUMPY = {
+_VTK_TO_NUMPY: dict[str, np.dtype[Any]] = {
     "Float32": np.dtype("<f4"),
     "Float64": np.dtype("<f8"),
     "Int32": np.dtype("<i4"),
@@ -372,6 +372,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
     ) -> None:
         super().__init__(output_dir, model, dtype=dtype, compression_level=compression_level)
         self.dim = int(getattr(model, "dim", 2))
+        self.z_coords: np.ndarray | None
         if self.dim == 3:
             from wavesimfem.matrix_free.model_3d import node_coordinates_3d
 
@@ -664,7 +665,7 @@ def _write_vtu_file(
     connectivity: np.ndarray,  # (N_cells, n_loc) int64
     vtk_cell_code: int,
     point_arrays: list[tuple[str, np.ndarray, int]],
-    cell_arrays: list[tuple[str, np.ndarray, int]] = (),
+    cell_arrays: Sequence[tuple[str, np.ndarray, int]] = (),
     *,
     compression_level: int = 1,
 ) -> None:
@@ -790,6 +791,10 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
             return np.ascontiguousarray(pts[used]), np.ascontiguousarray(remap[conn]), used
 
         # Precompute compact solid & fluid sub-meshes (points_3d, local connectivity, cell tags)
+        self._s_pts: np.ndarray | None
+        self._s_conn: np.ndarray | None
+        self._s_tags: np.ndarray | None
+        self._s_keep: np.ndarray | None
         if len(model.solid_cells) > 0:
             self._s_pts, self._s_conn, self._s_keep = _prepare_phase(
                 mesh.nodes[model.solid_node_ids],
@@ -799,6 +804,10 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
         else:
             self._s_pts = self._s_conn = self._s_tags = self._s_keep = None
 
+        self._f_pts: np.ndarray | None
+        self._f_conn: np.ndarray | None
+        self._f_tags: np.ndarray | None
+        self._f_keep: np.ndarray | None
         if len(model.fluid_cells) > 0:
             self._f_pts, self._f_conn, self._f_keep = _prepare_phase(
                 mesh.nodes[model.fluid_node_ids],

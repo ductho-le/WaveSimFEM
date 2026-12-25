@@ -17,7 +17,7 @@ import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.ticker import MaxNLocator
-from mpl_toolkits.axes_grid1 import make_axes_locatable
+from mpl_toolkits.axes_grid1 import make_axes_locatable  # type: ignore[import-untyped]
 
 from wavesimfem import _plotting
 from wavesimfem._plotting import (
@@ -280,7 +280,7 @@ def _reference_selection(
 
 def _short_reference(curve: Mapping[str, Any], profile: Mapping[str, Any]) -> str:
     base = (
-        curve["label"]
+        str(curve["label"])
         .split(" · ")[0]
         .replace("Constituent Rayleigh", "Rayleigh")
         .replace(" (elastic)", "")
@@ -686,7 +686,7 @@ def write_structure_report(
     velocity_scale = 1.0 if profile["family"] == "layered_halfspace" or cmax < 1000 else 1000.0
     velocity_label = "Phase velocity [m/s]" if velocity_scale == 1 else "Phase velocity [km/s]"
     paths = []
-    summary = dict(
+    summary: dict[str, Any] = dict(
         selected_component="pressure" if scalar else ("x", "y", "z")[component],
         sensor_observable=observable,
         sensor_units=str(_scalar(data, "sensor_units")),
@@ -810,7 +810,7 @@ def write_structure_report(
         ax.legend(loc="upper right", frameon=True, framealpha=0.95)
         _line_axes(ax)
         metric_kind, metric_note = _physics_diagnostic(axes[3], profile, scan, pol, decay, fu)
-        axes[3].set_xlim(fu(np.array(band)))
+        axes[3].set_xlim(float(fu(band[0])), float(fu(band[1])))
         summary["structure_diagnostic"] = metric_kind
         for ax in axes:
             ax.xaxis.set_major_locator(MaxNLocator(nbins=4))
@@ -842,8 +842,8 @@ def write_structure_report(
                 width_ratios=(1, 0.022),
                 wspace=0.025,
             )
-            gs = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
-            axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
+            gs_sub = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
+            axes = [fig.add_subplot(gs_sub[i, j]) for i in range(2) for j in range(2)]
             colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.32)[0])
         peak_amp = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
         if uz is not None:
@@ -856,7 +856,7 @@ def write_structure_report(
             f"Transverse ${base_sym}_3$",
         )
         if scalar:
-            limit = _robust_limit(uu(uy))
+            limit = _robust_limit(np.asarray(uu(uy)))
             maps = [(axes[0], uy, "Pressure $p$", "a")]
         elif component == 2 and uz is not None:
             other_idx = 0 if energy_x > energy_y else 1
@@ -877,7 +877,7 @@ def write_structure_report(
             artist = ax.pcolormesh(
                 tu(t),
                 xu(offsets),
-                uu(values).T,
+                np.asarray(uu(values)).T,
                 cmap="RdBu_r",
                 norm=norm,
                 shading="auto",

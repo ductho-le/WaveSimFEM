@@ -538,6 +538,7 @@ def write_lamb_report(
     The masks use finite-aperture resolution and retain both propagation directions.
     """
     import matplotlib
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
 
     from wavesimfem._plotting import (
         PLOT_LOCK as _PLOT_LOCK,
@@ -585,8 +586,10 @@ def write_lamb_report(
         raise ValueError(reason)
     if "sensor_data_x" not in rec or "sensor_data_y" not in rec:
         raise ValueError("Lamb report requires archived horizontal and vertical displacements")
-    excitation = cfg.get("excitation") if isinstance(cfg.get("excitation"), Mapping) else {}
-    mesh = cfg.get("mesh") if isinstance(cfg.get("mesh"), Mapping) else {}
+    raw_excitation = cfg.get("excitation")
+    excitation: Mapping[str, Any] = raw_excitation if isinstance(raw_excitation, Mapping) else {}
+    raw_mesh = cfg.get("mesh")
+    mesh: Mapping[str, Any] = raw_mesh if isinstance(raw_mesh, Mapping) else {}
     raw_fc = (
         cfg["f_center"]
         if cfg.get("f_center") is not None
@@ -603,11 +606,17 @@ def write_lamb_report(
     max_f = parse_quantity(raw_max, "frequency") if raw_max is not None else None
     if (not min_f or not max_f) and (f_center is None or f_center <= 0):
         raise ValueError("Lamb report requires finite positive f_center or explicit band")
-    upper = max_f or 3 * f_center
-    band = [
-        min_f or min(f_center / 5, 0.5 * upper),
-        upper,
-    ]
+    if max_f:
+        upper = max_f
+    else:
+        assert f_center is not None
+        upper = 3 * f_center
+    if min_f:
+        lower = min_f
+    else:
+        assert f_center is not None
+        lower = min(f_center / 5, 0.5 * upper)
+    band = [lower, upper]
     t, x = rec.times, rec.sensor_x
     c_l = float(rec["c_L"]) if "c_L" in rec else float(regions[0]["c_L"])
     c_t = float(rec["c_T"]) if "c_T" in rec else float(regions[0]["c_T"])
@@ -650,7 +659,9 @@ def write_lamb_report(
     with _PLOT_LOCK, matplotlib.rc_context(_rc(tex)):
         # Resolve the physical interpretation before showing separated waveforms.
         fig = _figure(145, layout="constrained")
-        fig.get_layout_engine().set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
+        engine = fig.get_layout_engine()
+        assert isinstance(engine, ConstrainedLayoutEngine)
+        engine.set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
         grid = fig.add_gridspec(2, 1, height_ratios=(1.45, 1))
         ax = fig.add_subplot(grid[0])
         fm = (
@@ -726,7 +737,9 @@ def write_lamb_report(
         paths.extend(_save(fig, str(destination / "modal_resolution"), formats, 300))
 
         fig = _figure(140, layout="constrained")
-        fig.get_layout_engine().set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
+        engine = fig.get_layout_engine()
+        assert isinstance(engine, ConstrainedLayoutEngine)
+        engine.set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
         axes = fig.subplots(2, 2, sharex=True, sharey=True)
         display_limit = _robust_limit(result["tapered"])
         for ax, name, label in zip(
@@ -735,7 +748,7 @@ def write_lamb_report(
             image = ax.pcolormesh(
                 tu(t),
                 xu(offset),
-                uu(result[name]).T,
+                np.asarray(uu(result[name])).T,
                 cmap="RdBu_r",
                 vmin=-float(uu(display_limit)),
                 vmax=float(uu(display_limit)),
@@ -767,7 +780,9 @@ def write_lamb_report(
         paths.extend(_save(fig, str(destination / "modal_separation"), formats, 300))
 
         fig = _figure(140, layout="constrained")
-        fig.get_layout_engine().set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
+        engine = fig.get_layout_engine()
+        assert isinstance(engine, ConstrainedLayoutEngine)
+        engine.set(w_pad=0.035, h_pad=0.035, wspace=0.02, hspace=0.035)
         axes = fig.subplots(3, 1, sharex=True, sharey=True)
         # Interior quantiles avoid the taper edges and provide a reproducible
         # view of propagation rather than selecting only the largest amplitude.

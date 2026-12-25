@@ -568,7 +568,10 @@ def _fluid_cell_row_bounds(
     deg = model.degree
     hx = model.hx
     _, gll, m1, k1, _ = _ref_1d_basis(deg, model.quadrature)
-    lateral = int(np.any(model.col_has_gx)) + (int(np.any(model.col_has_gz)) if is_3d else 0)
+    col_has_gz = getattr(model, "col_has_gz", None)
+    lateral = int(np.any(model.col_has_gx)) + (
+        int(np.any(col_has_gz)) if (is_3d and col_has_gz is not None) else 0
+    )
 
     # Reference 1D scaled stiffness eigenvalue & row-sum upper factors
     m1_abs = float(np.max(np.sum(np.abs(m1), axis=1) / gll))

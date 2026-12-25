@@ -515,9 +515,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             sensor_data_file = args.postprocess
             out_dir = cfg["output_dir"] or os.path.dirname(sensor_data_file) or "."
         else:
-            runner = globals().get("run_simulation")
+            runner: Any = globals().get("run_simulation")
             if runner is None:
-                from wavesimfem.solvers import run_simulation as runner
+                from wavesimfem.solvers import run_simulation
+
+                runner = run_simulation
             try:
                 if args.mpi:
                     sensor_data_file, out_dir = runner(cfg=cfg, mpi=True)

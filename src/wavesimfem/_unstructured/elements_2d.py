@@ -218,9 +218,9 @@ def reference_quadrature(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.nda
 
     if cell_type == "tri7":
         # 12-point degree-6 Dunavant rule on the unit reference triangle (exact for P6, covers b^2)
-        a1, b1, w1 = 0.87382197101701919, 0.063089014491490431, 0.050844906370189964
-        a2, b2, w2 = 0.50142650965808411, 0.24928674517095797, 0.11678627572630296
-        c1, c2, c3, w3 = (
+        a1, b1, wt1 = 0.87382197101701919, 0.063089014491490431, 0.050844906370189964
+        a2, b2, wt2 = 0.50142650965808411, 0.24928674517095797, 0.11678627572630296
+        c1, c2, c3, wt3 = (
             0.63650249912140777,
             0.31035245103374437,
             0.053145049844847858,
@@ -229,7 +229,7 @@ def reference_quadrature(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.nda
         xi = np.array([a1, b1, b1, a2, b2, b2, c1, c2, c1, c3, c2, c3], dtype=np.float64)
         eta = np.array([b1, a1, b1, b2, a2, b2, c2, c1, c3, c1, c3, c2], dtype=np.float64)
         w = 0.5 * np.array(
-            [w1, w1, w1, w2, w2, w2, w3, w3, w3, w3, w3, w3],
+            [wt1, wt1, wt1, wt2, wt2, wt2, wt3, wt3, wt3, wt3, wt3, wt3],
             dtype=np.float64,
         )
         return xi, eta, w
@@ -455,7 +455,8 @@ def _nearest_boundary_point(edges: np.ndarray, target: np.ndarray) -> np.ndarray
     t = np.clip(np.einsum("ij,ij->i", target - left, chord) / length_sq, 0.0, 1.0)
     projected = left + t[:, None] * chord
     if edges.shape[1] == 2:
-        return projected[np.argmin(np.sum((projected - target) ** 2, axis=1))]
+        best_linear: np.ndarray = projected[np.argmin(np.sum((projected - target) ** 2, axis=1))]
+        return best_linear
 
     mid = edges[:, 2]
     a = 0.5 * (left + right) - mid
@@ -468,7 +469,8 @@ def _nearest_boundary_point(edges: np.ndarray, target: np.ndarray) -> np.ndarray
         s = np.asarray(params)[:, None]
         candidates = mid[i] + s * (v + s * u)
         projected[i] = candidates[np.argmin(np.sum((candidates - target) ** 2, axis=1))]
-    return projected[np.argmin(np.sum((projected - target) ** 2, axis=1))]
+    best: np.ndarray = projected[np.argmin(np.sum((projected - target) ** 2, axis=1))]
+    return best
 
 
 def _resolve_unstructured_source(
@@ -632,7 +634,8 @@ def _elastic_to_voigt_base_2d(D_mat: np.ndarray) -> np.ndarray:
 
 def _facet_measure_2d(bquad: _BoundaryQuadRule, coords_f: np.ndarray) -> np.ndarray:
     tau = np.einsum("qa,ead->eqd", bquad.dN_ref[0], coords_f)
-    return np.linalg.norm(tau, axis=2)
+    meas: np.ndarray = np.linalg.norm(tau, axis=2)
+    return meas
 
 
 def _facet_measure_and_normal_2d(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time as pytime
+from typing import Any
 
 import numpy as np
 
@@ -18,7 +19,7 @@ def _effective_chunk_bytes() -> int:
 
 
 def run_batched_central_diff(
-    self,
+    self: Any,
     dt: float,
     n_steps: int,
     stride: int,
@@ -389,6 +390,7 @@ def run_batched_central_diff(
                         histories[b][0][0] = init_h[b, 0::2]
                         histories[b][1][0] = init_h[b, 1::2]
             if do_energy:
+                assert d_energy_ring is not None
                 e_init = cp.asnumpy(d_energy_ring[:, 0, :])
                 for b in range(B):
                     fluid_energies[b][0] = e_init[b]
@@ -497,6 +499,7 @@ def run_batched_central_diff(
                             histories[b][0][write_cursor:end] = vals_h[b, :, 0::2]
                             histories[b][1][write_cursor:end] = vals_h[b, :, 1::2]
                 if do_energy:
+                    assert d_energy_ring is not None
                     e_h = cp.asnumpy(d_energy_ring[:, :pending, :])
                     for b in range(B):
                         fluid_energies[b][write_cursor:end] = e_h[b]

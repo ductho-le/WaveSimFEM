@@ -26,7 +26,7 @@ from wavesimfem.storage import HistoryStore
 
 
 def run_rkl2_split(
-    self,
+    self: Any,
     dt: float,
     n_steps: int,
     stride: int,
@@ -757,6 +757,7 @@ def run_rkl2_split(
                     histories[0][0] = init_host[0::2]
                     histories[1][0] = init_host[1::2]
             if do_energy:
+                assert d_energy_ring is not None
                 fluid_energy[0] = cp.asnumpy(d_energy_ring[0])
             _emit_vtk_gpu(0)
 
@@ -865,6 +866,7 @@ def run_rkl2_split(
                         histories[0][write_cursor:end] = vals_h[:, 0::2]
                         histories[1][write_cursor:end] = vals_h[:, 1::2]
                 if do_energy:
+                    assert d_energy_ring is not None
                     fluid_energy[write_cursor : write_cursor + pending] = cp.asnumpy(
                         d_energy_ring[:pending]
                     )

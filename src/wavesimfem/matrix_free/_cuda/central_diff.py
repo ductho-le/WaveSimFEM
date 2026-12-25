@@ -24,7 +24,7 @@ from wavesimfem.storage import HistoryStore
 
 
 def run_central_diff(
-    self,
+    self: Any,
     dt: float,
     n_steps: int,
     stride: int,
@@ -534,6 +534,7 @@ def run_central_diff(
                     histories[0][0] = init_host[0::2]
                     histories[1][0] = init_host[1::2]
             if do_energy:
+                assert d_energy_ring is not None
                 fluid_energy[0] = cp.asnumpy(d_energy_ring[0])
             _emit_vtk_cd_gpu(0, 0)
 
@@ -648,6 +649,7 @@ def run_central_diff(
                         histories[0][write_cursor:end] = vals_h[:, 0::2]
                         histories[1][write_cursor:end] = vals_h[:, 1::2]
                 if do_energy:
+                    assert d_energy_ring is not None
                     fluid_energy[write_cursor : write_cursor + pending] = cp.asnumpy(
                         d_energy_ring[:pending]
                     )

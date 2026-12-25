@@ -378,7 +378,8 @@ def rotate_voigt_3d(C_6x6: np.ndarray, R: np.ndarray) -> np.ndarray:
     mat = _validate_voigt_matrix_6x6(C_6x6)
     M = bond_matrix(R)
     rotated = M @ mat @ M.T
-    return 0.5 * (rotated + rotated.T)
+    out: np.ndarray = 0.5 * (rotated + rotated.T)
+    return out
 
 
 def voigt_to_tensor4(C_6x6: np.ndarray) -> np.ndarray:
@@ -462,7 +463,8 @@ def christoffel_matrix_3d(C_6x6: np.ndarray, direction: Sequence[float] | np.nda
     c4 = voigt_to_tensor4(C_6x6)
     gamma = np.einsum("ijkl,nj,nl->nik", c4, n_unit, n_unit)
     gamma = 0.5 * (gamma + np.swapaxes(gamma, -1, -2))
-    return gamma[0] if single else gamma
+    out: np.ndarray = gamma[0] if single else gamma
+    return out
 
 
 def christoffel_speeds_3d(

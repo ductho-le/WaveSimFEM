@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -15,7 +15,7 @@ from wavesimfem._autograd.helpers import (
 
 
 def run_backward_core(
-    self,
+    self: Any,
     grad_out_dev: Any,
     ckpts: list[tuple[Any, Any | None]],
     basis_weights: np.ndarray,
@@ -35,7 +35,7 @@ def run_backward_core(
     need_src: bool,
 ) -> dict[str, np.ndarray | None]:
     if self._mf is not None:
-        return self._mf._run_backward_core(
+        bwd_out: dict[str, np.ndarray | None] = self._mf._run_backward_core(
             grad_out_dev,
             ckpts,
             basis_weights,
@@ -53,6 +53,7 @@ def run_backward_core(
             need_fdens=need_fdens,
             need_src=need_src,
         )
+        return bwd_out
     bk = self.backend
     xp = bk.xp
     dt_s = bk.dtype.type
@@ -291,7 +292,7 @@ def run_backward_core(
 
 
 def forward_differentiable(
-    self,
+    self: Any,
     *,
     stiffness_scale: Any | None = None,
     lame_scale: Any | None = None,
@@ -338,7 +339,15 @@ def forward_differentiable(
 
     solver = self
 
-    class _WaveRK4AdjointFn(torch.autograd.Function):
+    if TYPE_CHECKING:
+
+        class _AutogradFunctionBase:
+            @staticmethod
+            def apply(*args: Any, **kwargs: Any) -> Any: ...
+    else:
+        _AutogradFunctionBase = torch.autograd.Function
+
+    class _WaveRK4AdjointFn(_AutogradFunctionBase):
         @staticmethod
         def forward(
             ctx: Any,
@@ -360,7 +369,8 @@ def forward_differentiable(
                 arr = t.detach().to(device="cpu", dtype=torch.float64).numpy().reshape(-1)
                 if len(arr) != n:
                     raise ValueError(f"Expected parameter length {n}, got {len(arr)}")
-                return arr.copy()
+                out: np.ndarray = arr.copy()
+                return out
 
             b_base = solver._basis_base
             if stiff_t is not None:

@@ -11,7 +11,7 @@ import numpy as np
 # ------------------------------------------------------------------
 # Physical Forward & Adjoint RK4 Stage Operators
 # ------------------------------------------------------------------
-def _zeros_state(self) -> list[Any]:
+def _zeros_state(self: Any) -> list[Any]:
     xp = self.backend.xp
     dt = self.backend.dtype
     # Compact state tuple: [u1, u2, u3, v1, v2, v3, p, w] (None for absent phase)
@@ -28,12 +28,12 @@ def _zeros_state(self) -> list[Any]:
     return s + f
 
 
-def _copy_state(self, st: list[Any]) -> list[Any]:
+def _copy_state(self: Any, st: list[Any]) -> list[Any]:
     return [a.copy() if a is not None else None for a in st]
 
 
 def _rhs_forward(
-    self, tctx: dict[str, Any], st: list[Any], c0: float, c2: float
+    self: Any, tctx: dict[str, Any], st: list[Any], c0: float, c2: float
 ) -> tuple[list[Any], tuple[Any, Any, Any] | None, Any | None]:
     dt_s = self.backend.dtype.type
     u1, u2, u3, v1, v2, v3, p, w = st
@@ -101,7 +101,7 @@ def _rhs_forward(
 
 
 def _rk4_step_forward(
-    self,
+    self: Any,
     tctx: dict[str, Any],
     st: list[Any],
     p_int: Any | None,
@@ -154,7 +154,7 @@ def _rk4_step_forward(
 
 
 def _rhs_adjoint(
-    self, tctx: dict[str, Any], k_bar: list[Any]
+    self: Any, tctx: dict[str, Any], k_bar: list[Any]
 ) -> tuple[list[Any], tuple[Any, Any, Any] | None, Any | None]:
     """Exact reversed-coupling adjoint operator ``G^T k_bar`` in physical coordinates."""
     dt_s = self.backend.dtype.type
@@ -169,6 +169,7 @@ def _rhs_adjoint(
     if self.has_solid:
         kv2_eff = kv2.copy() if (self.has_fluid and self.model.n_ifaces > 0) else kv2
         if self.has_fluid and self.model.n_ifaces > 0:
+            assert nu_w is not None
             for _, s_row, f_row, sign, _ in self.model.interfaces:
                 kv2_eff[s_row] += dt_s(sign) * self._wzx_d * nu_w[f_row]
         inv_ms = tctx["inv_ms"]
@@ -228,7 +229,7 @@ def _rhs_adjoint(
 # Forward & Backward Core (Matching DifferentiableWaveSolver API)
 # ------------------------------------------------------------------
 def _run_forward_core(
-    self,
+    self: Any,
     basis_weights: np.ndarray,
     density_scale: np.ndarray,
     damping_scale: np.ndarray,
@@ -264,7 +265,7 @@ def _run_forward_core(
 
 
 def _run_backward_core(
-    self,
+    self: Any,
     grad_out_dev: Any,
     ckpts: list[tuple[list[Any], Any | None]],
     basis_weights: np.ndarray,

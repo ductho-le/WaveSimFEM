@@ -307,7 +307,7 @@ def measure_packets(
             )
         )
     valid = np.array([row["included_in_fit"] for row in rows])
-    diagnostics = dict(
+    diagnostics: dict[str, Any] = dict(
         min_r_squared=0.9,
         min_time_span_samples=2,
         sample_interval_s=float(dt0),
@@ -317,7 +317,7 @@ def measure_packets(
         residual_rms_s=None,
         fitted_time_span_s=None,
     )
-    summary = dict(
+    summary: dict[str, Any] = dict(
         total_receivers=len(positions),
         valid_receivers=int(valid.sum()),
         fit_status="insufficient_receivers",

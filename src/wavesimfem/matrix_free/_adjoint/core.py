@@ -172,7 +172,7 @@ class MatrixFreeAdjoint3D:
             self.device_info = CPU_DEVICE if req == "cpu" else select_device(req)
         self.backend = make_backend(self.device_info, self.precision)
         self.is_cuda = isinstance(self.backend, _CupyBackend)
-        self.device_id = self.backend.device_id if self.is_cuda else -1
+        self.device_id = self.backend.device_id if isinstance(self.backend, _CupyBackend) else -1
 
         self.observable = str(model.observable)
         self.n_sensors = len(model.sensor_x)
@@ -325,6 +325,7 @@ class MatrixFreeAdjoint3D:
             ]
 
         # Physical forcing vectors (un-energy-scaled from StructuredWaveModel3D)
+        self._s_mask_h: np.ndarray | None
         if self.has_solid:
             sqrt_ms = np.sqrt(
                 model.wy_s[:, None, None] * model.wz[None, :, None] * model.wx[None, None, :]
@@ -346,6 +347,7 @@ class MatrixFreeAdjoint3D:
         else:
             self._fs1_h = self._fs2_h = self._fs3_h = self._s_mask_h = None
 
+        self._f_mask_h: np.ndarray | None
         if self.has_fluid:
             sqrt_mp = np.sqrt(
                 model.wy_p[:, None, None] * model.wz[None, :, None] * model.wx[None, None, :]
@@ -495,6 +497,7 @@ class MatrixFreeAdjoint3D:
                     + self._gz_d[None, :, None]
                     + self._gx_d[None, None, :]
                 )
+                assert self._s_mask_h is not None
                 self._s_mask_d = bk.from_host(self._s_mask_h)
                 self._fs1_d = bk.from_host(self._fs1_h) if self._fs1_h is not None else None
                 self._fs2_d = bk.from_host(self._fs2_h) if self._fs2_h is not None else None
@@ -514,6 +517,7 @@ class MatrixFreeAdjoint3D:
                     + self._gz_d[None, :, None]
                     + self._gx_d[None, None, :]
                 )
+                assert self._f_mask_h is not None
                 self._f_mask_d = bk.from_host(self._f_mask_h)
                 self._fp0_d = bk.from_host(self._fp0_h) if self._fp0_h is not None else None
                 self._fpd_d = bk.from_host(self._fpd_h) if self._fpd_h is not None else None
@@ -665,7 +669,8 @@ class MatrixFreeAdjoint3D:
         if self.n_solid_regions == 0:
             return np.zeros((0, 21), dtype=np.float64)
         if self.parameterization == "scalar":
-            return basis_weights[:, 0:1] * self._s_reg_D_base
+            scaled: np.ndarray = basis_weights[:, 0:1] * self._s_reg_D_base
+            return scaled
         if self.parameterization == "isotropic":
             out = np.zeros((self.n_solid_regions, 21), dtype=np.float64)
             for r in range(self.n_solid_regions):
@@ -922,5 +927,35 @@ class MatrixFreeAdjoint3D:
     _apply_solid_cell_hetero_cpu = _cf_apply_solid_cell_hetero_cpu
     _check_cell_field_stability = _cf_check_cell_field_stability
     _prepare_cell_field_ctx = _cf_prepare_cell_field_ctx
-    make_acoustic_point_load = _cf_make_acoustic_point_load
-    forward_cell_field = _cf_forward_cell_field
+
+    def make_acoustic_point_load(
+        self,
+        x0: float,
+        y0: float,
+        z0: float,
+        width: float,
+        amplitude: float = 1.0,
+    ) -> np.ndarray:
+        """Build physical fluid volume-source vector ``load_p0(Ny_f, Nz, Nx)`` for multi-shot FWI."""
+        return _cf_make_acoustic_point_load(self, x0, y0, z0, width, amplitude=amplitude)
+
+    def forward_cell_field(
+        self,
+        cell_lame: Any,
+        cell_rho: Any | None = None,
+        *,
+        source_waveform: Any | None = None,
+        load_p0: np.ndarray | None = None,
+        load_u: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] | None = None,
+        check_stability: bool = True,
+    ) -> Any:
+        """Differentiable 3D forward pass over per-cell isotropic ``(lambda, mu)`` and ``rho`` fields."""
+        return _cf_forward_cell_field(
+            self,
+            cell_lame,
+            cell_rho,
+            source_waveform=source_waveform,
+            load_p0=load_p0,
+            load_u=load_u,
+            check_stability=check_stability,
+        )

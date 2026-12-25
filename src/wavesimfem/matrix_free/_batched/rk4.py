@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time as pytime
+from typing import Any
 
 import numpy as np
 
@@ -18,7 +19,7 @@ def _effective_chunk_bytes() -> int:
 
 
 def run_batched_rk4(
-    self,
+    self: Any,
     dt: float,
     n_steps: int,
     stride: int,
@@ -28,7 +29,10 @@ def run_batched_rk4(
 ) -> tuple[np.ndarray, list[list[np.ndarray]], list[np.ndarray], float]:
     """Run all ``B`` models concurrently on GPU with CUDA Graphs."""
     if integrator == "central_diff":
-        return self._run_central_diff(dt, n_steps, stride, record_energy=record_energy)
+        res: tuple[np.ndarray, list[list[np.ndarray]], list[np.ndarray], float] = (
+            self._run_central_diff(dt, n_steps, stride, record_energy=record_energy)
+        )
+        return res
     if integrator == "rkl2_split":
         # shortcut: batched 3D-grid CUDA path covers RK4 and central_diff only
         raise ValueError(
@@ -82,7 +86,7 @@ def run_batched_rk4(
                 U1_a, U2_a, V1_a, V2_a = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
                 U1_b, U2_b, V1_b, V2_b = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
                 acc_u1, acc_u2, acc_v1, acc_v2 = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
-                solid_state_vecs = (U1, U2, V1, V2)
+                solid_state_vecs: tuple[Any, ...] = (U1, U2, V1, V2)
             else:
                 U1 = U2 = V1 = V2 = None
                 U1_a = U2_a = V1_a = V2_a = None
@@ -99,7 +103,7 @@ def run_batched_rk4(
                 if need_p_int:
                     P_int = cp.zeros((B, nf), dtype=dt_t)
                     acc_I = cp.zeros((B, nf), dtype=dt_t)
-                    fluid_state_vecs = (P, W, P_int)
+                    fluid_state_vecs: tuple[Any, ...] = (P, W, P_int)
                 else:
                     P_int = None
                     acc_I = None
@@ -395,6 +399,7 @@ def run_batched_rk4(
                         histories[b][0][0] = init_h[b, 0::2]
                         histories[b][1][0] = init_h[b, 1::2]
             if do_energy:
+                assert d_energy_ring is not None
                 e_init = cp.asnumpy(d_energy_ring[:, 0, :])
                 for b in range(B):
                     fluid_energies[b][0] = e_init[b]
@@ -488,6 +493,7 @@ def run_batched_rk4(
                             histories[b][0][write_cursor:end] = vals_h[b, :, 0::2]
                             histories[b][1][write_cursor:end] = vals_h[b, :, 1::2]
                 if do_energy:
+                    assert d_energy_ring is not None
                     e_h = cp.asnumpy(d_energy_ring[:, :pending, :])
                     for b in range(B):
                         fluid_energies[b][write_cursor:end] = e_h[b]

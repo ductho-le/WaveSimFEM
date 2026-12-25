@@ -6,7 +6,7 @@ import contextlib
 import math
 import time as pytime
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -45,6 +45,9 @@ from wavesimfem.numerics import (
 from wavesimfem.reporting import log, warn
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
+
+if TYPE_CHECKING:
+    from wavesimfem.matrix_free.unstructured_hex3d import UnstructuredHexModel3D
 
 __all__ = [
     "DAMPING_LIMITED_RATIO",
@@ -87,7 +90,7 @@ def solve_matrix_free(
             from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
 
             return solve_unstructured_hex_3d(
-                model,
+                cast("UnstructuredHexModel3D", model),
                 device=device,
                 history_store=history_store,
                 quiet=quiet,
@@ -120,7 +123,7 @@ def solve_matrix_free(
         | MatrixFreeCPUExecutor3D
         | MatrixFreeCUDAExecutor3D
     )
-    if is_3d:
+    if isinstance(model, StructuredWaveModel3D):
         if dev.is_gpu:
             executor = MatrixFreeCUDAExecutor3D(
                 model, dev, precision=precision, cuda_graphs=cuda_graphs
@@ -134,7 +137,7 @@ def solve_matrix_free(
 
     if _precomputed_bounds is not None:
         bounds = {k: float(v) for k, v in _precomputed_bounds.items()}
-    elif is_3d:
+    elif isinstance(model, StructuredWaveModel3D):
         if step_bound == "certified":
             bounds = matrix_free_certified_bounds_3d(model)
         elif step_bound == "gershgorin":
@@ -299,6 +302,7 @@ def solve_matrix_free(
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
         raise FloatingPointError("Non-finite sensor histories: matrix-free simulation failed")
 
+    exec_meta: Any = executor
     runtime: dict[str, Any] = {
         "integrator": (
             "LTS-RK4"
@@ -309,12 +313,12 @@ def solve_matrix_free(
                 else ("RKL2-split" if integrator == "rkl2_split" else "RK4")
             )
         ),
-        "engine": executor.engine_name,
+        "engine": exec_meta.engine_name,
         "device": dev.device,
-        "precision": executor.dtype.name,
+        "precision": exec_meta.dtype.name,
         "quadrature": model.quadrature,
         "step_bound": step_bound,
-        "cuda_graphs": bool(executor.used_cuda_graphs),
+        "cuda_graphs": bool(exec_meta.used_cuda_graphs),
         "record_energy": record_energy,
         "stiffness_bound": float(bounds["stiffness"]),
         "damping_bound": float(bounds["damping"]),
@@ -352,7 +356,9 @@ def run_matrix_free_simulation(
 ) -> tuple[str, str]:
     """Run one complete simulation on the standalone matrix-free engine."""
     del summary  # run_simulation resolves structure consistently from cfg
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    cfg_dict = (
+        dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
+    )
     is_unstruct = str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered"
     dim = int(cfg_dict.get("dimension", 2))
     raw_elem = str(cfg_dict.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()

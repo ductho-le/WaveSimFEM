@@ -69,7 +69,8 @@ def _elem_stiffness_matrix_solid_3d(
     # K_e = sum_q w_q B_q^T C B_q
     wb = np.einsum("ab,qbj->qaj", C_6x6, B) * w[:, None, None]
     ke = B.reshape(nn * 6, 3 * nn).T @ wb.reshape(nn * 6, 3 * nn)
-    return 0.5 * (ke + ke.T)
+    out: np.ndarray = 0.5 * (ke + ke.T)
+    return out
 
 
 def _elem_stiffness_matrix_fluid_3d(
@@ -83,7 +84,8 @@ def _elem_stiffness_matrix_fluid_3d(
     """Assemble exact collocated GLL ``(nn, nn)`` fluid element stiffness matrix."""
     w = m_ref * (vol * inv_rho)
     ke = d_dx.T @ (w[:, None] * d_dx) + d_dy.T @ (w[:, None] * d_dy) + d_dz.T @ (w[:, None] * d_dz)
-    return 0.5 * (ke + ke.T)
+    out: np.ndarray = 0.5 * (ke + ke.T)
+    return out
 
 
 def _coupling_norm_bound_3d(model: StructuredWaveModel3D) -> float:
@@ -102,7 +104,7 @@ def _coupling_norm_bound_3d(model: StructuredWaveModel3D) -> float:
             if model.free_uy[1, s_row] == 0:
                 continue
             free_s2_plane = (model.free_uz[1, :, None] & model.free_ux[1, None, :]) > 0
-            active = np.any(free_s2_plane & (model.free_p_mask[f_row] > 0))
+            active = bool(np.any(free_s2_plane & (model.free_p_mask[f_row] > 0)))
         else:
             active = bool(np.any(model.free_p_mask[f_row] > 0))
         if active:

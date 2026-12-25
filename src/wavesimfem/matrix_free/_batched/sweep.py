@@ -267,10 +267,15 @@ def run_batched_sweep(
 
     import cupy as cp
 
+    models_2d: list[StructuredWaveModel] = []
+    for built_m in built_models:
+        assert isinstance(built_m, StructuredWaveModel)
+        models_2d.append(built_m)
+
     # Group compatible CUDA configs while preserving original output order
     groups: dict[tuple[Any, ...], list[int]] = {}
-    for idx, (model, opts) in enumerate(zip(built_models, run_opts, strict=True)):
-        key = _model_batch_compat_key(model, *opts)
+    for idx, (model_2d, opts) in enumerate(zip(models_2d, run_opts, strict=True)):
+        key = _model_batch_compat_key(model_2d, *opts)
         groups.setdefault(key, []).append(idx)
 
     results: list[MatrixFreeSolveResult | MatrixFreeAcousticResult | None] = [None] * len(configs)
@@ -279,7 +284,7 @@ def run_batched_sweep(
     for idxs in groups.values():
         if len(idxs) == 1:
             i0 = idxs[0]
-            res = solve_matrix_free(built_models[i0], device=dev, quiet=quiet)
+            res = solve_matrix_free(models_2d[i0], device=dev, quiet=quiet)
             res.setup_seconds += build_times[i0]
             res.runtime.setdefault("batched", False)
             res.runtime.setdefault("batch_size", 1)
@@ -303,7 +308,7 @@ def run_batched_sweep(
             avail_b = int(free_b) + int(cp.get_default_memory_pool().free_bytes())
             max_grid_z = int(cp.cuda.runtime.getDeviceProperties(dev_id)["maxGridSize"][2])
         per_sample_b = _estimate_batch_sample_bytes(
-            built_models[idxs[0]], prec_g, integ_g, rec_e_g, sb_g
+            models_2d[idxs[0]], prec_g, integ_g, rec_e_g, sb_g
         )
         b_vram = max(1, int(0.60 * avail_b // max(per_sample_b, 1)))
         b_cap = (
@@ -313,7 +318,7 @@ def run_batched_sweep(
         )
         if b_cap <= 1:
             for i0 in idxs:
-                res = solve_matrix_free(built_models[i0], device=dev, quiet=quiet)
+                res = solve_matrix_free(models_2d[i0], device=dev, quiet=quiet)
                 res.setup_seconds += build_times[i0]
                 res.runtime.setdefault("batched", False)
                 res.runtime.setdefault("batch_size", 1)
@@ -325,13 +330,13 @@ def run_batched_sweep(
         bound_fn = (
             matrix_free_gershgorin_bounds if sb_g == "gershgorin" else matrix_free_lanczos_bounds
         )
-        bounds_map: dict[int, dict[str, float]] = {i: bound_fn(built_models[i]) for i in idxs}
+        bounds_map: dict[int, dict[str, float]] = {i: bound_fn(models_2d[i]) for i in idxs}
         dt_lim_map: dict[int, float] = {}
         dt_req_map: dict[int, float] = {}
         bounds_elapsed = pytime.perf_counter() - t_bounds0
 
         for i in idxs:
-            m = built_models[i]
+            m = models_2d[i]
             bnd = bounds_map[i]
             dt_lim = (
                 _central_diff_dt_limit(bnd, coupled=bool(m.field_layout))
@@ -362,7 +367,7 @@ def run_batched_sweep(
                 if len(chunk) == 1:
                     i0 = chunk[0]
                     res = solve_matrix_free(
-                        built_models[i0],
+                        models_2d[i0],
                         device=dev,
                         quiet=quiet,
                         _precomputed_bounds=bounds_map[i0],
@@ -373,7 +378,7 @@ def run_batched_sweep(
                     results[i0] = res
                     continue
 
-                chunk_models = [built_models[i] for i in chunk]
+                chunk_models = [models_2d[i] for i in chunk]
                 dt_batch_req = min(dt_req_map[i] for i in chunk)
                 dt_val, n_steps, stride = _batched_chunk_time_grid(chunk_models, dt_batch_req)
                 t_ex0 = pytime.perf_counter()
@@ -398,7 +403,7 @@ def run_batched_sweep(
                 shared_setup = (bounds_elapsed * (B_now / len(idxs)) + exec_setup_s) / B_now
                 for k_local, orig_i in enumerate(chunk):
                     results[orig_i] = _package_mf_result(
-                        built_models[orig_i],
+                        models_2d[orig_i],
                         dev,
                         dt_dtype,
                         times=times.copy(),

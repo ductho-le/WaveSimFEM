@@ -20,6 +20,7 @@ from wavesimfem.gpu.backends import (
     _CupyBackend,
     _integer_parameter,
     _NumpyLikeBackend,
+    _positive_float_parameter,
     make_backend,
 )
 from wavesimfem.gpu.graphs import (
@@ -63,8 +64,7 @@ def integrate_explicit_rk4(
     save_every = _integer_parameter(save_every, "save_every", 1)
     report_interval = _integer_parameter(report_interval, "report_interval", 0)
     history_chunk_bytes = _integer_parameter(history_chunk_bytes, "history_chunk_bytes", 1)
-    if isinstance(dt, (bool, np.bool_)) or not np.isscalar(dt) or not (np.isfinite(dt) and dt > 0):
-        raise ValueError("dt must be finite and positive")
+    dt = _positive_float_parameter(dt, "dt")
     inv_mass, load_shape = np.asarray(inv_mass), np.asarray(load_shape)
     for name, vector in (("inv_mass", inv_mass), ("load_shape", load_shape)):
         if (
@@ -325,8 +325,7 @@ def integrate_coupled_explicit_rk4(
     save_every = _integer_parameter(save_every, "save_every", 1)
     report_interval = _integer_parameter(report_interval, "report_interval", 0)
     history_chunk_bytes = _integer_parameter(history_chunk_bytes, "history_chunk_bytes", 1)
-    if isinstance(dt, (bool, np.bool_)) or not np.isscalar(dt) or not (np.isfinite(dt) and dt > 0):
-        raise ValueError("dt must be finite and positive")
+    dt = _positive_float_parameter(dt, "dt")
 
     m = ops.model
     dim = int(getattr(m, "dim", m.cfg.get("dimension", 2)))
@@ -631,16 +630,23 @@ def integrate_coupled_explicit_rk4(
             if vtk_writer is None:
                 return
             is_unstruct = bool(getattr(m, "is_unstructured", False))
-            u1_h = u2_h = u3_h = v1_h = v2_h = v3_h = p_h = None
+            u1_h: np.ndarray | None = None
+            u2_h: np.ndarray | None = None
+            u3_h: np.ndarray | None = None
+            v1_h: np.ndarray | None = None
+            v2_h: np.ndarray | None = None
+            v3_h: np.ndarray | None = None
+            p_h: np.ndarray | None = None
             if ns > 0:
                 u_ph = backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms
                 v_ph = backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
-                if is_unstruct or hasattr(m, "free_s_idx"):
+                free_s_idx = getattr(m, "free_s_idx", None)
+                if is_unstruct or free_s_idx is not None:
                     n_all_s = int(getattr(m, "n_solid_all_dofs", ns))
                     u_full = np.zeros(n_all_s, dtype=np.float64)
                     v_full = np.zeros(n_all_s, dtype=np.float64)
-                    u_full[m.free_s_idx] = u_ph
-                    v_full[m.free_s_idx] = v_ph
+                    u_full[free_s_idx] = u_ph
+                    v_full[free_s_idx] = v_ph
                 else:
                     u_full, v_full = u_ph, v_ph
                 if is_unstruct:
@@ -649,7 +655,7 @@ def integrate_coupled_explicit_rk4(
                     if dim == 3:
                         u3_h, v3_h = u_full[2::3], v_full[2::3]
                 elif dim == 3:
-                    shape_s = (m.Ny_s, m.Nz, m.Nx)
+                    shape_s = (m.Ny_s, int(getattr(m, "Nz", 0)), m.Nx)
                     u1_h = u_full[0::3].reshape(shape_s)
                     u2_h = u_full[1::3].reshape(shape_s)
                     u3_h = u_full[2::3].reshape(shape_s)
@@ -674,7 +680,7 @@ def integrate_coupled_explicit_rk4(
                 if is_unstruct:
                     p_h = p_full
                 elif dim == 3:
-                    p_h = p_full.reshape(m.Ny_f, m.Nz, m.Nx)
+                    p_h = p_full.reshape(m.Ny_f, int(getattr(m, "Nz", 0)), m.Nx)
                 else:
                     p_h = p_full.reshape(m.Ny_f, m.Nx)
             kw: dict[str, Any] = {"u1": u1_h, "u2": u2_h, "v1": v1_h, "v2": v2_h, "p": p_h}

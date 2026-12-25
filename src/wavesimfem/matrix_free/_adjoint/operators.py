@@ -19,7 +19,7 @@ from wavesimfem.matrix_free.model_3d import (
 # Physical Matrix-Free Spatial Operators (CPU & 8-Color CUDA)
 # ------------------------------------------------------------------
 def _apply_solid_op(
-    self,
+    self: Any,
     tctx: dict[str, Any],
     u1: Any,
     u2: Any,
@@ -38,7 +38,7 @@ def _apply_solid_op(
     m = self.model
     if not self.is_cuda:
         if tctx.get("cell_hetero", False):
-            return self._apply_solid_cell_hetero_cpu(
+            res: tuple[Any, Any, Any] = self._apply_solid_cell_hetero_cpu(
                 tctx,
                 u1,
                 u2,
@@ -49,6 +49,7 @@ def _apply_solid_op(
                 include_k=include_k,
                 include_d=include_d,
             )
+            return res
         tm = tctx["model"]
         r1 = np.zeros((self.Ny_s, self.Nz, self.Nx), dtype=np.float64)
         r2 = np.zeros_like(r1)
@@ -162,7 +163,7 @@ def _apply_solid_op(
 
 
 def _apply_fluid_op(
-    self,
+    self: Any,
     tctx: dict[str, Any],
     p: Any,
     w: Any | None,
@@ -252,7 +253,7 @@ def _apply_fluid_op(
 # Element-Level Adjoint Parameter Inner Products (Zero CSR!)
 # ------------------------------------------------------------------
 def _accum_solid_strain_grad(
-    self,
+    self: Any,
     u1: Any,
     u2: Any,
     u3: Any,
@@ -434,7 +435,7 @@ def _accum_solid_strain_grad(
 
 
 def _accum_fluid_grad_op(
-    self,
+    self: Any,
     p_in: Any,
     nw_in: Any,
     g_fdens_d: Any,
@@ -530,7 +531,7 @@ def _accum_fluid_grad_op(
 # ------------------------------------------------------------------
 # Sensor Evaluation & Adjoint Sensor Injection (Zero CSR!)
 # ------------------------------------------------------------------
-def _sample_field_patch(self, field: Any) -> Any:
+def _sample_field_patch(self: Any, field: Any) -> Any:
     # Gather (n_sensors, P1_y, P1_z, P1_x) from (Ny, Nz, Nx)
     return field[
         self._sens_yi_d[:, :, None, None],
@@ -539,7 +540,7 @@ def _sample_field_patch(self, field: Any) -> Any:
     ]
 
 
-def _sensor_inv_rho_dev(self, fluid_density_scale: np.ndarray) -> Any | None:
+def _sensor_inv_rho_dev(self: Any, fluid_density_scale: np.ndarray) -> Any | None:
     """Per-sensor ``1 / fluid_density_scale[r(k)]`` column vector ``(n_sensors, 1)``."""
     if self.observable != "particle_velocity" or not self._sens_freg_indices:
         return None
@@ -553,7 +554,7 @@ def _sensor_inv_rho_dev(self, fluid_density_scale: np.ndarray) -> Any | None:
 
 
 def _sample_row_dev(
-    self, st: list[Any], p_int: Any | None, step: int, inv_sens_rho_d: Any | None
+    self: Any, st: list[Any], p_int: Any | None, step: int, inv_sens_rho_d: Any | None
 ) -> Any:
     xp = self.backend.xp
     dt = self.backend.dtype
@@ -595,7 +596,7 @@ def _sample_row_dev(
 
 
 def _inject_sensor(
-    self,
+    self: Any,
     lam: list[Any],
     lam_I: Any | None,
     gy_row: Any,

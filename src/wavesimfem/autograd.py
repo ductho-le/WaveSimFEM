@@ -250,7 +250,7 @@ class DifferentiableWaveSolver:
             self.device_info = CPU_DEVICE if req == "cpu" else select_device(req)
         self.backend = make_backend(self.device_info, self.precision)
         self.is_cuda = isinstance(self.backend, _CupyBackend)
-        self.device_id = self.backend.device_id if self.is_cuda else -1
+        self.device_id = self.backend.device_id if isinstance(self.backend, _CupyBackend) else -1
 
         self.basis: RegionOperatorBasis = assemble_region_basis(
             model, parameterization=self.parameterization
@@ -612,9 +612,10 @@ class DifferentiableWaveSolver:
     ) -> str | None:
         """Return error message if trial parameters violate positivity or Proposition 1 stability."""
         if self._mf is not None:
-            return self._mf._validate_trial_stability(
+            msg: str | None = self._mf._validate_trial_stability(
                 basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
             )
+            return msg
         for label, arr, strict_pos in (
             ("density_scale", density_scale, True),
             ("damping_scale", damping_scale, False),
@@ -915,7 +916,7 @@ class DifferentiableWaveSolver:
         src_table: np.ndarray,
     ) -> tuple[Any, list[tuple[Any, Any | None]]]:
         if self._mf is not None:
-            return self._mf._run_forward_core(
+            fwd_out: tuple[Any, list[tuple[Any, Any | None]]] = self._mf._run_forward_core(
                 basis_weights,
                 density_scale,
                 damping_scale,
@@ -923,6 +924,7 @@ class DifferentiableWaveSolver:
                 fluid_density_scale,
                 src_table,
             )
+            return fwd_out
         bk = self.backend
         xp = bk.xp
         inv_ms, K_s_d, D_s_d, inv_mp, K_p_d, D_p_d = self._activate_device_ops(

@@ -364,10 +364,12 @@ def runtime_record(
     }
     if int(getattr(model, "dim", model.cfg.get("dimension", 2))) == 3:
         record["dimension"] = 3
-        if getattr(model.layout, "nz", None) is not None:
-            record["nz"] = int(model.layout.nz)
-        if getattr(model.layout, "h_z", None) is not None:
-            record["h_z"] = float(model.layout.h_z)
+        nz = getattr(model.layout, "nz", None)
+        if nz is not None:
+            record["nz"] = int(nz)
+        h_z = getattr(model.layout, "h_z", None)
+        if h_z is not None:
+            record["h_z"] = float(h_z)
     return record
 
 

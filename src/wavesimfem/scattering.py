@@ -223,7 +223,8 @@ def faran_form_function(
         ka > 0, 2.0 / np.sqrt(math.pi * np.maximum(ka, 1e-30)) * np.exp(-0.25j * math.pi), 0.0
     )
     modal_sum = (eps_n[:, None] * R_n).T @ cos_nt  # (len(f), n_ang)
-    return pref[:, None] * modal_sum
+    out: np.ndarray = pref[:, None] * modal_sum
+    return out
 
 
 def faran_transient_monopole_pressure(
@@ -417,12 +418,14 @@ def faran_transient_monopole_pressure(
 # ---------------------------------------------------------------------------
 def _spherical_jn_c(n: int, x: np.ndarray) -> np.ndarray:
     """Complex-argument spherical Bessel function ``j_n(x) = sqrt(pi/(2x)) J_{n+1/2}(x)``."""
-    return np.sqrt(0.5 * math.pi / x) * jv(n + 0.5, x)
+    out: np.ndarray = np.sqrt(0.5 * math.pi / x) * jv(n + 0.5, x)
+    return out
 
 
 def _spherical_h1n_c(n: int, x: np.ndarray) -> np.ndarray:
     """Complex-argument spherical Hankel function ``h_n^(1)(x) = sqrt(pi/(2x)) H_{n+1/2}^(1)(x)``."""
-    return np.sqrt(0.5 * math.pi / x) * hankel1(n + 0.5, x)
+    out: np.ndarray = np.sqrt(0.5 * math.pi / x) * hankel1(n + 0.5, x)
+    return out
 
 
 def _spherical_bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
@@ -726,7 +729,8 @@ def faran_sphere_form_function(
     weights = (2.0 * np.arange(n_modes + 1, dtype=np.float64) + 1.0)[:, None]
     modal_sum = (weights * R_n).T @ P_mat  # (len(f), len(ang))
     pref = np.where(ka > 0.0, 2.0 / (1j * np.maximum(ka, 1e-30)), 0.0)
-    return pref[:, None] * modal_sum
+    out: np.ndarray = pref[:, None] * modal_sum
+    return out
 
 
 def faran_transient_sphere_monopole_pressure(
@@ -882,8 +886,8 @@ def faran_transient_sphere_monopole_pressure(
     g_a = 1.0 - 1j * xa
     g_s = 1.0 - 1j * xs
     g_r = 1.0 - 1j * xr
-    hratio_s = (a / R_s) * np.exp(1j * (xs - xa))
-    hratio_r = (a / r_rec[None, :]) * np.exp(1j * (xr - xa[:, None]))
+    hratio_s: np.ndarray = (a / R_s) * np.exp(1j * (xs - xa))
+    hratio_r: np.ndarray = (a / r_rec[None, :]) * np.exp(1j * (xr - xa[:, None]))
 
     if not rigid:
         wa = w_act * a

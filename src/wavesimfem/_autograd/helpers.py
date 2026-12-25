@@ -61,6 +61,8 @@ class _UnionCSRBuilder:
         self.shape = shape
         n_rows, n_cols = shape
         non_empty = [m for m in matrices if m.nnz > 0]
+        self.slots_list: list[np.ndarray]
+        self.vals_list: list[np.ndarray]
         if n_rows == 0 or n_cols == 0 or not non_empty:
             self.indptr = np.zeros(n_rows + 1, dtype=np.int32)
             self.indices = np.empty(0, dtype=np.int32)
@@ -87,8 +89,8 @@ class _UnionCSRBuilder:
         row_ids = np.repeat(np.arange(n_rows, dtype=np.int64), np.diff(self.indptr))
         union_keys = row_ids * np.int64(n_cols) + self.indices.astype(np.int64)
 
-        self.slots_list: list[np.ndarray] = []
-        self.vals_list: list[np.ndarray] = []
+        self.slots_list = []
+        self.vals_list = []
         for m in matrices:
             if m.nnz == 0:
                 self.slots_list.append(np.empty(0, dtype=idx_dtype))

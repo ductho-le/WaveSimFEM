@@ -793,7 +793,10 @@ def assemble_region_basis(
         if getattr(model, "is_unstructured", False):
             from wavesimfem.unstructured_ops_3d import assemble_unstructured_region_basis_3d
 
-            return assemble_unstructured_region_basis_3d(model, parameterization=param)
+            basis_3d: RegionOperatorBasis = assemble_unstructured_region_basis_3d(
+                model, parameterization=param
+            )
+            return basis_3d
         return assemble_region_basis_3d(model, parameterization=param)
 
     param2 = str(parameterization).strip().lower()
@@ -804,7 +807,8 @@ def assemble_region_basis(
     if getattr(model, "is_unstructured", False):
         from wavesimfem.unstructured_ops import assemble_unstructured_region_basis
 
-        return assemble_unstructured_region_basis(model)
+        basis_2d: RegionOperatorBasis = assemble_unstructured_region_basis(model)
+        return basis_2d
 
     assert isinstance(model, StructuredWaveModel)
     ops = assemble_sparse_operators(model)

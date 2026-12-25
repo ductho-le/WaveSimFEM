@@ -56,7 +56,8 @@ def build_sponge_evaluator(
             def _eval_radial_2d(pts: np.ndarray) -> np.ndarray:
                 r = np.hypot(pts[..., 0] - cx, pts[..., 1] - cy)
                 s = np.clip((r - r_in) * inv_w, 0.0, 1.0)
-                return s**5
+                out: np.ndarray = s**5
+                return out
 
             return _eval_radial_2d, set()
 
@@ -65,7 +66,8 @@ def build_sponge_evaluator(
         def _eval_spherical_3d(pts: np.ndarray) -> np.ndarray:
             r = np.sqrt((pts[..., 0] - cx) ** 2 + (pts[..., 1] - cy) ** 2 + (pts[..., 2] - cz) ** 2)
             s = np.clip((r - r_in) * inv_w, 0.0, 1.0)
-            return s**5
+            out: np.ndarray = s**5
+            return out
 
         return _eval_spherical_3d, set()
 
@@ -81,7 +83,8 @@ def build_sponge_evaluator(
             perp = d - proj[..., None] * axis
             r = np.linalg.norm(perp, axis=-1)
             s = np.clip((r - r_in) * inv_w, 0.0, 1.0)
-            return s**5
+            out: np.ndarray = s**5
+            return out
 
         return _eval_cylindrical, set()
 
@@ -125,7 +128,8 @@ def build_sponge_evaluator(
         flat = pts.reshape(-1, dim)
         dist, _ = tree.query(flat)
         s = np.clip(dist * inv_t, 0.0, 1.0)
-        return (s**5).reshape(pts.shape[:-1])
+        out: np.ndarray = (s**5).reshape(pts.shape[:-1])
+        return out
 
     return _eval_regions, active_tags
 
@@ -205,6 +209,7 @@ def compute_element_lumped_mass(
     validate: bool = True,
 ) -> np.ndarray:
     """Compute element-wise diagonal lumped mass ``ml_e`` of shape ``(E, n_loc)``."""
+    ml_e: np.ndarray
     if lumping in ("gll", "cjt"):
         assert nod_quad is not None
         detJ_nod = ops.eval_detJ_only(coords_e, nod_quad.dN_ref)
@@ -229,7 +234,7 @@ def compute_element_lumped_mass(
             f"Non-positive or non-finite {prefix}lumped {phase_label} mass "
             f"with lumping='{lumping}' on cell_type='{cell_type}' (min={float(np.min(ml_e)):g})"
         )
-    return ml_e
+    return np.asarray(ml_e, dtype=np.float64)
 
 
 def block_diag_mass_chunk(
@@ -269,7 +274,7 @@ def interleaved_dof_indices(s_nodes: np.ndarray, dim: int) -> tuple[np.ndarray, 
 
 def grad_stiffness_batch(weight: np.ndarray, grads: tuple[np.ndarray, ...]) -> np.ndarray:
     """Accumulate ``sum_d einsum('eq,eqa,eqb->eab', weight, grad_d, grad_d)`` left-to-right."""
-    out = np.einsum("eq,eqa,eqb->eab", weight, grads[0], grads[0])
+    out: np.ndarray = np.einsum("eq,eqa,eqb->eab", weight, grads[0], grads[0])
     for g in grads[1:]:
         out = out + np.einsum("eq,eqa,eqb->eab", weight, g, g)
     return out
@@ -304,21 +309,17 @@ def accumulate_radiation_damping(
         facets = facets[valid]
         adj_cells = adj_cells[valid]
 
+        def _region_inv_zc(reg: Mapping[str, Any]) -> float:
+            c_val = reg.get("c_fluid", reg.get("c_L"))
+            assert c_val is not None
+            return 1.0 / (float(reg["rho"]) * float(c_val))
+
         if not group_by_tag:
             f_nodes = model.global_to_fluid[facets]
             meas = ops.facet_measure(bquad, mesh.nodes[facets])
             inv_zc = np.array(
                 [
-                    1.0
-                    / (
-                        float(model.cell_tag_to_region[int(mesh.cell_tags[ci])]["rho"])
-                        * float(
-                            model.cell_tag_to_region[int(mesh.cell_tags[ci])].get(
-                                "c_fluid",
-                                model.cell_tag_to_region[int(mesh.cell_tags[ci])].get("c_L"),
-                            )
-                        )
-                    )
+                    _region_inv_zc(model.cell_tag_to_region[int(mesh.cell_tags[ci])])
                     for ci in adj_cells
                 ],
                 dtype=np.float64,
@@ -335,10 +336,10 @@ def accumulate_radiation_damping(
                 mask = adj_tags == tag
                 ft = facets[mask]
                 reg = model.cell_tag_to_region[int(tag)]
-                inv_zc = 1.0 / (float(reg["rho"]) * float(reg.get("c_fluid", reg.get("c_L"))))
+                inv_zc_scalar = _region_inv_zc(reg)
                 f_nodes = model.global_to_fluid[ft]
                 meas = ops.facet_measure(bquad, mesh.nodes[ft])
-                De_rad = np.einsum("eq,qa,qb->eab", inv_zc * meas * w_b[None, :], N_b, N_b)
+                De_rad = np.einsum("eq,qa,qb->eab", inv_zc_scalar * meas * w_b[None, :], N_b, N_b)
                 rr = np.repeat(f_nodes, n_b, axis=1).ravel()
                 cc = np.tile(f_nodes, (1, n_b)).ravel()
                 d_chunk = sp.coo_matrix((De_rad.ravel(), (rr, cc)), shape=(nf_all, nf_all)).tocsr()
@@ -724,7 +725,8 @@ def assemble_forcing(
             d2 = (pts[..., 0] - src_c[0]) ** 2 + (pts[..., 1] - src_c[1]) ** 2
         else:
             d2 = np.sum((pts - src_c) ** 2, axis=-1)
-        return np.exp(-0.5 * d2 / (sigma * sigma))
+        out: np.ndarray = np.exp(-0.5 * d2 / (sigma * sigma))
+        return out
 
     if kind == "traction":
         facets, adj = model.source_facets, model.source_cells

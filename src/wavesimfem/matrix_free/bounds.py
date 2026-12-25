@@ -193,8 +193,8 @@ def _distinct_y_rows_fluid(model: StructuredWaveModel, *, include_sponge: bool) 
             base = int(model.f_cell_node_base[ey])
             for a in range(deg + 1):
                 rows.add(base + a)
-    for gj in np.flatnonzero(model.rad_horiz != 0.0):
-        rows.add(int(gj))
+    for gj_rad in np.flatnonzero(model.rad_horiz != 0.0):
+        rows.add(int(gj_rad))
     return np.array(sorted(r for r in rows if 0 <= r < Ny), dtype=np.int32)
 
 

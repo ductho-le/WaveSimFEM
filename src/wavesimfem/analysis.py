@@ -18,8 +18,9 @@ from typing import Any
 import matplotlib
 import numpy as np
 from matplotlib.axes import Axes
+from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.ticker import MaxNLocator
-from mpl_toolkits.axes_grid1 import make_axes_locatable
+from mpl_toolkits.axes_grid1 import make_axes_locatable  # type: ignore[import-untyped]
 from scipy.signal import butter, sosfiltfilt
 
 from wavesimfem import _plotting
@@ -186,11 +187,13 @@ def plot_quick_overview(
     tu, xu = time_unit(np.max(np.abs(times))), length_unit(np.max(np.abs(offsets)))
     uu = observable_unit(np.max(np.abs(filtered)), observable)
     amplitude_label = _AMPLITUDE_LABELS[observable]
-    td, xd, ud = tu(times), xu(offsets), uu(filtered)
+    td, xd, ud = np.asarray(tu(times)), np.asarray(xu(offsets)), np.asarray(uu(filtered))
     tex = resolve_usetex(usetex)
     with _PLOT_LOCK, matplotlib.rc_context(_rc(tex)):
         fig = _figure(135, layout="constrained")
-        fig.get_layout_engine().set(w_pad=0.035, h_pad=0.035, wspace=0.035, hspace=0.035)
+        engine = fig.get_layout_engine()
+        assert isinstance(engine, ConstrainedLayoutEngine)
+        engine.set(w_pad=0.035, h_pad=0.035, wspace=0.035, hspace=0.035)
         gs = fig.add_gridspec(2, 2, height_ratios=[0.85, 1.4])
         source_ax, trace_ax, scan_ax = (
             fig.add_subplot(gs[0, 0]),
@@ -229,7 +232,12 @@ def plot_quick_overview(
             cmap="RdBu_r",
             vmin=-limit,
             vmax=limit,
-            extent=[td[0] - dt / 2, td[-1] + dt / 2, xd[0] - pitch / 2, xd[-1] + pitch / 2],
+            extent=(
+                float(td[0] - dt / 2),
+                float(td[-1] + dt / 2),
+                float(xd[0] - pitch / 2),
+                float(xd[-1] + pitch / 2),
+            ),
         )
         scan_ax.set(
             xlabel=_label("Time", tu),
@@ -524,24 +532,30 @@ def plot_full_analysis(
         symbol_x, symbol_y = f"{base_sym}_1", f"{base_sym}_2"
 
     # Extents come from bin edges, never from the requested plot limits.
-    sel_f, sel_k = f_u(freqs[f_mask]), k_u(wavenumbers[k_mask])
-    df, dk = f_u(freqs[1] - freqs[0]), k_u(wavenumbers[1] - wavenumbers[0])
-    extent_disp = [sel_k[0] - dk / 2, sel_k[-1] + dk / 2, sel_f[0] - df / 2, sel_f[-1] + df / 2]
+    sel_f, sel_k = np.asarray(f_u(freqs[f_mask])), np.asarray(k_u(wavenumbers[k_mask]))
+    df, dk = float(f_u(freqs[1] - freqs[0])), float(k_u(wavenumbers[1] - wavenumbers[0]))
+    extent_disp = (
+        float(sel_k[0] - dk / 2),
+        float(sel_k[-1] + dk / 2),
+        float(sel_f[0] - df / 2),
+        float(sel_f[-1] + df / 2),
+    )
 
     def _db(power: np.ndarray) -> np.ndarray:
         p = power[np.ix_(f_mask, k_mask)]
         peak = float(np.max(p))
         relative = p / peak if peak > 0 else np.zeros_like(p)
-        return 10 * np.log10(np.maximum(relative, 1e-30))
+        out: np.ndarray = 10 * np.log10(np.maximum(relative, 1e-30))
+        return out
 
     fk_db_u2 = _db(power_u2)
     fk_db_u1 = _db(spectrum(raw_secondary)[2]) if raw_secondary is not None else None
 
     n_sensors = dy.shape[1]
     x_u = length_unit(float(np.max(np.abs(probe_x))))
-    probe_d = x_u(probe_x)
-    t_d = t_u(times)
-    dy_d = u_u(dy)
+    probe_d = np.asarray(x_u(probe_x))
+    t_d = np.asarray(t_u(times))
+    dy_d = np.asarray(u_u(dy))
 
     tex = resolve_usetex(usetex)
     with _PLOT_LOCK, matplotlib.rc_context(_rc(tex)):
@@ -586,7 +600,7 @@ def plot_full_analysis(
         # (b) B-scan with arrival-time guides
         ax2 = fig.add_subplot(gs[0, 1])
         dt_d = t_d[1] - t_d[0]
-        dxp = x_u(s_pitch)
+        dxp = float(x_u(s_pitch))
         vmax = _robust_limit(dy_d)
         im2 = ax2.imshow(
             dy_d.T,
@@ -595,12 +609,12 @@ def plot_full_analysis(
             cmap="RdBu_r",
             vmin=-vmax,
             vmax=vmax,
-            extent=[
-                t_d[0] - dt_d / 2,
-                t_d[-1] + dt_d / 2,
-                probe_d[0] - dxp / 2,
-                probe_d[-1] + dxp / 2,
-            ],
+            extent=(
+                float(t_d[0] - dt_d / 2),
+                float(t_d[-1] + dt_d / 2),
+                float(probe_d[0] - dxp / 2),
+                float(probe_d[-1] + dxp / 2),
+            ),
         )
 
         def _speed(sym: str, value: float, note: str = "") -> str:
@@ -653,6 +667,7 @@ def plot_full_analysis(
                 else:
                     speed_lines.append((qsv, ":", "#D97732", _speed("c_{qSV}", qsv, top_note)))
         else:
+            assert c_T is not None
             speed_lines.append((c_L, "--", "#167D9A", _speed("c_L", c_L, top_note)))
             speed_lines.append((c_T, ":", "#D97732", _speed("c_T", c_T, top_note)))
         if c_R is not None and not is_fluid_top:
@@ -662,7 +677,7 @@ def plot_full_analysis(
 
         t0_pulse = source_delay(source_type, f_center, n_cycles)
         for spd, sty, clr, name in speed_lines:
-            t_arr = t_u(t0_pulse + np.abs(probe_x) / spd)
+            t_arr = np.asarray(t_u(t0_pulse + np.abs(probe_x) / spd))
             valid = (t_arr >= t_d[0]) & (t_arr <= t_d[-1])
             if np.any(valid):
                 ax2.plot(t_arr[valid], probe_d[valid], color=clr, linestyle=sty, lw=1.1, label=name)
@@ -696,8 +711,8 @@ def plot_full_analysis(
         if has_fluid and not is_fluid_top and c_fluid is not None:
             disp_lines.append((c_fluid, ":", "magenta", _speed("c_f", c_fluid)))
 
-        k_lo, k_hi = k_u(limits["k_min"]), k_u(limits["k_max"])
-        f_lo, f_hi = f_u(limits["f_min"]), f_u(limits["f_max"])
+        k_lo, k_hi = float(k_u(limits["k_min"])), float(k_u(limits["k_max"]))
+        f_lo, f_hi = float(f_u(limits["f_min"])), float(f_u(limits["f_max"]))
 
         def _dispersion_axes(ax: Axes, image: np.ndarray | None, title: str) -> Any:
             im = None
@@ -715,7 +730,7 @@ def plot_full_analysis(
                 ax.set_facecolor("#F3F6F8")
             k_line = np.linspace(limits["k_min"], limits["k_max"], 200)
             for spd, sty, clr, lbl in disp_lines:
-                f_line = f_u(spd * k_line / (2.0 * np.pi))
+                f_line = np.asarray(f_u(spd * k_line / (2.0 * np.pi)))
                 ok = (f_line >= f_lo) & (f_line <= f_hi)
                 if np.any(ok):
                     ax.plot(

@@ -75,7 +75,7 @@ def render_characterisation(
     uu = observable_unit(peak_amp, observable)
     symbol = "u" if observable == "displacement" else "v"
     component_label = "$p$" if observable == "pressure" else f"${symbol}_{component}$"
-    td, xd = tu(t), xu(x)
+    td, xd = np.asarray(tu(t)), np.asarray(xu(x))
     selected = np.unique(np.linspace(0, len(x) - 1, min(4, len(x)), dtype=int))
     velocity, attenuation = summary["velocity"], summary["apparent_attenuation"]
     paths: list[str] = []
@@ -98,7 +98,7 @@ def render_characterisation(
     )
     scan = fig.add_subplot(gs[0, :])
     fit_ax, residual_ax = fig.add_subplot(gs[1, 0]), fig.add_subplot(gs[1, 1])
-    data = uu(signal)
+    data = np.asarray(uu(signal))
     limit = _robust_limit(data)
     image = scan.pcolormesh(
         td, xd, data.T, cmap="RdBu_r", vmin=-limit, vmax=limit, shading="auto", rasterized=True
@@ -144,9 +144,8 @@ def render_characterisation(
         residual_ax.plot(
             xd[valid], tu(arrival[valid] - fitted[valid]), "o", ms=4, color=TRACE_COLORS[0]
         )
-        residual_ax.axhspan(
-            -tu(t[1] - t[0]), tu(t[1] - t[0]), color="#E9F2F5", label=r"$\pm\Delta t$"
-        )
+        dt_disp = float(tu(t[1] - t[0]))
+        residual_ax.axhspan(-dt_disp, dt_disp, color="#E9F2F5", label=r"$\pm\Delta t$")
         residual_ax.legend(loc="best")
     fit_ax.set(
         xlabel=_label("Receiver $x$", xu),
@@ -192,6 +191,7 @@ def render_characterisation(
         attenuation and sp_exp > 0.0 and src_pos is not None and np.isfinite(float(src_pos))
     )
     if use_comp:
+        assert src_pos is not None
         r_dist = np.abs(x - float(src_pos))
         plot_amp = np.where(r_dist > 0.0, amplitude * (r_dist**sp_exp), 0.0)
     else:
@@ -276,18 +276,18 @@ def render_characterisation(
             or 1
         )
         norm = Normalize(td[0], td[-1])
-        image = None
+        collection: LineCollection | None = None
         for j, (ax, i) in enumerate(zip(axes, selected, strict=True)):
             points = np.column_stack((uu(ux[:, i]), uu(uy[:, i])))
             segments = np.stack((points[:-1], points[1:]), axis=1)
             active = (envelope[:-1, i] > 0.05 * amplitude[i]) | (
                 envelope[1:, i] > 0.05 * amplitude[i]
             )
-            image = LineCollection(
+            collection = LineCollection(
                 segments[active], cmap="viridis", norm=norm, linewidths=1.2, rasterized=True
             )
-            image.set_array(td[:-1][active])
-            ax.add_collection(image)
+            collection.set_array(td[:-1][active])
+            ax.add_collection(collection)
             ax.set(
                 xlabel=_label(f"${symbol}_x$", uu),
                 ylabel=_label(f"${symbol}_y$", uu),
@@ -298,7 +298,8 @@ def render_characterisation(
             ax.set_aspect("equal", adjustable="box")
             _line_axes(ax)
         cax = fig.add_axes((0.9, 0.2, 0.017, 0.64))
-        fig.colorbar(image, cax=cax, label=_label("Time", tu))
+        assert collection is not None
+        fig.colorbar(collection, cax=cax, label=_label("Time", tu))
         finish(fig, "particle_motion")
 
     dt = t[1] - t[0]

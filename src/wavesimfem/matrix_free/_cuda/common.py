@@ -86,7 +86,7 @@ def _compile_executor_modules(
 
 
 def init_executor(
-    self,
+    self: Any,
     model: StructuredWaveModel,
     device_info: DeviceInfo,
     precision: str = "double",
@@ -263,19 +263,19 @@ def init_executor(
         self._upload_static(cp)
 
 
-def device_context(self) -> Any:
+def device_context(self: Any) -> Any:
     import cupy as cp
 
     return cp.cuda.Device(self.device_id)
 
 
-def to_dev(self, cp: Any, arr: np.ndarray | None, dtype: Any | None = None) -> Any:
+def to_dev(self: Any, cp: Any, arr: np.ndarray | None, dtype: Any | None = None) -> Any:
     return _to_device_checked(
         cp, arr, self.dtype if dtype is None else dtype, self.precision, label="Matrix-free"
     )
 
 
-def upload_static(self, cp: Any) -> None:
+def upload_static(self: Any, cp: Any) -> None:
     from wavesimfem.materials import _gll_1d
 
     m = self.model

@@ -18,7 +18,7 @@ from wavesimfem.matrix_free.model_3d import _gather_cell_axis_indices
 # ------------------------------------------------------------------
 # 3D Per-Cell Heterogeneous Isotropic Voxel-Field Forward & Adjoint
 # ------------------------------------------------------------------
-def _get_cuda_hetero_solid_op(self) -> Any:
+def _get_cuda_hetero_solid_op(self: Any) -> Any:
     if self._k_s_op_hetero is None:
         m = self.model
         self._op_mod_hetero = compile_sem_gll_3d_module(
@@ -37,7 +37,7 @@ def _get_cuda_hetero_solid_op(self) -> Any:
     return self._k_s_op_hetero
 
 
-def _assemble_cell_mass_3d(self, cell_rho: np.ndarray) -> np.ndarray:
+def _assemble_cell_mass_3d(self: Any, cell_rho: np.ndarray) -> np.ndarray:
     """Assemble exact collocated GLL diagonal lumped mass ``M_s(Ny_s, Nz, Nx)`` from ``cell_rho``."""
     m = self.model
     deg = m.degree
@@ -64,7 +64,7 @@ def _assemble_cell_mass_3d(self, cell_rho: np.ndarray) -> np.ndarray:
     return ms
 
 
-def _reduce_cell_mass_grad_3d(self, g_ms_node: np.ndarray) -> np.ndarray:
+def _reduce_cell_mass_grad_3d(self: Any, g_ms_node: np.ndarray) -> np.ndarray:
     """Exact adjoint reduction from nodal ``dJ/dM_s`` to per-cell ``dJ/d(cell_rho)``."""
     m = self.model
     deg = m.degree
@@ -83,7 +83,7 @@ def _reduce_cell_mass_grad_3d(self, g_ms_node: np.ndarray) -> np.ndarray:
 
 
 def _apply_solid_cell_hetero_cpu(
-    self,
+    self: Any,
     tctx: dict[str, Any],
     u1: Any,
     u2: Any,
@@ -117,7 +117,9 @@ def _apply_solid_cell_hetero_cpu(
     if not include_k and not do_d:
         return r1.astype(dt), r2.astype(dt), r3.astype(dt)
 
-    def _eval_strains(f1: np.ndarray, f2: np.ndarray, f3: np.ndarray, yb: int, inv_hy: float):
+    def _eval_strains(
+        f1: np.ndarray, f2: np.ndarray, f3: np.ndarray, yb: int, inv_hy: float
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         c1 = f1[yb : yb + p1][:, idx_z, :][:, :, :, idx_x].transpose(1, 3, 0, 2, 4)
         c2 = f2[yb : yb + p1][:, idx_z, :][:, :, :, idx_x].transpose(1, 3, 0, 2, 4)
         c3 = f3[yb : yb + p1][:, idx_z, :][:, :, :, idx_x].transpose(1, 3, 0, 2, 4)
@@ -135,9 +137,13 @@ def _apply_solid_cell_hetero_cpu(
     u1f = u1.astype(np.float64, copy=False) if include_k else None
     u2f = u2.astype(np.float64, copy=False) if include_k else None
     u3f = u3.astype(np.float64, copy=False) if include_k else None
-    v1f = v1.astype(np.float64, copy=False) if do_d else None
-    v2f = v2.astype(np.float64, copy=False) if do_d else None
-    v3f = v3.astype(np.float64, copy=False) if do_d else None
+    if do_d:
+        assert v1 is not None and v2 is not None and v3 is not None
+        v1f: Any | None = v1.astype(np.float64, copy=False)
+        v2f: Any | None = v2.astype(np.float64, copy=False)
+        v3f: Any | None = v3.astype(np.float64, copy=False)
+    else:
+        v1f = v2f = v3f = None
     if self.model.has_s_dir:
         if include_k:
             assert u1f is not None and u2f is not None and u3f is not None
@@ -199,6 +205,13 @@ def _apply_solid_cell_hetero_cpu(
                     s5 = s5 + wb * (mu * e5)
         if s0 is None:
             continue
+        assert (
+            s1 is not None
+            and s2 is not None
+            and s3 is not None
+            and s4 is not None
+            and s5 is not None
+        )
 
         # Transpose B^T sigma contraction back onto (nz, nx, p1_y, p1_z, p1_x)
         f1_c = (
@@ -241,7 +254,9 @@ def _apply_solid_cell_hetero_cpu(
     return r1.astype(dt, copy=False), r2.astype(dt, copy=False), r3.astype(dt, copy=False)
 
 
-def _check_cell_field_stability(self, cell_lame: np.ndarray, cell_rho: np.ndarray) -> str | None:
+def _check_cell_field_stability(
+    self: Any, cell_lame: np.ndarray, cell_rho: np.ndarray
+) -> str | None:
     """Certified Proposition 1 stability check for 3D heterogeneous ``(lambda, mu, rho)``."""
     lam = cell_lame[..., 0]
     mu = cell_lame[..., 1]
@@ -308,7 +323,7 @@ def _check_cell_field_stability(self, cell_lame: np.ndarray, cell_rho: np.ndarra
 
 
 def _prepare_cell_field_ctx(
-    self,
+    self: Any,
     cell_lame: np.ndarray,
     cell_rho: np.ndarray,
     *,
@@ -317,7 +332,7 @@ def _prepare_cell_field_ctx(
 ) -> dict[str, Any]:
     bk = self.backend
     dt = bk.dtype
-    ctx = self._prepare_trial_ctx(
+    ctx: dict[str, Any] = self._prepare_trial_ctx(
         self._basis_base.reshape(self.n_solid_regions, self._n_k_basis),
         np.ones(self.n_solid_regions, dtype=np.float64),
         np.zeros(self.n_solid_regions, dtype=np.float64),
@@ -352,7 +367,7 @@ def _prepare_cell_field_ctx(
 
 
 def make_acoustic_point_load(
-    self,
+    self: Any,
     x0: float,
     y0: float,
     z0: float,
@@ -408,14 +423,14 @@ def make_acoustic_point_load(
     # Normalize Gaussian spatial integral to unit monopole strength
     denom = float(np.sum(g3 * vol_3d))
     if denom > 0.0:
-        load = (float(amplitude) / denom) * (g3 * vol_3d) * self._f_mask_h
-    else:
-        load = np.zeros_like(g3)
-    return load
+        load: np.ndarray = (float(amplitude) / denom) * (g3 * vol_3d) * self._f_mask_h
+        return load
+    zeros: np.ndarray = np.zeros_like(g3)
+    return zeros
 
 
 def forward_cell_field(
-    self,
+    self: Any,
     cell_lame: Any,
     cell_rho: Any | None = None,
     *,
@@ -577,7 +592,9 @@ def forward_cell_field(
                             )
                     ctx.ckpts = ckpts
                     if solver.is_cuda:
-                        return torch.from_dlpack(xp.ascontiguousarray(out_dev))
+                        from torch.utils.dlpack import from_dlpack
+
+                        return from_dlpack(xp.ascontiguousarray(out_dev))
                     return torch.from_numpy(np.ascontiguousarray(out_dev)).clone()
 
         @staticmethod
@@ -789,4 +806,4 @@ def forward_cell_field(
                         ).reshape(ctx.rho_meta[0])
                     return g_lame_out, g_rho_out
 
-    return _CellFieldAdjointFn3D.apply(cell_lame, cell_rho_t)
+    return _CellFieldAdjointFn3D.apply(cell_lame, cell_rho_t)  # type: ignore[no-untyped-call]

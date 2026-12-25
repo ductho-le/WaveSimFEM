@@ -708,8 +708,13 @@ def solve_explicit(
             )
         from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
 
+        uhex_problem: Any = problem
         return solve_unstructured_hex_3d(
-            problem, device=dev, history_store=history_store, quiet=quiet, vtk_writer=vtk_writer
+            uhex_problem,
+            device=dev,
+            history_store=history_store,
+            quiet=quiet,
+            vtk_writer=vtk_writer,
         )
     if is_unstruct and resolved_engine == "matrix_free":
         raise ValueError(
@@ -851,7 +856,12 @@ def run_simulation(
     if getattr(model, "is_unstructured", False):
         # Publish the same resolved source used for elimination and assembly so
         # archived configs reproduce inferred boundary positions exactly.
-        pub_keys = ("source_center", "source_x", "source_y", "source_physical_group")
+        pub_keys: tuple[str, ...] = (
+            "source_center",
+            "source_x",
+            "source_y",
+            "source_physical_group",
+        )
         if int(getattr(model, "dim", resolved.get("dimension", 2))) == 3:
             pub_keys = (*pub_keys, "source_z")
         for key in pub_keys:

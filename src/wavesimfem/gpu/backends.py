@@ -5,7 +5,7 @@ from __future__ import annotations
 import contextlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeAlias, cast
 
 import numpy as np
 import scipy.sparse as sp
@@ -13,8 +13,8 @@ import scipy.sparse as sp
 if TYPE_CHECKING:
     from wavesimfem.device import DeviceInfo
 
-CsrLike = sp.spmatrix | sp.sparray | tuple[np.ndarray, np.ndarray, np.ndarray]
-SnapshotCallback = Callable[[int, float, np.ndarray], None]
+CsrLike: TypeAlias = sp.spmatrix | sp.sparray | tuple[np.ndarray, np.ndarray, np.ndarray]
+SnapshotCallback: TypeAlias = Callable[[int, float, np.ndarray], None]
 
 DEFAULT_HISTORY_CHUNK_BYTES = 64 * 1024**2
 _RK4_STAGES = ((0.0, 1.0), (0.5, 2.0), (0.5, 2.0), (1.0, 1.0))
@@ -128,7 +128,7 @@ class _CupyBackend(_NumpyLikeBackend):
         self._det_spmv_kernel: Any = None
 
     def context(self) -> contextlib.AbstractContextManager[Any]:
-        return self.xp.cuda.Device(self.device_id)
+        return cast(contextlib.AbstractContextManager[Any], self.xp.cuda.Device(self.device_id))
 
     def synchronize(self) -> None:
         self.xp.cuda.get_current_stream().synchronize()
@@ -137,7 +137,7 @@ class _CupyBackend(_NumpyLikeBackend):
         return self._cpsp.csr_matrix(matrix.astype(self.dtype, copy=False))
 
     def to_host(self, array: Any) -> np.ndarray:
-        return self.xp.asnumpy(array)
+        return cast(np.ndarray, self.xp.asnumpy(array))
 
     def _get_det_spmv_kernel(self) -> Any:
         """Compile and cache the deterministic 8-lane sub-warp CSR SpMV RawKernel."""
@@ -218,7 +218,7 @@ class _CupyBackend(_NumpyLikeBackend):
 
     def _csr_graph_kernels(self) -> dict[str, Any]:
         """Compile and cache zero-allocation fused CSR RK4 kernels for CUDA Graphs."""
-        cached = getattr(self, "_graph_kernels", None)
+        cached: dict[str, Any] | None = getattr(self, "_graph_kernels", None)
         if cached is not None:
             return cached
         cp = self.xp
@@ -500,7 +500,7 @@ class _CupyBackend(_NumpyLikeBackend):
 
     def _csr_rkl2_kernels(self) -> dict[str, Any]:
         """Compile and cache fused CSR Proposition 2 RKL2-split kernels for CUDA Graphs."""
-        cached = getattr(self, "_rkl2_kernels", None)
+        cached: dict[str, Any] | None = getattr(self, "_rkl2_kernels", None)
         if cached is not None:
             return cached
         cp = self.xp
@@ -669,7 +669,7 @@ class _CupyBackend(_NumpyLikeBackend):
 
     def _csr_lts_kernels(self) -> dict[str, Any]:
         """Compile and cache compact 2-level LTS-RK4 helper kernels for CUDA Graphs."""
-        cached = getattr(self, "_lts_kernels", None)
+        cached: dict[str, Any] | None = getattr(self, "_lts_kernels", None)
         if cached is not None:
             return cached
         cp = self.xp
@@ -901,13 +901,25 @@ def _as_csr(matrix: CsrLike, n_cols: int, *, n_rows: int | None = None) -> sp.cs
         inferred_rows = len(indptr) - 1 if n_rows is None else n_rows
         if inferred_rows < 0:
             raise ValueError("CSR indptr must contain at least one element")
-        matrix = sp.csr_matrix((data, indices, indptr), shape=(inferred_rows, n_cols))
+        csr_mat = sp.csr_matrix((data, indices, indptr), shape=(inferred_rows, n_cols))
     else:
-        matrix = sp.csr_matrix(matrix, copy=True)
-    matrix.check_format(full_check=True)
-    if np.iscomplexobj(matrix.data) or not np.isfinite(matrix.data).all():
+        csr_mat = sp.csr_matrix(matrix, copy=True)
+    csr_mat.check_format(full_check=True)
+    if np.iscomplexobj(csr_mat.data) or not np.isfinite(csr_mat.data).all():
         raise ValueError("CSR coefficients must be real and finite")
-    return matrix
+    return csr_mat
+
+
+def _positive_float_parameter(value: Any, name: str) -> float:
+    if isinstance(value, (bool, np.bool_)) or not np.isscalar(value):
+        raise ValueError(f"{name} must be finite and positive")
+    try:
+        val = float(cast(Any, value))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be finite and positive") from exc
+    if not (np.isfinite(val) and val > 0.0):
+        raise ValueError(f"{name} must be finite and positive")
+    return val
 
 
 def _integer_parameter(value: int, name: str, minimum: int) -> int:

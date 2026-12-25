@@ -368,6 +368,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
     """
     cfg = _configuration(data)
     dim = int(_scalar(data, "dimension", 2))
+    thickness: float | None
     if cfg is not None:
         cfg.setdefault("dimension", dim)
         # Archives written before pressure support used regularized elasticity,

@@ -192,10 +192,10 @@ def phase_velocity_spectrum(
         for first in range(0, len(velocities), 128):
             last = min(first + 128, len(velocities))
             phase_block = base_phase / velocities[first:last, None]
-            for row in active:
-                steering = np.exp((1j * float(frequencies[row])) * phase_block)
-                coherence[row, first:last] = (
-                    np.abs(steering @ transform[row] / amplitude_sum[row]) ** 2
+            for active_row in active:
+                steering = np.exp((1j * float(frequencies[active_row])) * phase_block)
+                coherence[active_row, first:last] = (
+                    np.abs(steering @ transform[active_row] / amplitude_sum[active_row]) ** 2
                 )
     np.clip(coherence, 0, 1, out=coherence)
     alias_min = 2 * frequencies * maximum_gap

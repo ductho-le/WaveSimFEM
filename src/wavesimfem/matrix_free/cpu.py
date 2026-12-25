@@ -30,7 +30,8 @@ def _expand_initial_p(m: StructuredWaveModel, initial_p: np.ndarray) -> np.ndarr
     """Normalize ``initial_p`` (either full ``(Ny_f, Nx)`` grid or ``(n_fluid_dofs,)`` free DOFs)."""
     arr = np.asarray(initial_p, dtype=np.float64)
     if arr.shape == (m.Ny_f, m.Nx) or arr.size == m.Ny_f * m.Nx:
-        return arr.reshape(m.Ny_f, m.Nx) * m.free_p_mask
+        res: np.ndarray = arr.reshape(m.Ny_f, m.Nx) * m.free_p_mask
+        return res
     if arr.size == m.n_fluid_dofs:
         out = np.zeros((m.Ny_f, m.Nx), dtype=np.float64)
         out[m.free_p_mask > 0.5] = arr.ravel()
@@ -402,28 +403,47 @@ class MatrixFreeCPUExecutor:
             # Stage 1
             a1_1, a2_1, ap_1 = self._stage_rhs(u1, u2, v1, v2, p, w, st[0])
             if m.Ny_s > 0:
+                assert (
+                    u1 is not None
+                    and u2 is not None
+                    and v1 is not None
+                    and v2 is not None
+                    and a1_1 is not None
+                    and a2_1 is not None
+                )
                 acc_u1 = v1.copy()
                 acc_u2 = v2.copy()
                 acc_v1 = a1_1.copy()
                 acc_v2 = a2_1.copy()
-                tu1 = u1 + half_dt * v1
-                tu2 = u2 + half_dt * v2
-                tv1 = v1 + half_dt * a1_1
-                tv2 = v2 + half_dt * a2_1
+                tu1: np.ndarray | None = u1 + half_dt * v1
+                tu2: np.ndarray | None = u2 + half_dt * v2
+                tv1: np.ndarray | None = v1 + half_dt * a1_1
+                tv2: np.ndarray | None = v2 + half_dt * a2_1
             else:
                 tu1 = tu2 = tv1 = tv2 = None
             if m.Ny_f > 0:
+                assert p is not None and w is not None and p_int is not None and ap_1 is not None
                 acc_p = w.copy()
                 acc_w = ap_1.copy()
                 acc_I = p.copy()
-                tp = p + half_dt * w
-                tw = w + half_dt * ap_1
+                tp: np.ndarray | None = p + half_dt * w
+                tw: np.ndarray | None = w + half_dt * ap_1
             else:
                 tp = tw = None
 
             # Stage 2
             a1_2, a2_2, ap_2 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[1])
             if m.Ny_s > 0:
+                assert (
+                    u1 is not None
+                    and u2 is not None
+                    and v1 is not None
+                    and v2 is not None
+                    and tv1 is not None
+                    and tv2 is not None
+                    and a1_2 is not None
+                    and a2_2 is not None
+                )
                 acc_u1 += two * tv1
                 acc_u2 += two * tv2
                 acc_v1 += two * a1_2
@@ -433,6 +453,13 @@ class MatrixFreeCPUExecutor:
                 tv1 = v1 + half_dt * a1_2
                 tv2 = v2 + half_dt * a2_2
             if m.Ny_f > 0:
+                assert (
+                    p is not None
+                    and w is not None
+                    and tp is not None
+                    and tw is not None
+                    and ap_2 is not None
+                )
                 acc_p += two * tw
                 acc_w += two * ap_2
                 acc_I += two * tp
@@ -442,6 +469,16 @@ class MatrixFreeCPUExecutor:
             # Stage 3
             a1_3, a2_3, ap_3 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[2])
             if m.Ny_s > 0:
+                assert (
+                    u1 is not None
+                    and u2 is not None
+                    and v1 is not None
+                    and v2 is not None
+                    and tv1 is not None
+                    and tv2 is not None
+                    and a1_3 is not None
+                    and a2_3 is not None
+                )
                 acc_u1 += two * tv1
                 acc_u2 += two * tv2
                 acc_v1 += two * a1_3
@@ -451,6 +488,13 @@ class MatrixFreeCPUExecutor:
                 tv1 = v1 + dt_s * a1_3
                 tv2 = v2 + dt_s * a2_3
             if m.Ny_f > 0:
+                assert (
+                    p is not None
+                    and w is not None
+                    and tp is not None
+                    and tw is not None
+                    and ap_3 is not None
+                )
                 acc_p += two * tw
                 acc_w += two * ap_3
                 acc_I += two * tp
@@ -460,11 +504,29 @@ class MatrixFreeCPUExecutor:
             # Stage 4
             a1_4, a2_4, ap_4 = self._stage_rhs(tu1, tu2, tv1, tv2, tp, tw, st[3])
             if m.Ny_s > 0:
+                assert (
+                    u1 is not None
+                    and u2 is not None
+                    and v1 is not None
+                    and v2 is not None
+                    and tv1 is not None
+                    and tv2 is not None
+                    and a1_4 is not None
+                    and a2_4 is not None
+                )
                 u1 += dt6 * (acc_u1 + tv1)
                 u2 += dt6 * (acc_u2 + tv2)
                 v1 += dt6 * (acc_v1 + a1_4)
                 v2 += dt6 * (acc_v2 + a2_4)
             if m.Ny_f > 0:
+                assert (
+                    p is not None
+                    and w is not None
+                    and p_int is not None
+                    and tp is not None
+                    and tw is not None
+                    and ap_4 is not None
+                )
                 p += dt6 * (acc_p + tw)
                 w += dt6 * (acc_w + ap_4)
                 p_int += dt6 * (acc_I + tp)
@@ -567,7 +629,7 @@ class MatrixFreeCPUExecutor:
                 rp[f_r] -= sign * _apply_1d_mass_x(
                     au2_phys_ifaces[slot], m.degree, m.nx, m.hx, quadrature=m.quadrature
                 )
-        ap = ((-rp.astype(dt_t, copy=False)) * inv_p) * self._free_p
+        ap: np.ndarray = ((-rp.astype(dt_t, copy=False)) * inv_p) * self._free_p
         s0 = dt_t.type(s_row[0])
         if self._load_p0 is not None and s0 != 0.0:
             ap = ap + s0 * self._load_p0
@@ -952,6 +1014,14 @@ class MatrixFreeCPUExecutor:
             dt_v = half_dt if step_idx == 0 else dt_s
             a1, a2, ap = self._stage_rhs(u1, u2, v1, v2, p, w, src_table[step_idx, 0])
             if m.Ny_s > 0:
+                assert (
+                    u1 is not None
+                    and u2 is not None
+                    and v1 is not None
+                    and v2 is not None
+                    and a1 is not None
+                    and a2 is not None
+                )
                 if v1_prev is not None and v2_prev is not None:
                     v1_prev[:] = v1
                     v2_prev[:] = v2
@@ -960,6 +1030,7 @@ class MatrixFreeCPUExecutor:
                 u1 = u1 + dt_s * v1
                 u2 = u2 + dt_s * v2
             if m.Ny_f > 0:
+                assert p is not None and w is not None and ap is not None
                 p_old = p
                 w = w + dt_v * ap
                 p = p_old + dt_s * w
@@ -1138,13 +1209,14 @@ class MatrixFreeCPUExecutor:
             def _apply_l(y: np.ndarray) -> np.ndarray:
                 y_ph = (y * inv_p).astype(np.float64, copy=False)
                 dp = _apply_fluid_phys_op(m, y_ph, include_k=False, include_d=True)
-                return ((-dp.astype(dt_t, copy=False)) * inv_p) * free_p
+                res: np.ndarray = ((-dp.astype(dt_t, copy=False)) * inv_p) * free_p
+                return res
 
             y0 = p_in
             l0 = _apply_l(y0)
             c1 = dt_t.type(mu_t1 * dt_half_f)
             y_jm2 = y0
-            y_jm1 = (y0 + c1 * l0) * free_p
+            y_jm1: np.ndarray = (y0 + c1 * l0) * free_p
             for idx_j in range(s_p - 1):
                 lc = _apply_l(y_jm1)
                 mj = dt_t.type(mu[idx_j])
@@ -1152,7 +1224,7 @@ class MatrixFreeCPUExecutor:
                 cy0 = dt_t.type(1.0 - mu[idx_j] - nu[idx_j])
                 cl = dt_t.type(mu_t[idx_j] * dt_half_f)
                 cl0 = dt_t.type(gamma_t[idx_j] * dt_half_f)
-                y_j = (mj * y_jm1 + nj * y_jm2 + cy0 * y0 + cl * lc + cl0 * l0) * free_p
+                y_j: np.ndarray = (mj * y_jm1 + nj * y_jm2 + cy0 * y0 + cl * lc + cl0 * l0) * free_p
                 y_jm2 = y_jm1
                 y_jm1 = y_j
             return y_jm1

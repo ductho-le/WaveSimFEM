@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import scipy.sparse as sp
@@ -20,6 +20,23 @@ from wavesimfem.matrix_free.model import (
     _eval_lagrange_1d,
     _ref_1d_basis,
 )
+
+
+class _YElasticFactors(TypedDict):
+    my_d11: np.ndarray
+    my_d66: np.ndarray
+    ky_d66: np.ndarray
+    ky_d22: np.ndarray
+    gy_d12: np.ndarray
+    gyt_d12: np.ndarray
+    gy_d66: np.ndarray
+    gyt_d66: np.ndarray
+    my_d16: np.ndarray | None
+    ky_d26: np.ndarray | None
+    gy_d16: np.ndarray | None
+    gyt_d16: np.ndarray | None
+    gy_d26: np.ndarray | None
+    gyt_d26: np.ndarray | None
 
 
 def _diag_kron_eye2(
@@ -162,7 +179,7 @@ def _assemble_solid_operators(
         my_mats: np.ndarray,
         ky_mats: np.ndarray,
         gy_mats: np.ndarray,
-    ) -> dict[str, np.ndarray | None]:
+    ) -> _YElasticFactors:
         nc = len(hy_c)
         gyt_mats = np.swapaxes(gy_mats, -1, -2)
         has_16 = bool(np.any(D_c[:, 2] != 0.0))
@@ -339,7 +356,22 @@ def _assemble_solid_operators(
         ip_2ds, idx_2ds, iy_ms, ix_ms = _build_kron_maps(ip_y, idx_y, ip_xs, idx_xs, Nx)
 
         if beta != 0.0:
-            k_y_b = {k: (beta * v if v is not None else None) for k, v in k_y.items()}
+            k_y_b: _YElasticFactors = {
+                "my_d11": beta * k_y["my_d11"],
+                "my_d66": beta * k_y["my_d66"],
+                "ky_d66": beta * k_y["ky_d66"],
+                "ky_d22": beta * k_y["ky_d22"],
+                "gy_d12": beta * k_y["gy_d12"],
+                "gyt_d12": beta * k_y["gyt_d12"],
+                "gy_d66": beta * k_y["gy_d66"],
+                "gyt_d66": beta * k_y["gyt_d66"],
+                "my_d16": beta * k_y["my_d16"] if k_y["my_d16"] is not None else None,
+                "ky_d26": beta * k_y["ky_d26"] if k_y["ky_d26"] is not None else None,
+                "gy_d16": beta * k_y["gy_d16"] if k_y["gy_d16"] is not None else None,
+                "gyt_d16": beta * k_y["gyt_d16"] if k_y["gyt_d16"] is not None else None,
+                "gy_d26": beta * k_y["gy_d26"] if k_y["gy_d26"] is not None else None,
+                "gyt_d26": beta * k_y["gyt_d26"] if k_y["gyt_d26"] is not None else None,
+            }
             d_parts.append(
                 _eval_solid_2x2_bsr(
                     ip_2ds,

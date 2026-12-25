@@ -82,9 +82,9 @@ def _solve_spd_scaled(mat: sp.csr_matrix, rhs: np.ndarray) -> np.ndarray:
     b = scale * rhs
     y, info = spla.cg(scaled, b, rtol=1e-13, atol=0.0, maxiter=500)
     if info == 0 and np.isfinite(y).all():
-        return scale * y
+        return np.asarray(scale * y, dtype=np.float64)
     solve_fn, _ = _factor_or_iterative(scaled.tocsc(), label_prefix="mass")
-    return scale * solve_fn(b)
+    return np.asarray(scale * solve_fn(b), dtype=np.float64)
 
 
 def _factor_or_iterative(
@@ -387,6 +387,7 @@ class ImplicitNewmarkStepper:
             _extract_solid_node_coords(ops, self._dim) if (use_adaptive and self._ns > 0) else None
         )
 
+        self._solve_fn: Callable[[np.ndarray], np.ndarray]
         if self._ns > 0 and self._np > 0:
             assert k_eff_s is not None and k_eff_p is not None
             # Symmetrize & diagonally equilibrate the coupled saddle-point block matrix
@@ -504,7 +505,8 @@ class ImplicitNewmarkStepper:
     def linear_solver_description(self) -> str:
         """Current active linear solver description (reflects runtime escalation)."""
         if self._adaptive_solver is not None:
-            return self._adaptive_solver.description
+            desc: str = self._adaptive_solver.description
+            return desc
         return self._linear_solver_description
 
     def step(self, t: float, dt: float | None = None) -> None:
@@ -525,6 +527,9 @@ class ImplicitNewmarkStepper:
         t_eval = t + one_m_af * dt if is_gen_alpha else t + dt
         fs, fp = self._eval_forcing(t_eval)
 
+        u_pred: np.ndarray | None
+        v_pred: np.ndarray | None
+        rs: np.ndarray | None
         if self._ns > 0:
             u_pred = self.u + dt * self.v + c_acc * self.a
             v_pred = self.v + c_vel * self.a
@@ -543,6 +548,9 @@ class ImplicitNewmarkStepper:
         else:
             u_pred = v_pred = rs = None
 
+        p_pred: np.ndarray | None
+        pdot_pred: np.ndarray | None
+        rp: np.ndarray | None
         if self._np > 0:
             p_pred = self.p + dt * self.pdot + c_acc * self.pddot
             pdot_pred = self.pdot + c_vel * self.pddot
@@ -770,12 +778,13 @@ def solve_implicit(
         is_unstruct = bool(getattr(model, "is_unstructured", False))
         u1 = u2 = u3 = v1 = v2 = v3 = None
         if model.Ny_s > 0:
-            if is_unstruct or hasattr(model, "free_s_idx"):
+            free_s_idx = getattr(model, "free_s_idx", None)
+            if is_unstruct or free_s_idx is not None:
                 n_all_s = int(getattr(model, "n_solid_all_dofs", len(stepper.u)))
                 u_full = np.zeros(n_all_s, dtype=np.float64)
                 v_full = np.zeros(n_all_s, dtype=np.float64)
-                u_full[model.free_s_idx] = stepper.u
-                v_full[model.free_s_idx] = stepper.v
+                u_full[free_s_idx] = stepper.u
+                v_full[free_s_idx] = stepper.v
             else:
                 u_full, v_full = stepper.u, stepper.v
             if is_unstruct:

@@ -732,11 +732,12 @@ def build_mesh_from_spec(
                 if spec.sponge.kind in ("radial", "spherical") and spec.sponge.radial_r_in > 0.0
                 else p.get("radius_inner_sponge")
             )
+            cx, cy, cz = (float(v) for v in p.get("center", (0.0, 0.0, 0.0)))
             return build_sphere_in_fluid_mesh(
                 radius_sphere=float(p["radius_sphere"]),
                 radius_outer=float(p["radius_outer"]),
                 radius_inner_sponge=float(r_in_sp) if r_in_sp is not None else None,
-                center=tuple(float(v) for v in p.get("center", (0.0, 0.0, 0.0))),
+                center=(cx, cy, cz),
                 h_sphere=h_sph,
                 h_fluid=h_fl,
                 h_outer=h_out,
@@ -797,11 +798,12 @@ def build_mesh_from_spec(
             if spec.sponge.kind == "radial" and spec.sponge.radial_r_in > 0.0
             else p.get("radius_inner_sponge")
         )
+        cx2, cy2 = (float(v) for v in p.get("center", (0.0, 0.0)))
         return build_cylinder_in_fluid_mesh(
             radius_cylinder=float(p["radius_cylinder"]),
             radius_outer=float(p["radius_outer"]),
             radius_inner_sponge=float(r_in_sp) if r_in_sp is not None else None,
-            center=tuple(float(v) for v in p.get("center", (0.0, 0.0))),
+            center=(cx2, cy2),
             h_cylinder=h_cyl,
             h_fluid=h_fl,
             h_outer=h_out,

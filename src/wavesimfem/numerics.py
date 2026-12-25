@@ -65,7 +65,7 @@ def rk4_half_disk_radius(n_angles: int = 721, tol: float = 1e-12) -> float:
         lo, hi = radii[first - 1], radii[first]
         for _ in range(60):
             mid = 0.5 * (lo + hi)
-            if abs(rk4_amplification(mid * ray)) > 1.0 + tol:
+            if float(np.abs(rk4_amplification(mid * ray))) > 1.0 + tol:
                 hi = mid
             else:
                 lo = mid
@@ -85,18 +85,19 @@ def rk4_step(
     This functional reference implementation is the oracle for the array-backend
     engine in :mod:`wavesimfem.solvers_gpu` and :mod:`wavesimfem.matrix_free`.
     """
-    k1u = v
-    k1v = acceleration(u, v, t)
-    k2u = v + dt * k1v / 2
-    k2v = acceleration(u + dt * k1u / 2, k2u, t + dt / 2)
-    k3u = v + dt * k2v / 2
-    k3v = acceleration(u + dt * k2u / 2, k3u, t + dt / 2)
-    k4u = v + dt * k3v
-    k4v = acceleration(u + dt * k3u, k4u, t + dt)
-    return (
-        u + dt * (k1u + 2 * k2u + 2 * k3u + k4u) / 6,
-        v + dt * (k1v + 2 * k2v + 2 * k3v + k4v) / 6,
-    )
+    u_a: Any = u
+    v_a: Any = v
+    k1u: Any = v_a
+    k1v: Any = acceleration(u, v, t)
+    k2u: Any = v_a + dt * k1v / 2
+    k2v: Any = acceleration(u_a + dt * k1u / 2, k2u, t + dt / 2)
+    k3u: Any = v_a + dt * k2v / 2
+    k3v: Any = acceleration(u_a + dt * k2u / 2, k3u, t + dt / 2)
+    k4u: Any = v_a + dt * k3v
+    k4v: Any = acceleration(u_a + dt * k3u, k4u, t + dt)
+    u_next: ArrayT = u_a + dt * (k1u + 2 * k2u + 2 * k3u + k4u) / 6
+    v_next: ArrayT = v_a + dt * (k1v + 2 * k2v + 2 * k3v + k4v) / 6
+    return (u_next, v_next)
 
 
 def sample_stride(

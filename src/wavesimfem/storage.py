@@ -72,7 +72,7 @@ def atomic_output(path: str | os.PathLike[str], *, binary: bool = False) -> Iter
     try:
         if hasattr(os, "fchmod"):
             os.fchmod(fd, _output_mode(target))
-        stream = os.fdopen(fd, "wb" if binary else "w", **({} if binary else {"encoding": "utf-8"}))
+        stream = os.fdopen(fd, "wb") if binary else os.fdopen(fd, "w", encoding="utf-8")
         with stream:
             yield stream
             stream.flush()

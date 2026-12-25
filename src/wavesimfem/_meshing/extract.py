@@ -149,7 +149,7 @@ def _orient_cells_positive_3d(
 
     # hex8 / hex27 / hex64 / hex125: check Jacobian determinant at cell center (0, 0, 0)
     if cell_type in ("hex64", "hex125"):
-        from wavesimfem.matrix_free.unstructured_hex3d import (
+        from wavesimfem.matrix_free._uhex.mesh import (
             HEX_TENSOR_TO_GMSH,
             _eval_hex_jacobian_batch,
             _lagrange_1d_eval,
@@ -201,7 +201,7 @@ def _min_nodal_jacobian_3d(
     if cell_type == "tet4":
         return float(np.min(linear_jac))
     if cell_type in ("hex64", "hex125"):
-        from wavesimfem.matrix_free.unstructured_hex3d import (
+        from wavesimfem.matrix_free._uhex.mesh import (
             HEX_TENSOR_TO_GMSH,
             _eval_hex_jacobian_batch,
             _lagrange_1d_eval,
@@ -218,7 +218,7 @@ def _min_nodal_jacobian_3d(
             _, det, _ = _eval_hex_jacobian_batch(xyz_t, D_eq)
             min_j = min(min_j, float(np.min(det)))
         return min_j
-    from wavesimfem.unstructured_ops_3d import (
+    from wavesimfem._unstructured.elements_3d import (
         _HEX8_GRID_POS,
         _HEX27_GRID_POS,
         eval_reference_basis_3d,
@@ -853,7 +853,8 @@ def _apply_cracks_plugin(
             )
             for cell in np.asarray(node_list).reshape(-1, n_local):
                 for a, b in pairs:
-                    key = tuple(sorted((int(cell[a]), int(cell[b]))))
+                    na, nb = int(cell[a]), int(cell[b])
+                    key = (na, nb) if na <= nb else (nb, na)
                     edge_counts[key] = edge_counts.get(key, 0) + 1
         n_segments = 0
         for curve in gmsh.model.getEntitiesForPhysicalGroup(1, curve_pg_tag):
@@ -863,7 +864,8 @@ def _apply_cracks_plugin(
                     raise ValueError(f"Crack '{name}': unsupported 1D element type {element_type}")
                 n_local = _GMSH_1D_TYPES[int(element_type)][2]
                 for edge in np.asarray(node_list).reshape(-1, n_local):
-                    key = tuple(sorted((int(edge[0]), int(edge[1]))))
+                    e0, e1 = int(edge[0]), int(edge[1])
+                    key = (e0, e1) if e0 <= e1 else (e1, e0)
                     if edge_counts.get(key) != 2:
                         raise ValueError(
                             f"Crack '{name}' must be an unsplit embedded curve with two adjacent "
@@ -940,6 +942,7 @@ def _prepare_imported_cracks(
                 crack.open_tips == "auto" and point in exterior_points
             )
             if crack.open_tips in ("start", "end"):
+                assert crack.endpoints is not None
                 endpoint = crack.endpoints[0 if crack.open_tips == "start" else 1]
                 requested = bool(np.linalg.norm(xy - endpoint) < 1e-9)
             if requested:

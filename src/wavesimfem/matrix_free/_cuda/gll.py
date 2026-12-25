@@ -9,7 +9,7 @@ import numpy as np
 from wavesimfem.matrix_free._cuda.common import _null_or_arr
 
 
-def gll_fluid_ey_for_range(self, cp: Any, r_lo: int, r_hi: int) -> tuple[list[Any], list[int]]:
+def gll_fluid_ey_for_range(self: Any, cp: Any, r_lo: int, r_hi: int) -> tuple[list[Any], list[int]]:
     """Precompute 2-color y-cell lists for fluid cells overlapping ``[r_lo, r_hi)``."""
     m = self.model
     deg = m.degree
@@ -32,7 +32,7 @@ def gll_fluid_ey_for_range(self, cp: Any, r_lo: int, r_hi: int) -> tuple[list[An
 
 
 def launch_gll_solid_op(
-    self,
+    self: Any,
     U1_in: Any,
     U2_in: Any,
     V1_in: Any,
@@ -87,7 +87,7 @@ def launch_gll_solid_op(
 
 
 def launch_gll_fluid_op(
-    self,
+    self: Any,
     P_in: Any,
     W_in: Any,
     R_acc: Any,
@@ -145,7 +145,7 @@ def launch_gll_fluid_op(
 
 
 def launch_energy_eval(
-    self,
+    self: Any,
     P: Any,
     P_int: Any,
     d_pres_g_hist: Any,
@@ -188,7 +188,7 @@ def launch_energy_eval(
         self._k_energy(energy_grid, self._block_2d, args)
 
 
-def scaled_solid_matvec(self, x_flat: Any, *, mode: int) -> Any:
+def scaled_solid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:
     import cupy as cp
 
     m = self.model
@@ -264,7 +264,7 @@ def scaled_solid_matvec(self, x_flat: Any, *, mode: int) -> Any:
     return cp.concatenate([y1, y2])
 
 
-def scaled_fluid_matvec(self, x_flat: Any, *, mode: int) -> Any:
+def scaled_fluid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:
     import cupy as cp
 
     m = self.model

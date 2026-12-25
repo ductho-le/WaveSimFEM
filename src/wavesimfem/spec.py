@@ -211,6 +211,11 @@ def resolve_structured_boundaries(
     bot_depth = float(summary["bottom_halfspace"]["absorb_depth"]) if has_bot_hs else 0.0
     top_depth = float(summary["top_halfspace"]["absorb_depth"]) if has_top_hs else 0.0
 
+    plate_width = 0.0
+    if dim == 3:
+        assert layout.plate_width is not None
+        plate_width = float(layout.plate_width)
+
     return BoundarySpec(
         dim=dim,
         solid_boundaries=solid_boundaries,
@@ -228,7 +233,7 @@ def resolve_structured_boundaries(
         y_min=float(summary["y_min"]),
         y_max=float(summary["y_max"]),
         plate_length=float(layout.plate_length),
-        plate_width=float(layout.plate_width) if dim == 3 else 0.0,
+        plate_width=plate_width,
     )
 
 
