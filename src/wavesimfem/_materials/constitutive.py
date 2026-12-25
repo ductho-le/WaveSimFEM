@@ -21,7 +21,10 @@ from wavesimfem.constitutive_3d import (
     rotation_matrix_y,
     validate_tensor_3d,
 )
+from wavesimfem.errors import ConfigError
 from wavesimfem.numerics import validate_tensor
+
+_MAX_TAG_INT = 2**31 - 1
 
 STRUCTURE_MODES = (
     "1_layer",
@@ -88,16 +91,30 @@ def _suggest(key: str, allowed: set[str] | frozenset[str]) -> str:
 
 def _region_float(item: Mapping[str, Any], key: str, name: str) -> float:
     if key not in item or item[key] is None:
-        raise ValueError(f"Region '{name}' is missing required field '{key}'")
+        raise ConfigError(f"Region '{name}' is missing required field '{key}'")
     raw = item[key]
     if isinstance(raw, (bool, np.bool_)):
-        raise ValueError(f"Region '{name}' field '{key}' must be a number, got {raw!r}")
+        raise ConfigError(f"Region '{name}' field '{key}' must be a number, got {raw!r}")
     try:
         value = float(raw)
-    except (TypeError, ValueError):
-        raise ValueError(f"Region '{name}' field '{key}' must be a number, got {raw!r}") from None
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"Region '{name}' field '{key}' must be a number, got {raw!r}") from None
     if not np.isfinite(value):
-        raise ValueError(f"Region '{name}' field '{key}' must be finite, got {value}")
+        raise ConfigError(f"Region '{name}' field '{key}' must be finite, got {value}")
+    return value
+
+
+def _param_float(raw: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(raw, (bool, np.bool_)):
+        raise ConfigError(f"{label} must be a number, got {raw!r}")
+    try:
+        value = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"{label} must be a number, got {raw!r}") from None
+    if not np.isfinite(value):
+        raise ConfigError(f"{label} must be finite, got {raw!r}")
+    if positive and value <= 0.0:
+        raise ConfigError(f"{label} must be positive, got {value}")
     return value
 
 
@@ -119,7 +136,7 @@ def _region_voigt(item: Mapping[str, Any], key: str, name: str) -> list[float]:
             if not np.isfinite(val):
                 raise ValueError("non-finite entry in Voigt tensor")
             values.append(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ValueError(
             f"Region '{name}' field '{key}' must be a list of six finite numbers "
             "[X11, X12, X16, X22, X26, X66]"
@@ -256,8 +273,14 @@ def _normalize_region(
     else:
         h = 0.0
     rho = _region_float(item, "rho", name)
-    if rho <= 0:
-        raise ValueError(f"Region '{name}' density rho must be positive, got {rho}")
+    if rho <= 0 or not np.isfinite(1.0 / rho):
+        raise ConfigError(
+            f"Region '{name}' density rho must be positive and non-underflowing, got {rho}"
+        )
+    if not np.isfinite(y_bot + h):
+        raise ConfigError(
+            f"Region '{name}' vertical extent overflowed (y_bot={y_bot}, thickness={h})"
+        )
 
     raw_model = item.get("material_model")
     try:
@@ -297,8 +320,10 @@ def _normalize_region(
         if isinstance(raw_tag, (bool, np.bool_)) or not isinstance(raw_tag, (int, np.integer)):
             raise ValueError(f"Region '{name}': physical_tag must be a positive integer")
         tag_int = int(raw_tag)
-        if tag_int <= 0:
-            raise ValueError(f"Region '{name}': physical_tag must be positive, got {tag_int}")
+        if tag_int <= 0 or tag_int > _MAX_TAG_INT:
+            raise ConfigError(
+                f"Region '{name}': physical_tag must be in [1, {_MAX_TAG_INT}], got {tag_int}"
+            )
         entry["physical_tag"] = tag_int
 
     if model == "fluid":
@@ -318,22 +343,35 @@ def _normalize_region(
         if speed_key is not None:
             c_sound = _region_float(item, speed_key, name)
             if c_sound <= 0:
-                raise ValueError(f"Fluid '{name}' sound speed must be positive, got {c_sound}")
-            K_val = rho * c_sound**2
+                raise ConfigError(f"Fluid '{name}' sound speed must be positive, got {c_sound}")
+            K_val = rho * (c_sound * c_sound)
         elif bulk_key is not None:
             K_val = _region_float(item, bulk_key, name)
             if K_val <= 0:
-                raise ValueError(f"Fluid '{name}' bulk modulus must be positive, got {K_val}")
+                raise ConfigError(f"Fluid '{name}' bulk modulus must be positive, got {K_val}")
             c_sound = float(np.sqrt(K_val / rho))
         elif "E" in item and "nu" in item:
             E = _region_float(item, "E", name)
             nu = _region_float(item, "nu", name)
             if E <= 0 or not -1 < nu < 0.5:
-                raise ValueError(f"Fluid '{name}' requires E > 0 and -1 < nu < 0.5")
+                raise ConfigError(f"Fluid '{name}' requires E > 0 and -1 < nu < 0.5")
             K_val = E / (3.0 * (1.0 - 2.0 * nu))
             c_sound = float(np.sqrt(K_val / rho))
         else:
-            raise ValueError(f"Fluid '{name}' requires a sound speed 'c' or bulk modulus 'K'")
+            raise ConfigError(f"Fluid '{name}' requires a sound speed 'c' or bulk modulus 'K'")
+        if (
+            not np.isfinite(K_val)
+            or K_val <= 0.0
+            or not np.isfinite(1.0 / K_val)
+            or not np.isfinite(c_sound)
+            or c_sound <= 0.0
+            or not np.isfinite(c_sound * c_sound)
+            or (c_sound * c_sound) <= 0.0
+        ):
+            raise ConfigError(
+                f"Fluid '{name}' bulk modulus / sound speed overflowed or underflowed "
+                f"(rho={rho:g}, K={K_val:g}, c={c_sound:g})"
+            )
 
         formulation = str(item.get("fluid_formulation", "acoustic")).lower().strip()
         if formulation not in ("acoustic", "regularized_elastic"):
@@ -372,14 +410,22 @@ def _normalize_region(
             mu = fluid_shear_reg * K_val
             lmbda = K_val - (2.0 / 3.0) * mu
             nu_eff = lmbda / (2.0 * (lmbda + mu))
+            c_l_reg = float(np.sqrt((lmbda + 2 * mu) / rho))
+            c_t_reg = float(np.sqrt(mu / rho))
+            if not (
+                np.isfinite(c_l_reg) and c_l_reg > 0.0 and np.isfinite(c_t_reg) and c_t_reg > 0.0
+            ):
+                raise ConfigError(
+                    f"Fluid '{name}' regularized_elastic wave speeds overflowed or underflowed"
+                )
             entry.update(
                 fluid_shear_reg=fluid_shear_reg,
                 E=2.0 * mu * (1.0 + nu_eff),
                 nu=nu_eff,
                 mu=mu,
                 lmbda=lmbda,
-                c_L=float(np.sqrt((lmbda + 2 * mu) / rho)),
-                c_T=float(np.sqrt(mu / rho)),
+                c_L=c_l_reg,
+                c_T=c_t_reg,
             )
             if dim_int == 3:
                 entry["C_mat"] = lame_voigt_3d(lmbda, mu)
@@ -387,16 +433,29 @@ def _normalize_region(
         E = _region_float(item, "E", name)
         nu = _region_float(item, "nu", name)
         if E <= 0 or not -1.0 < nu < 0.5:
-            raise ValueError(f"Region '{name}': require finite E > 0 and -1 < nu < 0.5")
+            raise ConfigError(f"Region '{name}': require finite E > 0 and -1 < nu < 0.5")
         mu = E / (2.0 * (1.0 + nu))
         lmbda = E * nu / ((1.0 + nu) * (1.0 - 2.0 * nu))
+        c_L = float(np.sqrt((lmbda + 2.0 * mu) / rho))
         c_T = float(np.sqrt(mu / rho))
+        if not (
+            np.isfinite(mu)
+            and mu > 0.0
+            and np.isfinite(lmbda)
+            and np.isfinite(c_L)
+            and c_L > 0.0
+            and np.isfinite(c_T)
+            and c_T > 0.0
+        ):
+            raise ConfigError(
+                f"Region '{name}': Lame parameters or wave speeds overflowed/underflowed"
+            )
         entry.update(
             E=E,
             nu=nu,
             mu=mu,
             lmbda=lmbda,
-            c_L=float(np.sqrt((lmbda + 2.0 * mu) / rho)),
+            c_L=c_L,
             c_T=c_T,
             c_physical_min=c_T,
         )
@@ -438,8 +497,8 @@ def _normalize_region(
                 )
             try:
                 ori_floats = [float(v) for v in ori_vals]
-            except (TypeError, ValueError) as exc:
-                raise ValueError(
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ConfigError(
                     f"Region '{name}' orientation_deg must have 3 finite angles [phi1, Phi, phi2]"
                 ) from exc
             rot = bunge_zxz_rotation_matrix(*ori_floats)
@@ -508,8 +567,8 @@ def _halfspace_absorb_depth(
         raise ValueError(f"{label} absorb_depth must be a finite number in (0, {h}], got {raw!r}")
     try:
         absorb_depth = float(raw)
-    except (TypeError, ValueError):
-        raise ValueError(
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(
             f"{label} absorb_depth must be a finite number in (0, {h}], got {raw!r}"
         ) from None
     if not np.isfinite(absorb_depth) or absorb_depth <= 0 or absorb_depth > h:
@@ -576,10 +635,14 @@ def normalize_structure(
                 geom in ("cylinder_in_fluid", "sphere_in_fluid")
                 and "radius_outer" in parametric_input
             ):
-                r_out = float(parametric_input["radius_outer"])
+                r_out = _param_float(
+                    parametric_input["radius_outer"],
+                    "structure.parametric.radius_outer",
+                    positive=True,
+                )
                 center = parametric_input.get("center", (0.0, 0.0, 0.0))
                 cy = (
-                    float(center[1])
+                    _param_float(center[1], "structure.parametric.center[1]")
                     if isinstance(center, (list, tuple)) and len(center) >= 2
                     else 0.0
                 )
@@ -588,9 +651,25 @@ def normalize_structure(
                 geom in ("plate_with_defect", "plate_with_defect_3d")
                 and "thickness" in parametric_input
             ):
-                y_min_est, y_max_est = 0.0, float(parametric_input["thickness"])
+                y_min_est = 0.0
+                y_max_est = _param_float(
+                    parametric_input["thickness"],
+                    "structure.parametric.thickness",
+                    positive=True,
+                )
             elif geom in ("irregular_cavity", "irregular_cavity_3d"):
-                y_min_est, y_max_est = 0.0, float(parametric_input.get("height", 1.0))
+                y_min_est = 0.0
+                y_max_est = _param_float(
+                    parametric_input.get("height", 1.0),
+                    "structure.parametric.height",
+                    positive=True,
+                )
+            if not (
+                np.isfinite(y_min_est)
+                and np.isfinite(y_max_est)
+                and np.isfinite(y_max_est - y_min_est)
+            ):
+                raise ConfigError("structure.parametric vertical extent overflowed")
         elif sum(r["thickness"] for r in norm_regions) > 0.0:
             y_min_est, y_max_est = 0.0, float(sum(r["thickness"] for r in norm_regions))
         h_domain_est = max(y_max_est - y_min_est, 1e-12)

@@ -35,37 +35,9 @@ ALL_SCHEMA_KEYS: tuple[tuple[str, str], ...] = tuple(
     + [("solid_boundaries", s) for s in ("top", "bottom", "left", "right", "back", "front")]
 )
 
-#: Known contract violations already isolated as strict ``@pytest.mark.xfail`` repros in
-#: ``tests/fuzz/test_fuzz_findings.py``. Keyed by ``(exc_type, filename, function_name)``
-#: so ONLY these exact known crash sites are tolerated in Hypothesis loops; any OTHER
-#: non-ValueError crash immediately fails the fuzz suite.
-KNOWN_PARSE_FINDINGS: dict[tuple[str, str, str], str] = {
-    ("TypeError", "config.py", "_int"): "WS4-01",
-    ("TypeError", "config.py", "normalize_mpi_grid"): "WS4-02",
-    ("TypeError", "materials.py", "count"): "WS4-03",
-    ("TypeError", "geometry_spec.py", "_sensor_count"): "WS4-04",
-    ("TypeError", "config.py", "_validate_unstructured_simulation"): "WS4-05",
-    ("TypeError", "config.py", "_validate_simulation"): "WS4-05",
-    ("ZeroDivisionError", "config.py", "_resolve_automatic_values"): "WS4-06",
-    ("ZeroDivisionError", "materials.py", "sizing_wavelength"): "WS4-07",
-    ("OverflowError", "config.py", "_resolve_layout_defaults"): "WS4-08",
-    ("OverflowError", "materials.py", "_normalize_region"): "WS4-09",
-    ("AttributeError", "geometry_spec.py", "parse_irregular_spec"): "WS4-10",
-    ("TypeError", "geometry_spec.py", "_parse_length"): "WS4-11",
-    ("TypeError", "geometry_spec.py", "generate_sensor_coordinates"): "WS4-12",
-    ("TypeError", "geometry_spec.py", "_parse_sponge_spec"): "WS4-15",
-    ("TypeError", "geometry_spec.py", "_parse_cracks"): "WS4-16",
-    ("TypeError", "geometry_spec.py", "parse_irregular_spec"): "WS4-17",
-    ("TypeError", "materials.py", "normalize_structure"): "WS4-18",
-}
-
-KNOWN_BUILD_FINDINGS: dict[tuple[str, str, str], str] = {
-    ("IndexError", "meshing.py", "build_cylinder_in_fluid_mesh"): "WS4-19",
-    ("TypeError", "meshing.py", "build_plate_with_defect_mesh"): "WS4-20",
-    ("ZeroDivisionError", "model.py", "build_matrix_free_model"): "WS4-21",
-    ("ZeroDivisionError", "model_3d.py", "build_matrix_free_model_3d"): "WS4-21",
-    ("ZeroDivisionError", "model_3d.py", "_build_1d_gaussian_load_periodic"): "WS4-22",
-}
+#: All 22 config-fuzz findings (WS4-01..22) have been fixed; no exception bypasses remain.
+KNOWN_PARSE_FINDINGS: dict[tuple[str, str, str], str] = {}
+KNOWN_BUILD_FINDINGS: dict[tuple[str, str, str], str] = {}
 
 
 def exception_signature(exc: BaseException) -> tuple[str, str, str]:

@@ -4,14 +4,11 @@ Contract under test:
   1. Every mutated or schema-generated configuration MUST either resolve cleanly via
      ``parse_and_resolve_config(custom_cfg=...)`` OR raise ``ValueError``. Any other
      exception type (``TypeError``, ``AttributeError``, ``KeyError``, ``IndexError``,
-     ``ZeroDivisionError``, ``OverflowError``, ``RuntimeError``, etc.) is a real bug.
+     ``ZeroDivisionError``, ``OverflowError``, ``RuntimeError``, etc.) fails immediately.
   2. Every tiny bounded configuration that DOES pass ``parse_and_resolve_config`` MUST
      NOT crash inside ``build_problem(resolved)`` with an unexpected exception.
 
-Known contract violations already discovered are isolated as deterministic strict
-``@pytest.mark.xfail`` repro tests in ``tests/fuzz/test_fuzz_findings.py``; ONLY those
-exact signatures are allowed past the Hypothesis loop so that the 10,000-example run
-proves no *other* crashes exist.
+Zero bypasses / zero xfails are tolerated.
 """
 
 from __future__ import annotations
@@ -24,8 +21,6 @@ import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 from tests.fuzz._strategies import (
-    KNOWN_BUILD_FINDINGS,
-    KNOWN_PARSE_FINDINGS,
     SHIPPED_CONFIG_NAMES,
     SHIPPED_CONFIGS,
     exception_signature,
@@ -49,8 +44,6 @@ def _assert_parse_contract(cfg: dict[str, Any], context: str) -> dict[str, Any] 
             return None
         except Exception as exc:
             sig = exception_signature(exc)
-            if sig in KNOWN_PARSE_FINDINGS:
-                return None
             pytest.fail(
                 f"Unexpected {type(exc).__name__} in parse_and_resolve_config ({context}) "
                 f"at {sig[1]}:{sig[2]}: {exc!r}"
@@ -75,8 +68,6 @@ def _assert_build_contract(resolved: dict[str, Any], context: str) -> None:
             return
         except Exception as exc:
             sig = exception_signature(exc)
-            if sig in KNOWN_BUILD_FINDINGS:
-                return
             pytest.fail(
                 f"Unexpected {type(exc).__name__} in build_problem ({context}) "
                 f"at {sig[1]}:{sig[2]}: {exc!r}"

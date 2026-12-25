@@ -452,6 +452,7 @@ def preflight_estimate(
             else "RAM includes history buffers, timestamps and workspace; factorization fill may exceed it."
         )
         if dim == 3:
+            assert layout.h_z is not None
             elem_size_line = (
                 f"Element sizes:         dx = {fmt_length(layout.h_x)}, "
                 f"dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}, "

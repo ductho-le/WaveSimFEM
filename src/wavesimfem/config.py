@@ -42,7 +42,9 @@ from wavesimfem.config_schema import (
     SECTION_KEYS,
     TEMPLATE_CONFIG,
     ConfigKeySpec,
+    _auto_sensor_count,
     _bool,
+    _check_excitation_sigma,
     _float,
     _int,
     _resolve_dispersion_limits,
@@ -70,6 +72,7 @@ from wavesimfem.config_schema import (
     _UniqueSafeLoader as _UniqueSafeLoader,
 )
 from wavesimfem.device import DEVICE_CHOICES_HELP, normalize_device_request
+from wavesimfem.errors import ConfigError
 from wavesimfem.materials import (
     DEFAULT_STEPS_PER_PERIOD,
     canonicalize_mode,
@@ -599,22 +602,35 @@ def _resolve_automatic_values(cfg: dict[str, Any], summary: Mapping[str, Any]) -
         cfg["disp_f_min"] = 0.0
     if cfg["disp_f_max"] is None:
         cfg["disp_f_max"] = max(2.0 * f0, 1.5 * cfg["disp_f_min"])
+    if not np.isfinite(cfg["disp_f_max"]) or cfg["disp_f_max"] <= 0.0:
+        raise ConfigError(f"'postprocess.f_max' resolved to invalid value {cfg['disp_f_max']!r}")
     if cfg["disp_k_min"] is None:
         cfg["disp_k_min"] = 0.0
     k_nyquist = np.pi / cfg["sensor_pitch"]
+    if not np.isfinite(k_nyquist) or k_nyquist <= 0.0:
+        raise ConfigError(
+            f"Spatial Nyquist wavenumber overflowed for sensor_pitch={cfg['sensor_pitch']!r}"
+        )
     if cfg.get("run_postprocess", True) and cfg["disp_k_min"] >= k_nyquist:
-        raise ValueError(
+        raise ConfigError(
             f"'postprocess.k_min' ({cfg['disp_k_min']:g} rad/m) must be below spatial "
             f"Nyquist ({k_nyquist:g} rad/m for sensor_pitch={cfg['sensor_pitch']:g} m)"
         )
     if cfg["disp_k_max"] is None:
         k_wave = 2.0 * np.pi / sizing_wavelength(cfg, summary, cfg["disp_f_max"])
+        if not np.isfinite(k_wave) or k_wave <= 0.0:
+            raise ConfigError(
+                f"Automatic 'postprocess.k_max' overflowed for f_max={cfg['disp_f_max']!r}"
+            )
         if cfg["disp_k_min"] < k_nyquist:
-            cfg["disp_k_max"] = float(min(k_nyquist, max(k_wave, 1.5 * cfg["disp_k_min"])))
-            if cfg["disp_k_max"] <= cfg["disp_k_min"]:
-                cfg["disp_k_max"] = float(k_nyquist)
+            disp_k_max = float(min(k_nyquist, max(k_wave, 1.5 * cfg["disp_k_min"])))
+            if disp_k_max <= cfg["disp_k_min"]:
+                disp_k_max = float(k_nyquist)
         else:
-            cfg["disp_k_max"] = float(max(k_wave, 1.5 * cfg["disp_k_min"]))
+            disp_k_max = float(max(k_wave, 1.5 * cfg["disp_k_min"]))
+        if not np.isfinite(disp_k_max) or disp_k_max <= 0.0:
+            raise ConfigError(f"Automatic 'postprocess.k_max' overflowed: {disp_k_max!r}")
+        cfg["disp_k_max"] = disp_k_max
     _resolve_dispersion_limits(cfg)  # re-check ordering with the automatic values
 
 
@@ -634,8 +650,10 @@ def _resolve_layout_defaults(
     sensing = cfg["sensing_length"]
     if cfg["excitation_width"] is None:
         cfg["excitation_width"] = min(0.5 * wavelength, 0.1 * sensing)
-    _float(cfg, "excitation_width", positive=True)
+    _check_excitation_sigma(_float(cfg, "excitation_width", positive=True))
     length = 2 * cfg["absorb_length"] + sensing
+    if not np.isfinite(length) or length <= 0.0:
+        raise ConfigError("Total domain length (2*absorb_length + sensing_length) overflowed")
     boundary = str(cfg["source_boundary"]).strip().lower()
     if boundary in ("left", "right"):
         boundary_x = 0.0 if boundary == "left" else length
@@ -655,6 +673,8 @@ def _resolve_layout_defaults(
         raise ValueError(f"source_x={cfg['source_x']} must lie inside [0, {length}]")
     if int(cfg.get("dimension", 2)) == 3:
         width = 2.0 * cfg["absorb_width"] + cfg["sensing_width"]
+        if not np.isfinite(width) or width <= 0.0:
+            raise ConfigError("Total domain width (2*absorb_width + sensing_width) overflowed")
         if boundary in ("back", "front"):
             boundary_z = 0.0 if boundary == "back" else width
             if cfg["source_z"] is not None:
@@ -691,12 +711,11 @@ def _resolve_layout_defaults(
         last = min(length - sensor_gap, cfg["absorb_length"] + sensing)
         if cfg["n_sensors"] is None:
             span = last - cfg["absorb_length"]
-            count = int(np.floor(span / cfg["sensor_pitch"] * (1.0 + 1e-9))) + 1
-            count = min(count, MAX_AUTO_SENSORS)
+            count = min(_auto_sensor_count(span, cfg["sensor_pitch"]), MAX_AUTO_SENSORS)
             while count > 2 and last - (count - 1) * cfg["sensor_pitch"] < 0.0:
                 count -= 1
             if count < 3:
-                raise ValueError("The automatic sensor array does not fit in the sensing region")
+                raise ConfigError("The automatic sensor array does not fit in the sensing region")
             cfg["n_sensors"] = count
         count = _int(cfg, "n_sensors", 2)
         first_pos = last - (count - 1) * cfg["sensor_pitch"]
@@ -709,8 +728,7 @@ def _resolve_layout_defaults(
     if cfg["n_sensors"] is None:
         first = cfg["source_x"] + cfg["sensor_offset"]
         span = cfg["absorb_length"] + sensing - first
-        count = int(np.floor(span / cfg["sensor_pitch"] * (1.0 + 1e-9))) + 1 if span > 0 else 0
-        count = min(count, MAX_AUTO_SENSORS)
+        count = min(_auto_sensor_count(span, cfg["sensor_pitch"]), MAX_AUTO_SENSORS)
         while count > 2 and first + (count - 1) * cfg["sensor_pitch"] > length:
             count -= 1
         if count < 3:
@@ -748,8 +766,8 @@ def _validate_unstructured_simulation(
         ):
             if cfg.get(key) is not None:
                 raise ValueError(f"'{key}' requires geometry.dimension=3")
-        if float(cfg.get("source_fz") or 0.0) != 0.0:
-            raise ValueError("'source_fz' requires geometry.dimension=3")
+        if _float(cfg, "source_fz") != 0.0:
+            raise ConfigError("'source_fz' requires geometry.dimension=3")
 
     for key in (
         "nx",
@@ -803,7 +821,9 @@ def _validate_unstructured_simulation(
     cfg["quadrature"] = quad_raw
     for key in ("dt", "duration", "excitation_width"):
         if cfg.get(key) is not None:
-            _float(cfg, key, positive=True)
+            val = _float(cfg, key, positive=True)
+            if key == "excitation_width":
+                _check_excitation_sigma(val)
     for key in ("source_fx", "source_fy", "source_fz", "traction_max"):
         _float(cfg, key)
     for key in ("source_x", "source_y", "source_z"):
@@ -857,17 +877,22 @@ def _validate_unstructured_simulation(
         _float(cfg, "source_amplitude")
     if cfg.get("source_center") is not None:
         sc = cfg["source_center"]
-        if isinstance(sc, (str, bytes, Mapping)) or np.shape(sc) != (dim,):
-            raise ValueError(f"excitation.source_center must be a {dim}-element coordinate list")
+        if (
+            not isinstance(sc, (list, tuple, np.ndarray))
+            or (isinstance(sc, np.ndarray) and sc.ndim != 1)
+            or len(sc) != dim
+        ):
+            raise ConfigError(f"excitation.source_center must be a {dim}-element coordinate list")
+        sc_vals = [_float({"v": v}, "v") for v in sc]
         if (
             dim == 3
             and cfg.get("source_z") is not None
             and not (
                 is_provenance_reload
-                and np.isclose(float(cfg["source_z"]), float(sc[2]), rtol=0.0, atol=1e-12)
+                and np.isclose(float(cfg["source_z"]), sc_vals[2], rtol=0.0, atol=1e-12)
             )
         ):
-            raise ValueError(
+            raise ConfigError(
                 "excitation.source_z cannot be combined with excitation.source_center on "
                 "unstructured 3D meshes"
             )
@@ -989,8 +1014,8 @@ def _validate_simulation(
         ):
             if cfg.get(key) is not None:
                 raise ValueError(f"'{key}' requires geometry.dimension=3")
-        if float(cfg.get("source_fz") or 0.0) != 0.0:
-            raise ValueError("'source_fz' requires geometry.dimension=3")
+        if _float(cfg, "source_fz") != 0.0:
+            raise ConfigError("'source_fz' requires geometry.dimension=3")
 
     # These inputs change the physical problem or mesh discretization. Ignoring
     # them on a layered grid would silently run a different model.
@@ -1047,9 +1072,11 @@ def _validate_simulation(
         ):
             raise ValueError(f"{key} requires an irregular mesh (mesh.source != 'layered')")
 
-    req_geom = ("sensing_length", "absorb_length", "f_center")
-    if dim == 3:
-        req_geom = ("sensing_length", "absorb_length", "sensing_width", "absorb_width", "f_center")
+    req_geom: tuple[str, ...] = (
+        ("sensing_length", "absorb_length", "sensing_width", "absorb_width", "f_center")
+        if dim == 3
+        else ("sensing_length", "absorb_length", "f_center")
+    )
     for key in req_geom:
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify '{key}'.")
@@ -1152,8 +1179,12 @@ def _validate_simulation(
         sensor_start = cfg["source_x"] + cfg["sensor_offset"]
         sensor_end = sensor_start + (cfg["n_sensors"] - 1) * cfg["sensor_pitch"]
         bound_tol = 1e-12 * length
-        if sensor_start < -bound_tol or sensor_end > length + bound_tol:
-            raise ValueError(
+        if (
+            not (np.isfinite(sensor_start) and np.isfinite(sensor_end))
+            or sensor_start < -bound_tol
+            or sensor_end > length + bound_tol
+        ):
+            raise ConfigError(
                 f"Sensor array [{sensor_start:.4g}, {sensor_end:.4g}] m must lie inside [0, {length:.4g}] m"
             )
         if cfg["run_postprocess"] and cfg["n_sensors"] < 3:

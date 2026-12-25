@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import math
 import os
 import tomllib
 from collections.abc import Mapping
@@ -23,10 +24,13 @@ from typing import Any
 import numpy as np
 import yaml
 
+from wavesimfem.errors import ConfigError
 from wavesimfem.materials import DEFAULT_STEPS_PER_PERIOD
 from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import parse_quantity
+
+_MAX_CONFIG_INT = 2**31 - 1
 
 _NO_DEFAULT: Any = object()
 _USE_DEFAULT: Any = object()
@@ -604,12 +608,12 @@ class _UniqueSafeLoader(yaml.SafeLoader):
         return super().construct_document(node)
 
     def _mapping_key(self, key_node: yaml.Node) -> Any:
-        if key_node.tag == "tag:yaml.org,2002:value":
+        if key_node.tag == "tag:yaml.org,2002:value" and isinstance(key_node, yaml.ScalarNode):
             return self.construct_scalar(key_node)
         return self.construct_object(key_node, deep=True)
 
     def _validate_mapping_keys(self, node: yaml.MappingNode) -> None:
-        seen = {}
+        seen: dict[Any, yaml.Mark] = {}
         merge_key = object()
         for key_node, _ in node.value:
             if not isinstance(key_node, yaml.ScalarNode):
@@ -806,37 +810,81 @@ def flatten_config(cfg_in: Mapping[str, Any]) -> dict[str, Any]:
 def _float(cfg: dict[str, Any], key: str, *, positive: bool = False, nonneg: bool = False) -> float:
     value = cfg[key]
     if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"'{key}' must be a number, got a boolean")
+        raise ConfigError(f"'{key}' must be a number, got a boolean")
     try:
         out = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"'{key}' must be a number, got {value!r}") from None
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"'{key}' must be a number, got {value!r}") from None
     if not np.isfinite(out):
-        raise ValueError(f"'{key}' must be finite, got {value!r}")
+        raise ConfigError(f"'{key}' must be finite, got {value!r}")
     if positive and out <= 0:
-        raise ValueError(f"'{key}' must be positive, got {out}")
+        raise ConfigError(f"'{key}' must be positive, got {out}")
     if nonneg and out < 0:
-        raise ValueError(f"'{key}' must be nonnegative, got {out}")
+        raise ConfigError(f"'{key}' must be nonnegative, got {out}")
     cfg[key] = out
     return out
 
 
+def _check_int_value(
+    value: Any,
+    label: str,
+    minimum: int,
+    *,
+    maximum: int = _MAX_CONFIG_INT,
+) -> int:
+    """Validate an integer scalar in ``[minimum, maximum]`` without ``np.isfinite`` overflow."""
+    if isinstance(value, (bool, np.bool_)):
+        raise ConfigError(f"{label} must be an integer >= {minimum}, got {value!r}")
+    if isinstance(value, (int, np.integer)):
+        iv = int(value)
+    elif isinstance(value, (float, np.floating)):
+        fv = float(value)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise ConfigError(f"{label} must be an integer >= {minimum}, got {value!r}")
+        if fv < minimum or fv > maximum:
+            raise ConfigError(
+                f"{label} must be an integer in [{minimum}, {maximum}], got {value!r}"
+            )
+        iv = int(fv)
+    else:
+        raise ConfigError(f"{label} must be an integer >= {minimum}, got {value!r}")
+    if iv < minimum or iv > maximum:
+        raise ConfigError(f"{label} must be an integer in [{minimum}, {maximum}], got {value!r}")
+    return iv
+
+
+def _check_excitation_sigma(width: float) -> None:
+    """Reject ``excitation_width`` values whose Gaussian variance underflows or overflows."""
+    sigma = width / 3.0
+    sigma2 = sigma * sigma
+    if not np.isfinite(sigma2) or sigma2 <= 0.0 or not np.isfinite(1.0 / sigma2):
+        raise ConfigError(
+            f"'excitation.excitation_width' ({width:g} m) causes Gaussian variance underflow/overflow"
+        )
+
+
+def _auto_sensor_count(span: float, pitch: float) -> int:
+    """Compute automatic sensor count along ``span`` at spacing ``pitch``, guarding overflow."""
+    if span <= 0.0:
+        return 0
+    ratio = (span / pitch) * (1.0 + 1e-9)
+    if not np.isfinite(ratio):
+        raise ConfigError(
+            "Automatic sensor count overflowed (sensing_length / sensor_pitch is non-finite)"
+        )
+    return int(np.floor(ratio)) + 1
+
+
 def _int(cfg: dict[str, Any], key: str, minimum: int) -> int:
-    value = cfg[key]
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
-        raise ValueError(f"'{key}' must be an integer >= {minimum}, got {value!r}")
-    if not np.isfinite(value) or int(value) != value or value < minimum:
-        raise ValueError(f"'{key}' must be an integer >= {minimum}, got {value!r}")
-    cfg[key] = int(value)
-    return int(value)
+    iv = _check_int_value(cfg[key], f"'{key}'", minimum)
+    cfg[key] = iv
+    return iv
 
 
 def _bool(cfg: dict[str, Any], key: str) -> bool:
     value = cfg[key]
     if not isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"'{key}' must be true or false, got {value!r}")
+        raise ConfigError(f"'{key}' must be true or false, got {value!r}")
     cfg[key] = bool(value)
     return bool(value)
 
@@ -849,22 +897,27 @@ def _resolve_dispersion_limits(cfg: dict[str, Any]) -> None:
             continue
         if cfg.get(key) is not None:
             name = DISPERSION_KEYS[key][1]
-            raise ValueError(f"Specify only one of '{name}' and the legacy '{legacy}'")
-        cfg[key] = _float({legacy: value}, legacy) * factor
+            raise ConfigError(f"Specify only one of '{name}' and the legacy '{legacy}'")
+        scaled = _float({legacy: value}, legacy) * factor
+        if not np.isfinite(scaled):
+            raise ConfigError(f"'{legacy}' scaled value must be finite, got {value!r}")
+        cfg[key] = scaled
     for key, (kind, name) in DISPERSION_KEYS.items():
         if cfg.get(key) is None:
             continue
         try:
             value = parse_quantity(cfg[key], kind)  # type: ignore[arg-type]
         except ValueError as exc:
-            raise ValueError(f"'{name}': {exc}") from None
-        if value < 0:
-            raise ValueError(f"'{name}' must be nonnegative, got {cfg[key]!r}")
+            raise ConfigError(f"'{name}': {exc}") from None
+        if not np.isfinite(value) or value < 0:
+            raise ConfigError(f"'{name}' must be finite and nonnegative, got {cfg[key]!r}")
+        if key in ("disp_f_max", "disp_k_max") and value <= 0:
+            raise ConfigError(f"'{name}' must be positive, got {cfg[key]!r}")
         cfg[key] = value
     for low, high in (("disp_f_min", "disp_f_max"), ("disp_k_min", "disp_k_max")):
         lo, hi = cfg.get(low), cfg.get(high)
         if lo is not None and hi is not None and not lo < hi:
-            raise ValueError(
+            raise ConfigError(
                 f"Require {DISPERSION_KEYS[low][1]} < {DISPERSION_KEYS[high][1]}, got {lo:g} and {hi:g}"
             )
 
@@ -944,8 +997,8 @@ def _validate_output_options(cfg: dict[str, Any]) -> None:
                     raise ValueError(f"'output.vtk_slices.{axis}' entries must be finite numbers")
                 try:
                     pf = float(p)
-                except (TypeError, ValueError):
-                    raise ValueError(
+                except (TypeError, ValueError, OverflowError):
+                    raise ConfigError(
                         f"'output.vtk_slices.{axis}' entries must be finite numbers"
                     ) from None
                 if not np.isfinite(pf):
@@ -988,8 +1041,8 @@ def _validate_common_numerics(
         cfg[key] = freq
     max_freq = cfg.get("max_frequency") or 3 * cfg["f_center"]
     min_freq = cfg.get("min_frequency") or min(cfg["f_center"] / 5, 0.5 * max_freq)
-    if min_freq >= max_freq:
-        raise ValueError("min_frequency must be less than max_frequency")
+    if not (np.isfinite(max_freq) and np.isfinite(min_freq)) or min_freq >= max_freq:
+        raise ConfigError("min_frequency must be finite and less than max_frequency")
     if cfg.get("sensor_sample_rate") is not None:
         try:
             rate = parse_quantity(cfg["sensor_sample_rate"], "frequency")
@@ -1009,7 +1062,9 @@ def normalize_subcycling(value: Any) -> str | int:
     if value is None or value is False or (isinstance(value, np.bool_) and not bool(value)):
         return "off"
     if isinstance(value, (bool, np.bool_)):
-        raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
+        raise ConfigError(
+            f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}"
+        )
     if isinstance(value, str):
         text = value.strip().lower()
         if text in ("off", "false", "none"):
@@ -1019,18 +1074,22 @@ def normalize_subcycling(value: Any) -> str | int:
         try:
             n = int(text)
         except ValueError:
-            raise ValueError(
+            raise ConfigError(
                 f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}"
             ) from None
-        if n < 2:
-            raise ValueError(f"solver.subcycling integer ratio must be >= 2, got {n}")
+        if n < 2 or n > _MAX_CONFIG_INT:
+            raise ConfigError(
+                f"solver.subcycling integer ratio must be in [2, {_MAX_CONFIG_INT}], got {n}"
+            )
         return n
     if isinstance(value, (int, np.integer)):
         n = int(value)
-        if n < 2:
-            raise ValueError(f"solver.subcycling integer ratio must be >= 2, got {n}")
+        if n < 2 or n > _MAX_CONFIG_INT:
+            raise ConfigError(
+                f"solver.subcycling integer ratio must be in [2, {_MAX_CONFIG_INT}], got {n}"
+            )
         return n
-    raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
+    raise ConfigError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
 
 
 def normalize_mpi_grid(value: Any) -> str | list[int]:
@@ -1050,23 +1109,14 @@ def normalize_mpi_grid(value: Any) -> str | list[int]:
                 except ValueError:
                     pass
                 else:
-                    if px >= 1 and pz >= 1:
+                    if 1 <= px <= _MAX_CONFIG_INT and 1 <= pz <= _MAX_CONFIG_INT:
                         return [px, pz]
-        raise ValueError(
+        raise ConfigError(
             f"solver.mpi_grid must be 'auto', 'PXxPZ', or [px, pz] of integers >= 1, got {value!r}"
         )
     if isinstance(value, (list, tuple)) and len(value) == 2:
-        dims: list[int] = []
-        for v in value:
-            if isinstance(v, (bool, np.bool_)) or not isinstance(
-                v, (int, float, np.integer, np.floating)
-            ):
-                raise ValueError(f"solver.mpi_grid entries must be integers >= 1, got {value!r}")
-            if not np.isfinite(v) or int(v) != v or v < 1:
-                raise ValueError(f"solver.mpi_grid entries must be integers >= 1, got {value!r}")
-            dims.append(int(v))
-        return dims
-    raise ValueError(f"solver.mpi_grid must be 'auto' or [px, pz] of integers >= 1, got {value!r}")
+        return [_check_int_value(v, "solver.mpi_grid", 1) for v in value]
+    raise ConfigError(f"solver.mpi_grid must be 'auto' or [px, pz] of integers >= 1, got {value!r}")
 
 
 def normalize_cuda_aware_mpi(value: Any) -> str | bool:

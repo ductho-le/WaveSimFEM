@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -11,6 +12,7 @@ import numpy as np
 
 from wavesimfem._materials.constitutive import compute_rayleigh_speed
 from wavesimfem.constitutive_3d import lame_voigt_3d
+from wavesimfem.errors import ConfigError
 from wavesimfem.numerics import (
     RK4_STABILITY_RADIUS,
     sample_stride,
@@ -19,6 +21,8 @@ from wavesimfem.numerics import (
 )
 from wavesimfem.sources import source_duration
 from wavesimfem.units import fmt_frequency
+
+_MAX_MESH_COUNT = 2**31 - 1
 
 
 # ---------------------------------------------------------------------------
@@ -47,24 +51,31 @@ def a0_wavenumber(frequency: float, thickness: float, c_L: float, c_T: float) ->
     s = omega * half / c_T
     ratio = c_T / c_L
     rayleigh = compute_rayleigh_speed(c_T, c_L=c_L)
+    if not (np.isfinite(omega) and np.isfinite(s) and omega > 0.0 and rayleigh > 0.0):
+        raise ConfigError(
+            f"A0 dispersion calculation overflowed for frequency={frequency!r}, thickness={thickness!r}"
+        )
     if s > 30:
-        return omega / rayleigh
+        k_rayleigh = float(omega / rayleigh)
+        if not np.isfinite(k_rayleigh) or k_rayleigh <= 0.0:
+            raise ConfigError(f"A0 Rayleigh limit overflowed for frequency={frequency!r}")
+        return k_rayleigh
     # omega = B k², B = h*c_T*sqrt((1-c_T²/c_L²)/3)
     bending = thickness * c_T * np.sqrt((1 - ratio**2) / 3)
-    thin = np.sqrt(omega / bending)
+    thin = float(np.sqrt(omega / bending))
     if s < 1e-5:
         return thin
 
     def residual(x: float) -> float:
         p = np.sqrt(x * x - (s * ratio) ** 2)
         q = np.sqrt(x * x - s * s)
-        return np.tanh(q) / np.tanh(p) - (x * x + q * q) ** 2 / (4 * x * x * p * q)
+        return float(np.tanh(q) / np.tanh(p) - (x * x + q * q) ** 2 / (4 * x * x * p * q))
 
     lower = s * (1 + 1e-9)
     upper = max(2 * thin * half, 2 * s * c_T / rayleigh)
     while residual(upper) <= 0.0:
         upper *= 2.0
-    return brentq(residual, lower, upper, xtol=1e-13, rtol=1e-12) / half
+    return float(brentq(residual, lower, upper, xtol=1e-13, rtol=1e-12) / half)
 
 
 def _free_isotropic_plate(summary: Mapping[str, Any]) -> Mapping[str, Any] | None:
@@ -74,7 +85,8 @@ def _free_isotropic_plate(summary: Mapping[str, Any]) -> Mapping[str, Any] | Non
         and not regions[0]["is_halfspace"]
         and regions[0]["material_model"] == "isotropic"
     ):
-        return regions[0]
+        region: Mapping[str, Any] = regions[0]
+        return region
     return None
 
 
@@ -86,15 +98,21 @@ def sizing_wavelength(
     ``min_wavelength`` is a user-supplied conservative bound across the entire
     retained band, also used for sensor sampling and dispersion display.
     """
-    wavelength = reference_wave_speed(summary) / frequency
+    if isinstance(frequency, (bool, np.bool_)) or not np.isfinite(frequency) or frequency <= 0.0:
+        raise ConfigError(f"frequency must be positive and finite, got {frequency!r}")
+    wavelength = reference_wave_speed(summary) / float(frequency)
     plate = _free_isotropic_plate(summary)
     if plate is not None:
-        wavelength = min(
-            wavelength,
-            2 * np.pi / a0_wavenumber(frequency, plate["thickness"], plate["c_L"], plate["c_T"]),
-        )
+        k_a0 = a0_wavenumber(float(frequency), plate["thickness"], plate["c_L"], plate["c_T"])
+        if not np.isfinite(k_a0) or k_a0 <= 0.0:
+            raise ConfigError(f"A0 wavenumber invalid for frequency={frequency!r}")
+        wavelength = min(wavelength, 2 * np.pi / k_a0)
     if cfg.get("min_wavelength") is not None:
         wavelength = min(wavelength, float(cfg["min_wavelength"]))
+    if not np.isfinite(wavelength) or wavelength <= 0.0:
+        raise ConfigError(
+            f"Sizing wavelength overflowed or underflowed for frequency={frequency!r}"
+        )
     return wavelength
 
 
@@ -196,15 +214,26 @@ def mesh_resolution(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> tuple
     """Validate explicit element counts without selecting or refining a mesh."""
 
     def count(value: Any, name: str) -> int:
-        if (
-            isinstance(value, (bool, np.bool_))
-            or not isinstance(value, (int, float, np.integer, np.floating))
-            or not np.isfinite(value)
-            or value < 1
-            or int(value) != value
-        ):
-            raise ValueError(f"'{name}' must be a positive integer, got {value!r}")
-        return int(value)
+        if isinstance(value, (bool, np.bool_)):
+            raise ConfigError(f"'{name}' must be a positive integer, got {value!r}")
+        if isinstance(value, (int, np.integer)):
+            iv = int(value)
+        elif isinstance(value, (float, np.floating)):
+            fv = float(value)
+            if not math.isfinite(fv) or not fv.is_integer():
+                raise ConfigError(f"'{name}' must be a positive integer, got {value!r}")
+            if fv < 1 or fv > _MAX_MESH_COUNT:
+                raise ConfigError(
+                    f"'{name}' must be an integer in [1, {_MAX_MESH_COUNT}], got {value!r}"
+                )
+            iv = int(fv)
+        else:
+            raise ConfigError(f"'{name}' must be a positive integer, got {value!r}")
+        if iv < 1 or iv > _MAX_MESH_COUNT:
+            raise ConfigError(
+                f"'{name}' must be an integer in [1, {_MAX_MESH_COUNT}], got {value!r}"
+            )
+        return iv
 
     if cfg.get("nx") is None or cfg.get("ny_per_region") is None:
         raise ValueError(
@@ -228,7 +257,9 @@ def mesh_resolution(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> tuple
 def mesh_vertical_tolerance(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> float:
     """Geometric tolerance shared by sensor selection and mesh assembly."""
     _, rows = mesh_resolution(cfg, summary)
-    return min(r["thickness"] / n for r, n in zip(summary["all_regions"], rows, strict=True)) * 1e-6
+    return float(
+        min(r["thickness"] / n for r, n in zip(summary["all_regions"], rows, strict=True)) * 1e-6
+    )
 
 
 def sensor_region_candidates(
@@ -301,14 +332,16 @@ def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> M
         nz = int(cfg["nz"])
         if nz < 1:
             raise ValueError(f"mesh.nz must be a positive integer, got {cfg['nz']!r}")
-        plate_width: float | None = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
-        h_z: float | None = plate_width / nz
-        h_min = min(h_x, *h_y_per_region, h_z)
+        pw = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
+        hz_val = pw / nz
+        plate_width: float | None = pw
+        h_z: float | None = hz_val
+        h_min = float(min(h_x, *h_y_per_region, hz_val))
     else:
         nz = 1
         plate_width = None
         h_z = None
-        h_min = min(h_x, *h_y_per_region)
+        h_min = float(min(h_x, *h_y_per_region))
     if cfg.get("duration") is not None:
         duration = float(cfg["duration"])
     else:
@@ -490,8 +523,8 @@ def _tensor_row_sums(
     """Absolute row sums of ``∫ Bᵀ D B``; optionally of ``∫ |Bᵀ D B|`` (entry-wise bound)."""
     per_q = np.einsum("qai,ab,qbj->qij", strain, tensor, strain)
     if absolute_integrand:
-        return np.einsum("q,qij->i", weights, np.abs(per_q))
-    return np.abs(np.einsum("q,qij->ij", weights, per_q)).sum(axis=1)
+        return np.asarray(np.einsum("q,qij->i", weights, np.abs(per_q)), dtype=np.float64)
+    return np.asarray(np.abs(np.einsum("q,qij->ij", weights, per_q)).sum(axis=1), dtype=np.float64)
 
 
 def _voigt_stiffness_3d(region: Mapping[str, Any]) -> np.ndarray:
@@ -509,6 +542,7 @@ def _element_operator_bounds_3d(
     alpha = float(cfg.get("absorb_alpha") or 0.0)
     beta = float(cfg.get("absorb_beta") or 0.0)
     hx = layout.h_x
+    assert layout.h_z is not None
     hz = float(layout.h_z)
     if quadrature == "gll":
         _, wq, dbasis = _gll_1d(degree)
@@ -540,7 +574,7 @@ def _element_operator_bounds_3d(
             # Form (nq*ncomp, ndof) scaled by w_q and D using BLAS GEMM
             db = np.einsum("ab,qbj->qaj", tensor, b_mat) * weights[:, None, None]
             k_e = b_mat.reshape(nq * ncomp, ndof).T @ db.reshape(nq * ncomp, ndof)
-            return np.sum(np.abs(k_e), axis=1)
+            return np.asarray(np.sum(np.abs(k_e), axis=1), dtype=np.float64)
         row_sum = np.zeros(ndof, dtype=np.float64)
         chunk = 16
         for q0 in range(0, nq, chunk):

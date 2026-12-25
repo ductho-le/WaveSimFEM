@@ -6,11 +6,17 @@ validation, ``--dry-run`` checks, and unit tests remain lightweight and fast.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
+
+from wavesimfem.errors import ConfigError
+
+_MAX_SENSOR_COUNT = 1_000_000
+_MAX_TAG_INT = 2**31 - 1
 
 MESH_SOURCES = ("layered", "msh", "cad", "parametric_defect")
 ELEMENT_TYPES = ("quad", "triangle")
@@ -202,9 +208,23 @@ _LENGTH_UNITS = {
 }
 
 
+def _as_finite_float(val: Any, label: str, *, positive: bool = False) -> float:
+    if isinstance(val, (bool, np.bool_)):
+        raise ConfigError(f"{label} must be a finite number, got {val!r}")
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        raise ConfigError(f"{label} must be a finite number, got {val!r}") from None
+    if not np.isfinite(out):
+        raise ConfigError(f"{label} must be finite, got {val!r}")
+    if positive and out <= 0.0:
+        raise ConfigError(f"{label} must be positive, got {out}")
+    return out
+
+
 def _parse_length(val: Any, label: str) -> float:
     if isinstance(val, (bool, np.bool_)):
-        raise ValueError(f"{label} must be a length quantity, got {val!r}")
+        raise ConfigError(f"{label} must be a length quantity, got {val!r}")
     if isinstance(val, str):
         text = val.strip()
         for suffix, scale in sorted(_LENGTH_UNITS.items(), key=lambda kv: -len(kv[0])):
@@ -216,11 +236,17 @@ def _parse_length(val: Any, label: str) -> float:
                 except ValueError:
                     pass
         else:
-            out = float(text)
+            try:
+                out = float(text)
+            except ValueError:
+                raise ConfigError(f"{label} must be a length quantity, got {val!r}") from None
     else:
-        out = float(val)
+        try:
+            out = float(val)
+        except (TypeError, ValueError, OverflowError):
+            raise ConfigError(f"{label} must be a length quantity, got {val!r}") from None
     if not np.isfinite(out):
-        raise ValueError(f"{label} must be finite, got {val!r}")
+        raise ConfigError(f"{label} must be finite, got {val!r}")
     return out
 
 
@@ -228,23 +254,31 @@ def _as_length(val: Any, label: str, *, allow_zero: bool = False) -> float:
     out = _parse_length(val, label)
     if allow_zero:
         if out < 0.0:
-            raise ValueError(f"{label} must be non-negative, got {out}")
+            raise ConfigError(f"{label} must be non-negative, got {out}")
     elif out <= 0.0:
-        raise ValueError(f"{label} must be positive, got {out}")
+        raise ConfigError(f"{label} must be positive, got {out}")
     return out
 
 
 def _as_point2(val: Any, label: str) -> tuple[float, float]:
-    if isinstance(val, (str, bytes, Mapping)) or np.shape(val) != (2,):
-        raise ValueError(f"{label} must be a 2-element [x, y] coordinate pair")
+    if (
+        not isinstance(val, (list, tuple, np.ndarray))
+        or (isinstance(val, np.ndarray) and val.ndim != 1)
+        or len(val) != 2
+    ):
+        raise ConfigError(f"{label} must be a 2-element [x, y] coordinate pair")
     x = _parse_length(val[0], f"{label}[0]")
     y = _parse_length(val[1], f"{label}[1]")
     return (x, y)
 
 
 def _as_point3(val: Any, label: str) -> tuple[float, float, float]:
-    if isinstance(val, (str, bytes, Mapping)) or np.shape(val) != (3,):
-        raise ValueError(f"{label} must be a 3-element [x, y, z] coordinate triple")
+    if (
+        not isinstance(val, (list, tuple, np.ndarray))
+        or (isinstance(val, np.ndarray) and val.ndim != 1)
+        or len(val) != 3
+    ):
+        raise ConfigError(f"{label} must be a 3-element [x, y, z] coordinate triple")
     x = _parse_length(val[0], f"{label}[0]")
     y = _parse_length(val[1], f"{label}[1]")
     z = _parse_length(val[2], f"{label}[2]")
@@ -254,8 +288,8 @@ def _as_point3(val: Any, label: str) -> tuple[float, float, float]:
 def _as_unit_vec3(val: Any, label: str) -> tuple[float, float, float]:
     v = np.asarray(_as_point3(val, label), dtype=np.float64)
     nrm = float(np.linalg.norm(v))
-    if nrm <= 0.0:
-        raise ValueError(f"{label} must be a non-zero 3D vector")
+    if not np.isfinite(nrm) or nrm <= 0.0:
+        raise ConfigError(f"{label} must be a finite non-zero 3D vector")
     v = v / nrm
     return (float(v[0]), float(v[1]), float(v[2]))
 
@@ -289,15 +323,24 @@ def _require_keys(data: Mapping[str, Any], section: str, *keys: str) -> None:
 
 
 def _sensor_count(n_pts: Any, label: str) -> int:
-    if (
-        isinstance(n_pts, (bool, np.bool_))
-        or not isinstance(n_pts, (int, np.integer, float, np.floating))
-        or not np.isfinite(n_pts)
-        or n_pts < 1
-        or int(n_pts) != n_pts
-    ):
-        raise ValueError(f"{label} must be a positive integer, got {n_pts!r}")
-    return int(n_pts)
+    if isinstance(n_pts, (bool, np.bool_)):
+        raise ConfigError(f"{label} must be a positive integer, got {n_pts!r}")
+    if isinstance(n_pts, (int, np.integer)):
+        iv = int(n_pts)
+    elif isinstance(n_pts, (float, np.floating)):
+        fv = float(n_pts)
+        if not math.isfinite(fv) or not fv.is_integer():
+            raise ConfigError(f"{label} must be a positive integer, got {n_pts!r}")
+        if fv < 1 or fv > _MAX_SENSOR_COUNT:
+            raise ConfigError(
+                f"{label} must be an integer in [1, {_MAX_SENSOR_COUNT}], got {n_pts!r}"
+            )
+        iv = int(fv)
+    else:
+        raise ConfigError(f"{label} must be a positive integer, got {n_pts!r}")
+    if iv < 1 or iv > _MAX_SENSOR_COUNT:
+        raise ConfigError(f"{label} must be an integer in [1, {_MAX_SENSOR_COUNT}], got {n_pts!r}")
+    return iv
 
 
 def generate_sensor_coordinates(
@@ -319,13 +362,21 @@ def generate_sensor_coordinates(
     if points_raw is not None and layout_raw is not None:
         raise ValueError("Specify either sensors.points or sensors.layout")
     if points_raw is not None:
+        if (
+            not isinstance(points_raw, (list, tuple, np.ndarray))
+            or (isinstance(points_raw, np.ndarray) and points_raw.ndim != 2)
+            or len(points_raw) == 0
+        ):
+            raise ConfigError(
+                f"sensors.points must be a non-empty list of {dim}-element coordinate lists"
+            )
         parser = _as_point3 if dim == 3 else _as_point2
         pts = np.asarray(
             [parser(p, f"sensors.points[{i}]") for i, p in enumerate(points_raw)],
             dtype=np.float64,
         )
         if pts.ndim != 2 or pts.shape[1] != dim or len(pts) == 0:
-            raise ValueError(
+            raise ConfigError(
                 f"sensors.points must be a non-empty list of {dim}-element coordinate lists"
             )
         return SensorLayoutSpec(
@@ -349,10 +400,10 @@ def generate_sensor_coordinates(
             n_pts = _sensor_count(n_pts, "sensors.layout.n_sensors")
             _require_keys(layout_raw, "sensors.layout", "radius")
             radius = _as_length(layout_raw["radius"], "sensors.layout.radius")
-            start_deg = float(layout_raw.get("start_deg", 0.0))
-            end_deg = float(layout_raw.get("end_deg", 180.0))
-            if not (np.isfinite(start_deg) and np.isfinite(end_deg)):
-                raise ValueError("sensors.layout angles must be finite")
+            start_deg = _as_finite_float(
+                layout_raw.get("start_deg", 0.0), "sensors.layout.start_deg"
+            )
+            end_deg = _as_finite_float(layout_raw.get("end_deg", 180.0), "sensors.layout.end_deg")
             if kind == "circle":
                 angles = np.deg2rad(start_deg) + np.linspace(
                     0.0, 2.0 * np.pi, n_pts, endpoint=False, dtype=np.float64
@@ -371,6 +422,8 @@ def generate_sensor_coordinates(
                 coords = c_vec[None, :] + radius * (
                     np.cos(angles)[:, None] * e1[None, :] + np.sin(angles)[:, None] * e2[None, :]
                 )
+                if not np.isfinite(coords).all():
+                    raise ConfigError("sensors.layout coordinates overflowed")
                 return SensorLayoutSpec(
                     coords=coords,
                     layout=kind,
@@ -388,6 +441,8 @@ def generate_sensor_coordinates(
                     center[1] + radius * np.sin(angles),
                 ]
             )
+            if not np.isfinite(coords).all():
+                raise ConfigError("sensors.layout coordinates overflowed")
             return SensorLayoutSpec(
                 coords=coords,
                 layout=kind,
@@ -416,6 +471,8 @@ def generate_sensor_coordinates(
                         start[1] + t * (end[1] - start[1]),
                     ]
                 )
+            if not np.isfinite(coords).all():
+                raise ConfigError("sensors.layout.line coordinates overflowed")
             return SensorLayoutSpec(
                 coords=coords,
                 layout="line",
@@ -426,13 +483,17 @@ def generate_sensor_coordinates(
 
         if kind == "grid":
             if dim != 3:
-                raise ValueError("sensors.layout.type='grid' requires geometry.dimension=3")
+                raise ConfigError("sensors.layout.type='grid' requires geometry.dimension=3")
             _require_keys(layout_raw, "sensors.layout", "origin", "axis1", "axis2", "n1", "n2")
             origin = np.asarray(_as_point3(layout_raw["origin"], "sensors.layout.origin"))
             a1 = np.asarray(_as_point3(layout_raw["axis1"], "sensors.layout.axis1"))
             a2 = np.asarray(_as_point3(layout_raw["axis2"], "sensors.layout.axis2"))
             n1 = _sensor_count(layout_raw["n1"], "sensors.layout.n1")
             n2 = _sensor_count(layout_raw["n2"], "sensors.layout.n2")
+            if n1 * n2 > _MAX_SENSOR_COUNT:
+                raise ConfigError(
+                    f"sensors.layout grid n1*n2={n1 * n2} exceeds maximum {_MAX_SENSOR_COUNT}"
+                )
             u = np.linspace(0.0, 1.0, n1, dtype=np.float64) if n1 > 1 else np.array([0.0])
             v = np.linspace(0.0, 1.0, n2, dtype=np.float64) if n2 > 1 else np.array([0.0])
             uu, vv = np.meshgrid(u, v, indexing="ij")
@@ -441,6 +502,8 @@ def generate_sensor_coordinates(
                 + uu.ravel()[:, None] * a1[None, :]
                 + vv.ravel()[:, None] * a2[None, :]
             )
+            if not np.isfinite(coords).all():
+                raise ConfigError("sensors.layout.grid coordinates overflowed")
             return SensorLayoutSpec(
                 coords=coords,
                 layout="grid",
@@ -452,7 +515,7 @@ def generate_sensor_coordinates(
 
         if kind == "sphere":
             if dim != 3:
-                raise ValueError("sensors.layout.type='sphere' requires geometry.dimension=3")
+                raise ConfigError("sensors.layout.type='sphere' requires geometry.dimension=3")
             center3 = _as_point3(layout_raw.get("center", [0.0, 0.0, 0.0]), "sensors.layout.center")
             _require_keys(layout_raw, "sensors.layout", "radius")
             radius = _as_length(layout_raw["radius"], "sensors.layout.radius")
@@ -466,6 +529,10 @@ def generate_sensor_coordinates(
             else:
                 n_th = _sensor_count(layout_raw.get("n_theta", 9), "sensors.layout.n_theta")
                 n_ph = _sensor_count(layout_raw.get("n_phi", 16), "sensors.layout.n_phi")
+                if n_th * n_ph > _MAX_SENSOR_COUNT:
+                    raise ConfigError(
+                        f"sensors.layout sphere n_theta*n_phi={n_th * n_ph} exceeds maximum {_MAX_SENSOR_COUNT}"
+                    )
                 th_1d = np.linspace(0.0, np.pi, n_th, dtype=np.float64)
                 ph_1d = np.linspace(0.0, 2.0 * np.pi, n_ph, endpoint=False, dtype=np.float64)
                 th_g, ph_g = np.meshgrid(th_1d, ph_1d, indexing="ij")
@@ -474,6 +541,8 @@ def generate_sensor_coordinates(
             sin_th = np.sin(theta)
             dirs = np.column_stack([np.cos(theta), sin_th * np.cos(phi), sin_th * np.sin(phi)])
             coords = c_vec[None, :] + radius * dirs
+            if not np.isfinite(coords).all():
+                raise ConfigError("sensors.layout.sphere coordinates overflowed")
             return SensorLayoutSpec(
                 coords=coords,
                 layout="sphere",
@@ -494,17 +563,29 @@ def generate_sensor_coordinates(
     # Fallback: construct 1D horizontal sensor line from standard layered keys if provided
     if cfg.get("n_sensors") is not None and cfg.get("sensor_y") is not None:
         n_sensors = _sensor_count(cfg["n_sensors"], "sensors.n_sensors")
-        sx0 = float(cfg.get("source_x") or 0.0) + float(cfg.get("sensor_offset") or 0.0)
-        pitch = float(cfg.get("sensor_pitch") or 0.0)
-        y = float(cfg["sensor_y"])
+        sx_base = _as_finite_float(
+            0.0 if cfg.get("source_x") is None else cfg["source_x"], "excitation.source_x"
+        )
+        s_off = _as_finite_float(
+            0.0 if cfg.get("sensor_offset") is None else cfg["sensor_offset"],
+            "sensors.sensor_offset",
+        )
+        sx0 = sx_base + s_off
+        pitch = _as_finite_float(
+            0.0 if cfg.get("sensor_pitch") is None else cfg["sensor_pitch"],
+            "sensors.sensor_pitch",
+        )
+        y = _as_finite_float(cfg["sensor_y"], "sensors.sensor_y")
         if not np.isfinite([sx0, pitch, y]).all() or (n_sensors > 1 and pitch <= 0):
-            raise ValueError("Sensor line requires finite coordinates and positive sensor_pitch")
+            raise ConfigError("Sensor line requires finite coordinates and positive sensor_pitch")
         xs = sx0 + np.arange(n_sensors, dtype=np.float64) * pitch
+        if not np.isfinite(xs).all():
+            raise ConfigError("Sensor line coordinates overflowed")
         ys = np.full_like(xs, y)
         if dim == 3:
-            z = float(cfg.get("sensor_z") or 0.0)
-            if not np.isfinite(z):
-                raise ValueError("Sensor line requires finite sensor_z")
+            z = _as_finite_float(
+                0.0 if cfg.get("sensor_z") is None else cfg["sensor_z"], "sensors.sensor_z"
+            )
             zs = np.full_like(xs, z)
             coords = np.column_stack([xs, ys, zs])
         else:
@@ -621,9 +702,11 @@ def _parse_sponge_spec(cfg: Mapping[str, Any], *, dim: int = 2) -> SpongeSpec:
             "with keys 'names', 'distance_from', and 'thickness'"
         )
     names_raw = reg.get("names")
-    if not names_raw or isinstance(names_raw, (str, bytes)):
-        raise ValueError("absorbing_boundaries.regions.names must be a non-empty list of strings")
-    names = tuple(str(n) for n in names_raw)
+    if not isinstance(names_raw, (list, tuple)) or not names_raw:
+        raise ConfigError("absorbing_boundaries.regions.names must be a non-empty list of strings")
+    if any(not isinstance(n, str) or not n.strip() for n in names_raw):
+        raise ConfigError("absorbing_boundaries.regions.names entries must be non-empty strings")
+    names = tuple(names_raw)
     _require_keys(reg, "absorbing_boundaries.regions", "distance_from", "thickness")
     dist_from = str(reg["distance_from"])
     thickness = _as_length(reg["thickness"], "absorbing_boundaries.regions.thickness")
@@ -637,14 +720,16 @@ def _parse_sponge_spec(cfg: Mapping[str, Any], *, dim: int = 2) -> SpongeSpec:
 
 
 def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
+    if raw_cracks is None:
+        return ()
+    if not isinstance(raw_cracks, (list, tuple)):
+        raise ConfigError("structure.cracks must be a list of crack specifications")
     if not raw_cracks:
         return ()
-    if isinstance(raw_cracks, (str, bytes, Mapping)):
-        raise ValueError("structure.cracks must be a list of crack specifications")
     specs: list[CrackSpec] = []
     for i, item in enumerate(raw_cracks):
         if not isinstance(item, Mapping):
-            raise ValueError(f"structure.cracks[{i}] must be a mapping")
+            raise ConfigError(f"structure.cracks[{i}] must be a mapping")
         name = str(item.get("name", f"crack_{i}"))
         pg = item.get("physical_group")
         ep_raw = item.get("endpoints")
@@ -655,7 +740,7 @@ def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
         polygon3: tuple[tuple[float, float, float], ...] | None = None
         if dim == 3:
             if ep_raw is not None:
-                raise ValueError(
+                raise ConfigError(
                     f"3D crack '{name}' uses 'physical_group', 'center'+'radius'+'normal', or 'polygon' (not 2D endpoints)"
                 )
             if item.get("center") is not None or item.get("radius") is not None:
@@ -667,26 +752,26 @@ def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
                 )
             if item.get("polygon") is not None:
                 poly_raw = item["polygon"]
-                if isinstance(poly_raw, (str, bytes, Mapping)) or len(poly_raw) < 3:
-                    raise ValueError(
+                if not isinstance(poly_raw, (list, tuple)) or len(poly_raw) < 3:
+                    raise ConfigError(
                         f"3D crack '{name}' polygon must have at least 3 [x, y, z] vertices"
                     )
                 polygon3 = tuple(
                     _as_point3(pt, f"crack '{name}' polygon[{j}]") for j, pt in enumerate(poly_raw)
                 )
             if pg is None and center3 is None and polygon3 is None:
-                raise ValueError(
+                raise ConfigError(
                     f"3D crack '{name}' must specify 'physical_group', 'center'+'radius', or 'polygon'"
                 )
         else:
             if ep_raw is not None:
-                if len(ep_raw) != 2:
-                    raise ValueError(f"Crack '{name}' endpoints must be [[x0, y0], [x1, y1]]")
+                if not isinstance(ep_raw, (list, tuple)) or len(ep_raw) != 2:
+                    raise ConfigError(f"Crack '{name}' endpoints must be [[x0, y0], [x1, y1]]")
                 p0 = _as_point2(ep_raw[0], f"crack '{name}' start")
                 p1 = _as_point2(ep_raw[1], f"crack '{name}' end")
                 endpoints = (p0, p1)
             if pg is None and endpoints is None:
-                raise ValueError(f"Crack '{name}' must specify 'physical_group' or 'endpoints'")
+                raise ConfigError(f"Crack '{name}' must specify 'physical_group' or 'endpoints'")
         open_tips = str(item.get("open_tips", "auto")).strip().lower()
         if open_tips not in ("auto", "both", "start", "end", "none"):
             raise ValueError(
@@ -709,6 +794,146 @@ def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
             )
         )
     return tuple(specs)
+
+
+def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *, dim: int) -> None:
+    """Validate numeric/structural fields of ``structure.parametric`` before mesh generation."""
+
+    def _check_coord(val: Any, label: str) -> None:
+        if (
+            not isinstance(val, (list, tuple, np.ndarray))
+            or (isinstance(val, np.ndarray) and val.ndim != 1)
+            or len(val) != dim
+        ):
+            raise ConfigError(f"{label} must be a {dim}-element coordinate sequence")
+        for i, entry in enumerate(val):
+            _as_finite_float(entry, f"{label}[{i}]")
+
+    if geom_name in ("cylinder_in_fluid", "sphere_in_fluid"):
+        r_key = "radius_sphere" if dim == 3 else "radius_cylinder"
+        r_in = _as_finite_float(parametric[r_key], f"structure.parametric.{r_key}", positive=True)
+        r_out = _as_finite_float(
+            parametric["radius_outer"], "structure.parametric.radius_outer", positive=True
+        )
+        if r_out <= r_in:
+            raise ConfigError(f"Require 0 < {r_key} ({r_in}) < radius_outer ({r_out})")
+        if "radius_inner_sponge" in parametric and parametric["radius_inner_sponge"] is not None:
+            _as_finite_float(
+                parametric["radius_inner_sponge"],
+                "structure.parametric.radius_inner_sponge",
+                positive=True,
+            )
+        if "center" in parametric:
+            _check_coord(parametric["center"], "structure.parametric.center")
+        for key in ("h_cylinder", "h_sphere", "h_fluid", "h_mesh", "h_outer"):
+            if key in parametric:
+                _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
+        return
+
+    if geom_name in ("plate_with_defect", "plate_with_defect_3d"):
+        req = ("length", "thickness", "width") if dim == 3 else ("length", "thickness")
+        for key in req:
+            _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
+        for key in ("h_mesh", "h_defect"):
+            if key in parametric:
+                _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
+        defect = parametric.get("defect")
+        if defect is None:
+            return
+        if not isinstance(defect, Mapping):
+            raise ConfigError("structure.parametric.defect must be a mapping")
+        if not defect:
+            return
+        _require_keys(defect, "structure.parametric.defect", "type")
+        dkind = str(defect["type"]).strip().lower()
+        if dim == 2:
+            if dkind == "notch":
+                _require_keys(defect, "structure.parametric.defect", "x_center", "width", "depth")
+                _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
+                _as_finite_float(
+                    defect["width"], "structure.parametric.defect.width", positive=True
+                )
+                _as_finite_float(
+                    defect["depth"], "structure.parametric.defect.depth", positive=True
+                )
+                side = defect.get("side", "top")
+                if not isinstance(side, str) or side.strip().lower() not in ("top", "bottom"):
+                    raise ConfigError("structure.parametric.defect.side must be 'top' or 'bottom'")
+            elif dkind in ("hole", "inclusion"):
+                _require_keys(defect, "structure.parametric.defect", "x_center")
+                _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
+                if "y_center" in defect:
+                    _as_finite_float(defect["y_center"], "structure.parametric.defect.y_center")
+                raw_rx = defect.get("radius", defect.get("rx"))
+                if raw_rx is None:
+                    raise ConfigError("structure.parametric.defect requires 'radius' or 'rx'")
+                _as_finite_float(raw_rx, "structure.parametric.defect.radius", positive=True)
+                if "ry" in defect:
+                    _as_finite_float(defect["ry"], "structure.parametric.defect.ry", positive=True)
+            else:
+                raise ConfigError(
+                    f"Unsupported plate defect type {dkind!r}; choose 'notch', 'hole', or 'inclusion'"
+                )
+        else:
+            if dkind in ("hole", "cylindrical_hole"):
+                _require_keys(defect, "structure.parametric.defect", "x_center", "radius")
+                _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
+                _as_finite_float(
+                    defect["radius"], "structure.parametric.defect.radius", positive=True
+                )
+                if "z_center" in defect:
+                    _as_finite_float(defect["z_center"], "structure.parametric.defect.z_center")
+            elif dkind in ("spherical_cavity", "void", "inclusion"):
+                _require_keys(defect, "structure.parametric.defect", "x_center", "radius")
+                _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
+                _as_finite_float(
+                    defect["radius"], "structure.parametric.defect.radius", positive=True
+                )
+                for ck in ("y_center", "z_center"):
+                    if ck in defect:
+                        _as_finite_float(defect[ck], f"structure.parametric.defect.{ck}")
+            elif dkind == "notch":
+                _require_keys(defect, "structure.parametric.defect", "x_center", "width", "depth")
+                _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
+                _as_finite_float(
+                    defect["width"], "structure.parametric.defect.width", positive=True
+                )
+                _as_finite_float(
+                    defect["depth"], "structure.parametric.defect.depth", positive=True
+                )
+                side = defect.get("side", "top")
+                if not isinstance(side, str) or side.strip().lower() not in ("top", "bottom"):
+                    raise ConfigError("structure.parametric.defect.side must be 'top' or 'bottom'")
+                if "z_center" in defect:
+                    _as_finite_float(defect["z_center"], "structure.parametric.defect.z_center")
+                if "z_width" in defect:
+                    _as_finite_float(
+                        defect["z_width"], "structure.parametric.defect.z_width", positive=True
+                    )
+            else:
+                raise ConfigError(
+                    f"Unsupported 3D plate defect type {dkind!r}; choose 'hole', "
+                    "'spherical_cavity', 'notch', or 'inclusion'"
+                )
+        return
+
+    if geom_name in ("irregular_cavity", "irregular_cavity_3d"):
+        h_val = (
+            _as_finite_float(parametric["height"], "structure.parametric.height", positive=True)
+            if "height" in parametric
+            else 1.0
+        )
+        for key in ("width", "depth", "h_mesh") if dim == 3 else ("width", "h_mesh"):
+            if key in parametric:
+                _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
+        if "interface_amplitude" in parametric:
+            amp = _as_finite_float(
+                parametric["interface_amplitude"], "structure.parametric.interface_amplitude"
+            )
+            if abs(amp) >= 0.5 * h_val:
+                raise ConfigError(
+                    "structure.parametric.interface_amplitude must be smaller in magnitude than height/2"
+                )
 
 
 def parse_irregular_spec(
@@ -775,9 +1000,10 @@ def parse_irregular_spec(
     cad_units = str(cfg.get("cad_units", "M")).strip().upper()
     if cad_units not in ("M", "MM", "CM", ""):
         raise ValueError(f"mesh.cad_units must be 'M', 'MM', 'CM', or '', got {cad_units!r}")
-    unit_scale = float(cfg.get("unit_scale", 1.0))
-    if not np.isfinite(unit_scale) or unit_scale <= 0.0:
-        raise ValueError(f"mesh.unit_scale must be positive, got {unit_scale!r}")
+    raw_unit_scale = cfg.get("unit_scale", 1.0)
+    unit_scale = _as_finite_float(
+        1.0 if raw_unit_scale is None else raw_unit_scale, "mesh.unit_scale", positive=True
+    )
 
     mesh_size = (
         _as_length(cfg["mesh_size"], "mesh.mesh_size") if cfg.get("mesh_size") is not None else None
@@ -801,8 +1027,14 @@ def parse_irregular_spec(
         for name, tags in raw.items():
             if not isinstance(tags, (list, tuple)) or not tags:
                 raise ValueError(f"mesh.{key}[{name!r}] must be a non-empty list of entity tags")
-            if any(isinstance(t, bool) or not isinstance(t, int) or t < 1 for t in tags):
-                raise ValueError(f"mesh.{key}[{name!r}] requires positive integer entity tags")
+            if any(
+                isinstance(t, (bool, np.bool_))
+                or not isinstance(t, (int, np.integer))
+                or t < 1
+                or t > _MAX_TAG_INT
+                for t in tags
+            ):
+                raise ConfigError(f"mesh.{key}[{name!r}] requires positive integer entity tags")
             result[str(name)] = tuple(tags)
         if result and mesh_source != "cad":
             raise ValueError(f"mesh.{key} applies only to mesh.source='cad'")
@@ -870,44 +1102,45 @@ def parse_irregular_spec(
             )
         fluid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="fluid"))
 
-    cracks = _parse_cracks(cfg.get("cracks"), dim=dim)
-    for crack in cracks:
-        if mesh_source == "msh" and crack.physical_group is None:
-            raise ValueError(f"MSH crack '{crack.name}' requires an embedded physical_group")
-        if mesh_source == "parametric_defect":
-            geom = (cfg.get("parametric") or {}).get("geometry")
-            if dim == 3:
-                if geom != "plate_with_defect_3d":
-                    raise ValueError(
-                        "3D parametric cracks are supported only by plate_with_defect_3d"
-                    )
-                if crack.center is None and crack.polygon is None:
-                    raise ValueError(
-                        f"3D parametric crack '{crack.name}' requires center+radius or polygon"
-                    )
-            else:
-                if geom != "plate_with_defect":
-                    raise ValueError("Parametric cracks are supported only by plate_with_defect")
-                if crack.endpoints is None:
-                    raise ValueError(f"Parametric crack '{crack.name}' requires endpoints")
-        if crack.fluid_bc == "pressure_release":
-            fluid_bcs.append(
-                BoundarySpec(crack.physical_group or crack.name, "pressure_release", "fluid")
-            )
-    sponge = _parse_sponge_spec(cfg, dim=dim)
-    sensors = generate_sensor_coordinates(cfg)
     raw_parametric = cfg.get("parametric")
     if raw_parametric is None:
         parametric: dict[str, Any] = {}
     elif isinstance(raw_parametric, Mapping):
         parametric = dict(raw_parametric)
     else:
-        raise ValueError("structure.parametric must be a mapping")
+        raise ConfigError("structure.parametric must be a mapping")
+
+    cracks = _parse_cracks(cfg.get("cracks"), dim=dim)
+    for crack in cracks:
+        if mesh_source == "msh" and crack.physical_group is None:
+            raise ConfigError(f"MSH crack '{crack.name}' requires an embedded physical_group")
+        if mesh_source == "parametric_defect":
+            geom = str(parametric.get("geometry", "")).strip().lower()
+            if dim == 3:
+                if geom != "plate_with_defect_3d":
+                    raise ConfigError(
+                        "3D parametric cracks are supported only by plate_with_defect_3d"
+                    )
+                if crack.center is None and crack.polygon is None:
+                    raise ConfigError(
+                        f"3D parametric crack '{crack.name}' requires center+radius or polygon"
+                    )
+            else:
+                if geom != "plate_with_defect":
+                    raise ConfigError("Parametric cracks are supported only by plate_with_defect")
+                if crack.endpoints is None:
+                    raise ConfigError(f"Parametric crack '{crack.name}' requires endpoints")
+        if crack.fluid_bc == "pressure_release":
+            fluid_bcs.append(
+                BoundarySpec(crack.physical_group or crack.name, "pressure_release", "fluid")
+            )
+    sponge = _parse_sponge_spec(cfg, dim=dim)
+    sensors = generate_sensor_coordinates(cfg)
     if mesh_source == "parametric_defect":
         if dim == 3:
             geom_name = str(parametric.get("geometry", "plate_with_defect_3d")).strip().lower()
             if geom_name not in PARAMETRIC_GEOMETRIES_3D:
-                raise ValueError(
+                raise ConfigError(
                     f"3D structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES_3D}, "
                     f"got {geom_name!r}"
                 )
@@ -918,7 +1151,7 @@ def parse_irregular_spec(
         else:
             geom_name = str(parametric.get("geometry", "plate_with_defect")).strip().lower()
             if geom_name not in PARAMETRIC_GEOMETRIES:
-                raise ValueError(
+                raise ConfigError(
                     f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "
                     f"got {geom_name!r}"
                 )
@@ -929,11 +1162,12 @@ def parse_irregular_spec(
         allowed_keys = _PARAMETRIC_ALLOWED_KEYS[geom_name]
         unknown_keys = sorted(set(parametric) - allowed_keys)
         if unknown_keys:
-            raise ValueError(
+            raise ConfigError(
                 f"Unknown structure.parametric key(s) for '{geom_name}': "
                 f"{', '.join(unknown_keys)}. Allowed keys: {sorted(allowed_keys)}"
             )
         parametric["geometry"] = geom_name
+        _validate_parametric_fields(parametric, geom_name, dim=dim)
 
     return IrregularGeometrySpec(
         mesh_source=mesh_source,
