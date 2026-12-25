@@ -37,6 +37,7 @@ from wavesimfem.matrix_free import (
     solve_matrix_free,
     solve_matrix_free_mpi_3d,
 )
+from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper
 
 INJECTED_ABORT_MARKER = "injected_mpi_smoke_abort_rank1"
 MPI_ENV_STRIP_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "OPAL_", "SLURM_", "I_MPI_", "MPIR_", "HYDRA_")
@@ -228,8 +229,19 @@ def sanitize_mpi_subprocess_env(env: dict[str, str] | None = None) -> dict[str, 
     return {k: v for k, v in src.items() if not k.startswith(MPI_ENV_STRIP_PREFIXES)}
 
 
+class _FaultingMPI4PyWrapper(_MPI4PyWrapper):
+    """``_MPI4PyWrapper`` subclass injecting a rank-1 failure during ``allreduce_max``."""
+
+    def allreduce_max(self, value: float) -> float:
+        if self.Get_rank() == 1:
+            raise RuntimeError(
+                f"{INJECTED_ABORT_MARKER}: synthetic rank-1 failure inside solve_matrix_free_mpi_3d"
+            )
+        return super().allreduce_max(value)
+
+
 def _run_injected_abort_worker() -> int:
-    """Subprocess target for ``--inject-abort``: rank 1 fails and aborts COMM_WORLD cleanly."""
+    """Subprocess target for ``--inject-abort``: fail rank 1 inside ``solve_matrix_free_mpi_3d``."""
     from mpi4py import MPI
 
     comm = MPI.COMM_WORLD
@@ -238,14 +250,19 @@ def _run_injected_abort_worker() -> int:
     if size < 2:
         print(f"Expected >= 2 ranks for abort probe, got {size}", file=sys.stderr, flush=True)
         return 2
+    cfg = build_smoke_configs()["solid_plate_3d"]
+    faulting_comm = _FaultingMPI4PyWrapper(comm, cuda_aware=False)
     try:
-        comm.Barrier()
-        if rank == 1:
-            raise RuntimeError(f"{INJECTED_ABORT_MARKER}: synthetic rank-1 failure")
-        # Rank 0 waits on a collective that would deadlock if rank 1 did not Abort
-        comm.Barrier()
+        solve_matrix_free_mpi_3d(
+            cfg,
+            comm=faulting_comm,
+            mpi_grid=(2, 1),
+            device="cpu",
+            quiet=True,
+        )
     except Exception as exc:
         print(f"[rank {rank}] {exc}", file=sys.stderr, flush=True)
+        sys.stderr.flush()
         comm.Abort(1)
     return 0
 
@@ -370,6 +387,39 @@ def test_mpi_smoke_env_sanitization() -> None:
     }
     clean = sanitize_mpi_subprocess_env(raw)
     assert clean == {"PATH": "/usr/bin", "PYTHONPATH": "/repo/src"}
+
+
+@pytest.mark.ci
+def test_mpi_smoke_faulting_wrapper_injects_rank1_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_FaultingMPI4PyWrapper delegates on rank 0 and raises the abort marker on rank 1."""
+    import types
+
+    class _DummyRawComm:
+        def __init__(self, rank: int) -> None:
+            self._rank = rank
+
+        def Get_rank(self) -> int:
+            return self._rank
+
+        def Get_size(self) -> int:
+            return 2
+
+        def allreduce(self, val: float, op: Any = None) -> float:
+            return float(val)
+
+    fake_mpi = types.SimpleNamespace(MAX="MAX", MIN="MIN", SUM="SUM")
+    fake_mpi4py = types.ModuleType("mpi4py")
+    fake_mpi4py.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_mpi4py)
+
+    w0 = _FaultingMPI4PyWrapper(_DummyRawComm(0), cuda_aware=False)
+    w1 = _FaultingMPI4PyWrapper(_DummyRawComm(1), cuda_aware=False)
+    assert isinstance(w0, _MPI4PyWrapper)
+    assert w0.allreduce_max(3.5) == 3.5
+    with pytest.raises(RuntimeError, match=INJECTED_ABORT_MARKER):
+        w1.allreduce_max(3.5)
 
 
 if __name__ == "__main__":
