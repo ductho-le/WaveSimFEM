@@ -1,0 +1,107 @@
+# WaveSimFEM 3D benchmark: Anisotropic [0/45/-45/90]_s CFRP laminate with 2D planar array
+# Demonstrates full 3D IEEE-176 6x6 elasticity, Bond ply-angle rotation about y,
+# collocated GLL Q3 matrix-free execution, and a 2D (x, z) sensor grid for 3D-FFT slowness imaging.
+#
+# Run:
+#   wavesim -c configs/12_plate_3d_cfrp_anisotropic.yaml --device auto
+
+solver:
+  type: explicit
+  integrator: rk4
+  step_bound: certified
+  CFL: 0.7
+  device: auto
+  precision: double
+  duration: 18.0e-6
+
+geometry:
+  dimension: 3
+  sensing_length: 0.060
+  absorb_length: 0.012
+  sensing_width: 0.060
+  absorb_width: 0.012
+
+structure:
+  mode: "N_layers"
+  layers:
+    # Transversely isotropic T300/5208 CFRP (fiber along x at 0 deg)
+    - &cfrp_ply
+      name: "ply_0_bot"
+      thickness: 0.25e-3
+      material_model: anisotropic
+      rho: 1600.0
+      ply_angle_deg: 0.0
+      C:
+        - [143.8e9, 6.2e9, 6.2e9, 0.0, 0.0, 0.0]
+        - [6.2e9, 13.3e9, 6.5e9, 0.0, 0.0, 0.0]
+        - [6.2e9, 6.5e9, 13.3e9, 0.0, 0.0, 0.0]
+        - [0.0, 0.0, 0.0, 3.4e9, 0.0, 0.0]
+        - [0.0, 0.0, 0.0, 0.0, 5.7e9, 0.0]
+        - [0.0, 0.0, 0.0, 0.0, 0.0, 5.7e9]
+    - <<: *cfrp_ply
+      name: "ply_45_bot"
+      ply_angle_deg: 45.0
+    - <<: *cfrp_ply
+      name: "ply_m45_bot"
+      ply_angle_deg: -45.0
+    - <<: *cfrp_ply
+      name: "ply_90_bot"
+      ply_angle_deg: 90.0
+    - <<: *cfrp_ply
+      name: "ply_90_top"
+      ply_angle_deg: 90.0
+    - <<: *cfrp_ply
+      name: "ply_m45_top"
+      ply_angle_deg: -45.0
+    - <<: *cfrp_ply
+      name: "ply_45_top"
+      ply_angle_deg: 45.0
+    - <<: *cfrp_ply
+      name: "ply_0_top"
+      ply_angle_deg: 0.0
+
+absorbing_boundaries:
+  alpha: null
+  beta: null
+
+excitation:
+  source_kind: traction
+  source_type: ricker
+  f_center: 400.0e3
+  traction_max: 1.0e6
+  excitation_width: 3.0e-3
+  source_x: 0.042
+  source_z: 0.042
+  source_fx: 0.0
+  source_fy: -1.0
+  source_fz: 0.0
+  source_boundary: top
+
+mesh:
+  degree: 3
+  quadrature: gll
+  nx: 32
+  nz: 32
+  ny_per_region: [1, 1, 1, 1, 1, 1, 1, 1]
+  max_frequency: 800.0e3
+
+sensors:
+  observable: displacement
+  layout:
+    type: grid
+    origin: [0.024, 2.0e-3, 0.024]
+    axis1: [0.036, 0.0, 0.0]
+    axis2: [0.0, 0.0, 0.036]
+    n1: 13
+    n2: 13
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_12_plate_3d_cfrp_anisotropic
+  write_vtk: false
+  vtk_mode: slices
+  target_snapshots: 30
+  quick_plot: false
+
+postprocess:
+  run_postprocess: false

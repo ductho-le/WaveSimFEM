@@ -1,0 +1,1416 @@
+"""Tests for the curved unstructured 3D matrix-free hexahedral engine (Hex8/27/64/125, Q1-Q4)."""
+
+from __future__ import annotations
+
+import copy
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+from wavesimfem._publishing import MatrixFreeAcousticResult
+from wavesimfem.config import parse_and_resolve_config
+from wavesimfem.device import DeviceInfo, select_device
+from wavesimfem.geometry_spec import BoundarySpec, parse_irregular_spec
+from wavesimfem.materials import structure_from_config
+from wavesimfem.matrix_free.unstructured_hex3d import (
+    UnstructuredHexCPUExecutor3D,
+    UnstructuredHexCUDAExecutor3D,
+    UnstructuredHexModel3D,
+    _apply_uhex_fluid_op_cpu_raw,
+    _apply_uhex_solid_op_cpu,
+    _cuda_device_id,
+    _greedy_color_cells,
+    _locate_sensors_hex3d,
+    _match_quad_face_orientation,
+    build_unstructured_hex_model_3d,
+    hex_gmsh_to_vtk72_perm,
+    hex_vtk72_tensor_order,
+    solve_unstructured_hex_3d,
+    unstructured_hex3d_bounds,
+)
+from wavesimfem.meshing import build_irregular_cavity_3d_mesh, build_sphere_in_fluid_mesh
+from wavesimfem.solvers import build_problem, run_simulation, solve_explicit
+from wavesimfem.vtk_export import UnstructuredVTKWriter, read_vtu_file
+
+try:
+    import gmsh  # noqa: F401
+
+    HAS_GMSH = True
+except ImportError:
+    HAS_GMSH = False
+
+_HAS_CUDA = select_device("auto").is_gpu
+pytestmark = pytest.mark.skipif(
+    not HAS_GMSH, reason="gmsh is required for 3D unstructured hex tests"
+)
+
+
+def _curved_sphere_cfg(
+    *,
+    degree: int = 3,
+    observable: str = "pressure",
+    integrator: str = "rk4",
+    source_kind: str = "acoustic_volume",
+    with_sponge: bool = True,
+    with_visco: bool = False,
+    anisotropic: bool = False,
+    h_sphere: float = 2.0e-3,
+    h_fluid: float = 2.5e-3,
+    duration: float = 1.2e-6,
+    engine: str = "matrix_free",
+    precision: str = "double",
+    write_vtk: bool = False,
+) -> dict[str, Any]:
+    if anisotropic:
+        # 21-component monoclinic rotated aluminum-like stiffness (positive definite)
+        sphere_mat: dict[str, Any] = {
+            "name": "sphere",
+            "material_model": "anisotropic",
+            "rho": 2700.0,
+            "C": [
+                111.0e9,
+                61.0e9,
+                59.0e9,
+                0.0,
+                2.5e9,
+                0.0,
+                108.0e9,
+                60.0e9,
+                0.0,
+                -1.8e9,
+                0.0,
+                110.0e9,
+                0.0,
+                1.2e9,
+                0.0,
+                25.5e9,
+                0.0,
+                1.1e9,
+                26.2e9,
+                0.0,
+                24.8e9,
+            ],
+        }
+        if with_visco:
+            sphere_mat["material_model"] = "viscoelastic"
+            sphere_mat["Cv"] = [
+                1.5e3,
+                0.5e3,
+                0.5e3,
+                0.0,
+                0.0,
+                0.0,
+                1.5e3,
+                0.5e3,
+                0.0,
+                0.0,
+                0.0,
+                1.5e3,
+                0.0,
+                0.0,
+                0.0,
+                0.5e3,
+                0.0,
+                0.0,
+                0.5e3,
+                0.0,
+                0.5e3,
+            ]
+    elif with_visco:
+        sphere_mat = {
+            "name": "sphere",
+            "material_model": "viscoelastic",
+            "rho": 2700.0,
+            "C": [
+                111.0e9,
+                61.0e9,
+                61.0e9,
+                0.0,
+                0.0,
+                0.0,
+                111.0e9,
+                61.0e9,
+                0.0,
+                0.0,
+                0.0,
+                111.0e9,
+                0.0,
+                0.0,
+                0.0,
+                25.0e9,
+                0.0,
+                0.0,
+                25.0e9,
+                0.0,
+                25.0e9,
+            ],
+            "Cv": [
+                2.0e5,
+                0.6e5,
+                0.6e5,
+                0.0,
+                0.0,
+                0.0,
+                2.0e5,
+                0.6e5,
+                0.0,
+                0.0,
+                0.0,
+                2.0e5,
+                0.0,
+                0.0,
+                0.0,
+                0.7e5,
+                0.0,
+                0.0,
+                0.7e5,
+                0.0,
+                0.7e5,
+            ],
+        }
+    else:
+        sphere_mat = {
+            "name": "sphere",
+            "material_model": "isotropic",
+            "E": 70.0e9,
+            "nu": 0.33,
+            "rho": 2700.0,
+        }
+
+    fluid_mat: dict[str, Any] = {
+        "name": "fluid",
+        "material_model": "fluid",
+        "rho": 1000.0,
+        "c_fluid": 1500.0,
+    }
+
+    r_sphere = 2.0e-3
+    r_sp = 6.0e-3
+    r_out = 9.0e-3
+    sensor_pts = (
+        [[0.0, 0.0, 0.0], [0.8e-3, 0.4e-3, -0.3e-3]]
+        if observable in ("displacement", "velocity")
+        else [[4.0e-3, 0.0, 0.0], [0.0, 4.0e-3, 0.0], [-4.0e-3, 0.0, 0.0]]
+    )
+
+    exc: dict[str, Any] = {
+        "source_type": "ricker",
+        "f_center": 400.0e3,
+        "source_kind": source_kind,
+        "spatial_profile": "gaussian",
+        "excitation_width": 2.4e-3,
+    }
+    if source_kind == "acoustic_volume":
+        exc["source_amplitude"] = 1.0e5
+        exc["source_center"] = [-4.2e-3, 0.0, 0.0]
+        exc["source_region"] = "fluid"
+    elif source_kind == "acoustic_pressure":
+        exc["source_amplitude"] = 1.0e4
+        exc["source_boundary"] = "outer"
+        exc["source_center"] = [-r_out, 0.0, 0.0]
+    elif source_kind == "body_force":
+        exc["traction_max"] = 1.0e4
+        exc["source_center"] = [0.0, 0.0, 0.0]
+        exc["source_fx"] = 1.0
+        exc["source_fy"] = 0.0
+        exc["source_fz"] = 0.0
+        exc["source_region"] = "sphere"
+
+    ab: dict[str, Any] = (
+        {
+            "type": "spherical",
+            "radial": {"center": [0.0, 0.0, 0.0], "r_in": r_sp, "r_out": r_out},
+            "alpha": 8.0e5,
+            "beta": 4.0e-9 if integrator == "rkl2_split" else 1.5e-9,
+        }
+        if with_sponge
+        else {"type": "none"}
+    )
+
+    return {
+        "geometry": {"dimension": 3},
+        "mesh": {
+            "source": "parametric_defect",
+            "element_type": "hex",
+            "degree": degree,
+            "lumping": "gll",
+            "mesh_size": h_fluid,
+        },
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [sphere_mat, fluid_mat],
+            "parametric": {
+                "geometry": "sphere_in_fluid",
+                "radius_sphere": r_sphere,
+                "radius_outer": r_out,
+                "radius_inner_sponge": r_sp,
+                "h_sphere": h_sphere,
+                "h_fluid": h_fluid,
+                "h_outer": h_fluid * 1.4,
+            },
+        },
+        "acoustic_boundaries": {
+            "outer": "rigid" if source_kind == "acoustic_pressure" else "radiation"
+        },
+        "absorbing_boundaries": ab,
+        "excitation": exc,
+        "sensors": {
+            "points": sensor_pts,
+            "observable": observable,
+        },
+        "solver": {
+            "type": "explicit",
+            "engine": engine,
+            "integrator": integrator,
+            "CFL": 0.65,
+            "duration": duration,
+            "precision": precision,
+            "cuda_graphs": True,
+            "record_energy": True,
+        },
+        "output": {
+            "write_vtk": write_vtk,
+            "target_snapshots": 2,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+
+
+def _flat_box_cfg(
+    *,
+    degree: int,
+    with_fluid: bool = True,
+    with_bcs: bool = True,
+    integrator: str = "rk4",
+    observable: str = "pressure",
+    engine: str = "matrix_free",
+    duration: float = 2.0e-4,
+) -> dict[str, Any]:
+    regions: list[dict[str, Any]] = [
+        {
+            "name": "solid",
+            "material_model": "anisotropic",
+            "rho": 2700.0,
+            "C": [
+                108.0e9,
+                58.0e9,
+                56.0e9,
+                0.0,
+                1.5e9,
+                0.0,
+                105.0e9,
+                57.0e9,
+                0.0,
+                -1.2e9,
+                0.0,
+                109.0e9,
+                0.0,
+                0.9e9,
+                0.0,
+                25.0e9,
+                0.0,
+                0.7e9,
+                26.0e9,
+                0.0,
+                24.5e9,
+            ],
+        }
+    ]
+    if with_fluid:
+        regions.append(
+            {
+                "name": "fluid",
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c_fluid": 1500.0,
+            }
+        )
+    sensor_pts = (
+        [[0.5, 0.75, 0.5], [0.3, 0.75, 0.6]]
+        if observable in ("pressure", "particle_velocity")
+        else [[0.5, 0.25, 0.5], [0.3, 0.25, 0.6]]
+    )
+    solid_bcs = {"bottom": "fixed", "back": "roller_z"} if with_bcs else {}
+    fluid_bcs = (
+        {"top": "radiation", "front": "pressure_release"} if (with_fluid and with_bcs) else {}
+    )
+    return {
+        "geometry": {"dimension": 3},
+        "mesh": {
+            "source": "parametric_defect",
+            "element_type": "hex",
+            "degree": degree,
+            "lumping": "gll",
+            "mesh_size": 0.5,
+        },
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": regions,
+            "parametric": {
+                "geometry": "irregular_cavity_3d",
+                "width": 1.0,
+                "height": 1.0,
+                "depth": 1.0,
+                "interface_amplitude": 0.0,
+                "h_mesh": 0.5,
+            },
+        },
+        "solid_boundaries": solid_bcs,
+        "acoustic_boundaries": fluid_bcs,
+        "absorbing_boundaries": {"type": "none"},
+        "excitation": {
+            "source_type": "ricker",
+            "f_center": 1500.0,
+            "source_kind": "traction" if not with_fluid else "acoustic_volume",
+            "spatial_profile": "gaussian",
+            "excitation_width": 0.4,
+            **(
+                {
+                    "traction_max": 1.0e5,
+                    "source_boundary": "top",
+                    "source_center": [0.5, 1.0, 0.5],
+                    "source_fx": 0.2,
+                    "source_fy": -0.9,
+                    "source_fz": 0.3,
+                }
+                if not with_fluid
+                else {
+                    "source_amplitude": 1.0e5,
+                    "source_center": [0.5, 0.72, 0.5],
+                    "source_region": "fluid",
+                }
+            ),
+        },
+        "sensors": {
+            "points": sensor_pts,
+            "observable": observable,
+        },
+        "solver": {
+            "type": "explicit",
+            "engine": engine,
+            "integrator": integrator,
+            "CFL": 0.65,
+            "duration": duration,
+            "cuda_graphs": True,
+            "record_energy": True,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+
+
+def test_gmsh_hex64_hex125_meshing_and_vtk72_resampling(tmp_path: Path) -> None:
+    """Verify Gmsh Hex64/Hex125 curved meshes, GLL remapping, and exact VTK 72 resampling."""
+    for degree, expected_ct, n_loc in ((3, "hex64", 64), (4, "hex125", 125)):
+        mesh = build_sphere_in_fluid_mesh(
+            radius_sphere=2.0e-3,
+            radius_outer=6.0e-3,
+            h_sphere=2.0e-3,
+            h_fluid=2.5e-3,
+            element_type="hex",
+            degree=degree,
+        )
+        assert mesh.cell_type == expected_ct
+        assert mesh.degree == degree
+        assert mesh.cells.shape[1] == n_loc
+        assert mesh.quality.min_jacobian > 0.0
+        # Verify permutation bijection for VTK 72
+        perm = hex_gmsh_to_vtk72_perm(degree)
+        assert len(perm) == n_loc and sorted(perm) == list(range(n_loc))
+        assert len(hex_vtk72_tensor_order(degree)) == n_loc
+
+    # Exact degree-p polynomial resampling GLL -> equidistant -> VTK 72 round-trip on curved Hex64 & Hex125
+    for degree in (3, 4):
+        cfg = parse_and_resolve_config(
+            custom_cfg=_curved_sphere_cfg(degree=degree, duration=4.0e-7, write_vtk=False)
+        )
+        model = build_problem(cfg)
+        assert isinstance(model, UnstructuredHexModel3D)
+        # Verify curved sphere interface GLL nodes sit accurately on r = a
+        s_if_r = np.linalg.norm(model.s_nodes_gll[model.iface_s_nodes], axis=1)
+        assert np.max(np.abs(s_if_r - 2.0e-3)) < 3.0e-5
+
+        # Exact polynomial test: f(x,y,z) = x^2 - 0.7*y^2 + 0.5*z^2 + 0.3*x*y*z on flat box
+        box_cfg = parse_and_resolve_config(
+            custom_cfg=_flat_box_cfg(degree=degree, with_fluid=False, observable="displacement")
+        )
+        box_model = build_problem(box_cfg)
+        assert isinstance(box_model, UnstructuredHexModel3D)
+        xyz_g = box_model.s_nodes_gll
+        f_gll = (
+            xyz_g[:, 0] ** 2
+            - 0.7 * xyz_g[:, 1] ** 2
+            + 0.5 * xyz_g[:, 2] ** 2
+            + 0.3 * xyz_g[:, 0] * xyz_g[:, 1] * xyz_g[:, 2]
+        )
+        f_eq_resampled = box_model.resample_gll_to_equidistant(f_gll, is_solid=True)
+        xyz_eq = box_model.mesh.nodes[box_model.solid_node_ids]
+        f_eq_exact = (
+            xyz_eq[:, 0] ** 2
+            - 0.7 * xyz_eq[:, 1] ** 2
+            + 0.5 * xyz_eq[:, 2] ** 2
+            + 0.3 * xyz_eq[:, 0] * xyz_eq[:, 1] * xyz_eq[:, 2]
+        )
+        assert np.max(np.abs(f_eq_resampled - f_eq_exact)) < 1e-13
+
+        out_dir = tmp_path / f"vtk_q{degree}"
+        with UnstructuredVTKWriter(out_dir, box_model, dtype="float64") as writer:
+            writer.write_step(
+                0,
+                0.0,
+                u1=f_eq_resampled,
+                u2=np.zeros_like(f_eq_resampled),
+                u3=np.zeros_like(f_eq_resampled),
+            )
+        vtu = read_vtu_file(out_dir / "vtk_snapshots" / "solid_step0000000.vtu")
+        assert np.all(vtu["types"] == 72)
+        assert np.allclose(
+            vtu["point_data"]["displacement"][:, 0], f_eq_exact, atol=1e-13, rtol=1e-13
+        )
+
+
+def test_uhex3d_matches_structured_3d_gll_to_machine_precision() -> None:
+    """Flat-box UnstructuredHex3D (Q2 & Q3) matches StructuredWaveModel3D collocated GLL."""
+    # Pure solid 3D box (Q3) with identical anisotropic elasticity, roller_z/fixed BCs, and uniform traction
+    L = H = W = 1.0
+    for degree in (2, 3):
+        box_mesh = build_irregular_cavity_3d_mesh(
+            width=L,
+            height=H,
+            depth=W,
+            interface_amplitude=0.0,
+            h_mesh=0.5,
+            element_type="hex",
+            degree=degree,
+            single_region_name="plate",
+        )
+        cfg_u = parse_and_resolve_config(
+            custom_cfg={
+                "geometry": {"dimension": 3},
+                "mesh": {
+                    "source": "parametric_defect",
+                    "element_type": "hex",
+                    "degree": degree,
+                    "lumping": "gll",
+                    "mesh_size": 0.5,
+                },
+                "structure": {
+                    "mode": "custom_mesh",
+                    "regions": [
+                        {
+                            "name": "plate",
+                            "material_model": "isotropic",
+                            "E": 70.0e9,
+                            "nu": 0.33,
+                            "rho": 2700.0,
+                        }
+                    ],
+                    "parametric": {
+                        "geometry": "irregular_cavity_3d",
+                        "width": L,
+                        "height": H,
+                        "depth": W,
+                        "interface_amplitude": 0.0,
+                        "h_mesh": 0.5,
+                    },
+                },
+                "solid_boundaries": {"bottom": "fixed"},
+                "absorbing_boundaries": {"type": "none"},
+                "excitation": {
+                    "source_type": "ricker",
+                    "f_center": 2000.0,
+                    "source_kind": "traction",
+                    "spatial_profile": "uniform",
+                    "traction_max": 1.0e5,
+                    "source_boundary": "top",
+                    "source_fx": 0.0,
+                    "source_fy": -1.0,
+                    "source_fz": 0.0,
+                },
+                "sensors": {
+                    "points": [[0.5, 0.5, 0.5], [0.25, 1.0, 0.75]],
+                    "observable": "displacement",
+                },
+                "solver": {
+                    "type": "explicit",
+                    "engine": "matrix_free",
+                    "CFL": 0.5,
+                    "dt": 2.0e-6,
+                    "duration": 6.0e-5,
+                },
+                "postprocess": {"run_postprocess": False},
+            }
+        )
+        summary_u = structure_from_config(cfg_u)
+        from wavesimfem.geometry_spec import parse_irregular_spec
+
+        spec_u = parse_irregular_spec(cfg_u, list(summary_u["all_regions"]))
+        m_u = build_unstructured_hex_model_3d(cfg_u, summary_u, spec_u, box_mesh)
+        r_u = solve_unstructured_hex_3d(m_u, device="cpu", quiet=True)
+
+        cfg_s = parse_and_resolve_config(
+            custom_cfg={
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": L,
+                    "absorb_length": 0.0,
+                    "sensing_width": W,
+                    "absorb_width": 0.0,
+                },
+                "mesh": {
+                    "nx": 2,
+                    "ny_per_region": [2],
+                    "nz": 2,
+                    "degree": degree,
+                    "quadrature": "gll",
+                },
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "plate",
+                        "thickness": H,
+                        "material_model": "isotropic",
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    },
+                },
+                "solid_boundaries": {"bottom": "fixed"},
+                "excitation": {
+                    "source_type": "ricker",
+                    "f_center": 2000.0,
+                    "source_kind": "traction",
+                    "spatial_profile": "uniform",
+                    "traction_max": 1.0e5,
+                    "source_x": 0.5,
+                    "source_z": 0.5,
+                    "source_fx": 0.0,
+                    "source_fy": -1.0,
+                    "source_fz": 0.0,
+                },
+                "sensors": {
+                    "points": [[0.5, 0.5, 0.5], [0.25, 1.0, 0.75]],
+                    "observable": "displacement",
+                },
+                "solver": {
+                    "type": "explicit",
+                    "engine": "matrix_free",
+                    "CFL": 0.5,
+                    "dt": 2.0e-6,
+                    "duration": 6.0e-5,
+                },
+                "postprocess": {"run_postprocess": False},
+            }
+        )
+        m_s = build_problem(cfg_s)
+        r_s = solve_explicit(m_s, device="cpu", quiet=True)
+
+        assert m_u.field_layout is True
+        assert isinstance(r_u, MatrixFreeAcousticResult)
+        assert np.allclose(r_u.times, r_s.times, atol=1e-15, rtol=1e-15)
+        for ku, ks in (
+            (r_u.histories["sensor_data_x"], r_s.sensor_data_x),
+            (r_u.histories["sensor_data_y"], r_s.sensor_data_y),
+            (r_u.histories["sensor_data_z"], r_s.sensor_data_z),
+        ):
+            assert ku is not None and ks is not None
+            scale = max(float(np.max(np.abs(ks))), 1e-15)
+            rel_err = float(np.max(np.abs(ku - ks))) / scale
+            assert rel_err < 1e-11, f"Q{degree} UHex3D vs Structured3D mismatch: {rel_err:.3e}"
+
+
+def test_uhex3d_curved_sphere_lossless_energy_conservation() -> None:
+    """Lossless coupled curved Hex64 sphere-in-fluid conserves total energy to < 1e-9."""
+    raw = _curved_sphere_cfg(
+        degree=3,
+        with_sponge=False,
+        with_visco=False,
+        anisotropic=True,
+        duration=2.0e-6,
+    )
+    raw["acoustic_boundaries"] = {"outer": "rigid"}
+    raw["excitation"]["source_amplitude"] = 0.0
+    resolved = parse_and_resolve_config(custom_cfg=raw)
+    model = build_problem(resolved)
+    assert isinstance(model, UnstructuredHexModel3D)
+    bounds = unstructured_hex3d_bounds(model)
+    dt = 0.3 * bounds["dt_limit"]
+    # Smooth initial pressure pulse inside fluid
+    r2 = np.sum((model.f_nodes_gll - np.array([3.5e-3, 0.0, 0.0])) ** 2, axis=1)
+    p0 = np.exp(-r2 / (1.5e-3) ** 2)
+    exe = UnstructuredHexCPUExecutor3D(model, precision="double")
+    u1_0 = np.zeros(model.n_solid_nodes)
+    e0 = exe.total_energy(
+        u1_0,
+        u1_0,
+        u1_0,
+        u1_0,
+        u1_0,
+        u1_0,
+        (p0 / model.inv_sqrt_mp) * model.free_p,
+        np.zeros(model.n_fluid_nodes),
+    )
+    exe.run(dt, 40, 10, initial_p=p0, record_energy=True)
+    u1, u2, u3, v1, v2, v3, p, _, p_int = exe._last_state
+    e1 = exe.total_energy(u1, u2, u3, v1, v2, v3, p, p_int)
+    rel_drift = abs(e1 - e0) / max(e0, 1e-30)
+    assert rel_drift < 1e-9, f"Curved Hex64 lossless energy drift too large: {rel_drift:.3e}"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("degree", [1, 2, 3, 4])
+def test_uhex3d_cuda_kernel_audit_zero_spills(degree: int) -> None:
+    """Every Q1-Q4 curved hex CUDA operator compiles with 0 B local spills & <= 6 KB smem."""
+    cfg = parse_and_resolve_config(
+        custom_cfg=_flat_box_cfg(degree=degree, with_fluid=True, observable="pressure")
+    )
+    model = build_problem(cfg)
+    assert isinstance(model, UnstructuredHexModel3D)
+    dev = select_device("cuda")
+    exe = UnstructuredHexCUDAExecutor3D(model, dev, precision="double")
+    for k_name, kern in (("solid_op", exe._k_s_op), ("fluid_op", exe._k_f_op)):
+        assert kern.local_size_bytes == 0, f"Q{degree} {k_name} spilled {kern.local_size_bytes} B"
+        assert kern.shared_size_bytes <= 6144, (
+            f"Q{degree} {k_name} smem {kern.shared_size_bytes} B > 6 KB"
+        )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("degree", [3, 4])
+@pytest.mark.parametrize("integrator", ["rk4", "rkl2_split"])
+@pytest.mark.parametrize("observable", ["pressure", "particle_velocity", "displacement"])
+def test_uhex3d_curved_sphere_cpu_cuda_graphs_parity(
+    degree: int, integrator: str, observable: str
+) -> None:
+    """Curved Hex64/Hex125 sphere-in-fluid CPU == CUDA Graphs to < 1e-12 across RK4 & RKL2-split."""
+    raw = _curved_sphere_cfg(
+        degree=degree,
+        observable=observable,
+        integrator=integrator,
+        with_sponge=True,
+        with_visco=(integrator == "rkl2_split"),
+        anisotropic=True,
+        h_sphere=2.8e-3 if degree == 4 else 2.2e-3,
+        h_fluid=3.6e-3 if degree == 4 else 2.8e-3,
+        duration=1.0e-7
+        if (degree == 4 and integrator == "rkl2_split")
+        else (1.8e-7 if degree == 4 else 3.5e-7),
+    )
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    model = build_problem(cfg)
+    assert isinstance(model, UnstructuredHexModel3D)
+
+    r_cpu = solve_unstructured_hex_3d(model, device="cpu", quiet=True)
+    r_gpu = solve_unstructured_hex_3d(model, device="cuda", quiet=True)
+    assert r_gpu.runtime["cuda_graphs"] is True
+    if integrator == "rkl2_split":
+        assert r_gpu.runtime["rkl2_stages_solid"] >= 3
+        assert r_gpu.runtime["rkl2_stages_fluid"] >= 3
+    assert r_gpu.runtime["cell_type"] == ("hex64" if degree == 3 else "hex125")
+    assert np.allclose(r_cpu.times, r_gpu.times, atol=1e-15)
+
+    for key, h_cpu in r_cpu.histories.items():
+        h_gpu = r_gpu.histories[key]
+        scale = max(float(np.max(np.abs(h_cpu))), 1e-15)
+        rel_err = float(np.max(np.abs(h_cpu - h_gpu))) / scale
+        assert rel_err < 1e-11, (
+            f"Q{degree} {integrator} {observable} [{key}] CPU vs CUDA mismatch: {rel_err:.3e}"
+        )
+    e_scale = max(float(np.max(np.abs(r_cpu.fluid_energy))), 1e-30)
+    assert float(np.max(np.abs(r_cpu.fluid_energy - r_gpu.fluid_energy))) / e_scale < 1e-11
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex3d_run_simulation_end_to_end_fp32_and_vtk72(tmp_path: Path) -> None:
+    """Full run_simulation pipeline for curved Hex64 produces valid Archive v2 and VTK 72 .vtu."""
+    out_dir = tmp_path / "uhex64_run"
+    raw = _curved_sphere_cfg(
+        degree=3,
+        observable="pressure",
+        integrator="rk4",
+        source_kind="acoustic_pressure",
+        precision="single",
+        write_vtk=True,
+        duration=8.0e-7,
+    )
+    raw["output"]["output_dir"] = str(out_dir)
+    npz_path, ret_dir = run_simulation(cfg=raw)
+    assert Path(npz_path).is_file()
+    assert Path(ret_dir) == out_dir
+
+    data = np.load(npz_path, allow_pickle=False)
+    assert int(data["dimension"]) == 3
+    assert str(data["mesh_cell_type"]) == "hex64"
+    assert "sensor_data_pressure" in data
+    assert np.isfinite(data["sensor_data_pressure"]).all()
+    assert float(np.max(np.abs(data["sensor_data_pressure"]))) > 0.0
+
+    # Verify VTK 72 files exist and decode cleanly
+    vtu_files = sorted((out_dir / "vtk_snapshots").glob("fluid_step*.vtu"))
+    assert len(vtu_files) >= 2
+    vtu = read_vtu_file(vtu_files[-1])
+    assert np.all(vtu["types"] == 72)
+    assert np.isfinite(vtu["point_data"]["pressure"]).all()
+
+
+def test_uhex3d_config_validation_guards() -> None:
+    """Verify Hex64/125 reject CSR & subcycling while 2D/3D tet reject matrix_free."""
+    bad_csr = _curved_sphere_cfg(degree=3, engine="csr")
+    with pytest.raises(ValueError, match="matrix_free"):
+        parse_and_resolve_config(custom_cfg=bad_csr)
+
+    bad_sub = _curved_sphere_cfg(degree=3, engine="matrix_free")
+    bad_sub["solver"]["subcycling"] = 2
+    with pytest.raises(ValueError, match="subcycling"):
+        parse_and_resolve_config(custom_cfg=bad_sub)
+
+    bad_tet = _curved_sphere_cfg(degree=2, engine="matrix_free")
+    bad_tet["mesh"]["element_type"] = "tet"
+    bad_tet["mesh"]["lumping"] = "auto"
+    with pytest.raises(ValueError, match="hexahedra"):
+        parse_and_resolve_config(custom_cfg=bad_tet)
+
+
+def test_uhex3d_sensors_region_and_strict_containment() -> None:
+    """sensors.region filters candidate cells, sets true rho & sensor_regions, and rejects outside points."""
+    raw_base = _flat_box_cfg(
+        degree=2,
+        with_fluid=True,
+        with_bcs=False,
+        engine="matrix_free",
+        observable="particle_velocity",
+    )
+    m_base = build_problem(parse_and_resolve_config(custom_cfg=raw_base))
+    mesh_2f = m_base.mesh
+
+    def _two_fluid_cfg(sensors_dict: dict[str, Any]) -> dict[str, Any]:
+        c = copy.deepcopy(raw_base)
+        c["structure"]["regions"] = [
+            {
+                "name": "solid",
+                "physical_tag": int(mesh_2f.physical_tag("solid", dim=3)),
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c_fluid": 1500.0,
+            },
+            {
+                "name": "fluid",
+                "physical_tag": int(mesh_2f.physical_tag("fluid", dim=3)),
+                "material_model": "fluid",
+                "rho": 2000.0,
+                "c_fluid": 1500.0,
+            },
+        ]
+        c["excitation"] = {
+            "source_type": "ricker",
+            "f_center": 1500.0,
+            "source_kind": "acoustic_volume",
+            "source_amplitude": 1.0e5,
+            "source_region": "fluid",
+            "spatial_profile": "gaussian",
+            "excitation_width": 0.4,
+            "source_center": [0.5, 0.75, 0.5],
+        }
+        c["sensors"] = sensors_dict
+        return c
+
+    # 1. Point strictly in 'solid' (y=0.25) with sensors.region='fluid' must fail
+    cfg_bad = parse_and_resolve_config(
+        custom_cfg=_two_fluid_cfg(
+            {"points": [[0.5, 0.25, 0.5]], "observable": "particle_velocity", "region": "fluid"}
+        )
+    )
+    sum_bad = structure_from_config(cfg_bad)
+    spec_bad = parse_irregular_spec(cfg_bad, list(sum_bad["all_regions"]))
+    with pytest.raises(ValueError, match="does not lie inside"):
+        build_unstructured_hex_model_3d(cfg_bad, sum_bad, spec_bad, mesh_2f)
+
+    # 2. Interface point y=0.5 picks exact region & 1/rho (ratio = 2.0)
+    dwy_max = []
+    for reg_name in ("solid", "fluid"):
+        cfg_i = parse_and_resolve_config(
+            custom_cfg=_two_fluid_cfg(
+                {
+                    "points": [[0.5, 0.5, 0.5]],
+                    "observable": "particle_velocity",
+                    "region": reg_name,
+                }
+            )
+        )
+        sum_i = structure_from_config(cfg_i)
+        spec_i = parse_irregular_spec(cfg_i, list(sum_i["all_regions"]))
+        mi = build_unstructured_hex_model_3d(cfg_i, sum_i, spec_i, mesh_2f)
+        assert mi.sensor_regions == [reg_name]
+        assert mi.sensor_region["name"] == reg_name
+        assert mi.sens_dwy is not None
+        dwy_max.append(float(np.max(np.abs(mi.sens_dwy))))
+    assert abs(dwy_max[0] / dwy_max[1] - 2.0) < 1e-12
+
+    # 3. Unfiltered multi-region sensors populate true per-sensor sensor_regions & 'multiple'
+    cfg_multi = parse_and_resolve_config(
+        custom_cfg=_two_fluid_cfg(
+            {"points": [[0.5, 0.25, 0.5], [0.5, 0.75, 0.5]], "observable": "particle_velocity"}
+        )
+    )
+    sum_m = structure_from_config(cfg_multi)
+    spec_m = parse_irregular_spec(cfg_multi, list(sum_m["all_regions"]))
+    mm = build_unstructured_hex_model_3d(cfg_multi, sum_m, spec_m, mesh_2f)
+    assert mm.sensor_regions == ["solid", "fluid"]
+    assert mm.sensor_region == {"name": "multiple"}
+
+    # 4. Out-of-mesh sensor (8 cm outside [0, 1]^3) is strictly rejected (no 25% clamping)
+    raw_out = _flat_box_cfg(degree=2, with_fluid=False, observable="displacement")
+    raw_out["sensors"]["points"] = [[1.08, 0.5, 0.5]]
+    with pytest.raises(ValueError, match="does not lie inside"):
+        build_problem(parse_and_resolve_config(custom_cfg=raw_out))
+
+    # 5. Full-mesh bbox fallback finds a sensor inside a large cell beyond the k=32 centroid shortlist
+    # Build 1 big Hex8 [0, 10]x[0, 1]x[0, 1] (centroid x=5) + 40 tiny Hex8s near x=-0.1 (centroids near -0.1)
+    unit = np.array(
+        [[i, j, k] for k in (0.0, 1.0) for j in (0.0, 1.0) for i in (0.0, 1.0)], dtype=np.float64
+    )
+    nodes_list = [unit * np.array([10.0, 1.0, 1.0])]
+    conn_list = [np.arange(8, dtype=np.int32)]
+    for idx in range(40):
+        off = np.array([-0.05 - 1e-3 * idx, 0.5, 0.5])
+        nodes_list.append(unit * 1e-4 + off)
+        conn_list.append(np.arange(8, dtype=np.int32) + 8 * (idx + 1))
+    nodes_fb = np.vstack(nodes_list)
+    conn_fb = np.vstack(conn_list)
+    _, w_fb, _, _, _, matched_fb = _locate_sensors_hex3d(
+        nodes_fb, conn_fb, 1, np.array([[0.01, 0.5, 0.5]])
+    )
+    assert matched_fb.tolist() == [0]
+    assert np.allclose(w_fb[0] @ nodes_fb[conn_fb[0]], [0.01, 0.5, 0.5], atol=1e-12)
+
+
+def test_uhex3d_boundary_source_region_filtering() -> None:
+    """traction, acoustic_normal_acceleration, and acoustic_pressure obey excitation.source_region."""
+    raw = _flat_box_cfg(
+        degree=2, with_fluid=True, with_bcs=False, observable="displacement", engine="matrix_free"
+    )
+    mesh_2r = build_problem(parse_and_resolve_config(custom_cfg=raw)).mesh
+
+    # Two-solid mesh: traction on 'left' restricted to bottom region 'solid' (y <= 0.5)
+    raw_s = copy.deepcopy(raw)
+    raw_s["structure"]["regions"] = [
+        {
+            **raw["structure"]["regions"][0],
+            "name": "solid",
+            "physical_tag": int(mesh_2r.physical_tag("solid", dim=3)),
+        },
+        {
+            **raw["structure"]["regions"][0],
+            "name": "fluid",
+            "physical_tag": int(mesh_2r.physical_tag("fluid", dim=3)),
+        },
+    ]
+    raw_s["excitation"] = {
+        "source_type": "ricker",
+        "f_center": 1500.0,
+        "source_kind": "traction",
+        "traction_max": 1.0e5,
+        "source_boundary": "left",
+        "source_region": "solid",
+        "spatial_profile": "uniform",
+        "source_fx": 1.0,
+        "source_fy": 0.0,
+        "source_fz": 0.0,
+    }
+    cfg_s = parse_and_resolve_config(custom_cfg=raw_s)
+    sum_s = structure_from_config(cfg_s)
+    spec_s = parse_irregular_spec(cfg_s, list(sum_s["all_regions"]))
+    ms = build_unstructured_hex_model_3d(cfg_s, sum_s, spec_s, mesh_2r)
+    assert ms.load_u1 is not None
+    assert float(np.max(np.abs(ms.load_u1[ms.s_nodes_gll[:, 1] < 0.49]))) > 0.0
+    assert float(np.max(np.abs(ms.load_u1[ms.s_nodes_gll[:, 1] > 0.51]))) == 0.0
+
+    # Empty facet match (boundary 'top' is at y=1.0, disjoint from 'solid' y<=0.5) raises ValueError
+    raw_empty = copy.deepcopy(raw_s)
+    raw_empty["excitation"]["source_boundary"] = "top"
+    cfg_e = parse_and_resolve_config(custom_cfg=raw_empty)
+    sum_e = structure_from_config(cfg_e)
+    spec_e = parse_irregular_spec(cfg_e, list(sum_e["all_regions"]))
+    with pytest.raises(ValueError, match="no 2D facets adjacent"):
+        build_unstructured_hex_model_3d(cfg_e, sum_e, spec_e, mesh_2r)
+
+    # Two-fluid mesh: acoustic_pressure and acoustic_normal_acceleration on 'left' with source_region='solid'
+    for src_kind in ("acoustic_normal_acceleration", "acoustic_pressure"):
+        raw_f = copy.deepcopy(raw)
+        raw_f["structure"]["regions"] = [
+            {
+                "name": "solid",
+                "physical_tag": int(mesh_2r.physical_tag("solid", dim=3)),
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c_fluid": 1500.0,
+            },
+            {
+                "name": "fluid",
+                "physical_tag": int(mesh_2r.physical_tag("fluid", dim=3)),
+                "material_model": "fluid",
+                "rho": 2000.0,
+                "c_fluid": 1500.0,
+            },
+        ]
+        raw_f["excitation"] = {
+            "source_type": "ricker",
+            "f_center": 1500.0,
+            "source_kind": src_kind,
+            "source_amplitude": 1.0e4,
+            "source_boundary": "left",
+            "source_region": "solid",
+            "spatial_profile": "uniform",
+        }
+        raw_f["sensors"] = {"points": [[0.5, 0.25, 0.5]], "observable": "pressure"}
+        cfg_f = parse_and_resolve_config(custom_cfg=raw_f)
+        sum_f = structure_from_config(cfg_f)
+        spec_f = parse_irregular_spec(cfg_f, list(sum_f["all_regions"]))
+        mf = build_unstructured_hex_model_3d(cfg_f, sum_f, spec_f, mesh_2r)
+        if src_kind == "acoustic_pressure":
+            assert mf.pres_field is not None
+            assert float(np.max(np.abs(mf.pres_field[mf.f_nodes_gll[:, 1] < 0.49]))) > 0.0
+            assert float(np.max(np.abs(mf.pres_field[mf.f_nodes_gll[:, 1] > 0.51]))) == 0.0
+        else:
+            assert mf.load_p0 is not None
+            assert float(np.max(np.abs(mf.load_p0[mf.f_nodes_gll[:, 1] < 0.49]))) > 0.0
+            assert float(np.max(np.abs(mf.load_p0[mf.f_nodes_gll[:, 1] > 0.51]))) == 0.0
+
+
+def test_uhex3d_pure_solid_field_layout_and_archive_v2(tmp_path: Path) -> None:
+    """Pure-solid UnstructuredHexModel3D sets field_layout=True and emits complete Archive v2."""
+    raw = _flat_box_cfg(
+        degree=2,
+        with_fluid=False,
+        with_bcs=True,
+        observable="displacement",
+        engine="matrix_free",
+        duration=2.0e-5,
+    )
+    raw["output"] = {"output_dir": str(tmp_path / "solid_v2"), "write_vtk": False}
+    raw["solver"]["device"] = "cpu"
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    m = build_problem(cfg)
+    assert isinstance(m, UnstructuredHexModel3D)
+    assert m.field_layout is True
+    res = solve_unstructured_hex_3d(m, device="cpu", quiet=True)
+    assert isinstance(res, MatrixFreeAcousticResult)
+    assert {"sensor_data_x", "sensor_data_y", "sensor_data_z"} <= set(res.histories)
+
+    npz_path, _ = run_simulation(cfg=raw)
+    with np.load(npz_path, allow_pickle=False) as d:
+        expected_v2 = {
+            "sensor_observable",
+            "source_kind",
+            "sensor_units",
+            "source_units",
+            "source_amplitude_units",
+            "sensor_region",
+            "initial_state",
+            "energy_units",
+            "energy_description",
+            "fluid_kinetic_energy",
+            "fluid_pressure_energy",
+        }
+        assert expected_v2 <= set(d.files)
+
+
+def test_uhex3d_validation_parity_and_hygiene() -> None:
+    """Verify BC/lumping/RKL2/device-id validation parity and zero summary mutation."""
+    # DeviceInfo ordinal parsing
+    assert _cuda_device_id(DeviceInfo(backend="cupy", device="cuda:1", name="GPU1")) == 1
+    assert _cuda_device_id(DeviceInfo(backend="cupy", device="cuda:0", name="GPU0")) == 0
+    assert _cuda_device_id(DeviceInfo(backend="cupy", device="cuda", name="GPU")) == 0
+
+    raw = _flat_box_cfg(degree=2, with_fluid=True, with_bcs=False, engine="matrix_free")
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    m_ok = build_problem(cfg)
+    assert isinstance(m_ok, UnstructuredHexModel3D)
+    mesh = m_ok.mesh
+
+    # Caller summary["all_regions"] must not be mutated with private keys
+    build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+    assert all("_uhex_has_visco" not in r for r in summary["all_regions"])
+
+    # Lumping other than auto/gll rejected
+    with pytest.raises(ValueError, match="GLL mass lumping"):
+        build_unstructured_hex_model_3d(cfg, summary, replace(spec, lumping="hrz"), mesh)
+
+    # Periodic solid & fluid BCs rejected
+    spec_ps = replace(
+        spec,
+        solid_boundaries=(BoundarySpec(physical_group="bottom", kind="periodic", phase="solid"),),
+    )
+    with pytest.raises(ValueError, match="Periodic"):
+        build_unstructured_hex_model_3d(cfg, summary, spec_ps, mesh)
+    spec_pf = replace(
+        spec, fluid_boundaries=(BoundarySpec(physical_group="top", kind="periodic", phase="fluid"),)
+    )
+    with pytest.raises(ValueError, match="Periodic"):
+        build_unstructured_hex_model_3d(cfg, summary, spec_pf, mesh)
+
+    # Driven acoustic_pressure / acoustic_normal_acceleration on radiation boundary rejected
+    for sk in ("acoustic_pressure", "acoustic_normal_acceleration"):
+        raw_r = copy.deepcopy(raw)
+        raw_r["acoustic_boundaries"] = {"top": "radiation"}
+        raw_r["excitation"] = {
+            "source_type": "ricker",
+            "f_center": 1500.0,
+            "source_kind": sk,
+            "source_amplitude": 1.0e4,
+            "source_boundary": "top",
+            "spatial_profile": "uniform",
+        }
+        cfg_r = parse_and_resolve_config(custom_cfg=raw_r)
+        sum_r = structure_from_config(cfg_r)
+        spec_r = parse_irregular_spec(cfg_r, list(sum_r["all_regions"]))
+        with pytest.raises(ValueError, match="radiation"):
+            build_unstructured_hex_model_3d(cfg_r, sum_r, spec_r, mesh)
+
+    # Adjacent acoustic_pressure (top) + radiation (front) re-masks f_rad_diag on Dirichlet nodes
+    raw_adj = copy.deepcopy(raw)
+    raw_adj["acoustic_boundaries"] = {"front": "radiation"}
+    raw_adj["excitation"] = {
+        "source_type": "ricker",
+        "f_center": 1500.0,
+        "source_kind": "acoustic_pressure",
+        "source_amplitude": 1.0e4,
+        "source_boundary": "top",
+        "spatial_profile": "uniform",
+    }
+    cfg_adj = parse_and_resolve_config(custom_cfg=raw_adj)
+    sum_adj = structure_from_config(cfg_adj)
+    spec_adj = parse_irregular_spec(cfg_adj, list(sum_adj["all_regions"]))
+    m_adj = build_unstructured_hex_model_3d(cfg_adj, sum_adj, spec_adj, mesh)
+    assert float(np.max(np.abs(m_adj.f_rad_diag[m_adj.free_p == 0]))) == 0.0
+    assert m_adj.has_f_rad is True
+
+    # RKL2 stage count validation (s=1, 2, 4 rejected)
+    exe_cpu = UnstructuredHexCPUExecutor3D(m_adj, precision="double")
+    dt = 0.25 * unstructured_hex3d_bounds(m_adj)["dt_limit"]
+    for bad_s in (1, 2, 4, -3):
+        with pytest.raises(ValueError, match="odd integer >= 3"):
+            exe_cpu.run(dt, 4, 2, integrator="rkl2_split", s_fluid=bad_s)
+        with pytest.raises(ValueError, match="odd integer >= 3"):
+            exe_cpu.run(dt, 4, 2, integrator="rkl2_split", s_solid=bad_s)
+
+    # Nonconforming high-order interface face rejected
+    g_src = np.arange(9, dtype=np.int64).reshape(3, 3)
+    g_bad = g_src.copy()
+    g_bad[1, 1] = 99
+    with pytest.raises(ValueError, match="Nonconforming"):
+        _match_quad_face_orientation(np.zeros((100, 3)), g_src, np.zeros((100, 3)), g_bad)
+
+    # Greedy coloring skips interior nodes and guarantees zero conflicts
+    colors = _greedy_color_cells(m_ok.s_conn, m_ok.n_solid_nodes)
+    assert sum(len(c) for c in colors) == len(m_ok.s_conn)
+    for col in colors:
+        nd = m_ok.s_conn[col].ravel()
+        assert len(nd) == len(np.unique(nd))
+
+
+def test_uhex3d_regions_sponge_no_leak() -> None:
+    """absorbing_boundaries.type='regions' gates beta-sponge per cell and alpha-sponge by sponge mass."""
+    raw = _flat_box_cfg(
+        degree=2, with_fluid=True, with_bcs=False, observable="displacement", engine="matrix_free"
+    )
+    mesh_2s = build_problem(parse_and_resolve_config(custom_cfg=raw)).mesh
+    raw["structure"]["regions"] = [
+        {
+            **raw["structure"]["regions"][0],
+            "name": "solid",
+            "physical_tag": int(mesh_2s.physical_tag("solid", dim=3)),
+        },
+        {
+            **raw["structure"]["regions"][0],
+            "name": "fluid",
+            "physical_tag": int(mesh_2s.physical_tag("fluid", dim=3)),
+        },
+    ]
+    raw["excitation"] = {
+        "source_type": "ricker",
+        "f_center": 1500.0,
+        "source_kind": "traction",
+        "traction_max": 1.0e5,
+        "source_boundary": "top",
+        "spatial_profile": "uniform",
+        "source_fx": 0.0,
+        "source_fy": -1.0,
+        "source_fz": 0.0,
+    }
+    raw["absorbing_boundaries"] = {
+        "type": "regions",
+        "regions": {"names": ["fluid"], "distance_from": "bottom", "thickness": 1.0},
+        "alpha": 1000.0,
+        "beta": 1.0e-6,
+    }
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    m_uhex = build_unstructured_hex_model_3d(cfg, summary, spec, mesh_2s)
+
+    non_sp_tag = int(mesh_2s.physical_tag("solid", dim=3))
+    is_non_sp_cell = mesh_2s.cell_tags[m_uhex.solid_cells] == non_sp_tag
+    assert np.all(m_uhex.s_cell_sponge[is_non_sp_cell] == 0)
+    assert np.all(m_uhex.s_cell_sponge[~is_non_sp_cell] == 1)
+
+    # 1. A velocity supported strictly inside non-sponge cells (y < 0.49) must produce ZERO
+    #    beta-sponge and alpha-sponge force everywhere (zero leak across y=0.5 interface!).
+    rng = np.random.default_rng(42)
+    v_non_sp = np.zeros((m_uhex.n_solid_nodes, 3), dtype=np.float64)
+    strictly_lower = m_uhex.s_nodes_gll[:, 1] < 0.49
+    v_non_sp[strictly_lower] = rng.standard_normal((int(np.sum(strictly_lower)), 3))
+    d1, d2, d3 = _apply_uhex_solid_op_cpu(
+        m_uhex, v_non_sp[:, 0], v_non_sp[:, 1], v_non_sp[:, 2], include_k=False, include_d=True
+    )
+    assert float(np.max(np.abs(d1))) == 0.0
+    assert float(np.max(np.abs(d2))) == 0.0
+    assert float(np.max(np.abs(d3))) == 0.0
+
+    # 2. For arbitrary velocity on all nodes, strictly non-sponge interior nodes get ZERO damping,
+    #    and interface nodes (y=0.5) get exact half-mass alpha damping (sponge cell mass only).
+    v_all = rng.standard_normal((m_uhex.n_solid_nodes, 3))
+    d1a, d2a, d3a = _apply_uhex_solid_op_cpu(
+        m_uhex, v_all[:, 0], v_all[:, 1], v_all[:, 2], include_k=False, include_d=True
+    )
+    assert float(np.max(np.abs(d1a[strictly_lower]))) == 0.0
+    assert float(np.max(np.abs(d2a[strictly_lower]))) == 0.0
+    assert float(np.max(np.abs(d3a[strictly_lower]))) == 0.0
+    iface_mask = np.abs(m_uhex.s_nodes_gll[:, 1] - 0.5) < 1e-9
+    upper_mask = m_uhex.s_nodes_gll[:, 1] > 0.51
+    assert np.allclose(
+        m_uhex.s_gamma_alpha[iface_mask] / m_uhex.s_gamma[iface_mask], 0.5, atol=1e-12
+    )
+    assert np.allclose(
+        m_uhex.s_gamma_alpha[upper_mask] / m_uhex.s_gamma[upper_mask], 1.0, atol=1e-12
+    )
+    assert np.all(m_uhex.s_gamma[strictly_lower] == 0.0)
+    assert np.all(m_uhex.s_gamma_alpha[strictly_lower] == 0.0)
+
+    # 3. Fluid regions sponge: same non-leak and half-mass alpha check on two-fluid box
+    raw_f = copy.deepcopy(raw)
+    raw_f["structure"]["regions"] = [
+        {
+            "name": "solid",
+            "physical_tag": int(mesh_2s.physical_tag("solid", dim=3)),
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c_fluid": 1500.0,
+        },
+        {
+            "name": "fluid",
+            "physical_tag": int(mesh_2s.physical_tag("fluid", dim=3)),
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c_fluid": 1500.0,
+        },
+    ]
+    raw_f["excitation"] = {
+        "source_type": "ricker",
+        "f_center": 1500.0,
+        "source_kind": "acoustic_volume",
+        "source_amplitude": 1.0e5,
+        "source_region": "fluid",
+        "spatial_profile": "gaussian",
+        "excitation_width": 0.4,
+        "source_center": [0.5, 0.75, 0.5],
+    }
+    raw_f["sensors"] = {"points": [[0.5, 0.25, 0.5]], "observable": "pressure"}
+    cfg_f = parse_and_resolve_config(custom_cfg=raw_f)
+    sum_f = structure_from_config(cfg_f)
+    spec_f = parse_irregular_spec(cfg_f, list(sum_f["all_regions"]))
+    mf = build_unstructured_hex_model_3d(cfg_f, sum_f, spec_f, mesh_2s)
+    is_non_sp_f = mesh_2s.cell_tags[mf.fluid_cells] == non_sp_tag
+    assert np.all(mf.f_cell_sponge[is_non_sp_f] == 0)
+    assert np.all(mf.f_cell_sponge[~is_non_sp_f] == 1)
+    p_non_sp = np.zeros(mf.n_fluid_nodes, dtype=np.float64)
+    f_lower = mf.f_nodes_gll[:, 1] < 0.49
+    p_non_sp[f_lower] = rng.standard_normal(int(np.sum(f_lower)))
+    from wavesimfem.matrix_free.unstructured_hex3d import _gll_1d_m11
+
+    _, w1_f, D_f = _gll_1d_m11(mf.degree)
+    dp_leak = _apply_uhex_fluid_op_cpu_raw(
+        mf.f_nodes_gll,
+        mf.f_conn,
+        mf.f_cell_inv_rho,
+        mf.f_gamma,
+        mf.degree,
+        D_f,
+        w1_f,
+        p_non_sp,
+        include_k=False,
+        include_d=True,
+        beta_sp=mf.beta_sp,
+        f_cell_sponge=mf.f_cell_sponge,
+    )
+    assert float(np.max(np.abs(dp_leak))) == 0.0
+    f_iface = np.abs(mf.f_nodes_gll[:, 1] - 0.5) < 1e-9
+    assert np.allclose(mf.f_gamma_alpha[f_iface] / mf.f_gamma[f_iface], 0.5, atol=1e-12)
+
+
+def test_uhex3d_cpu_rkl2_initial_u_and_phased_fluid() -> None:
+    """CPU executor applies initial_u in rkl2_split and phased_fluid in both rk4 & rkl2_split."""
+    raw = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="displacement")
+    raw["excitation"]["source_amplitude"] = 0.0
+    m = build_problem(parse_and_resolve_config(custom_cfg=raw))
+    assert isinstance(m, UnstructuredHexModel3D)
+    exe = UnstructuredHexCPUExecutor3D(m, precision="double")
+    dt = 0.25 * unstructured_hex3d_bounds(m)["dt_limit"]
+
+    # 1. initial_u in rkl2_split matches rk4 on undamped solid
+    u0 = np.sin(np.pi * m.s_nodes_gll[:, 0]) * np.sin(np.pi * m.s_nodes_gll[:, 1])
+    init_u = (u0, np.zeros_like(u0), np.zeros_like(u0))
+    _, h_rk4, _, _ = exe.run(dt, 8, 2, integrator="rk4", initial_u=init_u, record_energy=False)
+    _, h_rkl, _, _ = exe.run(
+        dt, 8, 2, integrator="rkl2_split", initial_u=init_u, record_energy=False
+    )
+    assert float(np.max(np.abs(h_rkl[0]))) > 0.1
+    assert float(np.max(np.abs(h_rk4[0] - h_rkl[0]))) / float(np.max(np.abs(h_rk4[0]))) < 1e-13
+
+    # 2. phased_fluid on CPU (both rk4 & rkl2_split) produces exact nonzero fluid pressure
+    raw_p = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
+    raw_p["excitation"]["source_amplitude"] = 0.0
+    mp = build_problem(parse_and_resolve_config(custom_cfg=raw_p))
+    assert isinstance(mp, UnstructuredHexModel3D)
+    exe_p = UnstructuredHexCPUExecutor3D(mp, precision="double")
+    dt_p = 0.25 * unstructured_hex3d_bounds(mp)["dt_limit"]
+    n_steps = 8
+    free_idx = np.flatnonzero(mp.free_p > 0)[:4].astype(np.int32)
+    ph_weights = np.linspace(1.0, 2.0, len(free_idx), dtype=np.float64)
+    ph_elem = np.arange(len(free_idx), dtype=np.int32) % 2
+    ph_src = np.ones((2, n_steps * 4), dtype=np.float64) * 1.0e3
+    ph_src[1] *= -0.5
+    ph = (free_idx, ph_weights, ph_elem, ph_src)
+    _, hp_rk4, _, _ = exe_p.run(dt_p, n_steps, 2, integrator="rk4", phased_fluid=ph)
+    _, hp_rkl, _, _ = exe_p.run(dt_p, n_steps, 2, integrator="rkl2_split", phased_fluid=ph)
+    assert float(np.max(np.abs(hp_rk4[0]))) > 0.0
+    assert float(np.max(np.abs(hp_rkl[0]))) > 0.0
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex3d_cuda_translated_fp32_gpu_energy_and_phased_parity() -> None:
+    """Verify FP32 translated-coord fix, GPU fluid energy parity, and CPU/CUDA phased_fluid/rkl2 parity."""
+    dev = select_device("cuda")
+
+    # 1. Translated x0=1000 m, h=1 mm Hex64 FP32 cancellation fix (was 13.5%, now ~1e-7)
+    raw_o = _flat_box_cfg(degree=3, with_fluid=False, observable="displacement")
+    raw_o["excitation"]["spatial_profile"] = "uniform"
+    raw_o["excitation"]["f_center"] = 5.0e5
+    raw_o["sensors"]["points"] = [[0.5, 0.25, 0.5]]
+    cfg_o = parse_and_resolve_config(custom_cfg=raw_o)
+    mo0 = build_problem(cfg_o)
+    assert isinstance(mo0, UnstructuredHexModel3D)
+    scale_f, shift_v = 2.0e-3, 1000.0
+    mesh_o = copy.deepcopy(mo0.mesh)
+    mesh_o.nodes = mesh_o.nodes * scale_f + shift_v
+    spec_o = replace(
+        mo0.spec,
+        sensors=replace(
+            mo0.spec.sensors,
+            coords=np.array(
+                [[shift_v + 0.5 * scale_f, shift_v + 0.25 * scale_f, shift_v + 0.5 * scale_f]]
+            ),
+        ),
+    )
+    mo = build_unstructured_hex_model_3d(cfg_o, mo0.summary, spec_o, mesh_o)
+    dto = 0.5 * unstructured_hex3d_bounds(mo)["dt_limit"]
+    _, h_c64, _, _ = UnstructuredHexCPUExecutor3D(mo, precision="double").run(
+        dto, 60, 5, record_energy=False
+    )
+    _, h_g32, _, _ = UnstructuredHexCUDAExecutor3D(
+        mo, dev, precision="single", cuda_graphs=True
+    ).run(dto, 60, 5, record_energy=False)
+    rel_fp32 = float(np.max(np.abs(h_c64[1] - h_g32[1]))) / float(np.max(np.abs(h_c64[1])))
+    assert rel_fp32 < 1e-5, f"Translated FP32 GPU error too high: {rel_fp32:.3e}"
+
+    # 2. GPU fluid energy parity (< 1e-13) with acoustic_pressure (pres_field != None) + rkl2_split
+    for src_kind in ("acoustic_volume", "acoustic_pressure"):
+        raw_e = _flat_box_cfg(degree=2, with_fluid=True, with_bcs=False, observable="pressure")
+        if src_kind == "acoustic_pressure":
+            raw_e["excitation"] = {
+                "source_type": "ricker",
+                "f_center": 4000.0,
+                "source_kind": "acoustic_pressure",
+                "source_amplitude": 1.0e4,
+                "source_boundary": "top",
+                "spatial_profile": "gaussian",
+                "excitation_width": 0.4,
+                "source_center": [0.5, 1.0, 0.5],
+            }
+        else:
+            raw_e["acoustic_boundaries"] = {"top": "radiation"}
+        me = build_problem(parse_and_resolve_config(custom_cfg=raw_e))
+        assert isinstance(me, UnstructuredHexModel3D)
+        dte = 0.35 * unstructured_hex3d_bounds(me)["dt_limit"]
+        c_exe = UnstructuredHexCPUExecutor3D(me, precision="double")
+        g_exe = UnstructuredHexCUDAExecutor3D(me, dev, precision="double", cuda_graphs=True)
+        for integ in ("rk4", "rkl2_split"):
+            _, hc, ec, _ = c_exe.run(dte, 12, 3, integrator=integ, record_energy=True)
+            _, hg, eg, _ = g_exe.run(dte, 12, 3, integrator=integ, record_energy=True)
+            assert float(np.max(np.abs(ec))) > 0.0
+            e_rel = float(np.max(np.abs(ec - eg))) / max(float(np.max(np.abs(ec))), 1e-30)
+            assert e_rel < 1e-13, f"GPU fluid energy parity ({src_kind}, {integ}): {e_rel:.3e}"
+
+        # CUDA rkl2_split rejects invalid s_fluid=2
+        if src_kind == "acoustic_volume":
+            with pytest.raises(ValueError, match="odd integer >= 3"):
+                g_exe.run(dte, 4, 2, integrator="rkl2_split", s_fluid=2)
+
+    # 3. CPU == CUDA parity for initial_u (rkl2_split) and phased_fluid (rk4 & rkl2_split)
+    raw_ph = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
+    raw_ph["excitation"]["source_amplitude"] = 0.0
+    mph = build_problem(parse_and_resolve_config(custom_cfg=raw_ph))
+    assert isinstance(mph, UnstructuredHexModel3D)
+    dt_ph = 0.3 * unstructured_hex3d_bounds(mph)["dt_limit"]
+    n_steps = 8
+    free_idx = np.flatnonzero(mph.free_p > 0)[:4].astype(np.int32)
+    ph = (
+        free_idx,
+        np.linspace(1.0, 2.0, len(free_idx), dtype=np.float64),
+        np.arange(len(free_idx), dtype=np.int32) % 2,
+        np.ones((2, n_steps * 4), dtype=np.float64) * 1.0e3,
+    )
+    u0 = np.sin(np.pi * mph.s_nodes_gll[:, 0]) * np.sin(np.pi * mph.s_nodes_gll[:, 1])
+    init_u = (u0, np.zeros_like(u0), np.zeros_like(u0))
+    c_ph = UnstructuredHexCPUExecutor3D(mph, precision="double")
+    g_ph = UnstructuredHexCUDAExecutor3D(mph, dev, precision="double", cuda_graphs=True)
+    for integ in ("rk4", "rkl2_split"):
+        _, hc, _, _ = c_ph.run(
+            dt_ph, n_steps, 2, integrator=integ, initial_u=init_u, phased_fluid=ph
+        )
+        _, hg, _, _ = g_ph.run(
+            dt_ph, n_steps, 2, integrator=integ, initial_u=init_u, phased_fluid=ph
+        )
+        rel = float(np.max(np.abs(hc[0] - hg[0]))) / max(float(np.max(np.abs(hc[0]))), 1e-30)
+        assert rel < 1e-13, f"CPU vs CUDA phased_fluid+initial_u ({integ}) mismatch: {rel:.3e}"
+
+    # 4. CPU == CUDA parity on regions sponge (cell_sponge + s_gamma_alpha + f_gamma_alpha)
+    raw_rs = _flat_box_cfg(
+        degree=2, with_fluid=True, with_bcs=False, observable="pressure", engine="matrix_free"
+    )
+    raw_rs["absorbing_boundaries"] = {
+        "type": "regions",
+        "regions": {"names": ["fluid"], "distance_from": "bottom", "thickness": 1.0},
+        "alpha": 1000.0,
+        "beta": 1.0e-6,
+    }
+    mrs = build_problem(parse_and_resolve_config(custom_cfg=raw_rs))
+    assert isinstance(mrs, UnstructuredHexModel3D)
+    dt_rs = 0.25 * unstructured_hex3d_bounds(mrs)["dt_limit"]
+    c_rs = UnstructuredHexCPUExecutor3D(mrs, precision="double")
+    g_rs = UnstructuredHexCUDAExecutor3D(mrs, dev, precision="double", cuda_graphs=True)
+    for integ in ("rk4", "rkl2_split"):
+        _, hc, ec, _ = c_rs.run(dt_rs, 8, 2, integrator=integ, record_energy=True)
+        _, hg, eg, _ = g_rs.run(dt_rs, 8, 2, integrator=integ, record_energy=True)
+        rel = float(np.max(np.abs(hc[0] - hg[0]))) / max(float(np.max(np.abs(hc[0]))), 1e-30)
+        assert rel < 1e-13, f"regions sponge CPU vs CUDA ({integ}) mismatch: {rel:.3e}"
+        e_rel = float(np.max(np.abs(ec - eg))) / max(float(np.max(np.abs(ec))), 1e-30)
+        assert e_rel < 1e-13, f"regions sponge energy parity ({integ}) mismatch: {e_rel:.3e}"

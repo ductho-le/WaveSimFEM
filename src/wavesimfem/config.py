@@ -33,7 +33,7 @@ from wavesimfem.materials import (
     sizing_wavelength,
     structure_from_config,
 )
-from wavesimfem.numerics import normalize_step_bound
+from wavesimfem.numerics import normalize_step_bound, validate_uniform_axis
 from wavesimfem.reporting import warn
 from wavesimfem.sources import DEFAULT_N_CYCLES, SOURCE_TYPES
 from wavesimfem.storage import atomic_output
@@ -63,8 +63,19 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
         "cuda_graphs": "cuda_graphs",
         "subcycling": "subcycling",
         "min_group_velocity": "min_group_velocity",
+        "implicit_solver": "implicit_solver",
+        "implicit_precond": "implicit_precond",
+        "implicit_tol": "implicit_tol",
+        "mpi_grid": "mpi_grid",
+        "cuda_aware_mpi": "cuda_aware_mpi",
     },
-    "geometry": {"sensing_length": "sensing_length", "absorb_length": "absorb_length"},
+    "geometry": {
+        "dimension": "dimension",
+        "sensing_length": "sensing_length",
+        "absorb_length": "absorb_length",
+        "sensing_width": "sensing_width",
+        "absorb_width": "absorb_width",
+    },
     "structure": {
         "mode": "structure_mode",
         "single_layer": "single_layer",
@@ -97,10 +108,13 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
             "source_x",
             "source_fx",
             "source_fy",
+            "source_fz",
             "source_kind",
             "source_amplitude",
             "source_boundary",
             "source_y",
+            "source_z",
+            "piston_radius",
             "source_region",
             "source_physical_group",
             "source_orientation",
@@ -114,6 +128,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
             for k in (
                 "nx",
                 "ny_per_region",
+                "nz",
                 "degree",
                 "quadrature",
                 "max_frequency",
@@ -128,13 +143,15 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
                 "save_mesh",
                 "region_surfaces",
                 "boundary_curves",
+                "region_volumes",
+                "boundary_surfaces",
             )
         },
         "source": "mesh_source",
         "file": "mesh_file",
     },
     "sensors": {
-        **{k: k for k in ("n_sensors", "sensor_offset", "sensor_pitch", "sensor_y")},
+        **{k: k for k in ("n_sensors", "sensor_offset", "sensor_pitch", "sensor_y", "sensor_z")},
         "sample_rate": "sensor_sample_rate",
         "observable": "sensor_observable",
         "region": "sensor_region",
@@ -164,6 +181,8 @@ SECTION_KEYS: dict[str, dict[str, str]] = {
             "target_snapshots",
             "write_vtk",
             "write_vtx",
+            "vtk_mode",
+            "vtk_slices",
             "quick_plot",
             "compress_output",
             "history_storage",
@@ -194,6 +213,14 @@ DEFAULTS: dict[str, Any] = {
     "record_energy": True,  # record consistent fluid pressure/kinetic energy diagnostics
     "cuda_graphs": True,  # capture multi-step CUDA Graphs on the GPU matrix-free engine
     "subcycling": "off",  # off | auto | int >= 2 (2-level LTS-RK4 local time stepping)
+    "implicit_solver": "auto",  # auto | direct | pcg | minres | gmres
+    "implicit_precond": "auto",  # auto | block_jacobi | schur | spilu | amg
+    "implicit_tol": 1.0e-10,  # relative tolerance for iterative 3D implicit solvers
+    "mpi_grid": "auto",  # auto | [Px, Pz] Cartesian process grid for 3D MPI runs
+    "cuda_aware_mpi": "auto",  # auto | true | false (direct GPU pointer MPI transfers)
+    "dimension": 2,  # 2 (plane-strain 2D) | 3 (full 3D)
+    "sensing_width": None,  # 3D transverse observation width [m]
+    "absorb_width": None,  # 3D transverse sponge width [m] on each side (0 allowed)
     "CFL": None,  # required for explicit: user-selected fraction of the stability certificate
     "steps_per_period": DEFAULT_STEPS_PER_PERIOD,  # implicit: steps per max_frequency period
     "time_factor": 1.2,
@@ -210,6 +237,8 @@ DEFAULTS: dict[str, Any] = {
     "source_amplitude": None,  # SI: Pa, m/s² or s^-2 according to source_kind
     "source_boundary": "auto",
     "source_y": None,
+    "source_z": None,
+    "piston_radius": None,
     "source_region": None,
     "source_physical_group": None,
     "source_orientation": "global",
@@ -228,6 +257,8 @@ DEFAULTS: dict[str, Any] = {
     "save_mesh": False,
     "region_surfaces": None,
     "boundary_curves": None,
+    "region_volumes": None,
+    "boundary_surfaces": None,
     "absorb_type": None,
     "absorb_box": None,
     "absorb_radial": None,
@@ -245,8 +276,10 @@ DEFAULTS: dict[str, Any] = {
     "source_x": None,  # auto: absorb_length + max(min(max(λ_ref, width), L / 8), width / 2)
     "source_fx": 0.0,
     "source_fy": 1.0,
+    "source_fz": 0.0,
     "nx": None,  # required exact longitudinal element count
     "ny_per_region": None,  # required exact counts in bottom-to-top region order
+    "nz": None,  # required exact transverse element count for 3D structured meshes
     "degree": 2,
     "quadrature": "auto",  # auto (exact GL for Q1/Q2, collocated GLL for Q3-Q5) | exact | gll
     "max_frequency": None,
@@ -257,6 +290,7 @@ DEFAULTS: dict[str, Any] = {
     "sensor_offset": None,  # auto: min(2 λ_ref, sensing_length / 4)
     "sensor_pitch": None,  # auto: min(λ_ref / 8, λ_mesh / 4, sensing_length / 100)
     "sensor_y": None,
+    "sensor_z": None,
     "sensor_observable": "auto",
     "sensor_region": None,
     "sensor_sample_rate": None,  # auto: 20 × mesh frequency (solvers.AUTO_SAMPLES_PER_MESH_PERIOD)
@@ -271,6 +305,8 @@ DEFAULTS: dict[str, Any] = {
     "output_dir": None,
     "target_snapshots": 200,
     "write_vtk": False,
+    "vtk_mode": "auto",  # auto (2D full / 3D layered slices / 3D unstructured volume) | slices | surface | volume
+    "vtk_slices": None,  # optional 3D slice planes: {x: [...], y: [...], z: [...]}
     "quick_plot": True,
     "compress_output": False,
     "history_storage": "memory",  # disk: scratch-backed histories with bounded collection RAM
@@ -631,6 +667,52 @@ def _validate_output_options(cfg: dict[str, Any]) -> None:
             cfg["output_dir"] = os.fspath(cfg["output_dir"])
         if not isinstance(cfg["output_dir"], str):
             raise ValueError("'output_dir' must be a string or null")
+    vtk_mode = str(cfg.get("vtk_mode", "auto")).strip().lower()
+    if vtk_mode not in ("auto", "slices", "surface", "volume"):
+        raise ValueError(
+            f"'output.vtk_mode' must be 'auto', 'slices', 'surface', or 'volume', got {cfg.get('vtk_mode')!r}"
+        )
+    dim = int(cfg.get("dimension", 2))
+    if dim == 2 and vtk_mode != "auto":
+        raise ValueError(f"'output.vtk_mode={vtk_mode!r}' applies to 3D simulations only")
+    cfg["vtk_mode"] = vtk_mode
+    vtk_slices = cfg.get("vtk_slices")
+    if vtk_slices is not None:
+        if dim == 2:
+            raise ValueError("'output.vtk_slices' applies to 3D simulations only")
+        if (
+            not isinstance(vtk_slices, Mapping)
+            or not vtk_slices
+            or not set(vtk_slices).issubset({"x", "y", "z"})
+        ):
+            raise ValueError(
+                "'output.vtk_slices' must be a non-empty mapping with keys from {'x', 'y', 'z'}"
+            )
+        cleaned_slices: dict[str, list[float]] = {}
+        for axis, positions in vtk_slices.items():
+            if isinstance(positions, (int, float, np.integer, np.floating)) and not isinstance(
+                positions, (bool, np.bool_)
+            ):
+                positions = [positions]
+            elif not isinstance(positions, (list, tuple)) or len(positions) == 0:
+                raise ValueError(
+                    f"'output.vtk_slices.{axis}' must be a non-empty list of finite numbers"
+                )
+            vals: list[float] = []
+            for p in positions:
+                if isinstance(p, (bool, np.bool_)):
+                    raise ValueError(f"'output.vtk_slices.{axis}' entries must be finite numbers")
+                try:
+                    pf = float(p)
+                except (TypeError, ValueError):
+                    raise ValueError(
+                        f"'output.vtk_slices.{axis}' entries must be finite numbers"
+                    ) from None
+                if not np.isfinite(pf):
+                    raise ValueError(f"'output.vtk_slices.{axis}' entries must be finite numbers")
+                vals.append(pf)
+            cleaned_slices[axis] = vals
+        cfg["vtk_slices"] = cleaned_slices
     _resolve_dispersion_limits(cfg)
 
 
@@ -682,6 +764,24 @@ _SOURCE_UNITS: dict[str, str] = {
     "acoustic_normal_acceleration": "m/s^2",
     "acoustic_volume": "s^-2",
 }
+
+
+def _source_units_map(dim: int) -> dict[str, str]:
+    units = dict(_SOURCE_UNITS)
+    if int(dim) == 3:
+        units["body_force"] = "N"
+    return units
+
+
+_IMPLICIT_SOLVERS = ("auto", "direct", "pcg", "minres", "gmres")
+_IMPLICIT_PRECONDS = ("auto", "block_jacobi", "schur", "spilu", "amg")
+_SIDES_2D = ("top", "bottom", "left", "right")
+_SIDES_3D = ("top", "bottom", "left", "right", "back", "front")
+_SOLID_BC_3D = ("free", "fixed", "roller_x", "roller_y", "roller_z", "periodic")
+_FLUID_BC_3D = ("rigid", "pressure_release", "radiation", "periodic")
+_PERIODIC_SEAM_DECAY_SIGMAS = float(
+    np.sqrt(2.0 * np.log(1.0e12))
+)  # ~7.434 sigma -> exp(-d^2/2s^2) <= 1e-12
 
 
 def _validate_common_numerics(
@@ -761,20 +861,132 @@ def normalize_subcycling(value: Any) -> str | int:
     raise ValueError(f"solver.subcycling must be 'off', 'auto', or integer >= 2, got {value!r}")
 
 
+def normalize_mpi_grid(value: Any) -> str | list[int]:
+    """Normalize ``solver.mpi_grid`` to ``'auto'`` or ``[px, pz]`` positive integers."""
+    if value is None:
+        return "auto"
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "auto":
+            return "auto"
+        sep = "x" if "x" in text else ("," if "," in text else None)
+        if sep is not None:
+            parts = [p.strip() for p in text.split(sep)]
+            if len(parts) == 2:
+                try:
+                    px, pz = int(parts[0]), int(parts[1])
+                except ValueError:
+                    pass
+                else:
+                    if px >= 1 and pz >= 1:
+                        return [px, pz]
+        raise ValueError(
+            f"solver.mpi_grid must be 'auto', 'PXxPZ', or [px, pz] of integers >= 1, got {value!r}"
+        )
+    if isinstance(value, (list, tuple)) and len(value) == 2:
+        dims: list[int] = []
+        for v in value:
+            if isinstance(v, (bool, np.bool_)) or not isinstance(
+                v, (int, float, np.integer, np.floating)
+            ):
+                raise ValueError(f"solver.mpi_grid entries must be integers >= 1, got {value!r}")
+            if not np.isfinite(v) or int(v) != v or v < 1:
+                raise ValueError(f"solver.mpi_grid entries must be integers >= 1, got {value!r}")
+            dims.append(int(v))
+        return dims
+    raise ValueError(f"solver.mpi_grid must be 'auto' or [px, pz] of integers >= 1, got {value!r}")
+
+
+def normalize_cuda_aware_mpi(value: Any) -> str | bool:
+    """Normalize ``solver.cuda_aware_mpi`` to ``'auto'``, ``True``, or ``False``."""
+    if value is None:
+        return "auto"
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text == "auto":
+            return "auto"
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"solver.cuda_aware_mpi must be 'auto', true, or false, got {value!r}")
+
+
 def _validate_solver_options(
     cfg: dict[str, Any],
     *,
     is_unstructured: bool,
     explicit_beta: bool = False,
     explicit_gamma: bool = False,
+    explicit_implicit_tol: bool = False,
+    allow_default_implicit_tol: bool = False,
 ) -> None:
     """Validate explicit/implicit engine, integrator, step-bound, and Newmark / Generalized-alpha stability."""
     solver = cfg["solver_type"]
     engine = cfg["engine"]
     integrator = cfg["integrator"]
+    dim = int(cfg.get("dimension", 2))
     step_bound = normalize_step_bound(cfg["step_bound"])
     subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
     cfg["subcycling"] = subcycling
+    cfg["mpi_grid"] = normalize_mpi_grid(cfg.get("mpi_grid", "auto"))
+    cfg["cuda_aware_mpi"] = normalize_cuda_aware_mpi(cfg.get("cuda_aware_mpi", "auto"))
+    if (dim == 2 or is_unstructured) and cfg["mpi_grid"] != "auto":
+        raise ValueError("'solver.mpi_grid' applies to 3D structured layered simulations only")
+    if (dim == 2 or is_unstructured) and cfg["cuda_aware_mpi"] != "auto":
+        raise ValueError(
+            "'solver.cuda_aware_mpi' applies to 3D structured layered simulations only"
+        )
+
+    imp_solver = str(cfg.get("implicit_solver", "auto")).strip().lower().replace("-", "_")
+    if imp_solver not in _IMPLICIT_SOLVERS:
+        raise ValueError(
+            f"solver.implicit_solver must be one of {_IMPLICIT_SOLVERS}, got {cfg.get('implicit_solver')!r}"
+        )
+    cfg["implicit_solver"] = imp_solver
+    imp_precond = str(cfg.get("implicit_precond", "auto")).strip().lower().replace("-", "_")
+    if imp_precond not in _IMPLICIT_PRECONDS:
+        raise ValueError(
+            f"solver.implicit_precond must be one of {_IMPLICIT_PRECONDS}, got {cfg.get('implicit_precond')!r}"
+        )
+    cfg["implicit_precond"] = imp_precond
+    imp_tol = _float(cfg, "implicit_tol", positive=True)
+    if imp_tol >= 1.0:
+        raise ValueError(f"solver.implicit_tol must be in (0, 1), got {imp_tol}")
+    if solver != "implicit" and (
+        imp_solver != "auto"
+        or imp_precond != "auto"
+        or (
+            explicit_implicit_tol
+            and (
+                not np.isclose(imp_tol, DEFAULTS["implicit_tol"], rtol=0.0, atol=0.0)
+                or not allow_default_implicit_tol
+            )
+        )
+    ):
+        raise ValueError(
+            "solver.implicit_solver, solver.implicit_precond, and solver.implicit_tol "
+            "apply to implicit runs only"
+        )
+    if dim == 3 and solver == "implicit" and int(cfg["degree"]) > 2:
+        raise ValueError(
+            "3D implicit solver supports degree <= 2 (Q1/Q2, Tet4/10, Hex8/27) because 3D "
+            "consistent-mass CSR fill-in explodes on Q3-Q5 (2,187+ DOFs/row); use "
+            "solver.type='explicit' with matrix_free Q3-Q5 or reduce mesh.degree to 1 or 2."
+        )
+    if (
+        dim == 3
+        and not is_unstructured
+        and solver == "explicit"
+        and engine != "csr"
+        and str(cfg.get("quadrature", "auto")).strip().lower() == "exact"
+    ):
+        raise ValueError(
+            "3D structured matrix_free solver uses collocated GLL quadrature ('gll' or 'auto'); "
+            "set mesh.quadrature='gll' (or engine='csr' for degree <= 2)."
+        )
     rho_inf = cfg.get("rho_inf")
     if rho_inf is not None:
         if solver != "implicit":
@@ -806,7 +1018,7 @@ def _validate_solver_options(
     if solver == "implicit":
         if engine in ("matrix_free", "csr"):
             raise ValueError(
-                f"engine '{engine}' applies to explicit runs only; implicit runs use SciPy Newmark."
+                f"engine '{engine}' applies to explicit runs only; implicit runs use Newmark / Generalized-alpha."
             )
         if integrator in ("central_diff", "rkl2_split"):
             raise ValueError(
@@ -821,9 +1033,23 @@ def _validate_solver_options(
                 "solver.subcycling applies to explicit RK4 runs only; implicit runs use Newmark."
             )
     elif is_unstructured:
-        if engine == "matrix_free":
+        raw_elem = str(cfg.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()
+        is_3d_hex = dim == 3 and raw_elem in ("hex", "hexahedron")
+        deg = int(cfg.get("degree", 2))
+        if engine == "matrix_free" and not is_3d_hex:
             raise ValueError(
-                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or 'csr'."
+                "engine='matrix_free' requires a layered mesh or 3D unstructured hexahedra "
+                "(Hex8/27/64/125); use engine='auto' or 'csr' for 2D or 3D tetrahedral meshes."
+            )
+        if is_3d_hex and deg >= 3 and engine == "csr":
+            raise ValueError(
+                f"3D unstructured hex degree={deg} (Hex64/Hex125) uses engine='matrix_free' or 'auto' "
+                "(CSR fill-in explodes on Q3-Q4 hexes)."
+            )
+        if is_3d_hex and (engine == "matrix_free" or deg >= 3) and subcycling != "off":
+            raise ValueError(
+                "solver.subcycling is not supported with 3D unstructured matrix_free hexahedra; "
+                "set solver.subcycling='off'."
             )
         if integrator == "central_diff":
             raise ValueError(
@@ -848,20 +1074,55 @@ def _validate_solver_options(
 
 
 def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> None:
-    """Validate source and observable semantics before assembly."""
-    kinds = {k: v for k, v in _SOURCE_UNITS.items() if k != "body_force"}
+    """Validate source, 4-face (2D) or 6-face (3D) boundaries, and observable semantics before assembly."""
+    dim = int(cfg.get("dimension", 2))
+    kinds = {k: v for k, v in _source_units_map(dim).items() if k != "body_force"}
     kind = str(cfg["source_kind"]).strip().lower()
     if kind not in kinds:
         raise ValueError(f"source_kind must be one of {tuple(kinds)}, got {kind!r}")
     cfg["source_kind"] = kind
     cfg["source_units"] = kinds[kind]
+
+    orient = str(cfg.get("source_orientation", "global")).strip().lower()
+    if dim == 3:
+        if orient == "tangent":
+            raise ValueError(
+                "source_orientation='tangent' is ambiguous in 3D; use 'global' with "
+                "(source_fx, source_fy, source_fz), or 'normal'/'inward_normal'"
+            )
+        if orient not in ("global", "normal", "inward_normal"):
+            raise ValueError(
+                f"3D source_orientation must be global|normal|inward_normal, got {orient!r}"
+            )
+        cfg["source_orientation"] = orient
+        if kind != "traction" and orient != "global":
+            raise ValueError("source_orientation applies only to boundary traction")
+        profile = str(cfg.get("spatial_profile", "gaussian")).strip().lower()
+        if profile not in ("gaussian", "piston", "line_z", "uniform"):
+            raise ValueError(
+                f"3D layered spatial_profile must be gaussian|piston|line_z|uniform, got {profile!r}"
+            )
+        cfg["spatial_profile"] = profile
+        if profile == "piston":
+            if cfg.get("piston_radius") is None:
+                raise ValueError("spatial_profile='piston' requires excitation.piston_radius > 0")
+            _float(cfg, "piston_radius", positive=True)
+        elif cfg.get("piston_radius") is not None:
+            raise ValueError("excitation.piston_radius applies only to spatial_profile='piston'")
+
     if kind == "traction":
         if cfg.get("source_amplitude") is not None:
             raise ValueError(
                 "source_amplitude applies to acoustic sources; use traction_max for traction"
             )
-        if cfg["source_fx"] == 0 and cfg["source_fy"] == 0:
-            raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
+        if orient == "global":
+            if dim == 3:
+                if cfg["source_fx"] == 0 and cfg["source_fy"] == 0 and cfg["source_fz"] == 0:
+                    raise ValueError(
+                        "Source direction (source_fx, source_fy, source_fz) cannot be zero"
+                    )
+            elif cfg["source_fx"] == 0 and cfg["source_fy"] == 0:
+                raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
     else:
         if not summary["has_acoustic"]:
             raise ValueError(f"source_kind '{kind}' requires an acoustic fluid region")
@@ -871,8 +1132,13 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             )
         _float(cfg, "source_amplitude")
     boundary = str(cfg["source_boundary"]).strip().lower()
-    if boundary not in ("auto", "top", "bottom", "left", "right", "interface"):
-        raise ValueError("source_boundary must be auto, top, bottom, left, right or interface")
+    valid_boundaries = (
+        ("auto", "top", "bottom", "left", "right", "back", "front", "interface")
+        if dim == 3
+        else ("auto", "top", "bottom", "left", "right", "interface")
+    )
+    if boundary not in valid_boundaries:
+        raise ValueError(f"source_boundary must be one of {valid_boundaries}, got {boundary!r}")
     cfg["source_boundary"] = boundary
     if cfg.get("source_y") is not None:
         y = _float(cfg, "source_y")
@@ -897,10 +1163,20 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
         name = cfg.get("source_region")
         if name is None or not names[name]["is_acoustic"]:
             raise ValueError("acoustic_volume requires source_region naming an acoustic fluid")
-        if boundary != "auto" or cfg.get("source_y") is not None:
+        if boundary != "auto" or (dim == 2 and cfg.get("source_y") is not None):
             raise ValueError(
-                "acoustic_volume is a body source; source_boundary/source_y do not apply"
+                "acoustic_volume is a body source; source_boundary"
+                + ("/source_y do not apply" if dim == 2 else " does not apply")
             )
+        if cfg.get("source_y") is not None:
+            reg = names[name]
+            tol_v = mesh_vertical_tolerance(cfg, summary)
+            sy_val = float(cfg["source_y"])
+            if not (reg["y_bot"] - tol_v <= sy_val <= reg["y_top"] + tol_v):
+                raise ValueError(
+                    f"excitation.source_y={sy_val:g} m lies outside acoustic_volume "
+                    f"source_region {name!r} [{reg['y_bot']:g}, {reg['y_top']:g}] m"
+                )
     observable = str(cfg["sensor_observable"]).strip().lower()
     observables = ("auto", "displacement", "velocity", "pressure", "particle_velocity")
     if observable not in observables:
@@ -917,23 +1193,121 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                 f"sensor_observable '{observable}' requires a solid/legacy sensor_region"
             )
     boundaries = cfg["acoustic_boundaries"]
+    sides = _SIDES_3D if dim == 3 else _SIDES_2D
     if not isinstance(boundaries, Mapping):
-        raise ValueError(
-            "acoustic_boundaries must map top, bottom, left and right to boundary types"
-        )
-    sides = ("top", "bottom", "left", "right")
+        raise ValueError(f"acoustic_boundaries must map {sides} to boundary types")
     unknown = set(boundaries) - set(sides)
     if unknown:
         raise ValueError(f"Unknown acoustic boundary side(s): {sorted(unknown)}")
+    valid_fluid_bcs = _FLUID_BC_3D if dim == 3 else ("rigid", "pressure_release", "radiation")
     resolved = {
         side: str(boundaries.get(side) if boundaries.get(side) is not None else "rigid")
         .strip()
         .lower()
         for side in sides
     }
-    if any(value not in ("rigid", "pressure_release", "radiation") for value in resolved.values()):
-        raise ValueError("Acoustic boundary types must be rigid, pressure_release or radiation")
+    if any(value not in valid_fluid_bcs for value in resolved.values()):
+        raise ValueError(f"Acoustic boundary types must be one of {valid_fluid_bcs}")
     cfg["acoustic_boundaries"] = resolved
+
+    resolved_solid: dict[str, str] | None = None
+    periodic_x = False
+    periodic_z = False
+    if dim == 3:
+        raw_sb = cfg.get("solid_boundaries")
+        if raw_sb is None:
+            raw_sb = {}
+        if not isinstance(raw_sb, Mapping):
+            raise ValueError(f"3D layered solid_boundaries must map {sides} to boundary kinds")
+        unknown_s = set(raw_sb) - set(sides)
+        if unknown_s:
+            raise ValueError(f"Unknown solid boundary side(s): {sorted(unknown_s)}")
+        resolved_solid = {
+            side: str(raw_sb.get(side) if raw_sb.get(side) is not None else "free").strip().lower()
+            for side in sides
+        }
+        if any(value not in _SOLID_BC_3D for value in resolved_solid.values()):
+            raise ValueError(f"3D solid_boundaries values must be one of {_SOLID_BC_3D}")
+        cfg["solid_boundaries"] = resolved_solid
+
+        # Enforce periodic boundary invariants (even-n, matching opposite faces, zero sponge)
+        has_solid = any(not r.get("is_acoustic", False) for r in summary["all_regions"])
+        has_acoustic = bool(summary["has_acoustic"])
+        for side in _SIDES_3D:
+            if not has_acoustic and resolved[side] == "periodic":
+                raise ValueError(
+                    f"acoustic_boundaries['{side}']='periodic' cannot be set when the model "
+                    "has no acoustic fluid regions"
+                )
+            if not has_solid and resolved_solid[side] == "periodic":
+                raise ValueError(
+                    f"solid_boundaries['{side}']='periodic' cannot be set when the model "
+                    "has no solid regions"
+                )
+        for side in ("top", "bottom"):
+            if resolved[side] == "periodic" or resolved_solid[side] == "periodic":
+                raise ValueError(
+                    f"Periodic boundary condition is not allowed on vertical face '{side}'; "
+                    "only left/right (x) and back/front (z) may be periodic"
+                )
+        for axis, pair, n_key, abs_key in (
+            ("x", ("left", "right"), "nx", "absorb_length"),
+            ("z", ("back", "front"), "nz", "absorb_width"),
+        ):
+            s0, s1 = pair
+            active_vals: list[str] = []
+            if has_acoustic:
+                active_vals.extend([resolved[s0], resolved[s1]])
+            if has_solid:
+                active_vals.extend([resolved_solid[s0], resolved_solid[s1]])
+            if any(v == "periodic" for v in active_vals):
+                if not all(v == "periodic" for v in active_vals):
+                    raise ValueError(
+                        f"Periodic {axis}-axis requires both '{s0}' and '{s1}' to be 'periodic' "
+                        "across all active solid/acoustic phases"
+                    )
+                if float(cfg[abs_key]) != 0.0:
+                    raise ValueError(
+                        f"Periodic {axis}-axis requires geometry.{abs_key} == 0 "
+                        f"(got {cfg[abs_key]:g})"
+                    )
+                n_elem = int(cfg[n_key])
+                if n_elem < 2 or n_elem % 2 != 0:
+                    raise ValueError(
+                        f"Periodic {axis}-axis requires an even element count mesh.{n_key} >= 2 "
+                        f"for race-free 8-color GPU scatter (got {n_elem})"
+                    )
+                if axis == "x":
+                    periodic_x = True
+                else:
+                    periodic_z = True
+
+        # Warn if symmetry-plane roller_x/roller_z BCs are paired with non-mirror-symmetric solids
+        if has_solid:
+            if "roller_x" in resolved_solid.values():
+                bad_x = [
+                    r["name"]
+                    for r in summary["all_regions"]
+                    if not r.get("is_acoustic", False) and not r.get("x_mirror_symmetric", True)
+                ]
+                if bad_x:
+                    warn(
+                        f"solid_boundaries uses 'roller_x' on 3D solid region(s) {bad_x} without "
+                        "x-mirror symmetry; a symmetry-plane roller BC is only exact for "
+                        "x-mirror-symmetric elasticity tensors."
+                    )
+            if "roller_z" in resolved_solid.values():
+                bad_z = [
+                    r["name"]
+                    for r in summary["all_regions"]
+                    if not r.get("is_acoustic", False) and not r.get("z_mirror_symmetric", True)
+                ]
+                if bad_z:
+                    warn(
+                        f"solid_boundaries uses 'roller_z' on 3D solid region(s) {bad_z} without "
+                        "z-mirror symmetry; a symmetry-plane roller BC is only exact for "
+                        "z-mirror-symmetric elasticity tensors."
+                    )
 
     # Validate source location, material compatibility, and boundary-condition
     # conflicts here so --dry-run catches invalid setups before mesh assembly.
@@ -957,14 +1331,23 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                 )
         else:
             face_y = {"bottom": summary["y_min"], "top": summary["y_max"]}.get(source_face)
-            if source_y is not None and (
-                face_y is None or not np.isclose(source_y, face_y, atol=tol, rtol=0)
-            ):
-                raise ValueError(
-                    f"source_y={source_y:g} m does not apply to source_boundary {source_face!r}; "
-                    "use source_boundary: interface for an internal load or remove source_y"
+            is_3d_lateral = dim == 3 and source_face in ("left", "right", "back", "front")
+            if source_y is not None:
+                if is_3d_lateral:
+                    if not (summary["y_min"] - tol <= source_y <= summary["y_max"] + tol):
+                        raise ValueError(
+                            f"source_y={source_y:g} m must lie inside "
+                            f"[{summary['y_min']:g}, {summary['y_max']:g}] m"
+                        )
+                elif face_y is None or not np.isclose(source_y, face_y, atol=tol, rtol=0):
+                    raise ValueError(
+                        f"source_y={source_y:g} m does not apply to source_boundary {source_face!r}; "
+                        "use source_boundary: interface for an internal load or remove source_y"
+                    )
+            if source_y is None:
+                source_y = (
+                    face_y if face_y is not None else 0.5 * (summary["y_min"] + summary["y_max"])
                 )
-            source_y = face_y if face_y is not None else 0.5 * (summary["y_min"] + summary["y_max"])
         source_region = cfg.get("source_region")
         target = [r for r in regions if source_region is None or r["name"] == source_region]
 
@@ -974,7 +1357,7 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                 for r in target
                 if bool(r.get("is_acoustic")) == fluid
                 and (
-                    source_face in ("left", "right")
+                    source_face in ("left", "right", "back", "front")
                     or r["y_bot"] - tol <= source_y <= r["y_top"] + tol
                 )
             ]
@@ -985,24 +1368,66 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                     "A traction source must act on a solid or explicitly regularized_elastic "
                     "region; choose an acoustic source_kind for fluid"
                 )
+            if dim == 3 and source_face != "interface" and resolved_solid is not None:
+                sb = resolved_solid[source_face]
+                if sb == "periodic":
+                    raise ValueError(
+                        f"Cannot prescribe exterior traction on periodic face '{source_face}'"
+                    )
+                if sb == "fixed":
+                    raise ValueError(
+                        f"Traction source on '{source_face}' conflicts with solid_boundaries['{source_face}']='fixed'"
+                    )
+                if orient == "global":
+                    dir_vec = (
+                        float(cfg["source_fx"]),
+                        float(cfg["source_fy"]),
+                        float(cfg["source_fz"]),
+                    )
+                else:
+                    face_normals = {
+                        "left": (-1.0, 0.0, 0.0),
+                        "right": (1.0, 0.0, 0.0),
+                        "bottom": (0.0, -1.0, 0.0),
+                        "top": (0.0, 1.0, 0.0),
+                        "back": (0.0, 0.0, -1.0),
+                        "front": (0.0, 0.0, 1.0),
+                    }
+                    sign = -1.0 if orient == "inward_normal" else 1.0
+                    nrm = face_normals[source_face]
+                    dir_vec = (sign * nrm[0], sign * nrm[1], sign * nrm[2])
+                if (
+                    (sb == "roller_x" and dir_vec[0] != 0.0)
+                    or (sb == "roller_y" and dir_vec[1] != 0.0)
+                    or (sb == "roller_z" and dir_vec[2] != 0.0)
+                ):
+                    raise ValueError(
+                        f"Traction source on '{source_face}' has nonzero force along constrained "
+                        f"DOF of solid_boundaries['{source_face}']='{sb}'"
+                    )
         elif kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
             eligible = touching(fluid=True)
             if not eligible:
                 raise ValueError("Acoustic boundary source does not touch an acoustic fluid")
             if resolved[source_face] != "rigid":
                 raise ValueError(
-                    "A driven pressure face must not also specify pressure_release or radiation"
+                    "A driven pressure face must not also specify pressure_release, radiation, or periodic"
                     if kind == "acoustic_pressure"
-                    else "A prescribed normal-acceleration face cannot also specify pressure release or radiation"
+                    else "A prescribed normal-acceleration face cannot also specify pressure release, radiation, or periodic"
                 )
             if kind == "acoustic_pressure":
                 if source_face in ("top", "bottom"):
-                    intersects = (
-                        resolved["left"] == "pressure_release"
-                        or resolved["right"] == "pressure_release"
+                    adj_sides = (
+                        ("left", "right", "back", "front") if dim == 3 else ("left", "right")
                     )
+                    intersects = any(resolved[adj] == "pressure_release" for adj in adj_sides)
                 else:
-                    intersects = any(
+                    horiz_adj = (
+                        ("back", "front") if source_face in ("left", "right") else ("left", "right")
+                    )
+                    intersects = (
+                        dim == 3 and any(resolved[adj] == "pressure_release" for adj in horiz_adj)
+                    ) or any(
                         resolved[adj] == "pressure_release"
                         and any(r["y_bot"] - tol <= adj_y <= r["y_top"] + tol for r in eligible)
                         for adj, adj_y in (
@@ -1014,6 +1439,37 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                     raise ValueError(
                         "Driven pressure intersects a pressure-release boundary; "
                         "prescribe compatible boundary data on shared nodes"
+                    )
+
+        # Periodic seam decay check for 3D boundary sources
+        if dim == 3:
+            profile = cfg["spatial_profile"]
+            sigma = float(cfg["excitation_width"]) / 3.0
+            length_x = 2.0 * float(cfg["absorb_length"]) + float(cfg["sensing_length"])
+            length_z = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
+            if periodic_x and profile != "uniform":
+                d_seam_x = min(float(cfg["source_x"]), length_x - float(cfg["source_x"]))
+                if profile == "piston":
+                    if d_seam_x <= float(cfg["piston_radius"]):
+                        raise ValueError(
+                            "Piston source overlaps periodic x-seam; shrink piston_radius or center source_x"
+                        )
+                elif d_seam_x / sigma < _PERIODIC_SEAM_DECAY_SIGMAS:
+                    raise ValueError(
+                        "Boundary source on periodic x-axis must be 'uniform' or decay to < 1e-12 "
+                        f"at the periodic seam (need clearance >= {_PERIODIC_SEAM_DECAY_SIGMAS:.2f}*sigma)"
+                    )
+            if periodic_z and profile not in ("uniform", "line_z"):
+                d_seam_z = min(float(cfg["source_z"]), length_z - float(cfg["source_z"]))
+                if profile == "piston":
+                    if d_seam_z <= float(cfg["piston_radius"]):
+                        raise ValueError(
+                            "Piston source overlaps periodic z-seam; shrink piston_radius or center source_z"
+                        )
+                elif d_seam_z / sigma < _PERIODIC_SEAM_DECAY_SIGMAS:
+                    raise ValueError(
+                        "Boundary source on periodic z-axis must be 'line_z'/'uniform' or decay to "
+                        f"< 1e-12 at the periodic seam (need clearance >= {_PERIODIC_SEAM_DECAY_SIGMAS:.2f}*sigma)"
                     )
 
 
@@ -1051,7 +1507,12 @@ def _resolve_automatic_values(cfg: dict[str, Any], summary: Mapping[str, Any]) -
     _resolve_dispersion_limits(cfg)  # re-check ordering with the automatic values
 
 
-def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) -> None:
+def _resolve_layout_defaults(
+    cfg: dict[str, Any],
+    summary: Mapping[str, Any],
+    *,
+    custom_3d_sensors: bool = False,
+) -> None:
     """Fill source/sensor geometry using the center-frequency sizing wavelength.
 
     Sensor pitch also resolves the shortest retained-band wavelength. A0 is
@@ -1081,11 +1542,38 @@ def _resolve_layout_defaults(cfg: dict[str, Any], summary: Mapping[str, Any]) ->
     _float(cfg, "source_x")
     if not 0 <= cfg["source_x"] <= length:
         raise ValueError(f"source_x={cfg['source_x']} must lie inside [0, {length}]")
+    if int(cfg.get("dimension", 2)) == 3:
+        width = 2.0 * cfg["absorb_width"] + cfg["sensing_width"]
+        if boundary in ("back", "front"):
+            boundary_z = 0.0 if boundary == "back" else width
+            if cfg["source_z"] is not None:
+                supplied_z = _float(cfg, "source_z")
+                if not np.isclose(supplied_z, boundary_z, rtol=0.0, atol=1e-12 * width):
+                    raise ValueError(
+                        f"source_boundary: {boundary} requires source_z={boundary_z:g} m; "
+                        f"got {supplied_z:g} m"
+                    )
+            cfg["source_z"] = boundary_z
+        elif cfg["source_z"] is None:
+            cfg["source_z"] = 0.5 * width
+        _float(cfg, "source_z")
+        if not 0.0 <= cfg["source_z"] <= width:
+            raise ValueError(f"source_z={cfg['source_z']} must lie inside [0, {width}]")
+        if cfg.get("sensor_z") is None:
+            cfg["sensor_z"] = 0.5 * width
+        _float(cfg, "sensor_z")
+        if not 0.0 <= cfg["sensor_z"] <= width:
+            raise ValueError(f"sensor_z={cfg['sensor_z']} must lie inside [0, {width}]")
     if cfg["sensor_pitch"] is None:
         shortest = sizing_wavelength(cfg, summary, cfg.get("max_frequency") or 3 * cfg["f_center"])
         cfg["sensor_pitch"] = min(wavelength / 8.0, shortest / 4.0, 0.01 * sensing)
     _float(cfg, "sensor_pitch", positive=True)
     sensor_gap = min(2.0 * wavelength, 0.25 * sensing)
+    if custom_3d_sensors:
+        if cfg["sensor_offset"] is None:
+            cfg["sensor_offset"] = sensor_gap
+        _float(cfg, "sensor_offset")
+        return
     if boundary == "right" and cfg["sensor_offset"] is None:
         # Receivers remain ordered in increasing x for FFT processing. Place the
         # last receiver to the left of a right-boundary source, then fill leftward.
@@ -1128,13 +1616,73 @@ def _validate_unstructured_simulation(
     *,
     explicit_beta: bool = False,
     explicit_gamma: bool = False,
+    explicit_implicit_tol: bool = False,
+    allow_default_implicit_tol: bool = False,
+    is_provenance_reload: bool = False,
 ) -> dict[str, Any]:
     """Validate an unstructured/CAD/Gmsh/parametric configuration without layered assumptions."""
     from wavesimfem.geometry_spec import parse_irregular_spec
 
-    _validate_common_numerics(
-        cfg, source, degree_msg="'degree' must be 1 or 2 for unstructured meshes, got {!r}"
+    dim = int(cfg.get("dimension", 2))
+    if dim == 2:
+        for key in (
+            "sensing_width",
+            "absorb_width",
+            "nz",
+            "region_volumes",
+            "boundary_surfaces",
+            "source_z",
+            "piston_radius",
+            "sensor_z",
+        ):
+            if cfg.get(key) is not None:
+                raise ValueError(f"'{key}' requires geometry.dimension=3")
+        if float(cfg.get("source_fz") or 0.0) != 0.0:
+            raise ValueError("'source_fz' requires geometry.dimension=3")
+
+    for key in (
+        "nx",
+        "ny_per_region",
+        "nz",
+        "sensing_length",
+        "absorb_length",
+        "sensing_width",
+        "absorb_width",
+        "vtk_slices",
+    ):
+        if cfg.get(key) is not None:
+            raise ValueError(
+                f"'{key}' applies to structured layered meshes only (mesh.source == 'layered')"
+            )
+    if cfg.get("vtk_mode", "auto") != "auto":
+        raise ValueError(
+            "'output.vtk_mode' applies to structured 3D layered meshes only "
+            "(unstructured meshes always write full .vtu files)"
+        )
+    if (
+        dim == 3
+        and cfg.get("sensor_z") is not None
+        and (
+            cfg.get("sensor_points") is not None
+            or cfg.get("sensor_layout") is not None
+            or cfg.get("n_sensors") is None
+            or cfg.get("sensor_y") is None
+        )
+    ):
+        raise ValueError(
+            "'sensors.sensor_z' is ignored on unstructured meshes when sensors.points or "
+            "sensors.layout is used (or when n_sensors/sensor_y are omitted)"
+        )
+
+    raw_elem = str(cfg.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()
+    is_3d_hex = dim == 3 and raw_elem in ("hex", "hexahedron")
+    allowed_deg = (1, 2, 3, 4) if is_3d_hex else (1, 2)
+    deg_msg = (
+        "'degree' must be 1..4 for 3D unstructured hex meshes, got {!r}"
+        if is_3d_hex
+        else "'degree' must be 1 or 2 for unstructured meshes, got {!r}"
     )
+    _validate_common_numerics(cfg, source, degree_msg=deg_msg, allowed_degrees=allowed_deg)
     quad_raw = str(cfg.get("quadrature", "auto")).lower().strip()
     if quad_raw != "auto":
         raise ValueError(
@@ -1145,37 +1693,73 @@ def _validate_unstructured_simulation(
     for key in ("dt", "duration", "excitation_width"):
         if cfg.get(key) is not None:
             _float(cfg, key, positive=True)
-    for key in ("source_fx", "source_fy", "traction_max"):
+    for key in ("source_fx", "source_fy", "source_fz", "traction_max"):
         _float(cfg, key)
-    for key in ("source_x", "source_y"):
+    for key in ("source_x", "source_y", "source_z"):
         if cfg.get(key) is not None:
             _float(cfg, key)
     _resolve_source(cfg)
 
+    units_map = _source_units_map(dim)
     kind = str(cfg.get("source_kind", "traction")).strip().lower()
-    if kind not in _SOURCE_UNITS:
-        raise ValueError(f"source_kind must be one of {tuple(_SOURCE_UNITS)}, got {kind!r}")
+    if kind not in units_map:
+        raise ValueError(f"source_kind must be one of {tuple(units_map)}, got {kind!r}")
     cfg["source_kind"] = kind
-    cfg["source_units"] = _SOURCE_UNITS[kind]
+    cfg["source_units"] = units_map[kind]
     if kind in ("traction", "body_force"):
         if cfg.get("source_amplitude") is not None:
             raise ValueError("Use traction_max for traction/body_force, not source_amplitude")
-        if (
-            (cfg.get("source_orientation", "global") == "global" or kind == "body_force")
-            and cfg["source_fx"] == 0.0
-            and cfg["source_fy"] == 0.0
-        ):
-            raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
-    if cfg.get("spatial_profile") not in ("gaussian", "uniform"):
-        raise ValueError("spatial_profile must be gaussian or uniform")
-    if cfg.get("source_orientation") not in ("global", "normal", "inward_normal", "tangent"):
-        raise ValueError("source_orientation must be global|normal|inward_normal|tangent")
+        if cfg.get("source_orientation", "global") == "global" or kind == "body_force":
+            if dim == 3:
+                if cfg["source_fx"] == 0.0 and cfg["source_fy"] == 0.0 and cfg["source_fz"] == 0.0:
+                    raise ValueError(
+                        "Source direction (source_fx, source_fy, source_fz) cannot be zero"
+                    )
+            elif cfg["source_fx"] == 0.0 and cfg["source_fy"] == 0.0:
+                raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
+    valid_profiles = ("gaussian", "piston", "uniform") if dim == 3 else ("gaussian", "uniform")
+    if cfg.get("spatial_profile") not in valid_profiles:
+        raise ValueError(f"spatial_profile must be one of {valid_profiles}")
+    if cfg.get("spatial_profile") == "piston":
+        if cfg.get("piston_radius") is None:
+            raise ValueError("spatial_profile='piston' requires excitation.piston_radius > 0")
+        _float(cfg, "piston_radius", positive=True)
+    elif cfg.get("piston_radius") is not None:
+        raise ValueError("excitation.piston_radius applies only to spatial_profile='piston'")
+    if dim == 3 and cfg.get("source_orientation") == "tangent":
+        raise ValueError(
+            "source_orientation='tangent' is ambiguous in 3D; use 'global' with "
+            "(source_fx, source_fy, source_fz), or 'normal'/'inward_normal'"
+        )
+    valid_orients = (
+        ("global", "normal", "inward_normal")
+        if dim == 3
+        else ("global", "normal", "inward_normal", "tangent")
+    )
+    if cfg.get("source_orientation") not in valid_orients:
+        raise ValueError(f"source_orientation must be one of {valid_orients}")
     if kind != "traction" and cfg.get("source_orientation") != "global":
         raise ValueError("source_orientation applies only to boundary traction")
     if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
         if cfg.get("source_amplitude") is None:
             raise ValueError(f"source_kind '{kind}' requires excitation.source_amplitude")
         _float(cfg, "source_amplitude")
+    if cfg.get("source_center") is not None:
+        sc = cfg["source_center"]
+        if isinstance(sc, (str, bytes, Mapping)) or np.shape(sc) != (dim,):
+            raise ValueError(f"excitation.source_center must be a {dim}-element coordinate list")
+        if (
+            dim == 3
+            and cfg.get("source_z") is not None
+            and not (
+                is_provenance_reload
+                and np.isclose(float(cfg["source_z"]), float(sc[2]), rtol=0.0, atol=1e-12)
+            )
+        ):
+            raise ValueError(
+                "excitation.source_z cannot be combined with excitation.source_center on "
+                "unstructured 3D meshes"
+            )
 
     if cfg.get("structure_mode") == "N_layers" and cfg.get("regions") is not None:
         cfg["structure_mode"] = "custom_mesh"
@@ -1241,6 +1825,8 @@ def _validate_unstructured_simulation(
         is_unstructured=True,
         explicit_beta=explicit_beta,
         explicit_gamma=explicit_gamma,
+        explicit_implicit_tol=explicit_implicit_tol,
+        allow_default_implicit_tol=allow_default_implicit_tol,
     )
 
     # Fill frequency-scaled sponge weights if omitted
@@ -1261,13 +1847,39 @@ def _validate_simulation(
     *,
     explicit_beta: bool = False,
     explicit_gamma: bool = False,
+    explicit_implicit_tol: bool = False,
+    allow_default_implicit_tol: bool = False,
+    is_provenance_reload: bool = False,
 ) -> dict[str, Any]:
     mesh_source = str(cfg.get("mesh_source") or "layered").strip().lower().replace("-", "_")
     cfg["mesh_source"] = mesh_source
     if mesh_source != "layered":
         return _validate_unstructured_simulation(
-            cfg, source, explicit_beta=explicit_beta, explicit_gamma=explicit_gamma
+            cfg,
+            source,
+            explicit_beta=explicit_beta,
+            explicit_gamma=explicit_gamma,
+            explicit_implicit_tol=explicit_implicit_tol,
+            allow_default_implicit_tol=allow_default_implicit_tol,
+            is_provenance_reload=is_provenance_reload,
         )
+
+    dim = int(cfg.get("dimension", 2))
+    if dim == 2:
+        for key in (
+            "sensing_width",
+            "absorb_width",
+            "nz",
+            "region_volumes",
+            "boundary_surfaces",
+            "source_z",
+            "piston_radius",
+            "sensor_z",
+        ):
+            if cfg.get(key) is not None:
+                raise ValueError(f"'{key}' requires geometry.dimension=3")
+        if float(cfg.get("source_fz") or 0.0) != 0.0:
+            raise ValueError("'source_fz' requires geometry.dimension=3")
 
     # These inputs change the physical problem or mesh discretization. Ignoring
     # them on a layered grid would silently run a different model.
@@ -1281,7 +1893,7 @@ def _validate_simulation(
         raise ValueError(
             "structure.mode='custom_mesh' requires an irregular mesh (mesh.source != 'layered')"
         )
-    for key in (
+    irregular_only_keys = [
         "mesh_file",
         "element_type",
         "lumping",
@@ -1292,21 +1904,29 @@ def _validate_simulation(
         "save_mesh",
         "region_surfaces",
         "boundary_curves",
+        "region_volumes",
+        "boundary_surfaces",
         "parametric",
         "regions",
         "source_center",
         "source_physical_group",
-        "source_orientation",
-        "spatial_profile",
-        "sensor_points",
-        "sensor_layout",
-        "solid_boundaries",
         "cracks",
         "absorb_type",
         "absorb_box",
         "absorb_radial",
         "absorb_regions",
-    ):
+    ]
+    if dim == 2:
+        irregular_only_keys.extend(
+            [
+                "source_orientation",
+                "spatial_profile",
+                "sensor_points",
+                "sensor_layout",
+                "solid_boundaries",
+            ]
+        )
+    for key in irregular_only_keys:
         value = cfg.get(key)
         default = DEFAULTS[key]
         if value is not None and (
@@ -1316,11 +1936,15 @@ def _validate_simulation(
         ):
             raise ValueError(f"{key} requires an irregular mesh (mesh.source != 'layered')")
 
-    for key in ("sensing_length", "absorb_length", "f_center"):
+    req_geom = ("sensing_length", "absorb_length", "f_center")
+    if dim == 3:
+        req_geom = ("sensing_length", "absorb_length", "sensing_width", "absorb_width", "f_center")
+    for key in req_geom:
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify '{key}'.")
 
-    for key in ("nx", "ny_per_region"):
+    req_mesh = ("nx", "ny_per_region", "nz") if dim == 3 else ("nx", "ny_per_region")
+    for key in req_mesh:
         if cfg.get(key) is None:
             raise ValueError(f"Configuration '{source}' must specify 'mesh.{key}'.")
     _validate_common_numerics(
@@ -1330,22 +1954,72 @@ def _validate_simulation(
         degree_msg="'degree' must be 1..5 (structured Q1-Q5 elements), got {!r}",
     )
     quad_raw = str(cfg.get("quadrature", "auto")).lower().strip()
-    resolve_quadrature(cfg["degree"], quad_raw)
+    resolve_quadrature(cfg["degree"], quad_raw, dim=dim)
     cfg["quadrature"] = quad_raw
 
     _float(cfg, "sensing_length", positive=True)
     _float(cfg, "absorb_length", nonneg=True)
+    if dim == 3:
+        _float(cfg, "sensing_width", positive=True)
+        _float(cfg, "absorb_width", nonneg=True)
+        _int(cfg, "nz", 1)
     for key in ("dt", "duration", "min_wavelength", "min_group_velocity"):
         if cfg.get(key) is not None:
             _float(cfg, key, positive=True)
 
     summary = structure_from_config(cfg)
-    if not summary["has_acoustic"] and cfg["absorb_length"] == 0:
+    if dim == 2 and not summary["has_acoustic"] and cfg["absorb_length"] == 0:
         raise ValueError("absorb_length must be positive for the elastic solver")
     cfg["nx"], cfg["ny_per_region"] = mesh_resolution(cfg, summary)
-    _resolve_layout_defaults(cfg, summary)
-    _int(cfg, "n_sensors", 2)
-    for key in ("source_fx", "source_fy", "traction_max"):
+    if dim == 3 and cfg.get("vtk_slices") is not None:
+        length_v = 2.0 * cfg["absorb_length"] + cfg["sensing_length"]
+        width_v = 2.0 * cfg["absorb_width"] + cfg["sensing_width"]
+        tol_v = 1e-12 * max(length_v, width_v, summary["H_domain"])
+        axis_bounds = {
+            "x": (0.0, length_v),
+            "y": (float(summary["y_min"]), float(summary["y_max"])),
+            "z": (0.0, width_v),
+        }
+        for axis, vals in cfg["vtk_slices"].items():
+            lo, hi = axis_bounds[axis]
+            for v in vals:
+                if not (lo - tol_v <= v <= hi + tol_v):
+                    raise ValueError(
+                        f"'output.vtk_slices.{axis}' value {v:g} m lies outside domain "
+                        f"[{lo:g}, {hi:g}] m"
+                    )
+
+    custom_3d_sensors = dim == 3 and (
+        cfg.get("sensor_points") is not None or cfg.get("sensor_layout") is not None
+    )
+    s_spec_3d = None
+    if custom_3d_sensors:
+        from wavesimfem.geometry_spec import generate_sensor_coordinates
+
+        s_spec_3d = generate_sensor_coordinates(cfg)
+        if len(s_spec_3d.coords) == 0:
+            raise ValueError("3D sensors.points / sensors.layout produced zero sensors")
+        length = 2.0 * cfg["absorb_length"] + cfg["sensing_length"]
+        width = 2.0 * cfg["absorb_width"] + cfg["sensing_width"]
+        tol_b = 1e-12 * max(length, width, summary["H_domain"])
+        xs, ys, zs = s_spec_3d.coords[:, 0], s_spec_3d.coords[:, 1], s_spec_3d.coords[:, 2]
+        if (
+            np.any(xs < -tol_b)
+            or np.any(xs > length + tol_b)
+            or np.any(ys < summary["y_min"] - tol_b)
+            or np.any(ys > summary["y_max"] + tol_b)
+            or np.any(zs < -tol_b)
+            or np.any(zs > width + tol_b)
+        ):
+            raise ValueError(
+                f"3D sensor coordinates must lie inside [0, {length:g}] x "
+                f"[{summary['y_min']:g}, {summary['y_max']:g}] x [0, {width:g}] m"
+            )
+        # Synchronize n_sensors to the resolved 3D sensor array count
+        cfg["n_sensors"] = len(s_spec_3d.coords)
+    _resolve_layout_defaults(cfg, summary, custom_3d_sensors=custom_3d_sensors)
+    _int(cfg, "n_sensors", 1 if custom_3d_sensors else 2)
+    for key in ("source_fx", "source_fy", "source_fz", "traction_max"):
         _float(cfg, key)
     _resolve_source(cfg)
     _validate_acoustic_options(cfg, summary)
@@ -1358,18 +2032,34 @@ def _validate_simulation(
         is_unstructured=False,
         explicit_beta=explicit_beta,
         explicit_gamma=explicit_gamma,
+        explicit_implicit_tol=explicit_implicit_tol,
+        allow_default_implicit_tol=allow_default_implicit_tol,
     )
 
-    length = 2 * cfg["absorb_length"] + cfg["sensing_length"]
-    sensor_start = cfg["source_x"] + cfg["sensor_offset"]
-    sensor_end = sensor_start + (cfg["n_sensors"] - 1) * cfg["sensor_pitch"]
-    bound_tol = 1e-12 * length
-    if sensor_start < -bound_tol or sensor_end > length + bound_tol:
-        raise ValueError(
-            f"Sensor array [{sensor_start:.4g}, {sensor_end:.4g}] m must lie inside [0, {length:.4g}] m"
-        )
-    if cfg["run_postprocess"] and cfg["n_sensors"] < 3:
-        raise ValueError("Postprocessing requires at least three sensors")
+    if not custom_3d_sensors:
+        length = 2 * cfg["absorb_length"] + cfg["sensing_length"]
+        sensor_start = cfg["source_x"] + cfg["sensor_offset"]
+        sensor_end = sensor_start + (cfg["n_sensors"] - 1) * cfg["sensor_pitch"]
+        bound_tol = 1e-12 * length
+        if sensor_start < -bound_tol or sensor_end > length + bound_tol:
+            raise ValueError(
+                f"Sensor array [{sensor_start:.4g}, {sensor_end:.4g}] m must lie inside [0, {length:.4g}] m"
+            )
+        if cfg["run_postprocess"] and cfg["n_sensors"] < 3:
+            raise ValueError("Postprocessing requires at least three sensors")
+    else:
+        assert s_spec_3d is not None
+        if cfg["run_postprocess"] or cfg.get("lamb_modes"):
+            min_n = 8 if cfg.get("lamb_modes") else 3
+            validate_uniform_axis(
+                s_spec_3d.coords[:, 0],
+                min_len=min_n,
+                message=(
+                    f"Postprocessing{' / lamb_modes' if cfg.get('lamb_modes') else ''} requires at "
+                    f"least {min_n} sensors with uniform strictly increasing x-coordinates "
+                    "(set postprocess.run_postprocess: false for 2D/3D sensor grids or custom points)"
+                ),
+            )
 
     if cfg.get("sensor_y") is not None:
         y = _float(cfg, "sensor_y")
@@ -1377,7 +2067,16 @@ def _validate_simulation(
             raise ValueError(
                 f"sensor_y={y} must lie inside the domain [{summary['y_min']}, {summary['y_max']}]"
             )
-    resolve_sensor_region(cfg, summary)
+    if custom_3d_sensors:
+        assert s_spec_3d is not None
+        ys_3d = s_spec_3d.coords[:, 1]
+        _, eff_obs, _ = resolve_sensor_region({**cfg, "sensor_y": float(ys_3d[0])}, summary)
+        for yk in np.unique(ys_3d):
+            resolve_sensor_region(
+                {**cfg, "sensor_y": float(yk), "sensor_observable": eff_obs}, summary
+            )
+    else:
+        resolve_sensor_region(cfg, summary)
     _resolve_automatic_values(cfg, summary)
     return summary
 
@@ -1389,6 +2088,16 @@ def _effective_sensor_observable(cfg: Mapping[str, Any], summary: Mapping[str, A
         return observable
     if not summary.get("has_acoustic"):
         return "displacement"
+    if int(cfg.get("dimension", 2)) == 3 and (
+        cfg.get("sensor_points") is not None or cfg.get("sensor_layout") is not None
+    ):
+        from wavesimfem.geometry_spec import generate_sensor_coordinates
+
+        s_spec = generate_sensor_coordinates(cfg)
+        if len(s_spec.coords) > 0:
+            return resolve_sensor_region({**cfg, "sensor_y": float(s_spec.coords[0, 1])}, summary)[
+                1
+            ]
     return resolve_sensor_region(cfg, summary)[1]
 
 
@@ -1418,6 +2127,11 @@ def _apply_cli_overrides(resolved: dict[str, Any], args: argparse.Namespace) -> 
         "quadrature": "quadrature",
         "rho_inf": "rho_inf",
         "write_vtk": "write_vtk",
+        "vtk_mode": "vtk_mode",
+        "dimension": "dimension",
+        "implicit_solver": "implicit_solver",
+        "implicit_precond": "implicit_precond",
+        "mpi_grid": "mpi_grid",
         "usetex": "usetex",
     }
     legacy_for = {key: legacy for legacy, (key, _) in LEGACY_DISPERSION_KEYS.items()}
@@ -1509,6 +2223,11 @@ def parse_and_resolve_config(
 
     explicit_beta = resolved.get("beta_val") is not None
     explicit_gamma = resolved.get("gamma_val") is not None
+    explicit_implicit_tol = resolved.get("implicit_tol") is not None
+    is_provenance_reload = "_config_source" in raw_cfg or "runtime" in raw_cfg
+    allow_default_implicit_tol = is_provenance_reload or "solver" not in raw_cfg
+    explicit_element_type = resolved.get("element_type") is not None
+    explicit_acoustic_boundaries = resolved.get("acoustic_boundaries") is not None
 
     for key, value in DEFAULTS.items():
         if resolved.get(key) is None:
@@ -1519,6 +2238,20 @@ def parse_and_resolve_config(
                 if isinstance(value, Mapping)
                 else value
             )
+
+    dim = _int(resolved, "dimension", 2)
+    if dim not in (2, 3):
+        raise ValueError(f"geometry.dimension must be 2 or 3, got {dim}")
+    mesh_src_preview = (
+        str(resolved.get("mesh_source") or "layered").strip().lower().replace("-", "_")
+    )
+    if dim == 3:
+        if mesh_src_preview != "layered" and not explicit_element_type:
+            resolved["element_type"] = "tet"
+        if mesh_src_preview != "layered" and not explicit_acoustic_boundaries:
+            resolved["acoustic_boundaries"] = {}
+        elif mesh_src_preview == "layered" and not explicit_acoustic_boundaries:
+            resolved["acoustic_boundaries"] = {side: "rigid" for side in _SIDES_3D}
 
     # Halfspace aliases
     for alias, canonical in (("substrate", "bottom_halfspace"), ("superstrate", "top_halfspace")):
@@ -1561,7 +2294,7 @@ def parse_and_resolve_config(
     _validate_output_options(resolved)
     from wavesimfem.characterisation import validate_options
 
-    resolved["wave_characterisation"] = validate_options(resolved["wave_characterisation"])
+    resolved["wave_characterisation"] = validate_options(resolved["wave_characterisation"], dim=dim)
     if not isinstance(resolved["lamb_modes"], (bool, np.bool_)):
         raise ValueError("postprocess.lamb_modes must be boolean")
     resolved["lamb_modes"] = bool(resolved["lamb_modes"])
@@ -1571,6 +2304,9 @@ def parse_and_resolve_config(
             config_source,
             explicit_beta=explicit_beta,
             explicit_gamma=explicit_gamma,
+            explicit_implicit_tol=explicit_implicit_tol,
+            allow_default_implicit_tol=allow_default_implicit_tol,
+            is_provenance_reload=is_provenance_reload,
         )
         if resolved["run_postprocess"] and resolved["mesh_source"] == "layered":
             if resolved["lamb_modes"]:
@@ -1584,7 +2320,7 @@ def parse_and_resolve_config(
             if wc and wc["enabled"]:
                 observable = _effective_sensor_observable(resolved, summary)
                 if observable == "pressure":
-                    if wc["component"] in ("x", "y"):
+                    if wc["component"] in ("x", "y", "z"):
                         raise ValueError(
                             "postprocess.wave_characterisation: Pressure archives do not "
                             "contain horizontal/vertical motion components"
@@ -1610,7 +2346,7 @@ TEMPLATE_CONFIG = """# =========================================================
 # ==============================================================================
 
 solver:
-  type: "explicit"              # "explicit" (lumped-mass RK4/CD2) or "implicit" (SciPy Newmark-beta)
+  type: "explicit"              # "explicit" (lumped-mass RK4/CD2/RKL2) or "implicit" (Newmark / Generalized-alpha)
   CFL: 0.8                      # Required for explicit: fraction (0, 1] of the stability certificate
   steps_per_period: 40          # Implicit only: Newmark steps per period at max_frequency
   time_factor: 1.2              # Travel-time margin plus source pulse length
@@ -1619,10 +2355,10 @@ solver:
   # guarantee higher-mode arrivals near cutoffs. Set duration or this bound.
   beta: 0.25                    # Newmark-beta (implicit only)
   gamma: 0.5                    # Newmark-gamma (implicit only)
-  rho_inf: null                 # Implicit only: null = Newmark-beta; [0, 1] = Generalized-alpha
+  rho_inf: null                 # Implicit only: null = Newmark-beta; [0, 1] = Chung-Hulbert Generalized-alpha
   dt: null                      # Optional maximum time step [s]; explicit stability checked at setup
   duration: null                # Optional duration [s]; overrides time_factor
-  device: "auto"                # Explicit compute device: auto | cpu | cuda | cuda:N
+  device: "auto"                # Compute device (explicit & 3D implicit): auto | cpu | cuda | cuda:N
   precision: "double"           # Explicit precision: "double" or "single"
   engine: "auto"                # Explicit engine: auto | matrix_free | csr
   integrator: "rk4"             # Explicit integrator: rk4 | central_diff | rkl2_split
@@ -1630,10 +2366,21 @@ solver:
   record_energy: true           # Record fluid pressure/kinetic energy diagnostics
   cuda_graphs: true             # Enable CUDA Graph capture on GPU matrix-free runs
   subcycling: "off"             # 2-level LTS-RK4 local time stepping: off | auto | int >= 2
+  # Optional 3D implicit controls (type: "implicit"):
+  # implicit_solver: "auto"     # auto | direct | pcg | minres | gmres
+  # implicit_precond: "auto"    # auto | block_jacobi | schur | spilu | amg
+  # implicit_tol: 1.0e-10       # Iterative relative tolerance in (0, 1)
+  # Optional 3D multi-GPU MPI controls (dimension: 3, launched with --mpi):
+  # mpi_grid: "auto"            # auto | "PXxPZ" | [Px, Pz]
+  # cuda_aware_mpi: "auto"      # auto | true | false
 
 geometry:
+  dimension: 2                  # Spatial dimension: 2 (plane-strain 2D) or 3 (full 3D)
   sensing_length: 0.08          # [m] Pristine observation region length
-  absorb_length: 0.03           # [m] Lateral sponge width; zero allowed for acoustic configurations
+  absorb_length: 0.03           # [m] Lateral sponge width; zero allowed for acoustic/3D configurations
+  # 3D layered transverse dimensions (required when dimension: 3):
+  # sensing_width: 0.04         # [m] Transverse observation width (z)
+  # absorb_width: 0.015         # [m] Transverse sponge width on each side (0 allowed)
 
 structure:
   # Modes: "1_layer", "N_layers", "halfspace", "plate_on_halfspace", "plate_in_halfspaces"
@@ -1654,7 +2401,11 @@ absorbing_boundaries:
   alpha: null                   # [1/s] Peak mass-proportional damping (null = 1e7 * f_center / 1 MHz)
   beta: null                    # [s] Peak stiffness-proportional damping (null = 1e-9 * 1 MHz / f_center)
 
-acoustic_boundaries:            # Exterior acoustic boundaries only
+# Optional 3D layered or irregular-mesh solid boundaries:
+# solid_boundaries:             # 3D faces: top | bottom | left | right | back | front
+#   top: "free"                 # free | fixed | roller_x | roller_y | roller_z | periodic
+
+acoustic_boundaries:            # Exterior acoustic boundaries (3D also supports back, front, periodic)
   top: "rigid"                 # rigid | pressure_release | radiation
   bottom: "rigid"
   left: "rigid"
@@ -1663,8 +2414,8 @@ acoustic_boundaries:            # Exterior acoustic boundaries only
 excitation:
   source_kind: "traction"       # traction | acoustic_pressure | acoustic_normal_acceleration | acoustic_volume
   source_amplitude: null        # Acoustic kinds require SI amplitude: Pa | m/s^2 | s^-2
-  source_boundary: "auto"       # auto | top | bottom | left | right | interface
-  source_y: null                # [m] Required with source_boundary: interface
+  source_boundary: "auto"       # auto | top | bottom | left | right | interface (3D: + back | front)
+  source_y: null                # [m] Required with source_boundary: interface (optional on 3D lateral/volume)
   source_region: null           # Region name: required for acoustic_volume; selects an interface side
   source_type: "ricker"         # "ricker" (broadband) or "tone_burst" (Hann-windowed, narrowband)
   f_center: 5.0e5               # [Hz] Centre frequency
@@ -1674,14 +2425,20 @@ excitation:
   # tightened by A0 for a free isotropic plate and by mesh.min_wavelength if set.
   excitation_width: null        # [m] sigma = width / 3; auto min(lambda_ref / 2, L_sensing / 10)
   source_x: null                # [m] Auto sponge clearance; left/right sources resolve to 0/Lx
-  source_fx: 0.0                # Tangential traction direction component
-  source_fy: 1.0                # Normal traction direction component (default: normal load)
+  source_fx: 0.0                # Tangential traction direction component (x)
+  source_fy: 1.0                # Normal traction direction component (y; default: normal load)
+  # 3D excitation controls (dimension: 3):
+  # source_fz: 0.0              # Transverse traction direction component (z)
+  # source_z: null              # [m] Transverse source coordinate (null = Lz / 2)
+  # spatial_profile: "gaussian" # gaussian | piston | line_z | uniform
+  # piston_radius: null         # [m] Required when spatial_profile: "piston"
   # Auto source_x = absorb_length + max(min(max(lambda_ref, width), L_sensing/8), width/2).
 
 mesh:
   nx: 640                      # Required exact longitudinal element count; verify mesh convergence
   ny_per_region: [6]           # Required exact counts, bottom-to-top (including any halfspaces)
-  degree: 2                     # Structured Lagrange/GLL order (1..5 for Q1-Q5 quadrilaterals)
+  # nz: 28                     # Required exact transverse element count for 3D structured meshes
+  degree: 2                     # Structured Lagrange/GLL order (1..5 for Q1-Q5 elements)
   quadrature: "auto"            # auto (exact GL for Q1/Q2, collocated GLL for Q3-Q5) | exact | gll
   # Frequency and wavelength controls below support time stepping, arrival
   # estimates, source/sensor defaults, and plots; they never change mesh counts.
@@ -1698,6 +2455,10 @@ sensors:
   sensor_pitch: null            # [m] Auto min(lambda_ref/8, lambda_mesh/4, L_sensing/100)
   # lambda_mesh is the reference wavelength at mesh.max_frequency, not an element size.
   sensor_y: null                # [m] Sensor line height (null = loaded surface/interface)
+  # 3D sensor options (dimension: 3):
+  # sensor_z: null              # [m] Transverse line coordinate (null = Lz / 2)
+  # points: null                # Explicit [[x, y, z], ...] receiver coordinates
+  # layout: null                # Structured 3D receiver layout (e.g. {type: grid, ...})
   sample_rate: null             # [Hz] Stored sampling rate, e.g. "20 MHz" (null = 20 * max_frequency)
 
 postprocess:
@@ -1714,6 +2475,8 @@ postprocess:
 output:
   output_dir: null              # null = results_wavesim_{solver}
   write_vtk: false              # Native binary VTK (.vtr / .pvd) wavefield snapshots for ParaView
+  # vtk_mode: "auto"            # 3D structured VTK mode: auto | slices | surface | volume
+  # vtk_slices: null            # Optional 3D slice planes: {x: [...], y: [...], z: [...]}
   target_snapshots: 200         # VTK snapshot count
   quick_plot: true              # Overview figure (disabled by --no-postprocess)
   compress_output: false        # Write sensor_data.npz with zlib compression

@@ -1,0 +1,77 @@
+# WaveSimFEM 3D benchmark: Lamb (A0/S0) and horizontal-shear (SH0) waves in a 3D aluminium plate
+# Uses structured 3D collocated GLL Q3 spectral elements with 8-color matrix-free CUDA/CPU execution.
+#
+# Run:
+#   wavesim -c configs/11_plate_3d_aluminum_lamb_sh.yaml --device auto
+
+solver:
+  type: explicit
+  integrator: rk4
+  step_bound: certified
+  CFL: 0.7
+  device: auto
+  precision: double
+  duration: 25.0e-6
+
+geometry:
+  dimension: 3
+  sensing_length: 0.080
+  absorb_length: 0.015
+  sensing_width: 0.040
+  absorb_width: 0.015
+
+structure:
+  mode: "1_layer"
+  single_layer:
+    name: "Aluminium 6061-T6 (3D)"
+    thickness: 2.0e-3
+    material_model: "isotropic"
+    rho: 2700.0
+    E: 70.0e9
+    nu: 0.33
+
+absorbing_boundaries:
+  alpha: null
+  beta: null
+
+excitation:
+  source_kind: traction
+  source_type: ricker
+  f_center: 500.0e3
+  traction_max: 1.0e6
+  excitation_width: 3.0e-3
+  source_x: 0.025
+  source_z: 0.035
+  source_fx: 0.5
+  source_fy: 1.0
+  source_fz: 1.0
+  source_boundary: top
+
+mesh:
+  degree: 3
+  quadrature: gll
+  nx: 44
+  nz: 28
+  ny_per_region: [2]
+  max_frequency: 1.0e6
+
+sensors:
+  observable: displacement
+  n_sensors: 41
+  sensor_offset: 0.015
+  sensor_pitch: 1.25e-3
+  sensor_y: 2.0e-3
+  sensor_z: 0.035
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_11_plate_3d_aluminum_lamb_sh
+  write_vtk: false
+  vtk_mode: slices
+  target_snapshots: 40
+  quick_plot: true
+
+postprocess:
+  run_postprocess: true
+  structure_analysis: true
+  lamb_modes: false

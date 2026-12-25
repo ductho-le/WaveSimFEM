@@ -140,6 +140,11 @@ class ImplicitNewmarkStepper:
         beta: float = 0.25,
         gamma: float = 0.5,
         rho_inf: float | None = None,
+        implicit_solver: str | None = None,
+        implicit_precond: str | None = None,
+        implicit_tol: float | None = None,
+        device: Any | None = None,
+        escalation_threshold: int | None = None,
     ) -> None:
         if isinstance(dt, (bool, np.bool_)) or not np.isfinite(dt) or dt <= 0.0:
             raise ValueError("Implicit Newmark time step must be finite and positive")
@@ -180,6 +185,42 @@ class ImplicitNewmarkStepper:
 
         self.ops = ops
         self.dt = float(dt)
+        self._dim = int(getattr(ops, "dim", getattr(ops.model, "dim", 2)))
+        cfg_m = ops.model.cfg
+        raw_solver = (
+            implicit_solver if implicit_solver is not None else cfg_m.get("implicit_solver", "auto")
+        )
+        raw_precond = (
+            implicit_precond
+            if implicit_precond is not None
+            else cfg_m.get("implicit_precond", "auto")
+        )
+        self._implicit_solver = str(raw_solver).strip().lower().replace("-", "_")
+        self._implicit_precond = str(raw_precond).strip().lower().replace("-", "_")
+        if self._implicit_precond == "ilu":
+            self._implicit_precond = "spilu"
+        allowed_solvers = ("auto", "direct", "pcg", "minres", "gmres", "iterative")
+        allowed_preconds = ("auto", "block_jacobi", "schur", "spilu", "amg")
+        if self._implicit_solver not in allowed_solvers:
+            raise ValueError(
+                f"implicit_solver must be one of {allowed_solvers}, got {raw_solver!r}"
+            )
+        if self._implicit_precond not in allowed_preconds:
+            raise ValueError(
+                f"implicit_precond must be one of {allowed_preconds}, got {raw_precond!r}"
+            )
+        raw_tol = implicit_tol if implicit_tol is not None else cfg_m.get("implicit_tol", 1e-10)
+        if (
+            isinstance(raw_tol, (bool, np.bool_))
+            or not np.isfinite(float(raw_tol))
+            or float(raw_tol) <= 0.0
+        ):
+            raise ValueError(f"implicit_tol must be finite and positive, got {raw_tol!r}")
+        self._implicit_tol = float(raw_tol)
+        self._device = device
+        self._escalation_threshold = escalation_threshold
+        self._adaptive_solver: Any | None = None
+        self._linear_solver_description: str = ""
         self._inv_beta_dt2 = 1.0 / (self.beta * self.dt * self.dt)
         self._a0 = (1.0 - self.alpha_m) * self._inv_beta_dt2
         self._a1 = (1.0 - self.alpha_f) * self.gamma / (self.beta * self.dt)
@@ -302,6 +343,16 @@ class ImplicitNewmarkStepper:
         else:
             self._scale_p = np.empty(0, dtype=np.float64)
 
+        use_adaptive = (
+            self._dim == 3
+            or self._implicit_solver in ("pcg", "minres", "gmres", "iterative")
+            or (
+                self._implicit_solver != "direct"
+                and self._implicit_precond in ("block_jacobi", "schur", "spilu", "amg")
+            )
+        )
+        free_s_idx = getattr(ops.model, "free_s_idx", None)
+
         if self._ns > 0 and self._np > 0:
             assert k_eff_s is not None and k_eff_p is not None
             # Symmetrize & diagonally equilibrate the coupled saddle-point block matrix
@@ -310,34 +361,113 @@ class ImplicitNewmarkStepper:
             self._neg_inv_a0_scale_p = fluid_scale * self._scale_p
             ds_mat = sp.diags(self._scale_s)
             dp_mat = sp.diags(self._scale_p)
-            As = ds_mat @ k_eff_s @ ds_mat
-            Ap = fluid_scale * (dp_mat @ k_eff_p @ dp_mat)
+            As = (ds_mat @ k_eff_s @ ds_mat).tocsr()
+            Ap = (fluid_scale * (dp_mat @ k_eff_p @ dp_mat)).tocsr()
             C_eq = (
                 (ds_mat @ ops.C @ dp_mat)
                 if self.alpha_f == 0.0
                 else (one_m_af * (ds_mat @ ops.C @ dp_mat))
-            )
-            A_monolithic = sp.bmat([[As, C_eq], [C_eq.T, Ap]], format="csc")
-            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
-                A_monolithic, label_prefix="coupled"
-            )
+            ).tocsr()
+            if use_adaptive:
+                from wavesimfem.implicit_precond import (
+                    ESCALATION_ITER_THRESHOLD,
+                    AdaptiveImplicitLinearSolver,
+                )
+
+                self._adaptive_solver = AdaptiveImplicitLinearSolver(
+                    As=As,
+                    Ap=Ap,
+                    C_eq=C_eq,
+                    dim=self._dim,
+                    free_s_idx=free_s_idx,
+                    solver_mode=self._implicit_solver,
+                    precond_mode=self._implicit_precond,
+                    tol=self._implicit_tol,
+                    device=self._device,
+                    escalation_threshold=(
+                        ESCALATION_ITER_THRESHOLD
+                        if self._escalation_threshold is None
+                        else self._escalation_threshold
+                    ),
+                )
+                self._solve_fn = self._adaptive_solver.solve
+            else:
+                A_monolithic = sp.bmat([[As, C_eq], [C_eq.T, Ap]], format="csc")
+                self._solve_fn, self._linear_solver_description = _factor_or_iterative(
+                    A_monolithic, label_prefix="coupled"
+                )
             self._rhs_buf = np.empty(self._ns + self._np, dtype=np.float64)
         elif self._ns > 0:
             assert k_eff_s is not None
             ds_mat = sp.diags(self._scale_s)
-            A_s = (ds_mat @ k_eff_s @ ds_mat).tocsc()
-            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
-                A_s, label_prefix="solid"
-            )
+            A_s = (ds_mat @ k_eff_s @ ds_mat).tocsr()
+            if use_adaptive:
+                from wavesimfem.implicit_precond import (
+                    ESCALATION_ITER_THRESHOLD,
+                    AdaptiveImplicitLinearSolver,
+                )
+
+                self._adaptive_solver = AdaptiveImplicitLinearSolver(
+                    As=A_s,
+                    Ap=None,
+                    C_eq=None,
+                    dim=self._dim,
+                    free_s_idx=free_s_idx,
+                    solver_mode=self._implicit_solver,
+                    precond_mode=self._implicit_precond,
+                    tol=self._implicit_tol,
+                    device=self._device,
+                    escalation_threshold=(
+                        ESCALATION_ITER_THRESHOLD
+                        if self._escalation_threshold is None
+                        else self._escalation_threshold
+                    ),
+                )
+                self._solve_fn = self._adaptive_solver.solve
+            else:
+                self._solve_fn, self._linear_solver_description = _factor_or_iterative(
+                    A_s.tocsc(), label_prefix="solid"
+                )
             self._rhs_buf = np.empty(self._ns, dtype=np.float64)
         else:
             assert k_eff_p is not None
             dp_mat = sp.diags(self._scale_p)
-            A_p = (dp_mat @ k_eff_p @ dp_mat).tocsc()
-            self._solve_fn, self.linear_solver_description = _factor_or_iterative(
-                A_p, label_prefix="fluid"
-            )
+            A_p = (dp_mat @ k_eff_p @ dp_mat).tocsr()
+            if use_adaptive:
+                from wavesimfem.implicit_precond import (
+                    ESCALATION_ITER_THRESHOLD,
+                    AdaptiveImplicitLinearSolver,
+                )
+
+                self._adaptive_solver = AdaptiveImplicitLinearSolver(
+                    As=None,
+                    Ap=A_p,
+                    C_eq=None,
+                    dim=self._dim,
+                    free_s_idx=None,
+                    solver_mode=self._implicit_solver,
+                    precond_mode=self._implicit_precond,
+                    tol=self._implicit_tol,
+                    device=self._device,
+                    escalation_threshold=(
+                        ESCALATION_ITER_THRESHOLD
+                        if self._escalation_threshold is None
+                        else self._escalation_threshold
+                    ),
+                )
+                self._solve_fn = self._adaptive_solver.solve
+            else:
+                self._solve_fn, self._linear_solver_description = _factor_or_iterative(
+                    A_p.tocsc(), label_prefix="fluid"
+                )
             self._rhs_buf = np.empty(self._np, dtype=np.float64)
+
+    @property
+    def linear_solver_description(self) -> str:
+        """Current active linear solver description (reflects runtime escalation)."""
+        if self._adaptive_solver is not None:
+            return self._adaptive_solver.description
+        return self._linear_solver_description
 
     def step(self, t: float, dt: float | None = None) -> None:
         """Advance state from ``t`` to ``t + dt`` by one Newmark-beta or Generalized-alpha step."""
@@ -489,8 +619,9 @@ def _sample_sensors_implicit(
     p_pres_scale: float,
     i_pres_scale: float,
 ) -> list[np.ndarray]:
-    """Evaluate configured sensor observable from ``stepper``."""
+    """Evaluate configured 2D or 3D sensor observable from ``stepper``."""
     obs = ops.model.observable
+    dim = int(getattr(ops, "dim", getattr(ops.model, "dim", 2)))
     n_sensors = len(ops.model.sensor_x)
     if obs == "pressure":
         if n_sensors == 0:
@@ -502,7 +633,7 @@ def _sample_sensors_implicit(
         return [vals]
     if obs == "particle_velocity":
         if n_sensors == 0:
-            return [np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)]
+            return [np.empty(0, dtype=np.float64) for _ in range(dim)]
         assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
         vx = np.asarray(ops.S_pvel_x @ stepper.pressure_integral, dtype=np.float64)
         vy = np.asarray(ops.S_pvel_y @ stepper.pressure_integral, dtype=np.float64)
@@ -510,15 +641,21 @@ def _sample_sensors_implicit(
             assert ops.sens_pres_grad_y is not None
             vx = vx + i_pres_scale * ops.sens_pres_grad_x
             vy = vy + i_pres_scale * ops.sens_pres_grad_y
+        if dim == 3:
+            assert ops.S_pvel_z is not None
+            vz = np.asarray(ops.S_pvel_z @ stepper.pressure_integral, dtype=np.float64)
+            if ops.sens_pres_grad_z is not None and i_pres_scale != 0.0:
+                vz = vz + i_pres_scale * ops.sens_pres_grad_z
+            return [vx, vy, vz]
         return [vx, vy]
     # displacement or velocity
     if n_sensors == 0:
-        return [np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)]
+        return [np.empty(0, dtype=np.float64) for _ in range(dim)]
     S_op = ops.S_disp if obs == "displacement" else ops.S_vel
     assert S_op is not None
     vec = stepper.u if obs == "displacement" else stepper.v
     vals = np.asarray(S_op @ vec, dtype=np.float64)
-    return [vals[0::2], vals[1::2]]
+    return [vals[c::dim] for c in range(dim)]
 
 
 def solve_implicit(
@@ -528,9 +665,11 @@ def solve_implicit(
     history_store: HistoryStore | None = None,
     quiet: bool = False,
     vtk_writer: Any | None = None,
+    device: Any | None = None,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
-    """Solve a :class:`StructuredWaveModel` using pure-SciPy consistent-mass Newmark-beta."""
+    """Solve a 2D or 3D wave model using consistent-mass Newmark-beta or Generalized-alpha."""
     cfg = model.cfg
+    dim = int(getattr(model, "dim", cfg.get("dimension", 2)))
     beta_val = float(cfg["beta_val"])
     gamma_val = float(cfg["gamma_val"])
     rho_inf_cfg = cfg.get("rho_inf")
@@ -544,20 +683,33 @@ def solve_implicit(
     if ops is not None:
         sparse_ops = ops
     elif getattr(model, "is_unstructured", False):
-        from wavesimfem.unstructured_ops import assemble_unstructured_operators
+        if dim == 3:
+            from wavesimfem.unstructured_ops_3d import assemble_unstructured_operators_3d
 
-        sparse_ops = assemble_unstructured_operators(model)  # type: ignore[arg-type]
+            sparse_ops = assemble_unstructured_operators_3d(model)  # type: ignore[arg-type]
+        else:
+            from wavesimfem.unstructured_ops import assemble_unstructured_operators
+
+            sparse_ops = assemble_unstructured_operators(model)  # type: ignore[arg-type]
     else:
         sparse_ops = assemble_sparse_operators(model)
     stepper = ImplicitNewmarkStepper(
-        sparse_ops, dt_val, beta=beta_val, gamma=gamma_val, rho_inf=rho_inf
+        sparse_ops,
+        dt_val,
+        beta=beta_val,
+        gamma=gamma_val,
+        rho_inf=rho_inf,
+        implicit_solver=cfg.get("implicit_solver", "auto"),
+        implicit_precond=cfg.get("implicit_precond", "auto"),
+        implicit_tol=cfg.get("implicit_tol", 1e-10),
+        device=device,
     )
     setup_seconds = pytime.perf_counter() - t_setup
 
     record_energy = bool(cfg.get("record_energy", True))
     n_samples = n_steps // stride + 1
     times = np.arange(n_samples, dtype=np.float64) * (stride * dt_val)
-    ncomp = 1 if model.observable == "pressure" else 2
+    ncomp = 1 if model.observable == "pressure" else dim
     n_sensors = len(model.sensor_x)
     alloc = history_store.zeros if history_store is not None else np.zeros
     histories = [alloc((n_samples, n_sensors), dtype=np.float64) for _ in range(ncomp)]
@@ -578,25 +730,48 @@ def solve_implicit(
         if vtk_writer is None:
             return
         is_unstruct = bool(getattr(model, "is_unstructured", False))
-        u1 = u2 = v1 = v2 = None
+        u1 = u2 = u3 = v1 = v2 = v3 = None
         if model.Ny_s > 0:
-            if is_unstruct:
-                u_full = np.zeros(model.n_solid_all_dofs, dtype=np.float64)
-                v_full = np.zeros(model.n_solid_all_dofs, dtype=np.float64)
+            if is_unstruct or hasattr(model, "free_s_idx"):
+                n_all_s = int(getattr(model, "n_solid_all_dofs", len(stepper.u)))
+                u_full = np.zeros(n_all_s, dtype=np.float64)
+                v_full = np.zeros(n_all_s, dtype=np.float64)
                 u_full[model.free_s_idx] = stepper.u
                 v_full[model.free_s_idx] = stepper.v
-                u1, u2 = u_full[0::2], u_full[1::2]
-                v1, v2 = v_full[0::2], v_full[1::2]
             else:
-                u1 = stepper.u[0::2].reshape(model.Ny_s, model.Nx)
-                u2 = stepper.u[1::2].reshape(model.Ny_s, model.Nx)
-                v1 = stepper.v[0::2].reshape(model.Ny_s, model.Nx)
-                v2 = stepper.v[1::2].reshape(model.Ny_s, model.Nx)
+                u_full, v_full = stepper.u, stepper.v
+            if is_unstruct:
+                u1, u2 = u_full[0::dim], u_full[1::dim]
+                v1, v2 = v_full[0::dim], v_full[1::dim]
+                if dim == 3:
+                    u3, v3 = u_full[2::3], v_full[2::3]
+            elif dim == 3:
+                shape_s = (model.Ny_s, model.Nz, model.Nx)  # type: ignore[attr-defined]
+                u1 = u_full[0::3].reshape(shape_s)
+                u2 = u_full[1::3].reshape(shape_s)
+                u3 = u_full[2::3].reshape(shape_s)
+                v1 = v_full[0::3].reshape(shape_s)
+                v2 = v_full[1::3].reshape(shape_s)
+                v3 = v_full[2::3].reshape(shape_s)
+            else:
+                u1 = u_full[0::2].reshape(model.Ny_s, model.Nx)
+                u2 = u_full[1::2].reshape(model.Ny_s, model.Nx)
+                v1 = v_full[0::2].reshape(model.Ny_s, model.Nx)
+                v2 = v_full[1::2].reshape(model.Ny_s, model.Nx)
         p_grid = None
         if model.Ny_f > 0:
             p_raw = stepper.full_fluid_fields(p_scale, 0.0)[0]
-            p_grid = p_raw if is_unstruct else p_raw.reshape(model.Ny_f, model.Nx)
-        vtk_writer.write_step(step_idx, t_now, u1=u1, u2=u2, v1=v1, v2=v2, p=p_grid)
+            if is_unstruct:
+                p_grid = p_raw
+            elif dim == 3:
+                p_grid = p_raw.reshape(model.Ny_f, model.Nz, model.Nx)  # type: ignore[attr-defined]
+            else:
+                p_grid = p_raw.reshape(model.Ny_f, model.Nx)
+        kw: dict[str, Any] = {"u1": u1, "u2": u2, "v1": v1, "v2": v2, "p": p_grid}
+        if dim == 3:
+            kw["u3"] = u3
+            kw["v3"] = v3
+        vtk_writer.write_step(step_idx, t_now, **kw)
 
     if not quiet:
         periods = 1.0 / (dt_val * model.layout.mesh_frequency)
@@ -664,16 +839,23 @@ def solve_implicit(
     if not all(all_finite_history(h) for h in histories) or not np.isfinite(fluid_energy).all():
         raise FloatingPointError("Non-finite implicit Newmark sensor histories")
 
+    final_desc = stepper.linear_solver_description
+    active_dev = (
+        stepper._adaptive_solver.active_device if stepper._adaptive_solver is not None else "cpu"
+    )
     runtime: dict[str, Any] = {
         "integrator": "Generalized-alpha" if rho_inf is not None else "Newmark",
-        "engine": "scipy",
-        "device": "cpu",
+        "engine": "cupy" if active_dev != "cpu" else "scipy",
+        "device": active_dev,
         "precision": "float64",
-        "linear_solver": stepper.linear_solver_description,
+        "linear_solver": final_desc,
         "sample_stride": stride,
         "record_energy": record_energy,
         "dt_limit": None,
     }
+    if stepper._adaptive_solver is not None and stepper._adaptive_solver._mode != "direct":
+        runtime["mean_krylov_iters"] = float(stepper._adaptive_solver.mean_iterations)
+        runtime["escalated"] = bool(stepper._adaptive_solver._escalated)
     if rho_inf is not None:
         runtime["rho_inf"] = rho_inf
     return package_solve_result(

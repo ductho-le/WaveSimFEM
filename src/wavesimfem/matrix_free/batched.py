@@ -35,6 +35,10 @@ from wavesimfem.matrix_free.model import (
     _precompute_source_table,
     build_matrix_free_model,
 )
+from wavesimfem.matrix_free.model_3d import (
+    StructuredWaveModel3D,
+    build_matrix_free_model_3d,
+)
 from wavesimfem.matrix_free.runner import _resolve_mf_device, solve_matrix_free
 from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.reporting import warn
@@ -1758,9 +1762,10 @@ def run_batched_sweep(
     dev = _resolve_mf_device({"device": "auto"}, device, quiet=quiet)
 
     # Resolve configs & build lightweight pure-NumPy models first
-    built_models: list[StructuredWaveModel] = []
+    built_models: list[StructuredWaveModel | StructuredWaveModel3D] = []
     build_times: list[float] = []
     run_opts: list[tuple[str, str, str, bool, bool]] = []
+    has_3d = False
     for raw in configs:
         merged = flatten_config(raw)
         if str(merged.get("solver_type", "explicit")).lower().strip() != "explicit":
@@ -1792,7 +1797,13 @@ def run_batched_sweep(
                 "use run_simulation() or solve_matrix_free(..., vtk_writer=...) for VTK export."
             )
         t0 = pytime.perf_counter()
-        model = build_matrix_free_model(resolved)
+        if int(resolved.get("dimension", 2)) == 3:
+            has_3d = True
+            model: StructuredWaveModel | StructuredWaveModel3D = build_matrix_free_model_3d(
+                resolved
+            )
+        else:
+            model = build_matrix_free_model(resolved)
         build_times.append(pytime.perf_counter() - t0)
         built_models.append(model)
         prec_i = str(resolved.get("precision", "double"))
@@ -1802,8 +1813,8 @@ def run_batched_sweep(
         cg_i = bool(resolved.get("cuda_graphs", True))
         run_opts.append((prec_i, integ_i, sb_i, rec_e_i, cg_i))
 
-    # Sequential path for CPU or explicit batch_size == 1 or single config
-    if (not dev.is_gpu) or bs_mode == 1 or len(configs) == 1:
+    # Sequential path for CPU, explicit batch_size == 1, single config, or 3D (reuses compiled 3D CUDA modules with zero VRAM multiplication)
+    if (not dev.is_gpu) or bs_mode == 1 or len(configs) == 1 or has_3d:
         results_seq: list[MatrixFreeSolveResult | MatrixFreeAcousticResult] = []
         for model, build_s in zip(built_models, build_times, strict=True):
             res = solve_matrix_free(model, device=dev, quiet=quiet)

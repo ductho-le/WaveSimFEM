@@ -21,6 +21,7 @@ from wavesimfem.numerics import (
 
 if TYPE_CHECKING:
     from wavesimfem.matrix_free.model import StructuredWaveModel
+    from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D
     from wavesimfem.sparse_ops import SparseWaveOperators
 
 __all__ = [
@@ -174,17 +175,17 @@ def _adjacency_pattern(mat_a: sp.csr_matrix, mat_b: sp.csr_matrix) -> sp.csr_mat
     """Symmetric binary CSR adjacency graph of ``|mat_a| + |mat_b|``."""
     n = mat_a.shape[0]
     if n == 0:
-        return sp.csr_matrix((0, 0), dtype=np.int8)
+        return sp.csr_matrix((0, 0), dtype=np.int32)
     parts = []
     for m in (mat_a, mat_b):
         if m.nnz > 0:
             pat = sp.csr_matrix(
-                (np.ones(m.nnz, dtype=np.int8), m.indices.copy(), m.indptr.copy()),
+                (np.ones(m.nnz, dtype=np.int32), m.indices.copy(), m.indptr.copy()),
                 shape=(n, n),
             )
             parts.append(pat)
     if not parts:
-        return sp.csr_matrix((n, n), dtype=np.int8)
+        return sp.csr_matrix((n, n), dtype=np.int32)
     adj = parts[0] if len(parts) == 1 else (parts[0] + parts[1]).tocsr()
     adj = (adj + adj.T).tocsr()
     adj.data[:] = 1
@@ -198,7 +199,7 @@ def _expand_hops(adj: sp.csr_matrix, mask: np.ndarray, hops: int) -> np.ndarray:
     if cur.size == 0 or adj.nnz == 0 or not np.any(cur):
         return cur
     for _ in range(hops):
-        nxt = cur | ((adj @ cur.astype(np.int8)) > 0)
+        nxt = cur | ((adj @ cur.astype(np.int32)) > 0)
         if np.array_equal(nxt, cur):
             break
         cur = nxt
@@ -353,11 +354,11 @@ def build_lts_partition(
     adj_p = _adjacency_pattern(ops.K_p, ops.D_p)
     c_pat = (
         sp.csr_matrix(
-            (np.ones(ops.C.nnz, dtype=np.int8), ops.C.indices.copy(), ops.C.indptr.copy()),
+            (np.ones(ops.C.nnz, dtype=np.int32), ops.C.indices.copy(), ops.C.indptr.copy()),
             shape=(ns, np_),
         )
         if ops.C.nnz > 0
-        else sp.csr_matrix((ns, np_), dtype=np.int8)
+        else sp.csr_matrix((ns, np_), dtype=np.int32)
     )
     ct_pat = c_pat.T.tocsr()
 
@@ -382,18 +383,19 @@ def build_lts_partition(
             return None
 
         # Close interfaces + source support + 4-hop slow buffer until no C edge touches F/H cut
+        closed = False
         for _ in range(4):
             # Interface closure: pull touched C edges + 2 fluid hops into F0
             if c_pat.nnz > 0:
                 if np.any(f0_s):
-                    iface_p = (ct_pat @ f0_s.astype(np.int8)) > 0
+                    iface_p = (ct_pat @ f0_s.astype(np.int32)) > 0
                     if np.any(iface_p):
                         f0_p = f0_p | _expand_hops(adj_p, iface_p, 2)
                 if np.any(f0_p):
-                    iface_s = (c_pat @ f0_p.astype(np.int8)) > 0
+                    iface_s = (c_pat @ f0_p.astype(np.int32)) > 0
                     if np.any(iface_s):
                         f0_s = f0_s | iface_s
-                        iface_p2 = (ct_pat @ iface_s.astype(np.int8)) > 0
+                        iface_p2 = (ct_pat @ iface_s.astype(np.int32)) > 0
                         f0_p = f0_p | _expand_hops(adj_p, iface_p2, 2)
 
             # Source closure: pull localized source DOFs within 3 hops of F0 into F0
@@ -413,15 +415,18 @@ def build_lts_partition(
 
             # Check whether 4-hop buffer or C/F boundary crosses any C edge
             if c_pat.nnz > 0:
-                cross_p = ((ct_pat @ hop4_s.astype(np.int8)) > 0) & (~f0_p)
-                cross_s = ((c_pat @ hop4_p.astype(np.int8)) > 0) & (~f0_s)
+                cross_p = ((ct_pat @ hop4_s.astype(np.int32)) > 0) & (~f0_p)
+                cross_s = ((c_pat @ hop4_p.astype(np.int32)) > 0) & (~f0_s)
                 if np.any(cross_p) or np.any(cross_s):
                     if np.any(cross_s):
                         f0_s = f0_s | cross_s
                     if np.any(cross_p):
                         f0_p = f0_p | _expand_hops(adj_p, cross_p, 2)
                     continue
+            closed = True
             break
+        if not closed:
+            return None
 
         c_s = ~hop4_s
         c_p = ~hop4_p
@@ -545,11 +550,11 @@ def build_lts_partition(
 
 
 def _fluid_cell_row_bounds(
-    model: StructuredWaveModel,
+    model: StructuredWaveModel | StructuredWaveModel3D,
     *,
     certified: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return per-fluid-cell-row ``(bk_cell, bd_cell)`` certified spectral upper bounds."""
+    """Return per-fluid-cell-row ``(bk_cell, bd_cell)`` certified spectral upper bounds (2D & 3D)."""
     from wavesimfem.materials import _element_integrands
     from wavesimfem.matrix_free.model import _ref_1d_basis
 
@@ -559,14 +564,20 @@ def _fluid_cell_row_bounds(
     if ny_c == 0 or model.n_fluid_dofs == 0:
         return bk, bd
 
+    is_3d = int(getattr(model, "dim", 2)) == 3
     deg = model.degree
     hx = model.hx
     _, gll, m1, k1, _ = _ref_1d_basis(deg, model.quadrature)
-    lateral = int(np.any(model.col_has_gx))
+    lateral = int(np.any(model.col_has_gx)) + (int(np.any(model.col_has_gz)) if is_3d else 0)
 
-    # Reference 1D row-sum upper factors for Gershgorin fallback
+    # Reference 1D scaled stiffness eigenvalue & row-sum upper factors
     m1_abs = float(np.max(np.sum(np.abs(m1), axis=1) / gll))
     k1_abs = float(np.max(np.sum(np.abs(k1), axis=1) / gll))
+    lam1d_gll = 0.0
+    if is_3d:
+        inv_sg = 1.0 / np.sqrt(gll)
+        k1_s = (k1 * inv_sg[:, None]) * inv_sg[None, :]
+        lam1d_gll = float(np.linalg.eigvalsh(0.5 * (k1_s + k1_s.T))[-1])
 
     for rs in model.regions:
         if not rs.is_fluid:
@@ -578,7 +589,14 @@ def _fluid_cell_row_bounds(
         c_f = float(reg["c_fluid"])
         c0, c1 = rs.cell_row_start, rs.cell_row_end
 
-        if certified:
+        if is_3d:
+            hz = float(model.hz)  # type: ignore[union-attr]
+            inv_h2 = 1.0 / (hx * hx) + 1.0 / (hy * hy) + 1.0 / (hz * hz)
+            if certified:
+                k_loc = (c_f * c_f) * lam1d_gll * inv_h2 * (1.0 + 1e-12)
+            else:
+                k_loc = (c_f * c_f) * k1_abs * inv_h2
+        elif certified:
             w, _, B_full = _element_integrands(hx, hy, deg, quadrature=model.quadrature)
             m = hx * hy * np.outer(gll, gll).ravel() * inv_K
             B = np.stack((B_full[:, 0, 0::2], B_full[:, 1, 1::2]), axis=1)
@@ -593,42 +611,55 @@ def _fluid_cell_row_bounds(
         for ey in range(c0, c1):
             axes = lateral + int(bool(model.f_cell_has_gy[ey]))
             d_loc = axes * (model.alpha_sp + model.beta_sp * k_loc)
-            side = bool(model.rad_left[ey] != 0.0 or model.rad_right[ey] != 0.0)
             ybase = int(model.f_cell_node_base[ey])
-            end = bool(np.any(model.rad_horiz[ybase : ybase + deg + 1] != 0.0))
-            d_loc += c_f * (side / hx + end / hy) / gll[0]
+            if is_3d:
+                sl = slice(ybase, ybase + deg + 1)
+                rad_tot = (
+                    model.rad_y_diag[sl]  # type: ignore[union-attr]
+                    + model.rad_left_diag[sl]  # type: ignore[union-attr]
+                    + model.rad_right_diag[sl]  # type: ignore[union-attr]
+                    + model.rad_back_diag[sl]  # type: ignore[union-attr]
+                    + model.rad_front_diag[sl]  # type: ignore[union-attr]
+                )
+                d_loc += float(np.max(rad_tot))
+            else:
+                side = bool(model.rad_left[ey] != 0.0 or model.rad_right[ey] != 0.0)  # type: ignore[union-attr]
+                end = bool(np.any(model.rad_horiz[ybase : ybase + deg + 1] != 0.0))  # type: ignore[union-attr]
+                d_loc += c_f * (side / hx + end / hy) / gll[0]
             bd[ey] = d_loc
 
     return bk, bd
 
 
 def build_slab_lts_partition(
-    model: StructuredWaveModel,
+    model: StructuredWaveModel | StructuredWaveModel3D,
     bounds: Mapping[str, float],
     subcycling: str | int,
     *,
     step_bound: str = "gershgorin",
 ) -> SlabLTSPartition | None:
-    """Build a certified horizontal-slab 2-level LTS partition for coupled layered models."""
+    """Build a certified horizontal-slab 2-level LTS partition for 2D or 3D coupled layered models."""
     if subcycling == "off" or not model.field_layout or model.Ny_f == 0 or model.Ny_s == 0:
         return None
     omega_all = float(bounds["radius"])
     if not math.isfinite(omega_all) or omega_all <= 0.0:
         return None
 
+    is_3d = int(getattr(model, "dim", 2)) == 3
     deg = model.degree
     certified = step_bound == "certified"
     bk_cell, bd_cell = _fluid_cell_row_bounds(model, certified=certified)
     omega_cell = np.sqrt(np.maximum(0.0, bk_cell)) + np.maximum(0.0, bd_cell)
 
     # Identify fluid interface rows and active fluid forcing rows
-    iface_f_rows = {int(f_row) for _, _, f_row, _ in model.interfaces}
+    iface_f_rows = {int(it[2]) for it in model.interfaces}
     f_src_rows = np.zeros(model.Ny_f, dtype=bool)
     for arr in (model.load_p0, model.load_dp, model.pres_field):
         if arr is not None:
             amax = float(np.max(np.abs(arr), initial=0.0))
             if amax > 0.0:
-                f_src_rows |= np.any(np.abs(arr) > 1e-14 * amax, axis=1)
+                reduce_axes = (1, 2) if arr.ndim == 3 else 1
+                f_src_rows |= np.any(np.abs(arr) > 1e-14 * amax, axis=reduce_axes)
 
     n_total_rows = model.Ny_s + model.Ny_f
     min_fine_cells = 6  # 2 interface fluid cell layers + 4 slow buffer cell layers
@@ -753,9 +784,10 @@ def build_slab_lts_partition(
         else:
             p_cands = (int(p_forced),)
 
-        # Solid rows carry 2 components (u1, u2) + heavier stencil (~2x fluid row cost)
-        w_total = 2 * model.Ny_s + model.Ny_f
-        w_fine = 2 * model.Ny_s + n_fine_fluid_rows + len(cuts)
+        # Solid rows carry 2 (2D) or 3 (3D) displacement components + heavier stencil
+        solid_w = 3 if is_3d else 2
+        w_total = solid_w * model.Ny_s + model.Ny_f
+        w_fine = solid_w * model.Ny_s + n_fine_fluid_rows + len(cuts)
         dt_fine_lim = RK4_STABILITY_RADIUS / omega_all
         p_use = p_cands[0]
         dt_c_lim = 0.0

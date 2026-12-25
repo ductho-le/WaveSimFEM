@@ -922,6 +922,10 @@ def build_matrix_free_model(
 ) -> StructuredWaveModel:
     """Construct a :class:`StructuredWaveModel` directly from resolved config in pure NumPy."""
     cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    if int(cfg_dict.get("dimension", 2)) != 2:
+        raise ValueError(
+            "build_matrix_free_model supports 2D models only; use build_matrix_free_model_3d"
+        )
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
         raise ValueError("engine='matrix_free' supports structured layered meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)

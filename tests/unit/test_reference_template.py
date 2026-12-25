@@ -17,6 +17,14 @@ def test_reference_template_covers_active_parameters():
     # Mutually exclusive structure blocks and legacy plot aliases are documented
     # as commented alternatives rather than activated in the runnable plate case.
     alternatives = {
+        "solver": {
+            "implicit_solver",
+            "implicit_precond",
+            "implicit_tol",
+            "mpi_grid",
+            "cuda_aware_mpi",
+        },
+        "geometry": {"sensing_width", "absorb_width"},
         "structure": {
             "layers",
             "halfspace",
@@ -34,10 +42,14 @@ def test_reference_template_covers_active_parameters():
             "source_orientation",
             "source_center",
             "spatial_profile",
+            "source_fz",
+            "source_z",
+            "piston_radius",
         },
         "mesh": {
             "source",
             "file",
+            "nz",
             "element_type",
             "lumping",
             "cad_units",
@@ -47,10 +59,12 @@ def test_reference_template_covers_active_parameters():
             "save_mesh",
             "region_surfaces",
             "boundary_curves",
+            "region_volumes",
+            "boundary_surfaces",
         },
-        "sensors": {"points", "layout"},
+        "sensors": {"points", "layout", "sensor_z"},
         "postprocess": {"f_min_disp_MHz", "f_max_disp_MHz", "k_min_disp", "k_max_disp"},
-        "output": {"write_vtx"},
+        "output": {"write_vtx", "vtk_mode", "vtk_slices"},
     }
     text = TEMPLATE.read_text(encoding="utf-8")
     for section, keys in SECTION_KEYS.items():

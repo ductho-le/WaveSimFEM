@@ -1,4 +1,4 @@
-"""Pure-NumPy geometry, material-region, defect, sponge, and sensor specs for irregular 2D domains.
+"""Pure-NumPy geometry, material-region, defect, sponge, and sensor specs for irregular 2D/3D domains.
 
 This module intentionally has zero Gmsh or GPU imports so configuration
 validation, ``--dry-run`` checks, and unit tests remain lightweight and fast.
@@ -14,20 +14,69 @@ import numpy as np
 
 MESH_SOURCES = ("layered", "msh", "cad", "parametric_defect")
 ELEMENT_TYPES = ("quad", "triangle")
+ELEMENT_TYPES_3D = ("tet", "hex")
 LUMPING_MODES = ("auto", "gll", "row_sum", "hrz", "cjt")
 SOLID_BC_KINDS = ("free", "fixed", "roller_x", "roller_y")
+SOLID_BC_KINDS_3D = ("free", "fixed", "roller_x", "roller_y", "roller_z", "periodic")
 FLUID_BC_KINDS = ("rigid", "pressure_release", "radiation")
+FLUID_BC_KINDS_3D = ("rigid", "pressure_release", "radiation", "periodic")
 SPONGE_TYPES = ("none", "box", "radial", "regions")
+SPONGE_TYPES_3D = ("none", "box", "radial", "spherical", "cylindrical", "regions")
 PARAMETRIC_GEOMETRIES = ("cylinder_in_fluid", "plate_with_defect", "irregular_cavity")
+PARAMETRIC_GEOMETRIES_3D = ("sphere_in_fluid", "plate_with_defect_3d", "irregular_cavity_3d")
+
+_PARAMETRIC_ALLOWED_KEYS: dict[str, frozenset[str]] = {
+    "sphere_in_fluid": frozenset(
+        {
+            "geometry",
+            "radius_sphere",
+            "radius_outer",
+            "radius_inner_sponge",
+            "center",
+            "h_sphere",
+            "h_fluid",
+            "h_mesh",
+            "h_outer",
+        }
+    ),
+    "plate_with_defect_3d": frozenset(
+        {"geometry", "length", "thickness", "width", "h_mesh", "h_defect", "defect"}
+    ),
+    "irregular_cavity_3d": frozenset(
+        {"geometry", "width", "height", "depth", "interface_amplitude", "h_mesh"}
+    ),
+    "cylinder_in_fluid": frozenset(
+        {
+            "geometry",
+            "radius_cylinder",
+            "radius_outer",
+            "radius_inner_sponge",
+            "center",
+            "h_cylinder",
+            "h_fluid",
+            "h_mesh",
+            "h_outer",
+        }
+    ),
+    "plate_with_defect": frozenset(
+        {"geometry", "length", "thickness", "h_mesh", "h_defect", "defect"}
+    ),
+    "irregular_cavity": frozenset({"geometry", "width", "height", "interface_amplitude", "h_mesh"}),
+}
 
 __all__ = [
     "ELEMENT_TYPES",
+    "ELEMENT_TYPES_3D",
     "FLUID_BC_KINDS",
+    "FLUID_BC_KINDS_3D",
     "LUMPING_MODES",
     "MESH_SOURCES",
     "PARAMETRIC_GEOMETRIES",
+    "PARAMETRIC_GEOMETRIES_3D",
     "SOLID_BC_KINDS",
+    "SOLID_BC_KINDS_3D",
     "SPONGE_TYPES",
+    "SPONGE_TYPES_3D",
     "BoundarySpec",
     "CrackSpec",
     "IrregularGeometrySpec",
@@ -42,7 +91,7 @@ __all__ = [
 
 @dataclass(frozen=True)
 class PhysicalRegionSpec:
-    """Mapping from one 2D Gmsh Physical Group to a normalized WaveSimFEM material."""
+    """Mapping from one 2D or 3D Gmsh Physical Group to a normalized WaveSimFEM material."""
 
     name: str
     material: dict[str, Any]
@@ -51,7 +100,7 @@ class PhysicalRegionSpec:
 
 @dataclass(frozen=True)
 class BoundarySpec:
-    """Boundary condition bound to a named 1D Physical Group."""
+    """Boundary condition bound to a named boundary Physical Group (1D in 2D, 2D in 3D)."""
 
     physical_group: str
     kind: str
@@ -60,53 +109,68 @@ class BoundarySpec:
 
 @dataclass(frozen=True)
 class CrackSpec:
-    """Zero-thickness slit crack or delamination split via Gmsh ``Plugin(Crack)``."""
+    """Zero-thickness slit crack or planar delamination split via Gmsh ``Plugin(Crack)``."""
 
     name: str
     physical_group: str | None = None
     endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
     open_tips: str = "auto"  # "auto" | "both" | "start" | "end" | "none"
     fluid_bc: str = "rigid"
+    # 3D planar / penny-shaped crack parameters (used when dim == 3)
+    center: tuple[float, float, float] | None = None
+    radius: float | None = None
+    normal: tuple[float, float, float] | None = None
+    polygon: tuple[tuple[float, float, float], ...] | None = None
 
 
 @dataclass(frozen=True)
 class SpongeSpec:
-    """Generalized quintic absorbing layer definition."""
+    """Generalized quintic absorbing layer definition (2D or 3D)."""
 
-    kind: str = "none"  # "none" | "box" | "radial" | "regions"
-    # Box sponge: inner undamped [x_min, x_max] x [y_min, y_max] and per-side widths
-    box_inner: tuple[float, float, float, float] | None = None
-    box_widths: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)  # (L, R, B, T)
-    # Radial sponge: center (cx, cy), inner radius r_in, outer radius r_out
-    radial_center: tuple[float, float] = (0.0, 0.0)
+    kind: str = "none"  # "none" | "box" | "radial" | "spherical" | "cylindrical" | "regions"
+    # Box sponge: 2D (x0, x1, y0, y1) or 3D (x0, x1, y0, y1, z0, z1)
+    box_inner: tuple[float, ...] | None = None
+    box_widths: tuple[float, ...] = (
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    )  # (L, R, B, T) or (L, R, B, T, Back, Front)
+    # Radial / spherical / cylindrical sponge
+    radial_center: tuple[float, ...] = (0.0, 0.0)
     radial_r_in: float = 0.0
     radial_r_out: float = 0.0
-    # Region-based sponge: physical surface names + distance_from physical curve + thickness
+    # Region-based sponge: physical region names + distance_from boundary group + thickness
     region_names: tuple[str, ...] = ()
     distance_from: str | None = None
     region_thickness: float = 0.0
+    cylindrical_axis: tuple[float, float, float] = (0.0, 0.0, 1.0)
+    dim: int = 2
 
 
 @dataclass(frozen=True)
 class SensorLayoutSpec:
-    """2D sensor coordinates and optional polar/line metadata."""
+    """2D or 3D sensor coordinates and optional polar/spherical/grid metadata."""
 
-    coords: np.ndarray  # (N, 2) float64
-    layout: str = "points"  # "points" | "line" | "circle" | "arc"
-    angles: np.ndarray | None = None  # (N,) radians for circle/arc layouts
-    center: tuple[float, float] | None = None
+    coords: np.ndarray  # (N, dim) float64
+    layout: str = "points"  # "points" | "line" | "grid" | "circle" | "arc" | "sphere"
+    angles: np.ndarray | None = None  # (N,) radians (polar theta for circle/arc/sphere)
+    center: tuple[float, ...] | None = None
     radius: float | None = None
     observable: str = "auto"
     region: str | None = None
+    grid_shape: tuple[int, int] | None = None
+    phi: np.ndarray | None = None  # (N,) radians azimuth for 3D sphere layouts
+    dim: int = 2
 
 
 @dataclass(frozen=True)
 class IrregularGeometrySpec:
-    """Validated specification for a non-layered 2D mesh simulation."""
+    """Validated specification for a non-layered 2D or 3D mesh simulation."""
 
     mesh_source: str  # "msh" | "cad" | "parametric_defect"
     mesh_file: str | None
-    element_type: str  # "quad" | "triangle"
+    element_type: str  # 2D: "quad"|"triangle"; 3D: "tet"|"hex"
     degree: int  # 1 | 2
     lumping: str  # "auto" | "gll" | "row_sum" | "hrz" | "cjt"
     cad_units: str  # "M" | "MM" | "CM" | ""
@@ -123,6 +187,9 @@ class IrregularGeometrySpec:
     parametric: dict[str, Any] = field(default_factory=dict)
     region_surfaces: dict[str, tuple[int, ...]] = field(default_factory=dict)
     boundary_curves: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    dim: int = 2
+    region_volumes: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    boundary_surfaces: dict[str, tuple[int, ...]] = field(default_factory=dict)
 
 
 _LENGTH_UNITS = {
@@ -175,6 +242,35 @@ def _as_point2(val: Any, label: str) -> tuple[float, float]:
     return (x, y)
 
 
+def _as_point3(val: Any, label: str) -> tuple[float, float, float]:
+    if isinstance(val, (str, bytes, Mapping)) or np.shape(val) != (3,):
+        raise ValueError(f"{label} must be a 3-element [x, y, z] coordinate triple")
+    x = _parse_length(val[0], f"{label}[0]")
+    y = _parse_length(val[1], f"{label}[1]")
+    z = _parse_length(val[2], f"{label}[2]")
+    return (x, y, z)
+
+
+def _as_unit_vec3(val: Any, label: str) -> tuple[float, float, float]:
+    v = np.asarray(_as_point3(val, label), dtype=np.float64)
+    nrm = float(np.linalg.norm(v))
+    if nrm <= 0.0:
+        raise ValueError(f"{label} must be a non-zero 3D vector")
+    v = v / nrm
+    return (float(v[0]), float(v[1]), float(v[2]))
+
+
+def _orthonormal_basis_from_normal(
+    normal: tuple[float, float, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    n = np.asarray(normal, dtype=np.float64)
+    ref = np.array([1.0, 0.0, 0.0]) if abs(n[0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(n, ref)
+    e1 /= float(np.linalg.norm(e1))
+    e2 = np.cross(n, e1)
+    return e1, e2
+
+
 def validate_mesh_source(value: Any) -> str:
     """Normalize and validate ``mesh.source``."""
     src = str(value if value is not None else "layered").strip().lower().replace("-", "_")
@@ -207,7 +303,8 @@ def _sensor_count(n_pts: Any, label: str) -> int:
 def generate_sensor_coordinates(
     cfg: Mapping[str, Any],
 ) -> SensorLayoutSpec:
-    """Resolve 2D sensor coordinates from ``sensors.points`` or ``sensors.layout``."""
+    """Resolve 2D or 3D sensor coordinates from ``sensors.points`` or ``sensors.layout``."""
+    dim = int(cfg.get("dimension", 2))
     observable = str(cfg.get("sensor_observable", "auto")).strip().lower()
     if observable not in _VALID_OBSERVABLES:
         raise ValueError(
@@ -222,17 +319,21 @@ def generate_sensor_coordinates(
     if points_raw is not None and layout_raw is not None:
         raise ValueError("Specify either sensors.points or sensors.layout")
     if points_raw is not None:
+        parser = _as_point3 if dim == 3 else _as_point2
         pts = np.asarray(
-            [_as_point2(p, f"sensors.points[{i}]") for i, p in enumerate(points_raw)],
+            [parser(p, f"sensors.points[{i}]") for i, p in enumerate(points_raw)],
             dtype=np.float64,
         )
-        if pts.ndim != 2 or pts.shape[1] != 2 or len(pts) == 0:
-            raise ValueError("sensors.points must be a non-empty list of [x, y] pairs")
+        if pts.ndim != 2 or pts.shape[1] != dim or len(pts) == 0:
+            raise ValueError(
+                f"sensors.points must be a non-empty list of {dim}-element coordinate lists"
+            )
         return SensorLayoutSpec(
             coords=pts,
             layout="points",
             observable=observable,
             region=region_str,
+            dim=dim,
         )
 
     if layout_raw is not None:
@@ -243,10 +344,9 @@ def generate_sensor_coordinates(
         if raw_n is None:
             raw_n = cfg.get("n_sensors")
         n_pts = 32 if raw_n is None else raw_n
-        n_pts = _sensor_count(n_pts, "sensors.layout.n_sensors")
 
         if kind in ("circle", "arc"):
-            center = _as_point2(layout_raw.get("center", [0.0, 0.0]), "sensors.layout.center")
+            n_pts = _sensor_count(n_pts, "sensors.layout.n_sensors")
             _require_keys(layout_raw, "sensors.layout", "radius")
             radius = _as_length(layout_raw["radius"], "sensors.layout.radius")
             start_deg = float(layout_raw.get("start_deg", 0.0))
@@ -259,6 +359,29 @@ def generate_sensor_coordinates(
                 )
             else:
                 angles = np.deg2rad(np.linspace(start_deg, end_deg, n_pts, dtype=np.float64))
+            if dim == 3:
+                center3 = _as_point3(
+                    layout_raw.get("center", [0.0, 0.0, 0.0]), "sensors.layout.center"
+                )
+                normal = _as_unit_vec3(
+                    layout_raw.get("normal", [0.0, 0.0, 1.0]), "sensors.layout.normal"
+                )
+                e1, e2 = _orthonormal_basis_from_normal(normal)
+                c_vec = np.asarray(center3, dtype=np.float64)
+                coords = c_vec[None, :] + radius * (
+                    np.cos(angles)[:, None] * e1[None, :] + np.sin(angles)[:, None] * e2[None, :]
+                )
+                return SensorLayoutSpec(
+                    coords=coords,
+                    layout=kind,
+                    angles=angles,
+                    center=center3,
+                    radius=radius,
+                    observable=observable,
+                    region=region_str,
+                    dim=3,
+                )
+            center = _as_point2(layout_raw.get("center", [0.0, 0.0]), "sensors.layout.center")
             coords = np.column_stack(
                 [
                     center[0] + radius * np.cos(angles),
@@ -273,29 +396,100 @@ def generate_sensor_coordinates(
                 radius=radius,
                 observable=observable,
                 region=region_str,
+                dim=2,
             )
 
         if kind == "line":
+            n_pts = _sensor_count(n_pts, "sensors.layout.n_sensors")
             _require_keys(layout_raw, "sensors.layout", "start", "end")
-            start = _as_point2(layout_raw["start"], "sensors.layout.start")
-            end = _as_point2(layout_raw["end"], "sensors.layout.end")
             t = np.linspace(0.0, 1.0, n_pts, dtype=np.float64)
-            coords = np.column_stack(
-                [
-                    start[0] + t * (end[0] - start[0]),
-                    start[1] + t * (end[1] - start[1]),
-                ]
-            )
+            if dim == 3:
+                s3 = np.asarray(_as_point3(layout_raw["start"], "sensors.layout.start"))
+                e3 = np.asarray(_as_point3(layout_raw["end"], "sensors.layout.end"))
+                coords = s3[None, :] + t[:, None] * (e3 - s3)[None, :]
+            else:
+                start = _as_point2(layout_raw["start"], "sensors.layout.start")
+                end = _as_point2(layout_raw["end"], "sensors.layout.end")
+                coords = np.column_stack(
+                    [
+                        start[0] + t * (end[0] - start[0]),
+                        start[1] + t * (end[1] - start[1]),
+                    ]
+                )
             return SensorLayoutSpec(
                 coords=coords,
                 layout="line",
                 observable=observable,
                 region=region_str,
+                dim=dim,
             )
 
-        raise ValueError(
-            f"Unknown sensors.layout.type {kind!r}; choose from ('line', 'circle', 'arc')"
+        if kind == "grid":
+            if dim != 3:
+                raise ValueError("sensors.layout.type='grid' requires geometry.dimension=3")
+            _require_keys(layout_raw, "sensors.layout", "origin", "axis1", "axis2", "n1", "n2")
+            origin = np.asarray(_as_point3(layout_raw["origin"], "sensors.layout.origin"))
+            a1 = np.asarray(_as_point3(layout_raw["axis1"], "sensors.layout.axis1"))
+            a2 = np.asarray(_as_point3(layout_raw["axis2"], "sensors.layout.axis2"))
+            n1 = _sensor_count(layout_raw["n1"], "sensors.layout.n1")
+            n2 = _sensor_count(layout_raw["n2"], "sensors.layout.n2")
+            u = np.linspace(0.0, 1.0, n1, dtype=np.float64) if n1 > 1 else np.array([0.0])
+            v = np.linspace(0.0, 1.0, n2, dtype=np.float64) if n2 > 1 else np.array([0.0])
+            uu, vv = np.meshgrid(u, v, indexing="ij")
+            coords = (
+                origin[None, :]
+                + uu.ravel()[:, None] * a1[None, :]
+                + vv.ravel()[:, None] * a2[None, :]
+            )
+            return SensorLayoutSpec(
+                coords=coords,
+                layout="grid",
+                observable=observable,
+                region=region_str,
+                grid_shape=(n1, n2),
+                dim=3,
+            )
+
+        if kind == "sphere":
+            if dim != 3:
+                raise ValueError("sensors.layout.type='sphere' requires geometry.dimension=3")
+            center3 = _as_point3(layout_raw.get("center", [0.0, 0.0, 0.0]), "sensors.layout.center")
+            _require_keys(layout_raw, "sensors.layout", "radius")
+            radius = _as_length(layout_raw["radius"], "sensors.layout.radius")
+            c_vec = np.asarray(center3, dtype=np.float64)
+            if layout_raw.get("n_fibonacci") is not None:
+                n_fib = _sensor_count(layout_raw["n_fibonacci"], "sensors.layout.n_fibonacci")
+                idx = np.arange(n_fib, dtype=np.float64)
+                cos_th = 1.0 - 2.0 * (idx + 0.5) / float(n_fib)
+                theta = np.arccos(np.clip(cos_th, -1.0, 1.0))
+                phi = np.mod(np.pi * (3.0 - np.sqrt(5.0)) * idx, 2.0 * np.pi)
+            else:
+                n_th = _sensor_count(layout_raw.get("n_theta", 9), "sensors.layout.n_theta")
+                n_ph = _sensor_count(layout_raw.get("n_phi", 16), "sensors.layout.n_phi")
+                th_1d = np.linspace(0.0, np.pi, n_th, dtype=np.float64)
+                ph_1d = np.linspace(0.0, 2.0 * np.pi, n_ph, endpoint=False, dtype=np.float64)
+                th_g, ph_g = np.meshgrid(th_1d, ph_1d, indexing="ij")
+                theta = th_g.ravel()
+                phi = ph_g.ravel()
+            sin_th = np.sin(theta)
+            dirs = np.column_stack([np.cos(theta), sin_th * np.cos(phi), sin_th * np.sin(phi)])
+            coords = c_vec[None, :] + radius * dirs
+            return SensorLayoutSpec(
+                coords=coords,
+                layout="sphere",
+                angles=theta,
+                phi=phi,
+                center=center3,
+                radius=radius,
+                observable=observable,
+                region=region_str,
+                dim=3,
+            )
+
+        valid_layouts = (
+            ("line", "grid", "circle", "arc", "sphere") if dim == 3 else ("line", "circle", "arc")
         )
+        raise ValueError(f"Unknown sensors.layout.type {kind!r}; choose from {valid_layouts}")
 
     # Fallback: construct 1D horizontal sensor line from standard layered keys if provided
     if cfg.get("n_sensors") is not None and cfg.get("sensor_y") is not None:
@@ -307,35 +501,51 @@ def generate_sensor_coordinates(
             raise ValueError("Sensor line requires finite coordinates and positive sensor_pitch")
         xs = sx0 + np.arange(n_sensors, dtype=np.float64) * pitch
         ys = np.full_like(xs, y)
+        if dim == 3:
+            z = float(cfg.get("sensor_z") or 0.0)
+            if not np.isfinite(z):
+                raise ValueError("Sensor line requires finite sensor_z")
+            zs = np.full_like(xs, z)
+            coords = np.column_stack([xs, ys, zs])
+        else:
+            coords = np.column_stack([xs, ys])
         return SensorLayoutSpec(
-            coords=np.column_stack([xs, ys]),
+            coords=coords,
             layout="line",
             observable=observable,
             region=region_str,
+            dim=dim,
         )
 
     return SensorLayoutSpec(
-        coords=np.zeros((0, 2), dtype=np.float64),
+        coords=np.zeros((0, dim), dtype=np.float64),
         layout="points",
         observable=observable,
         region=region_str,
+        dim=dim,
     )
 
 
-def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
+def _parse_sponge_spec(cfg: Mapping[str, Any], *, dim: int = 2) -> SpongeSpec:
     kind = str(cfg.get("absorb_type") or "none").strip().lower()
-    if kind not in SPONGE_TYPES:
-        raise ValueError(f"absorbing_boundaries.type must be one of {SPONGE_TYPES}, got {kind!r}")
+    valid = SPONGE_TYPES_3D if dim == 3 else SPONGE_TYPES
+    if kind not in valid:
+        raise ValueError(f"absorbing_boundaries.type must be one of {valid}, got {kind!r}")
     if kind == "none":
-        return SpongeSpec(kind="none")
-    if kind == "radial":
+        return SpongeSpec(kind="none", dim=dim)
+    if kind in ("radial", "spherical", "cylindrical"):
         rad = cfg.get("absorb_radial")
         if not isinstance(rad, Mapping):
             raise ValueError(
-                "absorbing_boundaries.type='radial' requires absorbing_boundaries.radial "
+                f"absorbing_boundaries.type='{kind}' requires absorbing_boundaries.radial "
                 "with keys 'center', 'r_in', and 'r_out'"
             )
-        center = _as_point2(rad.get("center", [0.0, 0.0]), "absorbing_boundaries.radial.center")
+        if dim == 3:
+            center: tuple[float, ...] = _as_point3(
+                rad.get("center", [0.0, 0.0, 0.0]), "absorbing_boundaries.radial.center"
+            )
+        else:
+            center = _as_point2(rad.get("center", [0.0, 0.0]), "absorbing_boundaries.radial.center")
         _require_keys(rad, "absorbing_boundaries.radial", "r_in", "r_out")
         r_in = _as_length(rad["r_in"], "absorbing_boundaries.radial.r_in", allow_zero=True)
         r_out = _as_length(rad["r_out"], "absorbing_boundaries.radial.r_out")
@@ -343,20 +553,33 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
             raise ValueError(
                 f"absorbing_boundaries.radial requires r_out > r_in (got {r_in} >= {r_out})"
             )
+        axis = (
+            _as_unit_vec3(rad.get("axis", [0.0, 0.0, 1.0]), "absorbing_boundaries.radial.axis")
+            if kind == "cylindrical"
+            else (0.0, 0.0, 1.0)
+        )
+        canonical_kind = "spherical" if (dim == 3 and kind == "radial") else kind
         return SpongeSpec(
-            kind="radial",
+            kind=canonical_kind,
             radial_center=center,
             radial_r_in=r_in,
             radial_r_out=r_out,
+            cylindrical_axis=axis,
+            dim=dim,
         )
     if kind == "box":
         box = cfg.get("absorb_box")
         if not isinstance(box, Mapping):
             raise ValueError(
                 "absorbing_boundaries.type='box' requires absorbing_boundaries.box "
-                "with keys 'x_min', 'x_max', 'y_min', 'y_max' and side widths"
+                "with inner bounds and side widths"
             )
-        _require_keys(box, "absorbing_boundaries.box", "x_min", "x_max", "y_min", "y_max")
+        req = (
+            ("x_min", "x_max", "y_min", "y_max", "z_min", "z_max")
+            if dim == 3
+            else ("x_min", "x_max", "y_min", "y_max")
+        )
+        _require_keys(box, "absorbing_boundaries.box", *req)
         x0 = _parse_length(box["x_min"], "absorbing_boundaries.box.x_min")
         x1 = _parse_length(box["x_max"], "absorbing_boundaries.box.x_max")
         y0 = _parse_length(box["y_min"], "absorbing_boundaries.box.y_min")
@@ -367,10 +590,28 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
         w_r = _as_length(box.get("right", 0.0), "absorbing_boundaries.box.right", allow_zero=True)
         w_b = _as_length(box.get("bottom", 0.0), "absorbing_boundaries.box.bottom", allow_zero=True)
         w_t = _as_length(box.get("top", 0.0), "absorbing_boundaries.box.top", allow_zero=True)
+        if dim == 3:
+            z0 = _parse_length(box["z_min"], "absorbing_boundaries.box.z_min")
+            z1 = _parse_length(box["z_max"], "absorbing_boundaries.box.z_max")
+            if z1 <= z0:
+                raise ValueError("absorbing_boundaries.box requires z_max > z_min")
+            w_bk = _as_length(
+                box.get("back", 0.0), "absorbing_boundaries.box.back", allow_zero=True
+            )
+            w_fr = _as_length(
+                box.get("front", 0.0), "absorbing_boundaries.box.front", allow_zero=True
+            )
+            return SpongeSpec(
+                kind="box",
+                box_inner=(x0, x1, y0, y1, z0, z1),
+                box_widths=(w_l, w_r, w_b, w_t, w_bk, w_fr),
+                dim=3,
+            )
         return SpongeSpec(
             kind="box",
             box_inner=(x0, x1, y0, y1),
             box_widths=(w_l, w_r, w_b, w_t),
+            dim=2,
         )
     # kind == "regions"
     reg = cfg.get("absorb_regions")
@@ -391,10 +632,11 @@ def _parse_sponge_spec(cfg: Mapping[str, Any]) -> SpongeSpec:
         region_names=names,
         distance_from=dist_from,
         region_thickness=thickness,
+        dim=dim,
     )
 
 
-def _parse_cracks(raw_cracks: Any) -> tuple[CrackSpec, ...]:
+def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
     if not raw_cracks:
         return ()
     if isinstance(raw_cracks, (str, bytes, Mapping)):
@@ -407,14 +649,44 @@ def _parse_cracks(raw_cracks: Any) -> tuple[CrackSpec, ...]:
         pg = item.get("physical_group")
         ep_raw = item.get("endpoints")
         endpoints: tuple[tuple[float, float], tuple[float, float]] | None = None
-        if ep_raw is not None:
-            if len(ep_raw) != 2:
-                raise ValueError(f"Crack '{name}' endpoints must be [[x0, y0], [x1, y1]]")
-            p0 = _as_point2(ep_raw[0], f"crack '{name}' start")
-            p1 = _as_point2(ep_raw[1], f"crack '{name}' end")
-            endpoints = (p0, p1)
-        if pg is None and endpoints is None:
-            raise ValueError(f"Crack '{name}' must specify 'physical_group' or 'endpoints'")
+        center3: tuple[float, float, float] | None = None
+        radius3: float | None = None
+        normal3: tuple[float, float, float] | None = None
+        polygon3: tuple[tuple[float, float, float], ...] | None = None
+        if dim == 3:
+            if ep_raw is not None:
+                raise ValueError(
+                    f"3D crack '{name}' uses 'physical_group', 'center'+'radius'+'normal', or 'polygon' (not 2D endpoints)"
+                )
+            if item.get("center") is not None or item.get("radius") is not None:
+                _require_keys(item, f"structure.cracks[{i}]", "center", "radius")
+                center3 = _as_point3(item["center"], f"crack '{name}' center")
+                radius3 = _as_length(item["radius"], f"crack '{name}' radius")
+                normal3 = _as_unit_vec3(
+                    item.get("normal", [0.0, 1.0, 0.0]), f"crack '{name}' normal"
+                )
+            if item.get("polygon") is not None:
+                poly_raw = item["polygon"]
+                if isinstance(poly_raw, (str, bytes, Mapping)) or len(poly_raw) < 3:
+                    raise ValueError(
+                        f"3D crack '{name}' polygon must have at least 3 [x, y, z] vertices"
+                    )
+                polygon3 = tuple(
+                    _as_point3(pt, f"crack '{name}' polygon[{j}]") for j, pt in enumerate(poly_raw)
+                )
+            if pg is None and center3 is None and polygon3 is None:
+                raise ValueError(
+                    f"3D crack '{name}' must specify 'physical_group', 'center'+'radius', or 'polygon'"
+                )
+        else:
+            if ep_raw is not None:
+                if len(ep_raw) != 2:
+                    raise ValueError(f"Crack '{name}' endpoints must be [[x0, y0], [x1, y1]]")
+                p0 = _as_point2(ep_raw[0], f"crack '{name}' start")
+                p1 = _as_point2(ep_raw[1], f"crack '{name}' end")
+                endpoints = (p0, p1)
+            if pg is None and endpoints is None:
+                raise ValueError(f"Crack '{name}' must specify 'physical_group' or 'endpoints'")
         open_tips = str(item.get("open_tips", "auto")).strip().lower()
         if open_tips not in ("auto", "both", "start", "end", "none"):
             raise ValueError(
@@ -430,6 +702,10 @@ def _parse_cracks(raw_cracks: Any) -> tuple[CrackSpec, ...]:
                 endpoints=endpoints,
                 open_tips=open_tips,
                 fluid_bc=fluid_bc,
+                center=center3,
+                radius=radius3,
+                normal=normal3,
+                polygon=polygon3,
             )
         )
     return tuple(specs)
@@ -440,6 +716,7 @@ def parse_irregular_spec(
     regions_normalized: list[dict[str, Any]],
 ) -> IrregularGeometrySpec:
     """Build a validated :class:`IrregularGeometrySpec` from resolved config + material regions."""
+    dim = int(cfg.get("dimension", 2))
     mesh_source = validate_mesh_source(cfg.get("mesh_source", "layered"))
     if mesh_source == "layered":
         raise ValueError("parse_irregular_spec requires mesh_source != 'layered'")
@@ -449,13 +726,27 @@ def parse_irregular_spec(
         raise ValueError(f"mesh.source='{mesh_source}' requires mesh.file pointing to the input")
     mesh_file_str = str(mesh_file) if mesh_file is not None else None
 
-    element_type = str(cfg.get("element_type", "quad")).strip().lower()
-    if element_type not in ELEMENT_TYPES:
-        raise ValueError(f"mesh.element_type must be one of {ELEMENT_TYPES}, got {element_type!r}")
+    raw_elem = str(cfg.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()
+    if dim == 3:
+        elem_aliases = {"tetrahedron": "tet", "tetra": "tet", "hexahedron": "hex"}
+        element_type = elem_aliases.get(raw_elem, raw_elem)
+        if element_type not in ELEMENT_TYPES_3D:
+            raise ValueError(
+                f"3D mesh.element_type must be one of {ELEMENT_TYPES_3D}, got {raw_elem!r}"
+            )
+    else:
+        element_type = raw_elem
+        if element_type not in ELEMENT_TYPES:
+            raise ValueError(
+                f"mesh.element_type must be one of {ELEMENT_TYPES}, got {element_type!r}"
+            )
 
     degree = int(cfg.get("degree", 2))
-    if degree not in (1, 2):
-        raise ValueError(f"Unstructured mesh supports degree 1 or 2, got {degree}")
+    allowed_unstruct_deg = (1, 2, 3, 4) if (dim == 3 and element_type == "hex") else (1, 2)
+    if degree not in allowed_unstruct_deg:
+        raise ValueError(
+            f"Unstructured {dim}D {element_type} mesh supports degree in {allowed_unstruct_deg}, got {degree}"
+        )
 
     lumping = str(cfg.get("lumping", "auto")).strip().lower()
     if lumping not in LUMPING_MODES:
@@ -465,14 +756,19 @@ def parse_irregular_spec(
             "Row-sum mass lumping is invalid on P2 triangles (zero vertex weights); "
             "use mesh.lumping='hrz' (or 'auto')."
         )
-    if element_type == "triangle" and lumping == "gll":
+    if element_type == "tet" and degree == 2 and lumping == "row_sum":
         raise ValueError(
-            "GLL mass lumping applies to quadrilateral elements only; "
-            "use mesh.lumping='hrz', 'cjt' (P2), 'row_sum' (P1), or 'auto' for triangles."
+            "Row-sum mass lumping is invalid on Tet10 tetrahedra (negative vertex weights); "
+            "use mesh.lumping='cjt', 'hrz', or 'auto'."
         )
-    if lumping == "cjt" and not (element_type == "triangle" and degree == 2):
+    if element_type in ("triangle", "tet") and lumping == "gll":
         raise ValueError(
-            "CJT mass lumping requires triangle elements with degree=2 "
+            "GLL mass lumping applies to quad/hex elements only; "
+            f"use mesh.lumping='cjt' (P2), 'hrz', 'row_sum' (P1), or 'auto' for {element_type}."
+        )
+    if lumping == "cjt" and not (element_type in ("triangle", "tet") and degree == 2):
+        raise ValueError(
+            "CJT mass lumping requires triangle (2D) or tet (3D) elements with degree=2 "
             f"(got element_type={element_type!r}, degree={degree})."
         )
 
@@ -514,6 +810,17 @@ def parse_irregular_spec(
 
     region_surfaces = _entity_map("region_surfaces")
     boundary_curves = _entity_map("boundary_curves")
+    region_volumes = _entity_map("region_volumes")
+    boundary_surfaces = _entity_map("boundary_surfaces")
+    if dim == 3 and (region_surfaces or boundary_curves):
+        raise ValueError(
+            "3D CAD uses mesh.region_volumes and mesh.boundary_surfaces "
+            "(not 2D region_surfaces/boundary_curves)"
+        )
+    if dim == 2 and (region_volumes or boundary_surfaces):
+        raise ValueError(
+            "mesh.region_volumes and mesh.boundary_surfaces require geometry.dimension=3"
+        )
 
     region_specs: list[PhysicalRegionSpec] = []
     for reg in regions_normalized:
@@ -532,15 +839,17 @@ def parse_irregular_spec(
     if len(set(explicit_tags)) != len(explicit_tags):
         raise ValueError("Duplicate physical_tag in structure.regions")
 
+    valid_solid_bcs = SOLID_BC_KINDS_3D if dim == 3 else SOLID_BC_KINDS
+    valid_fluid_bcs = FLUID_BC_KINDS_3D if dim == 3 else FLUID_BC_KINDS
     solid_bcs: list[BoundarySpec] = []
     raw_solid_bcs = cfg.get("solid_boundaries") or {}
     if not isinstance(raw_solid_bcs, Mapping):
-        raise ValueError("solid_boundaries must map 1D Physical Group names to boundary kinds")
+        raise ValueError("solid_boundaries must map Physical Group names to boundary kinds")
     for pg_name, kind_raw in raw_solid_bcs.items():
         kind = str(kind_raw).strip().lower()
-        if kind not in SOLID_BC_KINDS:
+        if kind not in valid_solid_bcs:
             raise ValueError(
-                f"solid_boundaries['{pg_name}'] must be one of {SOLID_BC_KINDS}, got {kind_raw!r}"
+                f"solid_boundaries['{pg_name}'] must be one of {valid_solid_bcs}, got {kind_raw!r}"
             )
         solid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="solid"))
 
@@ -549,46 +858,81 @@ def parse_irregular_spec(
     if raw_fluid_bcs is None:
         raw_fluid_bcs = {}
     if not isinstance(raw_fluid_bcs, Mapping):
-        raise ValueError("acoustic_boundaries must map 1D Physical Group names to boundary kinds")
+        raise ValueError("acoustic_boundaries must map Physical Group names to boundary kinds")
     for pg_name, kind_raw in raw_fluid_bcs.items():
         if kind_raw is None:
             continue
         kind = str(kind_raw).strip().lower()
-        if kind not in FLUID_BC_KINDS:
+        if kind not in valid_fluid_bcs:
             raise ValueError(
-                f"acoustic_boundaries['{pg_name}'] must be one of {FLUID_BC_KINDS}, "
+                f"acoustic_boundaries['{pg_name}'] must be one of {valid_fluid_bcs}, "
                 f"got {kind_raw!r}"
             )
         fluid_bcs.append(BoundarySpec(physical_group=str(pg_name), kind=kind, phase="fluid"))
 
-    cracks = _parse_cracks(cfg.get("cracks"))
+    cracks = _parse_cracks(cfg.get("cracks"), dim=dim)
     for crack in cracks:
         if mesh_source == "msh" and crack.physical_group is None:
             raise ValueError(f"MSH crack '{crack.name}' requires an embedded physical_group")
         if mesh_source == "parametric_defect":
             geom = (cfg.get("parametric") or {}).get("geometry")
-            if geom != "plate_with_defect":
-                raise ValueError("Parametric cracks are supported only by plate_with_defect")
-            if crack.endpoints is None:
-                raise ValueError(f"Parametric crack '{crack.name}' requires endpoints")
+            if dim == 3:
+                if geom != "plate_with_defect_3d":
+                    raise ValueError(
+                        "3D parametric cracks are supported only by plate_with_defect_3d"
+                    )
+                if crack.center is None and crack.polygon is None:
+                    raise ValueError(
+                        f"3D parametric crack '{crack.name}' requires center+radius or polygon"
+                    )
+            else:
+                if geom != "plate_with_defect":
+                    raise ValueError("Parametric cracks are supported only by plate_with_defect")
+                if crack.endpoints is None:
+                    raise ValueError(f"Parametric crack '{crack.name}' requires endpoints")
         if crack.fluid_bc == "pressure_release":
             fluid_bcs.append(
                 BoundarySpec(crack.physical_group or crack.name, "pressure_release", "fluid")
             )
-    sponge = _parse_sponge_spec(cfg)
+    sponge = _parse_sponge_spec(cfg, dim=dim)
     sensors = generate_sensor_coordinates(cfg)
-    parametric = dict(cfg.get("parametric") or {})
+    raw_parametric = cfg.get("parametric")
+    if raw_parametric is None:
+        parametric: dict[str, Any] = {}
+    elif isinstance(raw_parametric, Mapping):
+        parametric = dict(raw_parametric)
+    else:
+        raise ValueError("structure.parametric must be a mapping")
     if mesh_source == "parametric_defect":
-        geom_name = str(parametric.get("geometry", "plate_with_defect")).strip().lower()
-        if geom_name not in PARAMETRIC_GEOMETRIES:
+        if dim == 3:
+            geom_name = str(parametric.get("geometry", "plate_with_defect_3d")).strip().lower()
+            if geom_name not in PARAMETRIC_GEOMETRIES_3D:
+                raise ValueError(
+                    f"3D structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES_3D}, "
+                    f"got {geom_name!r}"
+                )
+            if geom_name == "sphere_in_fluid":
+                _require_keys(parametric, "structure.parametric", "radius_sphere", "radius_outer")
+            elif geom_name == "plate_with_defect_3d":
+                _require_keys(parametric, "structure.parametric", "length", "thickness", "width")
+        else:
+            geom_name = str(parametric.get("geometry", "plate_with_defect")).strip().lower()
+            if geom_name not in PARAMETRIC_GEOMETRIES:
+                raise ValueError(
+                    f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "
+                    f"got {geom_name!r}"
+                )
+            if geom_name == "cylinder_in_fluid":
+                _require_keys(parametric, "structure.parametric", "radius_cylinder", "radius_outer")
+            elif geom_name == "plate_with_defect":
+                _require_keys(parametric, "structure.parametric", "length", "thickness")
+        allowed_keys = _PARAMETRIC_ALLOWED_KEYS[geom_name]
+        unknown_keys = sorted(set(parametric) - allowed_keys)
+        if unknown_keys:
             raise ValueError(
-                f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "
-                f"got {geom_name!r}"
+                f"Unknown structure.parametric key(s) for '{geom_name}': "
+                f"{', '.join(unknown_keys)}. Allowed keys: {sorted(allowed_keys)}"
             )
-        if geom_name == "cylinder_in_fluid":
-            _require_keys(parametric, "structure.parametric", "radius_cylinder", "radius_outer")
-        elif geom_name == "plate_with_defect":
-            _require_keys(parametric, "structure.parametric", "length", "thickness")
         parametric["geometry"] = geom_name
 
     return IrregularGeometrySpec(
@@ -611,4 +955,7 @@ def parse_irregular_spec(
         parametric=parametric,
         region_surfaces=region_surfaces,
         boundary_curves=boundary_curves,
+        dim=dim,
+        region_volumes=region_volumes,
+        boundary_surfaces=boundary_surfaces,
     )

@@ -24,7 +24,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -34,7 +34,9 @@ from scipy.spatial import cKDTree
 from wavesimfem.geometry_spec import IrregularGeometrySpec, SpongeSpec
 from wavesimfem.meshing import UnstructuredMesh
 from wavesimfem.numerics import operator_bound
-from wavesimfem.sparse_ops import SparseWaveOperators
+
+if TYPE_CHECKING:
+    from wavesimfem.sparse_ops import SparseWaveOperators
 
 __all__ = [
     "UnstructuredLayout",
@@ -60,6 +62,8 @@ class UnstructuredLayout:
     ny_per_region: tuple[int, ...] = ()
     h_x: float | None = None
     h_y_per_region: tuple[float, ...] = ()
+    nz: int | None = None
+    h_z: float | None = None
 
 
 @dataclass
@@ -104,6 +108,8 @@ class UnstructuredWaveModel:
     source_facets: np.ndarray | None = None
     source_cells: np.ndarray | None = None
     sensor_regions: tuple[str, ...] = ()
+    dim: int = 2
+    sensor_z: np.ndarray | float | None = None
 
     @property
     def degree(self) -> int:
@@ -1800,6 +1806,8 @@ def build_unstructured_model(
 
 def assemble_unstructured_operators(model: UnstructuredWaveModel) -> SparseWaveOperators:
     """Assemble full and free-DOF :class:`SparseWaveOperators` for ``model``."""
+    from wavesimfem.sparse_ops import SparseWaveOperators
+
     region_tags = {reg["name"]: tag for tag, reg in model.cell_tag_to_region.items()}
     sponge_eval, sponge_tags = _build_sponge_evaluator(model.spec.sponge, model.mesh, region_tags)
 

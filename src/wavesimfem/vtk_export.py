@@ -19,13 +19,11 @@ import os
 import struct
 import xml.etree.ElementTree as ET
 import zlib
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import numpy as np
-
-from wavesimfem.matrix_free.model import StructuredWaveModel
-from wavesimfem.sparse_ops import node_coordinates
 
 __all__ = [
     "StructuredVTKWriter",
@@ -55,6 +53,49 @@ _CELL_TYPE_TO_VTK: dict[str, int] = {
     "tri6": 22,  # VTK_QUADRATIC_TRIANGLE
     "quad9": 28,  # VTK_BIQUADRATIC_QUAD
     "tri7": 34,  # VTK_BIQUADRATIC_TRIANGLE
+    # 3D cell types (v1.5.0)
+    "tet4": 10,  # VTK_TETRA
+    "tet10": 24,  # VTK_QUADRATIC_TETRA
+    "tet15": 24,  # VTK_QUADRATIC_TETRA (primary curved 10-node trace)
+    "hex8": 12,  # VTK_HEXAHEDRON
+    "hex27": 29,  # VTK_TRIQUADRATIC_HEXAHEDRON
+    "hex64": 72,  # VTK_LAGRANGE_HEXAHEDRON (cubic)
+    "hex125": 72,  # VTK_LAGRANGE_HEXAHEDRON (quartic)
+}
+
+# Machine-verified Gmsh 4.15.2 -> VTK 9 local node permutations
+_GMSH_TO_VTK_PERM: dict[str, tuple[int, ...]] = {
+    "tet10": (0, 1, 2, 3, 4, 5, 6, 7, 9, 8),
+    "tet15": (0, 1, 2, 3, 4, 5, 6, 7, 9, 8),
+    "hex27": (
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        11,
+        13,
+        9,
+        16,
+        18,
+        19,
+        17,
+        10,
+        12,
+        14,
+        15,
+        22,
+        23,
+        21,
+        24,
+        20,
+        25,
+        26,
+    ),
 }
 
 
@@ -154,21 +195,37 @@ def _write_vtr_file(
     y_coords: np.ndarray,
     point_arrays: list[tuple[str, np.ndarray, int]],
     *,
+    z_coords: np.ndarray | None = None,
     compression_level: int = 1,
+    extent: tuple[int, int, int, int, int, int] | None = None,
 ) -> None:
-    """Write a single 2D VTK XML RectilinearGrid ``.vtr`` file."""
+    """Write a 2D or 3D VTK XML RectilinearGrid ``.vtr`` file.
+
+    VTK XML RectilinearGrid expects point arrays in C-order ``(Nz, Ny, Nx[, ncomp])``
+    so ``x`` varies fastest, then ``y``, then ``z``.
+    """
     nx_pts = len(x_coords)
     ny_pts = len(y_coords)
-    extent = f"0 {nx_pts - 1} 0 {ny_pts - 1} 0 0"
-    z_coords = np.array([0.0], dtype="<f8")
+    z_arr = np.array([0.0], dtype="<f8") if z_coords is None else np.asarray(z_coords, dtype="<f8")
+    nz_pts = len(z_arr)
+    if extent is None:
+        ext_str = f"0 {nx_pts - 1} 0 {ny_pts - 1} 0 {nz_pts - 1}"
+    else:
+        ix0, ix1, iy0, iy1, iz0, iz1 = (int(v) for v in extent)
+        if (ix1 - ix0 + 1, iy1 - iy0 + 1, iz1 - iz0 + 1) != (nx_pts, ny_pts, nz_pts):
+            raise ValueError(
+                f"VTK piece extent {extent} does not match coordinate lengths "
+                f"({nx_pts}, {ny_pts}, {nz_pts})"
+            )
+        ext_str = f"{ix0} {ix1} {iy0} {iy1} {iz0} {iz1}"
     buf = _AppendedBuffer(compression_level)
 
     coord_specs = [
         (cname, *buf.add(carr))
         for cname, carr in (
-            ("x", x_coords.astype("<f8")),
-            ("y", y_coords.astype("<f8")),
-            ("z", z_coords),
+            ("x", np.asarray(x_coords, dtype="<f8")),
+            ("y", np.asarray(y_coords, dtype="<f8")),
+            ("z", z_arr),
         )
     ]
     data_specs = [(name, *buf.add(arr), ncomp) for name, arr, ncomp in point_arrays]
@@ -177,8 +234,8 @@ def _write_vtr_file(
         '<?xml version="1.0" encoding="utf-8"?>',
         '<VTKFile type="RectilinearGrid" version="1.0" byte_order="LittleEndian" '
         'header_type="UInt32" compressor="vtkZLibDataCompressor">',
-        f'  <RectilinearGrid WholeExtent="{extent}">',
-        f'    <Piece Extent="{extent}">',
+        f'  <RectilinearGrid WholeExtent="{ext_str}">',
+        f'    <Piece Extent="{ext_str}">',
         "      <Coordinates>",
         *(
             f'        <DataArray type="{vtype}" Name="{cname}" format="appended" offset="{off}"/>'
@@ -301,18 +358,203 @@ class _VTKCollectionWriter:
 
 
 class StructuredVTKWriter(_VTKCollectionWriter):
-    """ParaView RectilinearGrid (``.vtr``) + collection (``.pvd``) writer for layered wavefields."""
+    """ParaView RectilinearGrid (``.vtr``) + collection (``.pvd``) writer for 2D/3D layered wavefields."""
 
     def __init__(
         self,
         output_dir: str | os.PathLike[str],
-        model: StructuredWaveModel,
+        model: Any,
         *,
         dtype: str | np.dtype[Any] | type[np.floating[Any]] = "float32",
         compression_level: int = 1,
+        vtk_mode: str | None = None,
+        vtk_slices: dict[str, list[float]] | None = None,
     ) -> None:
         super().__init__(output_dir, model, dtype=dtype, compression_level=compression_level)
-        self.x_coords, self.y_solid, self.y_fluid = node_coordinates(model)
+        self.dim = int(getattr(model, "dim", 2))
+        if self.dim == 3:
+            from wavesimfem.matrix_free.model_3d import node_coordinates_3d
+
+            x_c, self.y_solid, self.y_fluid, z_c = node_coordinates_3d(model)
+            self._periodic_x = bool(getattr(model, "periodic_x", False))
+            self._periodic_z = bool(getattr(model, "periodic_z", False))
+            # Append closing plane coordinate for periodic axes so ParaView renders a closed box
+            self.x_coords = (
+                np.append(x_c, float(model.layout.plate_length)) if self._periodic_x else x_c
+            )
+            self.z_coords = (
+                np.append(z_c, float(model.layout.plate_width)) if self._periodic_z else z_c
+            )
+            raw_mode = (
+                (vtk_mode if vtk_mode is not None else str(model.cfg.get("vtk_mode", "auto")))
+                .strip()
+                .lower()
+            )
+            self.vtk_mode = "slices" if raw_mode == "auto" else raw_mode
+            if self.vtk_mode not in ("volume", "surface", "slices"):
+                raise ValueError(
+                    f"vtk_mode must be one of ('auto', 'volume', 'surface', 'slices'), "
+                    f"got {raw_mode!r}"
+                )
+            self.vtk_slices = vtk_slices if vtk_slices is not None else model.cfg.get("vtk_slices")
+            if self.vtk_slices is not None and (
+                not isinstance(self.vtk_slices, Mapping)
+                or not (set(self.vtk_slices) <= {"x", "y", "z"})
+            ):
+                raise ValueError(
+                    f"vtk_slices must map a subset of {{'x', 'y', 'z'}} to coordinate lists, "
+                    f"got {self.vtk_slices!r}"
+                )
+        else:
+            from wavesimfem.sparse_ops import node_coordinates
+
+            self.x_coords, self.y_solid, self.y_fluid = node_coordinates(model)
+            self.z_coords = None
+            self._periodic_x = False
+            self._periodic_z = False
+            self.vtk_mode = "volume"
+            self.vtk_slices = None
+
+    def _slice_to_vtr(
+        self,
+        raw_fields: list[tuple[str, tuple[np.ndarray, ...]]],
+        r0: int,
+        r1: int,
+        sz: slice,
+        sy: slice,
+        sx: slice,
+    ) -> list[tuple[str, np.ndarray, int]]:
+        """Extract one 3D sub-box/plane directly from ``(Ny, Nz, Nx)`` fields into VTR order."""
+        assert self.z_coords is not None
+        dt = self.field_dtype
+        if sz.start is not None:
+            iz_src = 0 if (self._periodic_z and sz.start == len(self.z_coords) - 1) else sz.start
+            sz_in = slice(iz_src, iz_src + 1)
+            close_z = False
+        else:
+            sz_in = slice(None)
+            close_z = self._periodic_z
+        if sx.start is not None:
+            ix_src = 0 if (self._periodic_x and sx.start == len(self.x_coords) - 1) else sx.start
+            sx_in = slice(ix_src, ix_src + 1)
+            close_x = False
+        else:
+            sx_in = slice(None)
+            close_x = self._periodic_x
+
+        out: list[tuple[str, np.ndarray, int]] = []
+        for name, comps in raw_fields:
+            ncomp = len(comps)
+            c0 = comps[0][r0:r1][sy, sz_in, sx_in]
+            if ncomp == 1:
+                arr = np.asarray(c0, dtype=dt)
+            else:
+                arr = np.empty((*c0.shape, ncomp), dtype=dt)
+                arr[..., 0] = c0
+                for k in range(1, ncomp):
+                    arr[..., k] = comps[k][r0:r1][sy, sz_in, sx_in]
+            if close_z:
+                arr = np.concatenate([arr, arr[:, :1, ...]], axis=1)
+            if close_x:
+                arr = np.concatenate([arr, arr[:, :, :1, ...]], axis=2)
+            perm = (1, 0, 2, 3) if ncomp > 1 else (1, 0, 2)
+            out.append((name, np.ascontiguousarray(arr.transpose(perm)), ncomp))
+        return out
+
+    def _write_3d_slab_mode(
+        self,
+        *,
+        prefix: str,
+        step: int,
+        time_val: float,
+        slab_id: int,
+        r0: int,
+        r1: int,
+        y_slab: np.ndarray,
+        raw_fields: list[tuple[str, tuple[np.ndarray, ...]]],
+        entries: list[tuple[float, int, str]],
+        part_start: int,
+    ) -> int:
+        assert self.z_coords is not None
+        xc, yc, zc = self.x_coords, y_slab, self.z_coords
+        part = part_start
+
+        if self.vtk_mode == "volume":
+            full = slice(None)
+            vtr_arrays = self._slice_to_vtr(raw_fields, r0, r1, full, full, full)
+            fname = f"{prefix}_step{step:07d}_slab{slab_id}.vtr"
+            _write_vtr_file(
+                self.snap_dir / fname,
+                xc,
+                yc,
+                vtr_arrays,
+                z_coords=zc,
+                compression_level=self.compression_level,
+            )
+            entries.append((float(time_val), part, f"vtk_snapshots/{fname}"))
+            return part + 1
+
+        if self.vtk_mode == "surface":
+            # Six exterior faces of the slab volume
+            faces = [
+                ("bot", slice(None), slice(0, 1), slice(None)),
+                ("top", slice(None), slice(len(yc) - 1, len(yc)), slice(None)),
+                ("left", slice(None), slice(None), slice(0, 1)),
+                ("right", slice(None), slice(None), slice(len(xc) - 1, len(xc))),
+                ("back", slice(0, 1), slice(None), slice(None)),
+                ("front", slice(len(zc) - 1, len(zc)), slice(None), slice(None)),
+            ]
+            for flabel, sz, sy, sx in faces:
+                sub_arrs = self._slice_to_vtr(raw_fields, r0, r1, sz, sy, sx)
+                fname = f"{prefix}_step{step:07d}_slab{slab_id}_{flabel}.vtr"
+                _write_vtr_file(
+                    self.snap_dir / fname,
+                    xc[sx],
+                    yc[sy],
+                    sub_arrs,
+                    z_coords=zc[sz],
+                    compression_level=self.compression_level,
+                )
+                entries.append((float(time_val), part, f"vtk_snapshots/{fname}"))
+                part += 1
+            return part
+
+        # vtk_mode == "slices": orthogonal planes (user vtk_slices or automatic mid-planes)
+        slices_cfg = self.vtk_slices or {
+            "x": [0.5 * float(xc[0] + xc[-1])],
+            "y": [0.5 * float(yc[0] + yc[-1])],
+            "z": [0.5 * float(zc[0] + zc[-1])],
+        }
+        p_off = 0
+        for axis, positions in slices_cfg.items():
+            for pos in positions:
+                if axis == "x":
+                    ix = int(np.argmin(np.abs(xc - float(pos))))
+                    sx, sy, sz = slice(ix, ix + 1), slice(None), slice(None)
+                elif axis == "y":
+                    if not (float(yc[0]) - 1e-12 <= float(pos) <= float(yc[-1]) + 1e-12):
+                        continue
+                    iy = int(np.argmin(np.abs(yc - float(pos))))
+                    sx, sy, sz = slice(None), slice(iy, iy + 1), slice(None)
+                elif axis == "z":
+                    iz = int(np.argmin(np.abs(zc - float(pos))))
+                    sx, sy, sz = slice(None), slice(None), slice(iz, iz + 1)
+                else:
+                    raise ValueError(f"Unknown vtk_slices axis {axis!r}; expected 'x', 'y', or 'z'")
+                sub_arrs = self._slice_to_vtr(raw_fields, r0, r1, sz, sy, sx)
+                fname = f"{prefix}_step{step:07d}_slab{slab_id}_slice_{axis}{p_off}.vtr"
+                _write_vtr_file(
+                    self.snap_dir / fname,
+                    xc[sx],
+                    yc[sy],
+                    sub_arrs,
+                    z_coords=zc[sz],
+                    compression_level=self.compression_level,
+                )
+                entries.append((float(time_val), part, f"vtk_snapshots/{fname}"))
+                part += 1
+                p_off += 1
+        return part
 
     def write_step(
         self,
@@ -321,13 +563,54 @@ class StructuredVTKWriter(_VTKCollectionWriter):
         *,
         u1: np.ndarray | None = None,
         u2: np.ndarray | None = None,
+        u3: np.ndarray | None = None,
         v1: np.ndarray | None = None,
         v2: np.ndarray | None = None,
+        v3: np.ndarray | None = None,
         p: np.ndarray | None = None,
     ) -> None:
         """Write one time snapshot for every active solid and fluid slab."""
         m = self.model
         dt = self.field_dtype
+        if self.dim == 3:
+            if m.Ny_s > 0 and u1 is not None and u2 is not None and u3 is not None:
+                raw_s: list[tuple[str, tuple[np.ndarray, ...]]] = [("displacement", (u1, u2, u3))]
+                if v1 is not None and v2 is not None and v3 is not None:
+                    raw_s.append(("velocity", (v1, v2, v3)))
+                s_part = 0
+                for slab in m.solid_slabs:
+                    r0, r1 = slab.node_row_start, slab.node_row_end + 1
+                    s_part = self._write_3d_slab_mode(
+                        prefix="solid",
+                        step=step,
+                        time_val=time_val,
+                        slab_id=slab.slab_id,
+                        r0=r0,
+                        r1=r1,
+                        y_slab=self.y_solid[r0:r1],
+                        raw_fields=raw_s,
+                        entries=self._solid_entries,
+                        part_start=s_part,
+                    )
+            if m.Ny_f > 0 and p is not None:
+                f_part = 0
+                for slab in m.fluid_slabs:
+                    r0, r1 = slab.node_row_start, slab.node_row_end + 1
+                    f_part = self._write_3d_slab_mode(
+                        prefix="fluid",
+                        step=step,
+                        time_val=time_val,
+                        slab_id=slab.slab_id,
+                        r0=r0,
+                        r1=r1,
+                        y_slab=self.y_fluid[r0:r1],
+                        raw_fields=[("pressure", (p,))],
+                        entries=self._fluid_entries,
+                        part_start=f_part,
+                    )
+            self.flush_pvd()
+            return
+
         if m.Ny_s > 0 and u1 is not None and u2 is not None:
             for slab in m.solid_slabs:
                 r0, r1 = slab.node_row_start, slab.node_row_end + 1
@@ -335,7 +618,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                 disp = np.zeros((ny_slab, m.Nx, 3), dtype=dt)
                 disp[:, :, 0] = u1[r0:r1]
                 disp[:, :, 1] = u2[r0:r1]
-                arrays: list[tuple[str, np.ndarray, int]] = [("displacement", disp, 3)]
+                arrays = [("displacement", disp, 3)]
                 if v1 is not None and v2 is not None:
                     vel = np.zeros((ny_slab, m.Nx, 3), dtype=dt)
                     vel[:, :, 0] = v1[r0:r1]
@@ -467,7 +750,7 @@ def read_vtu_file(path: str | os.PathLike[str]) -> dict[str, Any]:
 
 
 class UnstructuredVTKWriter(_VTKCollectionWriter):
-    """ParaView UnstructuredGrid (``.vtu``) + collection (``.pvd``) writer for irregular 2D meshes."""
+    """ParaView UnstructuredGrid (``.vtu``) + collection (``.pvd``) writer for irregular 2D/3D meshes."""
 
     def __init__(
         self,
@@ -479,24 +762,51 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
     ) -> None:
         super().__init__(output_dir, model, dtype=dtype, compression_level=compression_level)
         mesh = model.mesh
+        self.dim = int(getattr(mesh, "dim", 2))
         self.vtk_cell_code = _CELL_TYPE_TO_VTK[mesh.cell_type]
+        perm: tuple[int, ...] | None = _GMSH_TO_VTK_PERM.get(mesh.cell_type)
+        if perm is None and mesh.cell_type in ("hex64", "hex125"):
+            from wavesimfem.matrix_free.unstructured_hex3d import hex_gmsh_to_vtk72_perm
+
+            perm = hex_gmsh_to_vtk72_perm(3 if mesh.cell_type == "hex64" else 4)
+
+        compact_points = perm is not None and len(perm) < mesh.cells.shape[1]
+
+        def _prepare_phase(
+            coords: np.ndarray, conn_raw: np.ndarray
+        ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+            pts = (
+                np.ascontiguousarray(coords, dtype=np.float64)
+                if self.dim == 3
+                else np.column_stack([coords, np.zeros(len(coords), dtype=np.float64)])
+            )
+            conn = np.ascontiguousarray(conn_raw[:, list(perm)] if perm is not None else conn_raw)
+            if not compact_points:
+                return pts, conn, None
+            # Compact away dropped interior/face nodes (e.g. tet15 -> 10-node VTK trace).
+            used = np.unique(conn)
+            remap = np.empty(len(pts), dtype=np.int64)
+            remap[used] = np.arange(len(used), dtype=np.int64)
+            return np.ascontiguousarray(pts[used]), np.ascontiguousarray(remap[conn]), used
 
         # Precompute compact solid & fluid sub-meshes (points_3d, local connectivity, cell tags)
         if len(model.solid_cells) > 0:
-            s_xy = mesh.nodes[model.solid_node_ids]
-            self._s_pts = np.column_stack([s_xy, np.zeros(len(s_xy), dtype=np.float64)])
-            self._s_conn = model.global_to_solid[mesh.cells[model.solid_cells]]
+            self._s_pts, self._s_conn, self._s_keep = _prepare_phase(
+                mesh.nodes[model.solid_node_ids],
+                model.global_to_solid[mesh.cells[model.solid_cells]],
+            )
             self._s_tags = mesh.cell_tags[model.solid_cells].astype("<i4")
         else:
-            self._s_pts = self._s_conn = self._s_tags = None
+            self._s_pts = self._s_conn = self._s_tags = self._s_keep = None
 
         if len(model.fluid_cells) > 0:
-            f_xy = mesh.nodes[model.fluid_node_ids]
-            self._f_pts = np.column_stack([f_xy, np.zeros(len(f_xy), dtype=np.float64)])
-            self._f_conn = model.global_to_fluid[mesh.cells[model.fluid_cells]]
+            self._f_pts, self._f_conn, self._f_keep = _prepare_phase(
+                mesh.nodes[model.fluid_node_ids],
+                model.global_to_fluid[mesh.cells[model.fluid_cells]],
+            )
             self._f_tags = mesh.cell_tags[model.fluid_cells].astype("<i4")
         else:
-            self._f_pts = self._f_conn = self._f_tags = None
+            self._f_pts = self._f_conn = self._f_tags = self._f_keep = None
 
     def write_step(
         self,
@@ -505,23 +815,34 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
         *,
         u1: np.ndarray | None = None,
         u2: np.ndarray | None = None,
+        u3: np.ndarray | None = None,
         v1: np.ndarray | None = None,
         v2: np.ndarray | None = None,
+        v3: np.ndarray | None = None,
         p: np.ndarray | None = None,
     ) -> None:
         """Write one unstructured ``.vtu`` snapshot for active solid and/or fluid domains."""
         dt = self.field_dtype
+
+        def _take(arr: np.ndarray, keep: np.ndarray | None) -> np.ndarray:
+            flat = np.asarray(arr, dtype=dt).ravel()
+            return flat[keep] if keep is not None else flat
+
         if self._s_pts is not None and u1 is not None and u2 is not None:
             assert self._s_conn is not None and self._s_tags is not None
             n_s = len(self._s_pts)
             disp = np.zeros((n_s, 3), dtype=dt)
-            disp[:, 0] = np.asarray(u1, dtype=dt).ravel()
-            disp[:, 1] = np.asarray(u2, dtype=dt).ravel()
+            disp[:, 0] = _take(u1, self._s_keep)
+            disp[:, 1] = _take(u2, self._s_keep)
+            if u3 is not None:
+                disp[:, 2] = _take(u3, self._s_keep)
             arrays: list[tuple[str, np.ndarray, int]] = [("displacement", disp, 3)]
             if v1 is not None and v2 is not None:
                 vel = np.zeros((n_s, 3), dtype=dt)
-                vel[:, 0] = np.asarray(v1, dtype=dt).ravel()
-                vel[:, 1] = np.asarray(v2, dtype=dt).ravel()
+                vel[:, 0] = _take(v1, self._s_keep)
+                vel[:, 1] = _take(v2, self._s_keep)
+                if v3 is not None:
+                    vel[:, 2] = _take(v3, self._s_keep)
                 arrays.append(("velocity", vel, 3))
             fname = f"solid_step{step:07d}.vtu"
             _write_vtu_file(
@@ -537,7 +858,7 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
 
         if self._f_pts is not None and p is not None:
             assert self._f_conn is not None and self._f_tags is not None
-            pres = np.asarray(p, dtype=dt).ravel()
+            pres = _take(p, self._f_keep)
             fname = f"fluid_step{step:07d}.vtu"
             _write_vtu_file(
                 self.snap_dir / fname,

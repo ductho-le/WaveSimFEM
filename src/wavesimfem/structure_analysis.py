@@ -84,6 +84,13 @@ _ARCHIVE_OBSERVABLE_SPEC: dict[str, tuple[str | None, str, str]] = {
     "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
 }
 
+_ARCHIVE_OBSERVABLE_Z_KEY: dict[str, str | None] = {
+    "displacement": "sensor_data_z",
+    "pressure": None,
+    "velocity": "sensor_data_vz",
+    "particle_velocity": "sensor_data_vz",
+}
+
 
 def resolve_archive_observable(data: Mapping[str, Any]) -> tuple[str, str | None, str, str]:
     """Return ``(observable, key_x, key_y, si_unit)`` for a sensor archive mapping."""
@@ -100,6 +107,16 @@ def resolve_archive_observable(data: Mapping[str, Any]) -> tuple[str, str | None
         raise ValueError(f"Unsupported sensor observable {observable!r}")
     key_x, key_y, unit = _ARCHIVE_OBSERVABLE_SPEC[observable]
     return observable, key_x, key_y, unit
+
+
+def resolve_archive_observable_components(
+    data: Mapping[str, Any],
+) -> tuple[str, tuple[str | None, str, str | None], str]:
+    """Return ``(observable, (key_x, key_y, key_z), si_unit)`` for a 2D or 3D archive."""
+    observable, key_x, key_y, unit = resolve_archive_observable(data)
+    cand_z = _ARCHIVE_OBSERVABLE_Z_KEY[observable]
+    key_z = cand_z if (cand_z is not None and cand_z in data) else None
+    return observable, (key_x, key_y, key_z), unit
 
 
 def _configuration(data: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -127,6 +144,8 @@ def _configuration(data: Mapping[str, Any]) -> dict[str, Any] | None:
     for alias, key in (("substrate", "bottom_halfspace"), ("superstrate", "top_halfspace")):
         if alias in flat and key not in flat:
             flat[key] = flat[alias]
+    if "solid_boundaries" in cfg and "solid_boundaries" not in flat:
+        flat["solid_boundaries"] = cfg["solid_boundaries"]
     return flat
 
 
@@ -160,10 +179,27 @@ def _region(region: Mapping[str, Any]) -> dict[str, Any]:
         # In the solver these are Kelvin-tensor sizing bounds, not P/S speeds.
         result["sizing_c_L_m_s"] = float(region["c_L"])
         result["sizing_c_T_m_s"] = float(region["c_T"])
-        c11, _, c16, _, _, c66 = region["C"]
-        speeds = axial_christoffel_speeds(c11, c16, c66, region["rho"])
-        if speeds is not None:
-            result["axial_qP_m_s"], result["axial_qSV_m_s"] = speeds
+        c_mat = region.get("C_mat")
+        if c_mat is not None and np.asarray(c_mat).shape == (6, 6):
+            from wavesimfem.constitutive_3d import christoffel_speeds_3d
+
+            speeds_3d, pols = christoffel_speeds_3d(
+                np.asarray(c_mat, dtype=float), float(region["rho"]), [1.0, 0.0, 0.0]
+            )
+            c_qp, c_qs1, c_qs2 = (float(speeds_3d[0]), float(speeds_3d[1]), float(speeds_3d[2]))
+            # Match qSV to the shear eigenvector with larger vertical (y) polarization.
+            qsv_idx = 1 if abs(float(pols[1, 1])) >= abs(float(pols[1, 2])) else 2
+            qsh_idx = 3 - qsv_idx
+            result["axial_qP_m_s"] = c_qp
+            result["axial_qSV_m_s"] = float(speeds_3d[qsv_idx])
+            result["axial_qSH_m_s"] = float(speeds_3d[qsh_idx])
+            result["axial_qS1_m_s"] = c_qs1
+            result["axial_qS2_m_s"] = c_qs2
+        else:
+            c11, _, c16, _, _, c66 = region["C"]
+            speeds = axial_christoffel_speeds(c11, c16, c66, region["rho"])
+            if speeds is not None:
+                result["axial_qP_m_s"], result["axial_qSV_m_s"] = speeds
     return result
 
 
@@ -257,9 +293,11 @@ def _legacy_regions(data: Mapping[str, Any], mode: str) -> list[dict[str, Any]]:
     return regions
 
 
-def _identity(mode: str, regions: list[dict[str, Any]], exact: bool) -> tuple[str, str, list[str]]:
+def _identity(
+    mode: str, regions: list[dict[str, Any]], exact: bool, *, dim: int = 2
+) -> tuple[str, str, list[str]]:
     if mode == "custom_mesh":
-        return "custom_mesh", "Unstructured 2D domain", ["Unclassified measured waves"]
+        return "custom_mesh", f"Unstructured {dim}D domain", ["Unclassified measured waves"]
     if mode not in (
         "1_layer",
         "N_layers",
@@ -372,7 +410,9 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
     free-plate mode labels or anisotropic sizing bounds as measured wave speeds.
     """
     cfg = _configuration(data)
+    dim = int(_scalar(data, "dimension", 2))
     if cfg is not None:
+        cfg.setdefault("dimension", dim)
         # Archives written before pressure support used regularized elasticity,
         # even when their material was called "acoustic". Preserve that physics
         # rather than reinterpreting old configuration under the new default.
@@ -395,22 +435,39 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             mode = "unknown"
         regions = _legacy_regions(data, mode)
         thickness = _number(data, "plate_thickness", positive=True)
+    solid_bcs = cfg.get("solid_boundaries") if isinstance(cfg, Mapping) else None
+    free_plate_faces = True
+    if isinstance(solid_bcs, Mapping):
+        top_raw = solid_bcs.get("top")
+        bot_raw = solid_bcs.get("bottom")
+        top_bc = "free" if top_raw is None else str(top_raw).strip().lower()
+        bot_bc = "free" if bot_raw is None else str(bot_raw).strip().lower()
+        free_plate_faces = top_bc == "free" and bot_bc == "free"
     exact = bool(
         cfg is not None
         and mode in ("1_layer", "N_layers")
         and len(regions) == 1
         and regions[0]["material_model"] == "isotropic"
+        and free_plate_faces
     )
-    family, title, waves = _identity(mode, regions, exact)
+    family, title, waves = _identity(mode, regions, exact, dim=dim)
+    if dim == 3 and family == "free_isotropic_plate":
+        waves = ["A0", "S0", "SH0", "Higher Lamb and SH modes if excited"]
     has_legacy_fluid = any(r.get("fluid_formulation") == "regularized_elastic" for r in regions)
     if has_legacy_fluid:
         title += " · legacy fluid approximation"
     interpretations = [
         "Spectral ridges and component ratios describe measured motion; mode identity needs a matching dispersion solution."
     ]
-    exclusions = [
-        "Plane strain resolves x-y motion only; SH and Love waves are outside this model."
-    ]
+    exclusions = (
+        []
+        if dim == 3
+        else ["Plane strain resolves x-y motion only; SH and Love waves are outside this model."]
+    )
+    if dim == 3:
+        interpretations.append(
+            "3D elasticity resolves full (u_x, u_y, u_z) vector motion including SH and quasi-shear waves."
+        )
     if not exact:
         exclusions.append(
             "Free isotropic A0/S0 curves and free-plate modal labels do not apply to this profile."
@@ -446,7 +503,8 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
         exclusions.append("An inviscid acoustic fluid has no physical shear or Rayleigh branch.")
     elif family == "custom_mesh":
         interpretations += [
-            "Unstructured 2D domain; interpret scattered, diffracted, and guided arrivals against the modeled geometry rather than 1D layered waveguide theory."
+            f"Unstructured {dim}D domain; interpret scattered, diffracted, and guided arrivals "
+            "against the modeled geometry rather than 1D layered waveguide theory."
         ]
     else:
         interpretations += [
@@ -517,10 +575,19 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
                     "Rayleigh speed of this material in isolation, not a layered-system branch.",
                 )
         else:
-            for key, label in (
-                ("axial_qP_m_s", "Axial qP (elastic)"),
-                ("axial_qSV_m_s", "Axial qSV (elastic)"),
-            ):
+            q_pairs = (
+                (
+                    ("axial_qP_m_s", "Axial qP (elastic)"),
+                    ("axial_qS1_m_s", "Axial qS1 (elastic)"),
+                    ("axial_qS2_m_s", "Axial qS2 (elastic)"),
+                )
+                if "axial_qS2_m_s" in region
+                else (
+                    ("axial_qP_m_s", "Axial qP (elastic)"),
+                    ("axial_qSV_m_s", "Axial qSV (elastic)"),
+                )
+            )
+            for key, label in q_pairs:
                 reference(
                     region,
                     key,
@@ -529,14 +596,37 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
                     "Christoffel speed along x from elastic C; not a guided mode or a viscoelastic phase speed.",
                 )
     sensor_y, load_y = _number(data, "sensor_y"), _number(data, "load_y")
+    sensor_y_vals: np.ndarray | None = None
+    if "sensor_y" in data:
+        try:
+            sy_arr = np.atleast_1d(np.asarray(data["sensor_y"], dtype=float)).ravel()
+        except (TypeError, ValueError):
+            sy_arr = np.array([], dtype=float)
+        sy_arr = sy_arr[np.isfinite(sy_arr)]
+        if sy_arr.size:
+            sensor_y_vals = sy_arr
+            if sensor_y is None and np.allclose(sy_arr, sy_arr[0], rtol=0.0, atol=1e-15):
+                sensor_y = float(sy_arr[0])
+    elif "sensor_coords" in data:
+        try:
+            sc_arr = np.asarray(data["sensor_coords"], dtype=float)
+        except (TypeError, ValueError):
+            sc_arr = np.array([], dtype=float)
+        if sc_arr.ndim == 2 and sc_arr.shape[1] >= 2 and sc_arr.shape[0] > 0:
+            sy_arr = sc_arr[:, 1]
+            sy_arr = sy_arr[np.isfinite(sy_arr)]
+            if sy_arr.size:
+                sensor_y_vals = sy_arr
+                if sensor_y is None and np.allclose(sy_arr, sy_arr[0], rtol=0.0, atol=1e-15):
+                    sensor_y = float(sy_arr[0])
     sensor_regions = []
     for r in regions:
-        if sensor_y is None or r["y_bot_m"] is None or r["y_top_m"] is None:
+        if sensor_y_vals is None or r["y_bot_m"] is None or r["y_top_m"] is None:
             continue
         tol = 1e-9 * max(
             abs(r["y_bot_m"]), abs(r["y_top_m"]), abs(r["y_top_m"] - r["y_bot_m"]), 1.0
         )
-        if r["y_bot_m"] - tol <= sensor_y <= r["y_top_m"] + tol:
+        if np.any((r["y_bot_m"] - tol <= sensor_y_vals) & (sensor_y_vals <= r["y_top_m"] + tol)):
             sensor_regions.append(r["name"])
     sources = [_SOURCES["surface"]]
     if exact:
@@ -546,6 +636,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
     if any(r["material_model"] in ("anisotropic", "viscoelastic") for r in regions):
         sources.append(_SOURCES["anisotropic"])
     return {
+        "dimension": dim,
         "family": family,
         "title": title,
         "structure_mode": mode,
@@ -598,7 +689,7 @@ def reference_dispersion(profile: Mapping[str, Any], frequencies_hz: Any) -> lis
             }
         )
     if profile["lamb_applicable"]:
-        from wavesimfem.lamb import s0_wavenumber
+        from wavesimfem.lamb import s0_wavenumber, sh_dispersion_curves
 
         plate = profile["homogeneous_plate"]
         args = (plate["thickness_m"], plate["c_L_m_s"], plate["c_T_m_s"])
@@ -613,5 +704,9 @@ def reference_dispersion(profile: Mapping[str, Any], frequencies_hz: Any) -> lis
                     "phase_velocity_m_s": (2 * np.pi * f / k).tolist(),
                     "applicability": "Free homogeneous isotropic elastic plate; fundamental branch only.",
                 }
+            )
+        if int(profile.get("dimension", 2)) == 3:
+            result.extend(
+                sh_dispersion_curves(f, plate["thickness_m"], plate["c_T_m_s"], max_mode=2)
             )
     return result

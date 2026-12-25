@@ -42,14 +42,30 @@ OBSERVABLE_HISTORY_KEYS: dict[str, tuple[str, ...]] = {
     "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
 }
 
+OBSERVABLE_HISTORY_KEYS_3D: dict[str, tuple[str, ...]] = {
+    "pressure": ("sensor_data_pressure",),
+    "displacement": ("sensor_data_x", "sensor_data_y", "sensor_data_z"),
+    "velocity": ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"),
+    "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"),
+}
+
+
+def observable_history_keys(observable: str, dim: int = 2) -> tuple[str, ...]:
+    """Return archive history key tuple for ``observable`` in ``dim`` dimensions."""
+    table = OBSERVABLE_HISTORY_KEYS_3D if int(dim) == 3 else OBSERVABLE_HISTORY_KEYS
+    return table[observable]
+
+
 __all__ = [
     "DAMPING_LIMITED_RATIO",
     "ELASTIC_ARCHIVE_SCHEMA_VERSION",
     "OBSERVABLE_HISTORY_KEYS",
+    "OBSERVABLE_HISTORY_KEYS_3D",
     "PACKAGE_DIR",
     "MatrixFreeAcousticResult",
     "MatrixFreeSolveResult",
     "archive_fields",
+    "observable_history_keys",
     "package_solve_result",
     "publish_archive",
     "publish_simulation_result",
@@ -69,6 +85,7 @@ class MatrixFreeSolveResult:
     setup_seconds: float
     loop_seconds: float
     runtime: dict[str, Any] = field(default_factory=dict)
+    sensor_data_z: np.ndarray | None = None
 
     @property
     def sample_stride(self) -> int:
@@ -108,18 +125,20 @@ def package_solve_result(
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Build a standard elastic or field-aware solve result with consistent metadata."""
     rt = dict(runtime)
+    dim = int(getattr(model, "dim", model.cfg.get("dimension", 2)))
     if not model.field_layout:
         return MatrixFreeSolveResult(
             times=times,
             sensor_data_x=histories[0],
             sensor_data_y=histories[1],
+            sensor_data_z=histories[2] if dim == 3 and len(histories) >= 3 else None,
             dt=dt,
             n_steps=n_steps,
             setup_seconds=setup_seconds,
             loop_seconds=loop_seconds,
             runtime=rt,
         )
-    keys = OBSERVABLE_HISTORY_KEYS[model.observable]
+    keys = observable_history_keys(model.observable, dim)
     if coupling_bound is not None:
         rt["coupling_bound"] = float(coupling_bound)
     rt.update(
@@ -158,6 +177,7 @@ def _material_fields(region: Mapping[str, Any]) -> dict[str, Any]:
 def archive_fields(model: Any) -> dict[str, Any]:
     """Build standard physical/geometry metadata fields for ``sensor_data.npz``."""
     cfg, s = model.cfg, model.summary
+    dim = int(getattr(model, "dim", cfg.get("dimension", 2)))
     if getattr(model, "is_unstructured", False):
         mesh = model.mesh
         q = mesh.quality
@@ -189,6 +209,16 @@ def archive_fields(model: Any) -> dict[str, Any]:
             "n_cycles": int(cfg.get("n_cycles") or 0),
             "config_source": str(cfg.get("_config_source", "")),
         }
+        if dim == 3:
+            fields["dimension"] = 3
+            if hasattr(model, "sensor_z"):
+                fields["sensor_z"] = model.sensor_z
+            if model.spec.sensors.grid_shape is not None:
+                fields["sensor_grid_shape"] = np.array(
+                    model.spec.sensors.grid_shape, dtype=np.int64
+                )
+            if model.spec.sensors.phi is not None:
+                fields["sensor_phi"] = model.spec.sensors.phi
         if model.spec.sensors.angles is not None:
             fields["sensor_angles"] = model.spec.sensors.angles
         if model.spec.sensors.radius is not None:
@@ -200,12 +230,29 @@ def archive_fields(model: Any) -> dict[str, Any]:
     mode = s["structure_mode"]
     top = plate[-1] if plate else s["bottom_halfspace"]
     n_plate = len(plate)
-    fields: dict[str, Any] = {
+    if dim == 3:
+        if hasattr(model, "sensor_coords"):
+            sensor_coords = np.asarray(model.sensor_coords, dtype=np.float64)
+            sensor_z_val = getattr(model, "sensor_z", sensor_coords[:, 2])
+        else:
+            sz = float(getattr(model, "sensor_z", cfg.get("sensor_z") or 0.0))
+            sensor_coords = np.column_stack(
+                [
+                    model.sensor_x,
+                    np.full_like(model.sensor_x, model.sensor_y),
+                    np.full_like(model.sensor_x, sz),
+                ]
+            )
+            sensor_z_val = sz
+    else:
+        sensor_coords = np.column_stack(
+            [model.sensor_x, np.full_like(model.sensor_x, model.sensor_y)]
+        )
+        sensor_z_val = None
+    fields = {
         "sensor_x": model.sensor_x,
         "sensor_y": model.sensor_y,
-        "sensor_coords": np.column_stack(
-            [model.sensor_x, np.full_like(model.sensor_x, model.sensor_y)]
-        ),
+        "sensor_coords": sensor_coords,
         "load_y": model.load_y,
         "f_center": cfg["f_center"],
         "f_centers": np.array([cfg["f_center"]]),
@@ -267,6 +314,18 @@ def archive_fields(model: Any) -> dict[str, Any]:
             halfspace_depth=s["H_domain"] - hs["absorb_depth"],
             absorb_depth_bottom=hs["absorb_depth"],
         )
+    if dim == 3:
+        fields["dimension"] = 3
+        fields["sensor_z"] = sensor_z_val
+        fields["nz"] = int(model.layout.nz)
+        if model.layout.h_z is not None:
+            fields["h_z"] = float(model.layout.h_z)
+        if model.layout.plate_width is not None:
+            fields["plate_width"] = float(model.layout.plate_width)
+        if cfg.get("source_z") is not None:
+            fields["source_z"] = float(cfg["source_z"])
+        if getattr(model, "sensor_grid_shape", None) is not None:
+            fields["sensor_grid_shape"] = np.array(model.sensor_grid_shape, dtype=np.int64)
     return fields
 
 
@@ -284,7 +343,7 @@ def runtime_record(
         for p in sorted(PACKAGE_DIR.rglob("*.py"))
         if "__pycache__" not in p.parts
     }
-    return {
+    record: dict[str, Any] = {
         "wavesimfem": __version__,
         "dt": result.dt,
         "steps": result.n_steps,
@@ -303,6 +362,13 @@ def runtime_record(
         "scipy": scipy.__version__,
         "source_sha256": source_hashes,
     }
+    if int(getattr(model, "dim", model.cfg.get("dimension", 2))) == 3:
+        record["dimension"] = 3
+        if getattr(model.layout, "nz", None) is not None:
+            record["nz"] = int(model.layout.nz)
+        if getattr(model.layout, "h_z", None) is not None:
+            record["h_z"] = float(model.layout.h_z)
+    return record
 
 
 def publish_archive(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str) -> str:
@@ -356,14 +422,18 @@ def publish_simulation_result(
     log(f"  └─ Per-step average:  {loop / max(1, result.n_steps) * 1e3:.3f} ms/step")
     log(f"  Throughput:           {result.n_steps / loop:.0f} steps/s\n{'═' * 58}")
 
-    cfg["sensor_y"] = float(model.sensor_y)
+    dim = int(getattr(model, "dim", cfg.get("dimension", 2)))
+    if np.ndim(model.sensor_y) == 0:
+        cfg["sensor_y"] = float(model.sensor_y)
     cfg["load_y"] = float(model.load_y)
+    if dim == 3 and hasattr(model, "sensor_z") and np.ndim(model.sensor_z) == 0:
+        cfg["sensor_z"] = float(model.sensor_z)
     cfg["runtime"] = runtime_record(model, result)
 
     if not model.field_layout:
         assert isinstance(result, MatrixFreeSolveResult)
         archive = {
-            "schema_version": ELASTIC_ARCHIVE_SCHEMA_VERSION,
+            "schema_version": 2 if dim == 3 else ELASTIC_ARCHIVE_SCHEMA_VERSION,
             "times": result.times,
             "dt": result.dt,
             "sample_stride": result.runtime["sample_stride"],
@@ -372,14 +442,34 @@ def publish_simulation_result(
             "run_id": cfg["runtime"]["run_id"],
             **archive_fields(model),
         }
+        if dim == 3 and result.sensor_data_z is not None:
+            archive["sensor_data_z"] = result.sensor_data_z
+            archive["sensor_components"] = np.array(["x", "y", "z"])
         saved_npz = publish_archive(cfg, archive, out_dir)
-        if cfg["quick_plot"] and cfg["run_postprocess"]:
+        if (
+            cfg["quick_plot"]
+            and cfg["run_postprocess"]
+            and not getattr(model, "is_unstructured", False)
+            and len(model.sensor_x) > 1
+            and np.all(np.diff(model.sensor_x) > 0)
+            and np.allclose(
+                np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4
+            )
+        ):
             from wavesimfem.analysis import plot_quick_overview
 
+            plot_field = result.sensor_data_y
+            if (
+                dim == 3
+                and result.sensor_data_z is not None
+                and float(np.max(np.abs(plot_field))) == 0.0
+                and float(np.max(np.abs(result.sensor_data_z))) > 0.0
+            ):
+                plot_field = result.sensor_data_z
             plot_quick_overview(
                 result.times,
                 model.sensor_x,
-                result.sensor_data_y,
+                plot_field,
                 cfg["f_center"],
                 cfg["source_x"],
                 os.path.join(out_dir, "quick_results.png"),
@@ -401,6 +491,25 @@ def publish_simulation_result(
     if not getattr(model, "is_unstructured", False):
         cfg["sensor_region"] = model.sensor_region["name"]
     cfg["sensor_observable"] = model.observable
+    comp_labels = (
+        ["pressure"]
+        if model.observable == "pressure"
+        else (["x", "y", "z"] if dim == 3 else ["x", "y"])
+    )
+    energy_unit = "J" if dim == 3 else "J/m"
+    energy_desc = (
+        (
+            "Physical 3D acoustic pressure and particle-velocity energy [J]; "
+            "velocity integrated from rest. Sponge-domain energy is affected by "
+            "numerical truncation."
+            if dim == 3
+            else "Physical acoustic pressure and particle-velocity energy per unit out-of-plane "
+            "length; velocity integrated from rest. Sponge-domain energy is affected by "
+            "numerical truncation."
+        )
+        if cfg.get("record_energy", True)
+        else "Fluid energy diagnostics disabled (solver.record_energy: false); arrays are zero."
+    )
     archive = {
         **archive_fields(model),
         **result.histories,
@@ -412,17 +521,15 @@ def publish_simulation_result(
         "sensor_observable": model.observable,
         "sensor_units": unit,
         "sensor_region": model.sensor_region["name"],
-        "sensor_components": np.array(
-            ["pressure"] if model.observable == "pressure" else ["x", "y"]
-        ),
+        "sensor_components": np.array(comp_labels),
         "source_kind": cfg["source_kind"],
         "source_units": cfg.get("source_units", "Pa"),
-        # q has units s^-2. For a normalized 2-D Gaussian, A in q=A*s(t)*g
-        # is a spatial integral and g carries the inverse area.
+        # q has units s^-2. For a normalized d-D Gaussian, A in q=A*s(t)*g
+        # is a spatial integral and g carries inverse area (2D) or volume (3D).
         "source_amplitude_units": (
-            "m^2/s^2"
+            (f"m^{dim}/s^2")
             if cfg["source_kind"] == "acoustic_volume"
-            and cfg.get("mesh_source", "layered") != "layered"
+            and (cfg.get("mesh_source", "layered") != "layered" or dim == 3)
             and cfg.get("spatial_profile") == "gaussian"
             and cfg.get("excitation_width") is not None
             else cfg.get("source_units", "Pa")
@@ -430,14 +537,8 @@ def publish_simulation_result(
         "initial_state": "rest",
         "fluid_pressure_energy": result.fluid_energy[:, 0],
         "fluid_kinetic_energy": result.fluid_energy[:, 1],
-        "energy_units": "J/m",
-        "energy_description": (
-            "Physical acoustic pressure and particle-velocity energy per unit out-of-plane "
-            "length; velocity integrated from rest. Sponge-domain energy is affected by "
-            "numerical truncation."
-            if cfg.get("record_energy", True)
-            else "Fluid energy diagnostics disabled (solver.record_energy: false); arrays are zero."
-        ),
+        "energy_units": energy_unit,
+        "energy_description": energy_desc,
     }
     saved_npz = publish_archive(cfg, archive, out_dir)
     if (
@@ -445,13 +546,29 @@ def publish_simulation_result(
         and cfg["run_postprocess"]
         and not getattr(model, "is_unstructured", False)
         and len(model.sensor_x) > 1
+        and np.all(np.diff(model.sensor_x) > 0)
+        and np.allclose(np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4)
     ):
         from wavesimfem.analysis import plot_quick_overview
 
+        if "sensor_data_pressure" in result.histories:
+            plot_field = result.histories["sensor_data_pressure"]
+        elif "sensor_data_y" in result.histories:
+            plot_field = result.histories["sensor_data_y"]
+            if (
+                "sensor_data_z" in result.histories
+                and float(np.max(np.abs(plot_field))) == 0.0
+                and float(np.max(np.abs(result.histories["sensor_data_z"]))) > 0.0
+            ):
+                plot_field = result.histories["sensor_data_z"]
+        elif "sensor_data_vy" in result.histories:
+            plot_field = result.histories["sensor_data_vy"]
+        else:
+            plot_field = list(result.histories.values())[-1]
         plot_quick_overview(
             result.times,
             model.sensor_x,
-            list(result.histories.values())[-1],
+            plot_field,
             cfg["f_center"],
             cfg["source_x"],
             os.path.join(out_dir, "quick_results.png"),

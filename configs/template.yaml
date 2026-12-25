@@ -75,9 +75,9 @@ solver:
   duration: null
 
   # auto (default), cpu, cuda, or cuda:N (e.g. cuda:1).
-  # Accelerators apply to explicit integration. Implicit runs use CPU/SciPy.
-  # Choose cpu for reproducible backend comparisons; explicit accelerator
-  # requests require a working CuPy/CUDA backend.
+  # Accelerators apply to explicit integration and 3D iterative implicit solves
+  # (CuPy); 2D implicit runs use CPU/SciPy. Choose cpu for reproducible backend
+  # comparisons; explicit accelerator requests require a working CuPy/CUDA backend.
   device: cpu                  # CPU execution for the reference configuration
 
   # double (default) or single for explicit integration.
@@ -86,8 +86,9 @@ solver:
   precision: double
 
   # Explicit operator engine: auto (default), matrix_free, or csr.
-  # auto selects structured Q1/Q2 matrix-free kernels on CUDA GPUs (and when
-  # step_bound is lanczos or integrator is central_diff) and pure-SciPy CSR on CPU.
+  # auto selects matrix-free kernels in 3D, on CUDA GPUs, for Q3-Q5 / GLL
+  # quadrature, step_bound: certified, central_diff, or rkl2_split (and curved
+  # 3D Hex64/Hex125 meshes), and pure-SciPy CSR for default 2D Q1/Q2 CPU runs.
   engine: auto
 
   # rk4 is classical fourth-order Runge-Kutta. Matrix-free central_diff uses
@@ -96,9 +97,9 @@ solver:
   integrator: rk4
 
   # Explicit spectral-bound method: gershgorin (default, row-sum) or
-  # lanczos (certified local element and interface bounds capped by Gershgorin
-  # on layered meshes; sparse product norm bounds with row-sum fallback on
-  # irregular CSR meshes).
+  # certified (local element and interface bounds capped by Gershgorin on
+  # layered meshes; element/sparse-product bounds with row-sum fallback on
+  # irregular CSR meshes; legacy alias: lanczos).
   step_bound: gershgorin
 
   # Record physical fluid pressure and kinetic energy diagnostics at every
@@ -112,14 +113,29 @@ solver:
   # Accelerates multi-scale meshes and stiff-plate/fluid-halfspace waveguides.
   subcycling: "off"
 
+  # Optional 3D implicit linear-solver controls (used with type: implicit):
+  # implicit_solver: auto | direct | pcg | minres | gmres
+  # implicit_precond: auto | block_jacobi | schur | spilu | amg
+  # implicit_tol: 1.0e-10
+
+  # Optional multi-GPU MPI 3D Cartesian decomposition controls (used with --mpi):
+  # mpi_grid: auto                # auto | [Px, Pz] (e.g. [2, 2] or "2x2")
+  # cuda_aware_mpi: auto          # auto | true | false (direct GPU-pointer MPI transfers)
+
 geometry:
+  # Spatial dimension: 2 (plane-strain 2D, default) or 3 (full 3D).
+  # In 3D layered mode, also supply sensing_width, absorb_width, and mesh.nz.
+  dimension: 2
+
   # Required positive observation-region length [m], excluding lateral sponges.
   # Make room for the source clearance, receiver offset and full array aperture.
   sensing_length: 0.08
 
-  # Required positive sponge width [m] on EACH side; total Lx = sensing_length
-  # + 2*absorb_length. Start with several relevant wavelengths and increase until
+  # Required nonnegative sponge width [m] (>= 0) on EACH side; total Lx =
+  # sensing_length + 2*absorb_length (0 is allowed for cavities, radiation, or
+  # periodic axes). Start with several relevant wavelengths and increase until
   # reflected arrivals no longer affect the measurement window.
+  # In 3D layered mode, sensing_width and absorb_width (>= 0) define Lz = sensing_width + 2*absorb_width.
   absorb_length: 0.03
 
 structure:
@@ -193,12 +209,14 @@ structure:
   # per block, never an alias and its canonical counterpart together.
 
   # Alternative material fields within ANY region (retain thickness and rho):
-  # Anisotropic: replace E/nu with C, the 2D plane-strain stiffness in global x/y.
+  # Anisotropic: replace E/nu with C, the 2D plane-strain stiffness in global x/y
+  # (or a 6x6 / 21-entry IEEE-176 Voigt tensor in 3D).
   #   material_model: anisotropic
   #   C: [31.7e9, 13.4e9, 0.0, 20.2e9, 0.0, 6.38e9]  # [Pa]
-  # Order: [C11, C12, C16, C22, C26, C66]; the symmetric 3x3 tensor must be
-  # positive definite. Rotate/reduce experimental tensors before supplying them;
-  # there is no material-orientation input.
+  # 2D order: [C11, C12, C16, C22, C26, C66]; the symmetric tensor must be
+  # positive definite. In 2D, rotate/reduce experimental tensors beforehand;
+  # in 3D, optional ply_angle_deg (y-axis rotation) or orientation_deg [phi1, Phi, phi2]
+  # applies an active Bond rotation to C (and Cv for viscoelastic materials).
   # Viscoelastic: supply BOTH C and Cv in that same order (omit E/nu).
   #   material_model: viscoelastic
   #   C: [8.112e9, 5.208e9, 0.0, 8.112e9, 0.0, 1.452e9]  # [Pa]
@@ -237,13 +255,16 @@ absorbing_boundaries:
   alpha: null
   beta: null
 
-# Optional top-level solid_boundaries mapping for irregular meshes (mesh.source != layered):
+# Optional top-level solid_boundaries mapping for 3D layered faces (top, bottom,
+# left, right, back, front: free | fixed | roller_x | roller_y | roller_z | periodic)
+# or irregular mesh Physical Groups (free | fixed | roller_x | roller_y | roller_z):
 # solid_boundaries: {clamped: fixed, sym_x: roller_x}
 
 acoustic_boundaries:
-  # Exterior fluid faces: rigid (zero normal acceleration), pressure_release
-  # (p = 0), or radiation (local first-order outgoing condition, exact at normal
-  # incidence). Internal material interfaces are coupled automatically.
+  # Exterior fluid faces (top, bottom, left, right; plus back, front in 3D):
+  # rigid (zero normal acceleration), pressure_release (p = 0), radiation
+  # (local first-order outgoing condition, exact at normal incidence), or
+  # periodic on paired horizontal faces in 3D. Internal interfaces couple automatically.
   top: rigid
   bottom: rigid
   left: rigid
@@ -258,12 +279,12 @@ excitation:
   # An irregular uniform body_force uses traction_max [N/m] over the selected area.
   source_kind: traction
   source_amplitude: null       # Required for acoustic source kinds; omit for traction
-  source_boundary: auto        # auto | top | bottom | left | right | interface
+  source_boundary: auto        # auto | top | bottom | left | right | interface (plus back | front in 3D)
   source_y: null               # [m] Required for interface traction
   source_region: null          # Required acoustic_volume region or selected interface side
-  # Optional irregular-mesh source settings (used when mesh.source != layered):
+  # Optional irregular/3D source settings:
   # source_physical_group: "top"; source_orientation: global|normal|inward_normal|tangent
-  # source_center: [0.0, 0.0]; spatial_profile: gaussian|uniform
+  # source_center: [0.0, 0.0]; spatial_profile: gaussian|uniform (plus piston|line_z in 3D layered)
   # ricker (default): broadband dispersion maps; tone_burst: Hann-windowed sine
   # for selective excitation and individual packet tracking.
   source_type: ricker
@@ -286,6 +307,7 @@ excitation:
   # Normal loading favours flexural motion; tangential loading favours extensional
   # motion. The solver normalises this vector, so only its direction matters;
   # traction_max controls the resultant amplitude scale.
+  # In 3D (geometry.dimension: 3), also supports source_fz, source_z, and piston_radius.
   source_fx: 0.0
   source_fy: 1.0
 
@@ -302,10 +324,11 @@ mesh:
   # the heuristic is not an accuracy guarantee for every mode or material.
   # Optional irregular/CAD/Gmsh mesh settings (default source: layered):
   # source: layered | msh | cad | parametric_defect; file: path/to/mesh.msh|.step
-  # element_type: quad | triangle; lumping: auto | gll | row_sum | hrz | cjt
+  # element_type: quad | triangle | tet | hex; lumping: auto | gll | row_sum | hrz | cjt
   # cad_units: M; unit_scale: 1.0; mesh_size: 1.0e-3; defect_mesh_size: 0.5e-3; save_mesh: false
   # CAD entity tags from --inspect-mesh (before fragmentation), mapped to physical names:
   # region_surfaces: {solid: [1]}; boundary_curves: {loaded: [2], clamped: [4]}
+  # In 3D (geometry.dimension: 3): nz (layered), region_volumes and boundary_surfaces (3D CAD).
   # structure.regions[].physical_tag is a physical group tag, NOT a CAD surface tag.
   # region_surfaces must cover all CAD surfaces exactly once, without material overlaps.
   # Cracks: auto opens exterior endpoints and preserves shared internal tips.
@@ -320,8 +343,8 @@ mesh:
   # Start at 2, or use Q3-Q5 collocated GLL spectral elements for reduced phase
   # dispersion per DOF. Changing degree does not change element counts.
   degree: 2
-  # Structured element quadrature: auto (exact GL for Q1/Q2, collocated GLL for
-  # Q3-Q5), exact (Q1/Q2 only), or gll (collocated GLL spectral elements Q1-Q5).
+  # Structured element quadrature: auto (2D Q1/Q2: exact GL; 2D Q3-Q5 and 3D:
+  # collocated GLL), exact (Q1/Q2 only), or gll (collocated GLL spectral elements Q1-Q5).
   quadrature: auto
   # Positive analysis/accuracy band edge [Hz], null = 3*f_center.
   # Choose the highest meaningful source/mode frequency, not just the source peak.
@@ -342,7 +365,8 @@ sensors:
   # interfaces to select a side, especially for discontinuous particle velocity.
   observable: auto             # auto | displacement | velocity | pressure | particle_velocity
   region: null                 # Material region name
-  # Optional 2D unstructured receiver settings: points: [[x0, y0], ...]; layout: {type: circle|arc|line, ...}
+  # Optional unstructured or 3D receiver settings: points: [[x0, y0], ...] (or [x, y, z] in 3D);
+  # layout: {type: circle|arc|line (plus grid|sphere in 3D), ...}
   # lambda_ref below is the centre-frequency sizing wavelength; lambda_band is
   # its counterpart at max_frequency. Both include min_wavelength when supplied;
   # the free isotropic plate estimate also accounts for A0.
@@ -362,6 +386,7 @@ sensors:
   sensor_pitch: 0.25e-3
   # y [m] inside the domain; null follows the loaded surface/interface.
   # Select an internal line to study through-thickness mode shapes or another layer.
+  # In 3D (geometry.dimension: 3), sensor_z selects the transverse line coordinate (null = Lz/2).
   sensor_y: null
   # Positive stored sampling rate [Hz] or a unit string (e.g. "20 MHz").
   # null = 20*max_frequency. Keep above twice the highest frequency in the traces;
@@ -387,10 +412,11 @@ postprocess:
   # A zero lower frequency selects low-pass filtering; null disables filtering.
   wave_characterisation:
     enabled: true
-    component: y
+    component: y                 # x | y | pressure | null (plus z in 3D)
     frequency_band: ["0.3 MHz", "0.8 MHz"] # Active plate case; null leaves data unfiltered
     time_window: null          # null: entire record; e.g. [10.0e-6, 50.0e-6]
     min_relative_amplitude: 0.01 # Exclude peaks below 1% of the array maximum
+    # Optional geometric spreading compensation: spreading_model: none | 2d_body | 3d_guided | 3d_body
   # Default true: dispersion FFT/figures. Set false for solver-only or batch runs.
   run_postprocess: true
   # Display bounds, NOT simulation filters. Nonnegative SI numbers or unit strings;
@@ -412,6 +438,7 @@ output:
   # Default false. Enable full-field binary VTK XML RectilinearGrid (.vtr) +
   # ParaView collection (.pvd) snapshots; they can be much larger than receiver histories.
   # Deprecated alias: write_vtx (still accepted for backward compatibility).
+  # In 3D, vtk_mode (auto | slices | surface | volume) and vtk_slices control snapshot volume.
   write_vtk: false
   # Positive integer, default 200; target snapshot count when write_vtk=true.
   # Increase for smooth wavefield animations; decrease to reduce output volume.

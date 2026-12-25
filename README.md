@@ -2,9 +2,9 @@
 
 <img alt="WaveSimFEM" src="https://raw.githubusercontent.com/ductho-le/WaveSimFEM/main/assets/logo-banner.svg" width="580">
 
-### A GPU-Accelerated Finite Element Framework for Coupled Acoustic–Elastic Wave Propagation and Scattering
+### A GPU-Accelerated Finite Element Framework for Coupled Acoustic-Elastic Wave Propagation and Scattering
 
-**General 2D FEM · Fluid–solid coupling · Matrix-free CUDA · CAD & cracks**
+**General FEM · Fluid-solid coupling · Matrix-free CUDA · CAD and cracks**
 
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg?style=plastic&logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![NumPy / SciPy](https://img.shields.io/badge/CPU-NumPy%20%2F%20SciPy-013243.svg?style=plastic&logo=numpy&logoColor=white)](https://scipy.org/)
@@ -20,19 +20,9 @@
 
 ## What is WaveSimFEM?
 
-WaveSimFEM simulates how **coupled acoustic and elastic waves propagate, scatter,
-and interact across general two-dimensional geometries**—from flat layered
-waveguides to curved inclusions, planar CAD parts, and cracks. Describe your
-geometry, materials, wave source, and virtual sensors in a YAML file, then run
-`wavesim`—no finite element programming required.
+WaveSimFEM simulates linear acoustic and elastic waves across general geometries. You can model flat layered plates, anisotropic laminates, curved inclusions, imported computer-aided design (CAD) parts, and zero-thickness cracks. Instead of writing finite element code, you describe the geometry, materials, wave source, and virtual sensors in a YAML file and run the `wavesim` command. Common applications include ultrasonic inspection, guided-wave testing in plates and composites, surface waves in geophysics, medical ultrasound, and acoustic scattering from elastic objects.
 
-Each simulation saves receiver waveforms and model settings. Layered models also
-support built-in B-scans and frequency–wavenumber dispersion plots, while optional
-ParaView snapshots let you watch the wavefield evolve in either type of domain.
-
-Typical applications include ultrasonic inspection, guided waves in plates and
-composites, surface waves in geophysics, biomedical ultrasound, and acoustic
-scattering from elastic objects.
+Every simulation saves receiver time histories and the exact resolved settings in one output folder. Layered runs can also produce B-scans, frequency-wavenumber dispersion maps, and mode reports automatically. Optional ParaView snapshots let you inspect the full wavefield over time in both layered and irregular domains. The core package installs with `pip` and relies only on NumPy, SciPy, Matplotlib, and PyYAML. Optional extras add NVIDIA GPU execution with CuPy, irregular meshing with Gmsh, differentiable inversion with PyTorch, algebraic multigrid preconditioning with PyAMG, and multi-GPU execution with `mpi4py`.
 
 ```text
 Geometry + materials + source + sensors (YAML)
@@ -42,251 +32,167 @@ Geometry + materials + source + sensors (YAML)
            Receiver data + settings + optional plots/VTK
 ```
 
-The core installs via `pip` using NumPy, SciPy,
-Matplotlib, and PyYAML. NVIDIA acceleration uses optional CuPy; CAD and irregular
-meshing use optional Gmsh.
-
 ### Choose the right workflow
 
-| Your model | How to define it | Results |
-| :-- | :-- | :-- |
-| Flat plate, laminate, halfspace, or fluid–solid stack | Specify layers, thicknesses, and materials | Waveforms, B-scans, dispersion plots, and optional wavefield snapshots |
-| Curved object, defect, crack, or imported geometry | Use a built-in geometry, Gmsh mesh, or planar CAD file | Waveforms, receiver coordinates, and optional wavefield snapshots |
+Two workflows cover the geometries supported by the package. Pick the layered workflow for flat stacks of plates, halfspaces, and fluid layers, because it uses fast structured grids and built-in dispersion analysis. Pick the irregular workflow for curved shapes, cavities, defects, cracks, or external meshes, because it builds conforming unstructured finite element grids.
 
-Solids use **2D plane strain**; fluids use inviscid scalar-pressure acoustics.
-Solid–fluid interfaces transmit normal traction and motion with tangential slip.
-This is not a 3D solver, a nonlinear fracture solver, or a model of transducer mechanics.
+| Your model | How to define it | Main outputs |
+| :-- | :-- | :-- |
+| Flat plate, laminate, halfspace, or fluid-solid stack | Set `geometry.dimension` (`2` or `3`), then list layers, thicknesses, and materials | Waveforms, B-scans, dispersion, SH and slowness reports, and `.vtr` or `.pvtr` snapshots |
+| Curved object, defect, crack, or imported mesh | Choose a built-in shape, a Gmsh `.msh` file, or a STEP, IGES, or BREP file | Waveforms, receiver coordinates, and `.vtu` wavefield snapshots |
+
+Solids use plane strain in 2D and full linear elasticity in 3D, with isotropic, anisotropic, and Kelvin-Voigt viscoelastic material models. In 3D, anisotropic solids accept full 6×6 Voigt stiffness tensors and optional Bond ply rotations about the vertical axis. Fluids use inviscid scalar-pressure acoustics without artificial shear. Solid-fluid interfaces transmit normal traction and normal motion while allowing free tangential slip. The solver models linear wave propagation only and does not include nonlinear fracture mechanics or electromechanical transducer models.
 
 ## Installation
 
-Python **3.11 or newer** is required. WaveSimFEM runs on Linux, macOS, and
-Windows. Install it with `pip` in your preferred Python environment.
+WaveSimFEM requires Python 3.11 or newer and runs on Linux, macOS, and Windows. Install the package with `pip` inside your preferred Python environment using the option that matches your hardware and workflow.
 
-Choose the installation that matches your model and hardware:
-
-| Installation | Command |
+| Target setup | Command |
 | :-- | :-- |
-| CPU, layered models | `python -m pip install wavesimfem` |
+| CPU only, layered models | `python -m pip install wavesimfem` |
 | NVIDIA GPU, layered models | `python -m pip install "wavesimfem[cuda]"` |
-| CPU, including CAD and irregular domains | `python -m pip install "wavesimfem[gmsh]"` |
-| NVIDIA GPU, including CAD and irregular domains | `python -m pip install "wavesimfem[cuda,gmsh]"` |
-| Differentiable inversion (`PyTorch` adjoint) | `python -m pip install "wavesimfem[cuda,gmsh,torch]"` |
+| CPU only, with CAD and irregular domains | `python -m pip install "wavesimfem[gmsh]"` |
+| NVIDIA GPU, with CAD and irregular domains | `python -m pip install "wavesimfem[cuda,gmsh]"` |
+| Differentiable inversion with PyTorch | `python -m pip install "wavesimfem[cuda,gmsh,torch]"` |
+| Implicit algebraic multigrid with PyAMG | `python -m pip install "wavesimfem[amg]"` |
+| Multi-GPU and multi-rank MPI with `mpi4py` | `python -m pip install "wavesimfem[cuda,mpi]"` |
 
-- **NVIDIA:** install a driver compatible with the bundled CUDA 12.x libraries.
-  Check the driver with `nvidia-smi`. The `cuda` extra installs
-  `cupy-cuda12x[ctk]`; a separate system CUDA Toolkit normally is not necessary.
-- **macOS / non-NVIDIA machines:** use the CPU installation. Apple Metal/MPS and
-  AMD GPU execution are not supported.
-- **Linux + Gmsh:** if importing Gmsh reports `libGLU.so.1` missing, install your
-  distribution's GLU library; on Ubuntu/Debian: `sudo apt-get install libglu1-mesa`.
+On NVIDIA systems, install a GPU driver that supports CUDA 12.x and verify it with `nvidia-smi`. The `cuda` extra installs `cupy-cuda12x[ctk]`, so a separate system CUDA Toolkit is normally unnecessary. On macOS and other machines without an NVIDIA GPU, install the CPU package because Apple Metal and AMD GPUs are not supported. On Linux systems using the `gmsh` extra, install the OpenGL GLU runtime library if Gmsh reports a missing `libGLU.so.1` file, for example by running `sudo apt-get install libglu1-mesa` on Ubuntu or Debian.
 
 <details>
 <summary><b>Optional: create an isolated Python environment</b></summary>
 
-With Python's built-in virtual environments:
+Create a clean virtual environment before installing so project dependencies stay separate from system packages. Activate it with `source .venv/bin/activate` on macOS or Linux, or `.venv\Scripts\Activate.ps1` in Windows PowerShell, then run one installation command from the table above. Conda users can create a matching environment with `conda create -n wavesim python=3.11 pip -y` and `conda activate wavesim`.
 
 ```sh
 python -m venv .venv
-```
-
-Activate it with `source .venv/bin/activate` on macOS/Linux, or
-`.venv\Scripts\Activate.ps1` in Windows PowerShell. Then run an installation
-command from the table above.
-
-Alternatively, with Conda:
-
-```sh
-conda create -n wavesim python=3.11 pip -y
-conda activate wavesim
 ```
 
 </details>
 
 ### Check the installation
 
+Confirm that the command-line entry point works before running a simulation. If your shell cannot find the `wavesim` command, activate the Python environment where you installed the package or invoke `python -m wavesimfem` directly. Both commands accept identical options and produce the same outputs.
+
 ```sh
 wavesim --version
 wavesim --help
 ```
 
-If the `wavesim` command is not available, activate the environment where you
-installed the package, or use `python -m wavesimfem` instead of `wavesim`.
-
 ### Download the examples
 
-The examples used below are in the repository's `configs/` directory; installing
-the package does not download them into your working folder. Get them by cloning
-the repository, or use **Code → Download ZIP** on GitHub and extract the archive:
+Installing the wheel from PyPI does not copy the example YAML files into your working folder. To run the examples below, clone the repository with Git or download and extract the ZIP archive from GitHub. You can also download individual configuration files from the example table or create a starter file directly with `wavesim --generate-config my_model.yaml`.
 
 ```sh
 git clone https://github.com/ductho-le/WaveSimFEM.git
 cd WaveSimFEM
 ```
 
-You can also download individual YAML files from the [example list](#example-configurations).
-To start without downloading examples, generate a model with
-`wavesim --generate-config my_model.yaml`.
-
 <details>
 <summary><b>Optional: install directly from the source repository</b></summary>
 
-After cloning the repository, install from its root directory:
+After cloning the repository, run `pip` from the repository root to install the local source tree. Use `python -m pip install .` for CPU-only layered simulations, `python -m pip install ".[gmsh]"` to add irregular meshing on CPU, or `python -m pip install ".[cuda,gmsh]"` to add both NVIDIA GPU acceleration and irregular meshing.
 
 ```sh
-# CPU, including CAD and irregular meshing
+# CPU with CAD and irregular meshing
 python -m pip install ".[gmsh]"
-```
 
-```sh
-# NVIDIA GPU, including CAD and irregular meshing
+# NVIDIA GPU with CAD and irregular meshing
 python -m pip install ".[cuda,gmsh]"
 ```
-
-Omit the extras for a CPU-only installation of layered models:
-`python -m pip install .`.
 
 </details>
 
 ## Your first simulation
 
-Open a terminal in the downloaded `WaveSimFEM` folder. Example 01 models a 1 MHz
-excitation in a 3 mm aluminum plate, with virtual sensors recording guided waves
-along the plate.
-
-**1. Preview the model and resource estimates:**
+Open a terminal inside the `WaveSimFEM` repository folder to run your first benchmark. Example 01 models a 1 MHz surface pulse in a 3 mm aluminum plate and records guided Lamb waves along an array of receivers. Before running the solver, preview the mesh spacing, estimated degree-of-freedom count, and memory usage with `--dry-run`.
 
 ```sh
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cpu --dry-run
 ```
 
-**2. Run on CPU:**
+Once the preflight numbers look reasonable for your machine, run the simulation on CPU or switch `--device cpu` to `--device cuda` on an NVIDIA GPU. Passing `--no-usetex` uses Matplotlib's built-in serif fonts so no external LaTeX installation is required.
 
 ```sh
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cpu --no-usetex
 ```
 
-Or use an **NVIDIA GPU**:
-
 ```sh
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --no-usetex
 ```
 
-**3. Open the results:**
-
-- `results_01_plate_aluminum_lamb/full_analysis.png`: waveforms, B-scan, and dispersion summary.
-- `results_01_plate_aluminum_lamb/sensor_data.npz`: numerical receiver data.
-- `results_01_plate_aluminum_lamb/simulation_config.yaml`: resolved settings and runtime metadata.
-
-A **B-scan** displays the waveforms across the sensor array; the **dispersion
-plot** shows how wave content is distributed over frequency and wavenumber.
-
-Use `--output results_my_case` to choose a different directory. Use a separate
-directory for each case or resolution; repeated runs can replace previous outputs.
-
-**Before a large study:** refine the mesh, reduce the time step, and enlarge the
-domain/sponge to check convergence. A successful run or stable time step does not
-by itself establish physical accuracy.
+The solver writes all outputs into `results_01_plate_aluminum_lamb/`. Open `full_analysis.png` to inspect the waveforms, the B-scan across all sensors, and the frequency-wavenumber dispersion spectrum. The numerical time histories live in `sensor_data.npz`, while `simulation_config.yaml` stores the resolved parameters and runtime metadata for reproducibility. Pass `--output results_my_case` to write into a separate folder for each test so new runs do not overwrite earlier results. Before trusting a new production model, refine the mesh, tighten the time step, and enlarge the absorbing boundaries to check convergence, because a stable run does not guarantee physical accuracy by itself.
 
 ## Example configurations
 
-| File | Model / intended use |
-| :-- | :-- |
-| [01 · Aluminum plate](configs/01_plate_aluminum_lamb.yaml) | Lamb waves in a 3 mm plate; ultrasonic NDE |
-| [02 · CFRP laminate](configs/02_plate_cfrp.yaml) | Anisotropic guided waves in an eight-ply laminate |
-| [03 · Steel halfspace](configs/03_halfspace_steel_rayleigh.yaml) | Rayleigh surface waves |
-| [04 · Soil over bedrock](configs/04_plate_on_halfspace_soil_bedrock.yaml) | Seismic surface-wave propagation |
-| [05 · Tissue / bone / marrow](configs/05_layers_bone_qus.yaml) | Viscoelastic quantitative ultrasound |
-| [06 · Immersed plate](configs/06_plate_in_halfspaces_immersed_water.yaml) | Leaky guided waves and fluid–solid coupling |
-| [07 · Water channel](configs/07_fluid_acoustic.yaml) | Pure acoustic pressure waves |
-| [08 · Coupled fluid–solid stack](configs/08_fluid_solid_acoustic.yaml) | Elastic/acoustic interface propagation |
-| [10 · Cylinder in water](configs/10_cylinder_faran_scattering.yaml) | Curved Q2 fluid–solid mesh, radial sponge, circular receivers; requires Gmsh |
+The `configs/` folder ships fourteen runnable examples covering guided waves, anisotropic laminates, halfspaces, viscoelastic media, fluid-solid coupling, scattering, and cracks. Pick the example closest to your application and adjust its dimensions and material values. The supplied material constants are representative starting values rather than calibrated laboratory measurements for a specific specimen.
 
-Choose the example closest to your application and adapt its geometry and material
-properties. The supplied material values are representative, not a substitute for
-measurements of your specimen or site.
+| File | Model and intended use |
+| :-- | :-- |
+| [01 · Aluminum plate](configs/01_plate_aluminum_lamb.yaml) | Lamb waves in a 3 mm plate for ultrasonic inspection |
+| [02 · CFRP laminate](configs/02_plate_cfrp.yaml) | Anisotropic guided waves in an eight-ply composite laminate |
+| [03 · Steel halfspace](configs/03_halfspace_steel_rayleigh.yaml) | Rayleigh surface waves on a truncated elastic halfspace |
+| [04 · Soil over bedrock](configs/04_plate_on_halfspace_soil_bedrock.yaml) | Seismic surface-wave propagation in layered ground |
+| [05 · Tissue, bone, and marrow](configs/05_layers_bone_qus.yaml) | Viscoelastic axial-transmission ultrasound in layered tissue |
+| [06 · Immersed plate](configs/06_plate_in_halfspaces_immersed_water.yaml) | Leaky guided waves in a water-loaded aluminum plate |
+| [07 · Water channel](configs/07_fluid_acoustic.yaml) | Pure acoustic pressure waves with outgoing radiation boundaries |
+| [08 · Coupled fluid-solid stack](configs/08_fluid_solid_acoustic.yaml) | Interface wave propagation across aluminum and water |
+| [10 · Cylinder in water](configs/10_cylinder_faran_scattering.yaml) | 2D curved Q2 fluid-solid scattering mesh with radial sponge; requires Gmsh |
+| [11 · 3D aluminum plate](configs/11_plate_3d_aluminum_lamb_sh.yaml) | 3D Q3 GLL plate supporting simultaneous Lamb and SH0 guided waves |
+| [12 · 3D CFRP laminate](configs/12_plate_3d_cfrp_anisotropic.yaml) | 3D Bond-rotated composite laminate with 2D planar array for slowness imaging |
+| [13 · 3D immersed plate](configs/13_immersed_plate_3d_water.yaml) | 3D water-loaded plate with six-face radiation and 3D absorbing sponges |
+| [14 · 3D sphere in water](configs/14_sphere_3d_faran_scattering.yaml) | 3D curved Tet15-CJT Faran scattering mesh with Fibonacci array; requires Gmsh |
+| [15 · 3D penny crack](configs/15_plate_3d_penny_crack.yaml) | 3D embedded delamination slit using Gmsh `Plugin(Crack)` and `LTS-RK4`; requires Gmsh |
 
 ## Create a layered model
 
-Generate a commented starter file:
+Start a new layered study by generating an annotated template file, editing its geometry and materials, checking resource usage with `--dry-run`, and running the solver. The generated template matches the core layered structure, while [configs/template.yaml](configs/template.yaml) contains the full commented reference with alternative structures and optional solver controls.
 
 ```sh
 wavesim --generate-config my_model.yaml
-```
-
-Edit it, then preview and run it:
-
-```sh
 wavesim -c my_model.yaml --dry-run
 wavesim -c my_model.yaml --device cpu --no-usetex
 ```
 
-The generated template starts with a layered model. The expanded reference is
-[configs/template.yaml](configs/template.yaml); irregular examples are below.
-
 ### Configuration sections
+
+Every configuration file groups related inputs into named YAML sections so model changes stay easy to track and review. Numeric fields use SI units: meters, seconds, hertz, pascals, and kilograms per cubic meter. Frequency, sampling-rate, and dispersion plot-limit fields also accept readable unit strings such as `"2 MHz"` or `"3 rad/mm"`. Command-line flags override file settings, and unknown keys are rejected immediately so typos never fail silently.
 
 | Section | What you specify |
 | :-- | :-- |
-| `solver` | Explicit/implicit integration, device, duration, time-step controls |
-| `geometry` | Layered observation length and lateral sponge width |
-| `structure` | Layer stack or custom regions and parametric geometry |
-| `mesh` | Element counts for layers, or mesh source/file/size for irregular domains |
-| `excitation` | Waveform, center frequency, amplitude, location, direction |
-| `sensors` | Observable and receiver positions / array layout |
-| `solid_boundaries` / `acoustic_boundaries` | Named boundary conditions |
-| `absorbing_boundaries` | Sponge damping to reduce artificial reflections |
-| `output` | Output folder, wavefield snapshots, storage and plotting options |
-| `postprocess` | Layered analysis and plotting controls |
-
-Numeric inputs use **SI units**: meters, seconds, hertz, pascals, and kg/m³.
-Frequency/sampling and plot-limit fields also accept documented unit strings such
-as `"2 MHz"`; other fields should use numeric SI values unless documented otherwise.
-CLI overrides take precedence over file values. Unknown keys are rejected.
+| `solver` | Explicit or implicit scheme, compute device, duration, time-step controls, and optional MPI settings |
+| `geometry` | Spatial dimension, observation length and width, and absorbing sponge dimensions |
+| `structure` | Layer stack or custom regions, material constants, and parametric shapes |
+| `mesh` | Explicit element counts for layered grids, or mesh source, element order, and sizes for irregular domains |
+| `excitation` | Pulse waveform, center frequency, amplitude, location, spatial profile, and direction |
+| `sensors` | Physical observable, material region, and receiver coordinates or array layout |
+| `solid_boundaries` and `acoustic_boundaries` | Named boundary conditions on exterior faces or Gmsh groups |
+| `absorbing_boundaries` | Sponge damping weights and spatial profiles to reduce artificial reflections |
+| `output` | Output folder, VTK snapshot cadence, history storage, and figure options |
+| `postprocess` | Layered dispersion, mode separation, and packet-characterisation settings |
 
 ### Supported physics
 
-- **Layer layouts:** `1_layer`, `N_layers`, `halfspace`, `plate_on_halfspace`,
-  `plate_in_halfspaces`. List layers bottom-to-top. Halfspaces are finite truncations.
-- **Materials:** isotropic (`rho`, `E`, `nu`), anisotropic (plane-strain stiffness),
-  Kelvin–Voigt viscoelastic, and acoustic fluid (`rho` plus `c` or `K`).
-- **Pulses:** broadband `ricker` or Hann-windowed `tone_burst` (`n_cycles`).
-- **Sources:** solid `traction`; fluid `acoustic_pressure`,
-  `acoustic_normal_acceleration`, or `acoustic_volume`. Custom meshes also support
-  solid `body_force`. A uniform body force distributes the specified resultant
-  (`traction_max` in N/m of out-of-plane depth) over the selected solid area.
-  The normalized Gaussian body force can be truncated at the domain boundary.
-- **Receivers:** solid `displacement` or `velocity`; fluid `pressure` or
-  `particle_velocity`. Set the observable and material region explicitly in mixed models.
+Layered structures support five canonical modes: `1_layer`, `N_layers`, `halfspace`, `plate_on_halfspace`, and `plate_in_halfspaces`. Regions are always listed from bottom to top, and halfspaces are modeled as finite truncated domains with absorbing sponges at their outer edges. Supported material models are isotropic elastic, anisotropic elastic, Kelvin-Voigt viscoelastic, and inviscid acoustic fluid. In 2D, anisotropic layers take six plane-strain Voigt stiffness entries; in 3D, they take full 6×6 Voigt tensors with optional `ply_angle_deg` Bond rotations about the vertical axis.
 
-See the [configuration guide](configs/README.md) for layered conventions and
-the [YAML reference](configs/template.yaml) for parameter details.
+Sources can use either a broadband `ricker` pulse or a narrowband Hann-windowed `tone_burst` controlled by `n_cycles`. Solid domains accept boundary `traction` loads and, on irregular meshes, volumetric `body_force` loads. A uniform 2D body force distributes the specified resultant `traction_max` per unit out-of-plane depth over the chosen solid area, whereas a normalized Gaussian body force can truncate if placed too close to a boundary. Fluid domains accept `acoustic_pressure`, `acoustic_normal_acceleration`, and `acoustic_volume` excitations. Receivers record solid `displacement` or `velocity`, and fluid `pressure` or `particle_velocity`. In mixed fluid-solid models, set the observable and `sensors.region` explicitly whenever receivers sit on an interface. See the [configuration guide](configs/README.md) for detailed physics conventions and [configs/template.yaml](configs/template.yaml) for the complete schema.
 
 ## Irregular domains, CAD, and cracks
 
-Install the `gmsh` extra first. Use `structure.mode: custom_mesh` and choose a source:
+Irregular geometries require the optional `gmsh` extra. Set `structure.mode: custom_mesh` and choose one of three mesh sources in the `mesh` section depending on whether you want a built-in benchmark shape, an existing Gmsh file, or a CAD model.
 
-| `mesh.source` | Input |
+| `mesh.source` | Input description |
 | :-- | :-- |
-| `parametric_defect` | `structure.parametric.geometry`: `plate_with_defect`, `cylinder_in_fluid`, or `irregular_cavity` |
-| `msh` | `mesh.file`: a conforming 2D Gmsh mesh with named Physical Groups |
-| `cad` | `mesh.file`: a planar STEP/IGES/BREP model with explicit surface/curve mappings |
+| `parametric_defect` | Built-in 2D (`plate_with_defect`, `cylinder_in_fluid`, `irregular_cavity`) and 3D (`sphere_in_fluid`, `plate_with_defect_3d`, `irregular_cavity_3d`) builders |
+| `msh` | Path in `mesh.file` to a conforming Gmsh mesh with named Physical Groups |
+| `cad` | Path in `mesh.file` to a STEP, IGES, or BREP model mapped via `region_surfaces` or `region_volumes` |
 
-Use triangular or quadrilateral elements (`element_type: triangle` or `quad`),
-with `degree: 1` or `2`. A mesh must use one supported element family: Tri3/Tri6/Tri7
-or Quad4/Quad9. Use degree 2 for curved isoparametric edges and refine the mesh
-to resolve both the geometry and the wavelengths of interest. Keep
-`lumping: auto` unless you need a specific mass-lumping rule; set `lumping: cjt`
-with `element_type: triangle` and `degree: 2` to enrich curved Tri6 cells with a
-centroid bubble node (`Tri7`) for third-order accurate diagonal mass lumping on
-triangles (exported natively as VTK cell type `34`).
-For custom meshes, `--dry-run` validates the configuration but does not generate
-the mesh: exact DOFs and the stability limit are computed during assembly.
+Irregular 2D meshes support triangular elements `Tri3`, `Tri6`, and `Tri7`, as well as quadrilateral elements `Quad4` and `Quad9`, at polynomial degree 1 or 2. Irregular 3D meshes support tetrahedral elements `Tet4`, `Tet10`, and `Tet15`, and hexahedral elements `Hex8`, `Hex27`, `Hex64`, and `Hex125`. Hexahedral meshes in 3D accept degrees 1 through 4 and run on the curved matrix-free Gauss-Lobatto-Legendre (GLL) engine with exact VTK type 72 export. Setting `lumping: cjt` with `degree: 2` on triangles or tetrahedra adds interior bubble nodes to form curved `Tri7` or `Tet15` elements with strictly positive third-order diagonal mass lumping, exported as VTK cell type 34 (`Tri7`) and type 24 (`Tet15` 10-node curved quadratic trace). For custom meshes, `--dry-run` validates the configuration without running Gmsh, so exact degree-of-freedom counts and certified time steps are computed during mesh assembly.
 
 <details>
 <summary><b>Complete example: a plate with an internal crack</b></summary>
 
-Save this as `cracked_plate.yaml`. It applies top traction to a plate with an
-internal slit and records vertical/horizontal displacement at three receivers.
+Save the YAML below as `cracked_plate.yaml`. It applies a top-surface traction pulse to a 2D aluminum plate containing an internal horizontal slit and records both displacement components at three receivers.
 
 ```yaml
 solver:
@@ -350,35 +256,24 @@ postprocess:
 wavesim -c cracked_plate.yaml --device cpu
 ```
 
-This short demonstration has reflecting outer boundaries. For a scattering
-simulation with a radial absorbing region, use Example 10:
+This compact example uses reflecting outer edges to keep runtime short. For an open scattering domain with a radial absorbing sponge, run Example 10 in 2D or Example 14 in 3D instead. Analytical Faran scattering helpers live in `wavesimfem.scattering`, but running the YAML example alone does not subtract an incident field or plot an analytical comparison. A quantitative scattered-field study requires a matching incident-field background run and mesh-convergence checks.
 
 ```sh
 wavesim -c configs/10_cylinder_faran_scattering.yaml --device cpu --write-vtk
 ```
 
-Example 10 provides a transient cylinder-in-water setup and analytical scattering
-helpers are available in `wavesimfem.scattering`. It does **not** automatically
-perform a Faran comparison or subtract an incident field. A quantitative
-scattered-field study needs a matching background run and convergence checks.
-
 </details>
 
 ### Import a mesh or CAD model
 
-Inspect entity tags or mesh quality first:
+Before writing a custom-mesh configuration, inspect the `.msh` or CAD file to list its Physical Groups, entity tags, bounding box, and coordinate scale.
 
 ```sh
 wavesim --inspect-mesh specimen.msh
 wavesim --inspect-mesh specimen.step
 ```
 
-For **MSH files**, assign named 2D Physical Groups to material regions and named
-1D Physical Groups to loaded/constrained boundaries in Gmsh. Match the surface
-names in `structure.regions[].name`, or specify their `physical_tag` explicitly.
-
-For **CAD files**, add mappings to the `mesh` section of a complete custom-mesh
-configuration (the tags below are placeholders; use your inspected model's tags):
+For Gmsh `.msh` files, assign named Physical Groups to every material subdomain and every loaded or constrained boundary: 2D surfaces and 1D curves for 2D models, or 3D volumes and 2D surfaces for 3D models. Match each region's Physical Group name in `structure.regions[].name`, or specify its numeric `physical_tag` explicitly. For CAD files, map entity tags in the `mesh` section using `region_surfaces` and `boundary_curves` in 2D, or `region_volumes` and `boundary_surfaces` in 3D. The snippet below shows a 2D CAD mapping using placeholder entity tags that you should replace with values from `--inspect-mesh`.
 
 ```yaml
 mesh:
@@ -401,124 +296,97 @@ excitation:
   traction_max: 1.0e6
 ```
 
-- Map **all surfaces exactly once**, without overlapping material assignments.
-  `physical_tag` means a Physical Group tag, **not** a CAD surface entity tag.
-- CAD input must lie in the x–y plane (`z = 0`). Use inspection and your CAD/Gmsh
-  tools to identify the correct faces and edges.
-- Verify coordinate units before solving. `cad_units` controls the OCC import
-  target unit; `unit_scale` is an additional coordinate multiplier. Do not apply
-  the same conversion twice.
-- Select source and boundary groups on the appropriate solid or fluid region.
-  Solid boundary conditions are `free`, `fixed`, `roller_x`, and `roller_y`; fluid conditions are
-  `rigid`, `pressure_release`, and `radiation`.
-- Boundary-source centers can be inferred on the selected edge. Interior Gaussian
-  sources require `source_center: [x, y]` or both `source_x` and `source_y`.
-- Imported MSH cracks require an **unsplit embedded curve Physical Group**.
-  `open_tips: auto` preserves internal shared tips and opens exterior endpoints.
-  Do not request splitting again when loading an already-split mesh: omit its
-  `structure.cracks` entry. For fluid cracks, `fluid_bc: pressure_release` sets
-  zero pressure on both crack faces; the default is rigid.
+Map every material surface or volume exactly once without overlapping assignments, and note that `physical_tag` refers to a Gmsh Physical Group ID rather than a raw CAD entity tag. Two-dimensional CAD models must lie in the x-y plane at zero z coordinate, whereas 3D CAD models must consist of valid solid volumes. Always verify geometric units before running: `cad_units` sets the OpenCASCADE import unit, and `unit_scale` multiplies coordinates afterward, so never apply the same unit conversion twice.
 
-Use explicit `sensors.points` or `sensors.layout` (`line`, `circle`, or `arc`) on
-custom meshes. Put receivers inside the intended phase; avoid placing them on a
-crack or interface unless the side is unambiguous.
+Choose boundary and source groups that belong to the matching solid or fluid phase. Supported solid boundary conditions are `free`, `fixed`, `roller_x`, `roller_y`, and, in 3D, `roller_z`. Supported fluid boundary conditions are `rigid`, `pressure_release`, and `radiation`. Boundary-source centers can be inferred automatically along the selected boundary group, while interior Gaussian volume or body-force sources require explicit `source_center` coordinates. Imported cracks in `.msh` files require an unsplit embedded curve Physical Group in 2D or an unsplit embedded surface group in 3D. Setting `open_tips: auto` keeps internal crack tips closed while opening endpoints on exterior boundaries. If a mesh is already split along a crack, omit its `structure.cracks` entry so the solver does not attempt to split it twice. For cracks inside fluid regions, set `fluid_bc: pressure_release` to enforce zero pressure on both crack faces instead of the default rigid wall condition.
 
-**Results for custom domains:** receiver data and optional wavefield snapshots
-are saved, but layered B-scan, dispersion, and Lamb-mode postprocessing does not
-apply. Analyze the `.npz` waveforms in Python or view the wavefield in ParaView;
-these runs do not generate `full_analysis.png`.
+Place receivers with `sensors.points` or `sensors.layout` inside the target phase, and avoid sitting directly on a crack or interface unless the phase side is unambiguous. Custom meshes support `line`, `circle`, and `arc` layouts in 2D and 3D, plus `grid` and `sphere` layouts in 3D. Irregular simulations save receiver archives and optional `.vtu` wavefield snapshots, but layered B-scan, dispersion, and Lamb-mode figures do not apply and `full_analysis.png` is skipped. Analyze the saved `.npz` histories in Python or visualize the `.pvd` wavefield collection in ParaView.
 
 ## Solver and GPU options
 
-Start with default precision (`double`) and RK4. Optimize only after validating
-the model against a converged reference.
+Begin every new study with double precision and classical fourth-order Runge-Kutta (`rk4`) time integration. Switch to single precision, alternative integrators, or local time stepping only after checking accuracy against a converged reference solution.
 
 | Option | Layered models | Irregular models |
 | :-- | :-- | :-- |
-| Explicit RK4 (`type: explicit`) | CPU/GPU; matrix-free (`Q1–Q5`) or CSR | CPU/GPU CSR |
-| Implicit Newmark / Generalized-α (`type: implicit`, `rho_inf`) | CPU, consistent mass (`rho_inf: null` or `[0, 1]`) | CPU, consistent mass |
-| `engine: matrix_free` | `Q1–Q5` structured grids (`exact` for `Q1/Q2`, collocated `gll` for `Q3–Q5`) | Not supported |
-| `integrator: rkl2_split` | Matrix-free & CSR (CPU/CUDA Graphs); lifts stiff damping CFL limits | CPU/GPU CSR CUDA Graphs |
-| `integrator: central_diff` | Matrix-free only (`Q1–Q5`), second order without damping | Not supported |
-| `step_bound: certified` | Certified local element and interface bounds capped by Gershgorin | Element, row-chunked sparse-product, and row-sum bounds |
-| `subcycling: auto` or `<int>` | 2-level horizontal-slab `LTS-RK4` (`Q1–Q5`) on CPU/CUDA Graphs | 2-level CSR `LTS-RK4` on CPU/CUDA Graphs |
-| CUDA Graphs / concurrent batched sweeps | Matrix-free CUDA Graphs (`Q1–Q5`) & 3D-grid batching (`Q1/Q2` RK4/CD2) | Fused sparse CUDA Graphs (single run) |
+| Explicit RK4 (`type: explicit`) | CPU and GPU matrix-free Q1–Q5 GLL or CSR | CPU and GPU fused sparse CSR CUDA Graphs, plus curved `Hex8`–`Hex125` matrix-free CUDA Graphs |
+| Implicit Newmark and Generalized-α (`type: implicit`, `rho_inf`) | Direct solver, or adaptive CPU/GPU PCG, Schur MINRES, SPILU-GMRES, and optional AMG for degree 1 or 2 | Direct or adaptive CPU/GPU Krylov solvers with preconditioning for degree 1 or 2 |
+| `engine: matrix_free` | Structured Q1–Q5 grids using exact Q1/Q2 in 2D or collocated GLL Q1–Q5 with colored CUDA Graphs | Curved hexahedra (`Hex8`, `Hex27`, `Hex64`, `Hex125`) with exact VTK 72 resampling |
+| `integrator: rkl2_split` | Matrix-free and CSR on CPU and CUDA Graphs; lifts stiff damping step limits | CPU and GPU CSR, plus curved hex matrix-free CUDA Graphs |
+| `integrator: central_diff` | Matrix-free Q1–Q5 on CPU and CUDA Graphs; second order when undamped | Not supported |
+| `step_bound: certified` | Certified local element and interface spectral bounds capped by Gershgorin | Element, row-chunked sparse-product, and row-sum bounds |
+| `subcycling: auto` or integer ≥ 2 | Two-level horizontal-slab `LTS-RK4` on CPU and CUDA Graphs | Two-level CSR `LTS-RK4` on CPU and CUDA Graphs |
+| Multi-GPU MPI (`--mpi`) | 3D Cartesian `(Px, Pz)` slab/pencil decomposition for Q1–Q5 (`rk4` and `rkl2_split`, CUDA-aware MPI, `.pvtr` output) | Single-node only |
+| CUDA Graphs and batched sweeps | Matrix-free CUDA Graphs, plus concurrent 2D Q1/Q2 batched sweeps | Fused sparse and curved hex CUDA Graphs for single runs |
 
-`engine: auto` selects the appropriate path. `--device cuda` explicitly requires
-an available GPU; `--device auto` may choose CPU. Implicit solves use SciPy on CPU.
+Setting `engine: auto` chooses the appropriate fast path for the active mesh and device. Passing `--device cuda` requires a working NVIDIA GPU and fails clearly if none is found, whereas `--device auto` falls back to CPU. Implicit Krylov solvers selected through `--implicit-solver` run on either CPU with SciPy or GPU with CuPy. The commands below illustrate common GPU, multi-GPU, stiff-damping, and implicit workflows.
 
 ```sh
-# Layered GPU run with high-order Q4 GLL spectral elements
+# 3D structured GPU run with Q3 collocated GLL spectral elements
+wavesim -c configs/11_plate_3d_aluminum_lamb_sh.yaml --device cuda
+
+# 3D curved Tet15-CJT Faran sphere scattering in water (requires gmsh)
+wavesim -c configs/14_sphere_3d_faran_scattering.yaml --device cuda
+
+# 3D multi-GPU MPI run with 2x2 Cartesian pencil decomposition (requires mpi4py)
+mpiexec -n 4 wavesim -c configs/13_immersed_plate_3d_water.yaml --mpi --mpi-grid 2x2 --device cuda
+
+# 3D adaptive implicit solve with automatic Krylov solver selection
+wavesim -c configs/11_plate_3d_aluminum_lamb_sh.yaml --solver implicit --degree 2 --implicit-solver auto --device cuda
+
+# 2D layered GPU run with Q4 GLL spectral elements
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --degree 4 --step-bound certified
 
-# Layered GPU run in single precision with certified local time stepping (LTS-RK4)
+# Coupled fluid-solid GPU run in single precision with local time stepping
 wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --precision single --step-bound certified --subcycling auto
 
-# Stiff viscoelastic / high-beta damping: Proposition 2 RKL2-split explicit integrator
+# Stiff viscoelastic damping with Proposition 2 RKL2-split time integration
 wavesim -c configs/05_layers_bone_qus.yaml --device cuda --integrator rkl2_split --step-bound certified
 
-# Layered matrix-free leapfrog: faster, but a different time discretization
+# Matrix-free central-difference leapfrog
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --integrator central_diff
 
-# CPU implicit Generalized-alpha solve with tunable high-frequency dissipation (rho_inf in [0, 1])
+# Implicit Generalized-alpha run with high-frequency numerical damping
 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --rho-inf 0.8 --device cpu
 ```
 
-The default explicit stability bound is `gershgorin`. The alternative
-`--step-bound certified` usually allows larger time steps. It takes the minimum
-of certified local element spectra, an analytic (layered) or row-chunked sparse
-(irregular) interface bound, and Gershgorin, without iterative Krylov matvecs,
-so every step it approves is provably stable. The legacy spelling
-`--step-bound lanczos` is still accepted as an alias. Check convergence in both
-mesh size and time step: a stable step is not automatically an accurate one.
-
-`central_diff` uses one force evaluation per step. Its damping force uses the
-previous half-step velocity, which can reduce temporal accuracy to first order
-with sponges, material damping, or radiation boundaries. Use RK4 and compare
-successive time-step refinements when attenuation or phase accuracy matters.
-
-`--max-frequency` changes the analysis/sampling band, not the mesh resolution.
+The default explicit stability limit uses a row-sum Gershgorin bound. Switching to `--step-bound certified` usually allows larger provably stable time steps by taking the minimum of local element spectral bounds, an exact interface coupling bound, and Gershgorin without iterative Lanczos loops. The legacy flag `--step-bound lanczos` remains accepted as an alias. Keep in mind that `--max-frequency` sets the analysis and sampling band rather than refining the mesh, and a stable time step still requires convergence testing. The `central_diff` integrator evaluates forces only once per step, but its lagged velocity damping can drop temporal accuracy to first order when sponges, viscoelastic losses, or radiation boundaries are active. Use `rk4` and compare refined time steps whenever phase or attenuation accuracy is critical.
 
 ## Reading and visualizing results
 
 ### Receiver and source metadata
 
-For irregular meshes, `sensor_regions` in the NPZ file records the material
-used for each receiver projection. The scalar `sensor_region` reads `multiple`
-when the array spans several materials. Specify `sensors.region` to select
-a side at a material interface. A material can use a different name from the
-Gmsh surface group when its unique numeric `physical_tag` is supplied.
+Each saved `sensor_data.npz` archive records the physical observable, its units, and the material region assigned to each sensor. On irregular meshes, the `sensor_regions` array stores the region name per receiver, while the scalar `sensor_region` reads `multiple` when an array spans more than one material. Set `sensors.region` explicitly whenever receivers lie on a material interface and the choice of side matters. A region in YAML may also differ in name from its Gmsh Physical Group if you provide its unique numeric `physical_tag`.
 
-For `acoustic_volume`, the right-hand side of the pressure equation has units
-s⁻². A custom mesh with a Gaussian profile and a specified width uses
-`q = A s(t) exp(-r²/(2σ²)) / (2πσ²)`, where `σ = excitation_width / 3`.
-Here `source_amplitude` is the integrated strength A in m²/s². Uniform and
-layered volume profiles use amplitudes in s⁻². The archive records both
-`source_units` for the equation and `source_amplitude_units` for the input.
+For `acoustic_volume` sources, the pressure equation right-hand side carries units of inverse seconds squared. On an irregular 2D mesh with a Gaussian spatial profile, the source field uses `sigma = excitation_width / 3` and follows:
+
+```text
+q(x, y, t) = A * s(t) * exp(-r^2 / (2 * sigma^2)) / (2 * pi * sigma^2)
+```
+
+In this expression, `source_amplitude` supplies the integrated strength `A`, whereas uniform and layered volume profiles supply amplitudes directly in inverse seconds squared. Every archive stores both `source_units` for the governing equation and `source_amplitude_units` for the user input so postprocessing scripts can verify scaling unambiguously.
 
 ### Files in the output directory
 
+Every run places its primary data archive, resolved settings, and optional plots or snapshots in the chosen output directory.
+
 | File | Contents |
 | :-- | :-- |
-| `sensor_data.npz` | Receiver histories, times, coordinates, units, metadata |
-| `simulation_config.yaml` | Resolved configuration and runtime provenance |
-| `full_analysis.png` / `.pdf` | Layered analysis, when enabled |
-| `wave_physics/`, `lamb_modes/`, `characterisation/` | Optional eligible layered reports |
-| `solid_wavefield.pvd` / `fluid_pressure.pvd` | ParaView time collections, when VTK export is enabled |
-| `vtk_snapshots/*.vtr` or `*.vtu` | Structured or unstructured wavefield frames |
-| `mesh.msh` | Custom mesh when `mesh.save_mesh: true` |
+| `sensor_data.npz` | Receiver time histories, sample times, coordinates, units, and archive metadata |
+| `simulation_config.yaml` | Resolved parameters and runtime metadata for reproducing the run |
+| `full_analysis.png` and `.pdf` | Layered waveform, B-scan, and dispersion summary when postprocessing is enabled |
+| `wave_physics/`, `lamb_modes/`, `characterisation/` | Optional structure-specific reports for eligible layered runs |
+| `solid_wavefield.pvd` and `fluid_pressure.pvd` | ParaView time-series collections when VTK export is enabled |
+| `vtk_snapshots/*.vtr`, `*.pvtr`, or `*.vtu` | Structured, parallel MPI, or unstructured wavefield snapshot frames |
+| `mesh.msh` | Saved Gmsh mesh when `mesh.save_mesh: true` |
 
-Histories have shape **`(number_of_recorded_times, number_of_sensors)`**.
-Recording can be decimated: the saved `times` are receiver sampling times, not
-necessarily every solver step. Read the archive's observable and units before
-interpreting a waveform.
+All recorded receiver arrays have two dimensions: rows index recorded time samples and columns index sensors. Because receiver recording can skip intermediate solver steps, always read the saved `times` vector instead of multiplying step indices by `dt`. Solid displacement runs store `sensor_data_x`, `sensor_data_y`, and, in 3D, `sensor_data_z`. Solid velocity and fluid particle-velocity runs store `sensor_data_vx`, `sensor_data_vy`, and, in 3D, `sensor_data_vz`. Fluid pressure runs store `sensor_data_pressure`. Three-dimensional archives record `dimension = 3` and store `sensor_coords` as a three-column coordinate matrix with one row per sensor.
 
 ```python
 import numpy as np
 
 with np.load("results_01_plate_aluminum_lamb/sensor_data.npz", allow_pickle=False) as data:
     times = data["times"]
-    coordinates = data["sensor_coords"]  # (n_sensors, 2), in meters
+    coordinates = data["sensor_coords"]  # (n_sensors, dim), in meters
     key = (
         "sensor_data_pressure"
         if "sensor_data_pressure" in data
@@ -526,26 +394,18 @@ with np.load("results_01_plate_aluminum_lamb/sensor_data.npz", allow_pickle=Fals
         if "sensor_data_vy" in data
         else "sensor_data_y"
     )
-    waveforms = data[key]  # Pa for pressure; motion depends on observable
+    waveforms = data[key]
 
 print(times.shape, coordinates.shape, waveforms.shape)
 ```
 
-Solid displacement archives use `sensor_data_x` and `sensor_data_y`; solid velocity
-and fluid particle-velocity archives use `sensor_data_vx` and `sensor_data_vy`;
-pressure archives use `sensor_data_pressure`.
-
 ### ParaView animation
 
-1. Set `output.write_vtk: true` or pass `--write-vtk` when running.
-2. Open the generated `.pvd` file in [ParaView](https://www.paraview.org/).
-3. Click **Apply**, select the displacement or pressure field, and press **Play**.
-4. Use **File → Save Animation** to export a video.
-
-Control the approximate frame count with `output.target_snapshots`. Snapshot
-output can consume substantial disk space; it is disabled by default.
+To inspect full wavefields in [ParaView](https://www.paraview.org/), enable `output.write_vtk: true` in YAML or pass `--write-vtk` on the command line. After the run finishes, open `solid_wavefield.pvd` or `fluid_pressure.pvd` in ParaView, click **Apply**, select the displacement, velocity, or pressure field, and press **Play**. You can export a video from **File → Save Animation**. Adjust `output.target_snapshots` to control how many frames are written, and in 3D layered runs select `output.vtk_mode` (`slices`, `surface`, or `volume`) to keep snapshot disk usage manageable.
 
 ### Replot a layered run without solving again
+
+You can regenerate dispersion plots with new frequency or wavenumber limits directly from an existing `.npz` archive without re-running the finite element solver.
 
 ```sh
 wavesim --postprocess results_01_plate_aluminum_lamb/sensor_data.npz --f-max "2 MHz" --k-max "3 rad/mm" --no-usetex
@@ -553,26 +413,20 @@ wavesim --postprocess results_01_plate_aluminum_lamb/sensor_data.npz --f-max "2 
 
 ### Python API
 
+WaveSimFEM exposes a lazy top-level Python API so you can run simulations, sweep parameters, and generate plots directly from scripts or notebooks. The `run_simulation` entry point handles both layered and custom-mesh configurations, and `ws.run_batched_sweep` executes compatible 2D structured configurations concurrently on a single GPU. For distributed 3D runs from Python, `ws.solve_matrix_free_mpi_3d` accepts an `mpi4py` communicator directly.
+
 ```python
 import wavesimfem as ws
 
 cfg = ws.parse_and_resolve_config("configs/01_plate_aluminum_lamb.yaml")
 archive_path, output_dir = ws.run_simulation(cfg=cfg)
 
-# Generate analysis plots for this layered model.
 ws.plot_full_analysis(archive_path, output_dir=output_dir, usetex=False)
 ```
 
-The same `run_simulation` entry point accepts custom-mesh configurations.
-For parameter studies on compatible structured meshes, use `ws.run_batched_sweep`.
+### Differentiable waveform inversion with PyTorch
 
-### Differentiable waveform inversion (`PyTorch`)
-
-With the `torch` extra installed (`pip install "wavesimfem[torch]"`),
-`ws.DifferentiableWaveSolver` exposes exact checkpointed discrete-RK4 gradients
-over solid scalar/Voigt stiffness, solid density, Kelvin–Voigt damping, fluid
-bulk/density scales, and source waveforms via zero-copy `DLPack` on CUDA (or
-NumPy on CPU) with Proposition 1 stability validation on every trial step:
+When the optional `torch` extra is installed with `pip install "wavesimfem[torch]"`, `ws.DifferentiableWaveSolver` computes exact checkpointed discrete-RK4 gradients through the forward solver. You can differentiate with respect to scalar, isotropic, or full 21-component Voigt solid stiffness, solid density, Kelvin-Voigt damping, fluid bulk modulus, fluid density, and source waveforms. CUDA runs exchange tensors with PyTorch via zero-copy DLPack, and every trial step checks Proposition 1 stability automatically. For structured 3D Q3–Q5 models, `backend="auto"` engages the zero-CSR matrix-free 3D GLL adjoint automatically, and `backend="matrix_free"` also works across Q1–Q5.
 
 ```python
 import torch
@@ -583,52 +437,44 @@ model = ws.build_problem(cfg)
 solver = ws.DifferentiableWaveSolver(model, device="auto", precision="double")
 
 scale = torch.ones(solver.n_solid_regions, dtype=torch.float64, requires_grad=True)
-pred = solver(stiffness_scale=scale)  # (n_samples, n_sensors, 2)
-pred.pow(2).mean().backward()  # exact discrete RK4 adjoint in scale.grad
+pred = solver(stiffness_scale=scale)
+pred.pow(2).mean().backward()
 ```
 
 ## Troubleshooting
 
-| Symptom | What to do |
-| :-- | :-- |
-| `wavesim` not found | Activate the correct environment, or run `python -m wavesimfem`. Check `python -c "import sys; print(sys.executable)"`. |
-| Example config not found | Run from the repository root, download the example, or generate one with `--generate-config`. |
-| Gmsh import fails on Linux | Install the missing system library, commonly `libglu1-mesa` on Ubuntu/Debian. |
-| CUDA unavailable / DLL loading error | Check `nvidia-smi`, install the `cuda` extra in the active environment, and avoid multiple CuPy variants. Use `--device cpu` to isolate a GPU setup problem. |
-| Unknown Physical Group / empty boundary | Inspect the mesh and verify group names, dimensions, CAD mappings, and the selected material region. |
-| No plots after a custom-mesh run | Expected: layered postprocessing is skipped. Use receiver data and `.vtu`/`.pvd` wavefields. |
-| LaTeX or font errors | Pass `--no-usetex`; external TeX is optional. |
-| Reflections, weak signals, or inaccurate waves | Check source placement/amplitude, receiver phase, mesh/time convergence, boundary conditions, and sponge extent. |
+Use the table below to diagnose the most frequent setup, meshing, and plotting issues. If a problem persists, open a [GitHub Discussion](https://github.com/ductho-le/WaveSimFEM/discussions) or [issue](https://github.com/ductho-le/WaveSimFEM/issues) and include your operating system, WaveSimFEM version, minimal configuration file, exact command, and full error message.
 
-If you need help, open a [discussion](https://github.com/ductho-le/WaveSimFEM/discussions)
-or [issue](https://github.com/ductho-le/WaveSimFEM/issues) with your operating system,
-WaveSimFEM version, configuration file, command, and error message.
+| Symptom | Recommended fix |
+| :-- | :-- |
+| `wavesim` command not found | Activate the environment where you installed the package, or run `python -m wavesimfem`. Confirm the active interpreter with `python -c "import sys; print(sys.executable)"`. |
+| Example config file not found | Run from the cloned repository root, download the YAML file from `configs/`, or generate a starter file with `wavesim --generate-config`. |
+| Gmsh fails to import on Linux | Install the OpenGL GLU library for your distribution, such as `libglu1-mesa` on Ubuntu or Debian. |
+| CUDA unavailable or DLL error | Check `nvidia-smi`, install `wavesimfem[cuda]` in the active environment, and remove conflicting CuPy packages. Run with `--device cpu` to isolate GPU issues. |
+| Unknown Physical Group or empty boundary | Run `wavesim --inspect-mesh` on the file and check group names, dimensions, CAD entity mappings, and material region selections. |
+| No dispersion plots after a custom-mesh run | This is expected because layered 1D dispersion postprocessing does not apply to irregular domains. Inspect `sensor_data.npz` in Python or open `.pvd` snapshots in ParaView. |
+| LaTeX or font rendering errors | Pass `--no-usetex` or set `output.usetex: false` so Matplotlib uses its built-in fonts without external TeX binaries. |
+| Unexpected reflections or inaccurate arrivals | Check source placement and orientation, boundary conditions, sponge dimensions, and mesh and time-step convergence. |
 
 ## Documentation and support
 
-- [Configuration guide](configs/README.md) and [annotated YAML reference](configs/template.yaml)
-- [Interactive quickstart notebook](notebooks/quickstart.ipynb)
-- [Changelog](CHANGELOG.md) · [Contributing](.github/CONTRIBUTING.md) · [Security policy](.github/SECURITY.md)
-- [Discussions](https://github.com/ductho-le/WaveSimFEM/discussions) · [Issue tracker](https://github.com/ductho-le/WaveSimFEM/issues)
+Additional reference material lives inside the repository. Read the [configuration guide](configs/README.md) and the [annotated YAML reference](configs/template.yaml) for full parameter rules, try the [interactive quickstart notebook](notebooks/quickstart.ipynb) to walk through a live plate simulation, and check the [Changelog](CHANGELOG.md) for release history. Contributors and maintainers can review the [contributing guide](.github/CONTRIBUTING.md) and the [security policy](.github/SECURITY.md), or reach out through [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions) and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
 
 ## Citation and license
 
-If WaveSimFEM contributes to your research, cite the software record and report
-the version used. Machine-readable metadata is in [CITATION.cff](CITATION.cff).
+If WaveSimFEM helps your research, please cite the software record below and report the exact version you used. Machine-readable citation metadata is provided in [CITATION.cff](CITATION.cff). WaveSimFEM is distributed under the [MIT License](LICENSE).
 
 ```bibtex
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.4.0},
+  version   = {1.5.0},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},
   url       = {https://doi.org/10.5281/zenodo.24423592}
 }
 ```
-
-Released under the [MIT License](LICENSE).
 
 ---
 

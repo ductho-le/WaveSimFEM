@@ -151,6 +151,128 @@ def s0_wavenumber(frequency: float, thickness: float, c_l: float, c_t: float) ->
     return _cached_s0_wavenumber(float(frequency), float(thickness), float(c_l), float(c_t))
 
 
+def sh_wavenumber(
+    frequency: float | np.ndarray,
+    thickness: float,
+    c_t: float,
+    mode: int = 0,
+) -> float | np.ndarray:
+    """Exact horizontal-shear ``SH_n`` wavenumber ``k_SH,n(f) = sqrt((2*pi*f/c_T)^2 - (n*pi/H)^2)``.
+
+    Returns ``np.nan`` below cutoff ``f_c = n * c_T / (2 * H)``. Mode ``0`` is
+    non-dispersive with ``k_SH0 = 2 * pi * f / c_T``.
+    """
+    if isinstance(mode, (bool, np.bool_)) or not isinstance(mode, (int, np.integer)) or mode < 0:
+        raise ValueError(f"SH mode index must be a nonnegative integer, got {mode!r}")
+    if any(isinstance(v, (bool, np.bool_)) for v in (thickness, c_t)) or not (
+        np.isfinite(thickness) and thickness > 0 and np.isfinite(c_t) and c_t > 0
+    ):
+        raise ValueError("SH dispersion requires finite positive thickness and shear speed c_T")
+    if isinstance(frequency, (bool, np.bool_)):
+        raise ValueError("SH dispersion requires finite positive frequency")
+    if isinstance(frequency, np.ndarray):
+        if frequency.dtype == np.bool_ or (
+            frequency.dtype == object
+            and any(isinstance(v, (bool, np.bool_)) for v in frequency.flat)
+        ):
+            raise ValueError("SH dispersion requires finite positive frequency")
+    elif (
+        isinstance(frequency, Sequence)
+        and not isinstance(frequency, (str, bytes))
+        and any(isinstance(v, (bool, np.bool_)) for v in np.asarray(frequency, dtype=object).flat)
+    ):
+        raise ValueError("SH dispersion requires finite positive frequency")
+    try:
+        f_arr = np.asarray(frequency, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("SH dispersion requires finite positive frequency") from exc
+    scalar = f_arr.ndim == 0
+    if not np.isfinite(f_arr).all() or np.any(f_arr <= 0):
+        raise ValueError("SH dispersion requires finite positive frequency")
+    f_cut = float(mode) * float(c_t) / (2.0 * float(thickness))
+    k_t = 2.0 * np.pi * f_arr / float(c_t)
+    k_cut = float(mode) * np.pi / float(thickness)
+    diff = np.where(f_arr > f_cut, np.maximum(k_t * k_t - k_cut * k_cut, 0.0), 0.0)
+    out = np.where(f_arr >= f_cut, np.sqrt(diff), np.nan)
+    return float(out) if scalar else out
+
+
+def sh_phase_velocity(
+    frequency: float | np.ndarray,
+    thickness: float,
+    c_t: float,
+    mode: int = 0,
+) -> float | np.ndarray:
+    """Exact ``SH_n`` phase velocity ``c_T / sqrt(1 - (n*c_T / (2*f*H))^2)`` (``np.nan`` below cutoff)."""
+    k = sh_wavenumber(frequency, thickness, c_t, mode=mode)
+    f_arr = np.asarray(frequency, dtype=float)
+    scalar = f_arr.ndim == 0
+    k_arr = np.asarray(k, dtype=float)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cp = np.where(k_arr > 0.0, 2.0 * np.pi * f_arr / k_arr, np.nan)
+    return float(cp) if scalar else cp
+
+
+def sh_group_velocity(
+    frequency: float | np.ndarray,
+    thickness: float,
+    c_t: float,
+    mode: int = 0,
+) -> float | np.ndarray:
+    """Exact ``SH_n`` group velocity ``c_T * sqrt(1 - (n*c_T / (2*f*H))^2)`` (``np.nan`` below cutoff)."""
+    k = sh_wavenumber(frequency, thickness, c_t, mode=mode)
+    f_arr = np.asarray(frequency, dtype=float)
+    scalar = f_arr.ndim == 0
+    k_arr = np.asarray(k, dtype=float)
+    cg = np.where(
+        np.isfinite(k_arr), float(c_t) * k_arr / (2.0 * np.pi * f_arr / float(c_t)), np.nan
+    )
+    return float(cg) if scalar else cg
+
+
+def sh_dispersion_curves(
+    frequencies_hz: Sequence[float] | np.ndarray,
+    thickness: float,
+    c_t: float,
+    *,
+    max_mode: int = 3,
+) -> list[dict[str, Any]]:
+    """Return exact isotropic free-plate ``SH0 .. SH{max_mode}`` dispersion curves."""
+    if (
+        isinstance(max_mode, (bool, np.bool_))
+        or not isinstance(max_mode, (int, np.integer))
+        or int(max_mode) < 0
+    ):
+        raise ValueError("max_mode must be a nonnegative integer")
+    max_mode = int(max_mode)
+    f = np.asarray(frequencies_hz, dtype=float)
+    if f.ndim != 1 or len(f) == 0 or not np.isfinite(f).all() or np.any(f <= 0):
+        raise ValueError("frequencies_hz must be a non-empty positive 1D array")
+    curves: list[dict[str, Any]] = []
+    for n in range(max_mode + 1):
+        f_cut = float(n) * float(c_t) / (2.0 * float(thickness))
+        k = np.asarray(sh_wavenumber(f, thickness, c_t, mode=n), dtype=float)
+        cp = np.asarray(sh_phase_velocity(f, thickness, c_t, mode=n), dtype=float)
+        cg = np.asarray(sh_group_velocity(f, thickness, c_t, mode=n), dtype=float)
+        prop = np.isfinite(k) & np.isfinite(cp) & (k > 0.0)
+        if not np.any(prop):
+            continue
+        curves.append(
+            {
+                "label": f"SH{n}",
+                "mode": n,
+                "kind": "sh",
+                "cutoff_hz": f_cut,
+                "frequency_hz": f[prop].tolist(),
+                "wavenumber_rad_m": k[prop].tolist(),
+                "phase_velocity_m_s": cp[prop].tolist(),
+                "group_velocity_m_s": cg[prop].tolist(),
+                "applicability": "Free homogeneous isotropic elastic 3D plate; exact SH guided branch.",
+            }
+        )
+    return curves
+
+
 def separate_fundamentals(
     times: np.ndarray,
     positions: np.ndarray,
@@ -382,6 +504,17 @@ def lamb_eligibility_error(
         or regions[0]["material_model"] != "isotropic"
     ):
         return "Lamb report supports only a free, single isotropic elastic plate"
+    solid_bcs = cfg.get("solid_boundaries")
+    if isinstance(solid_bcs, Mapping):
+        top_raw = solid_bcs.get("top")
+        bot_raw = solid_bcs.get("bottom")
+        top_bc = "free" if top_raw is None else str(top_raw).strip().lower()
+        bot_bc = "free" if bot_raw is None else str(bot_raw).strip().lower()
+        if top_bc != "free" or bot_bc != "free":
+            return (
+                "Lamb report supports only a free, single isotropic elastic plate "
+                f"(got solid_boundaries top={top_bc!r}, bottom={bot_bc!r})"
+            )
     observable = cfg.get("sensor_observable")
     if observable not in (None, "auto", "displacement"):
         return f"Lamb report requires displacement sensors (got observable {observable!r})"
@@ -445,7 +578,9 @@ def write_lamb_report(
         summary = structure_from_config(struct_cfg)
         regions = summary["all_regions"]
         # Receiver count is enforced by separate_fundamentals on the actual array.
-        reason = lamb_eligibility_error({}, summary)
+        reason = lamb_eligibility_error(
+            {"solid_boundaries": struct_cfg.get("solid_boundaries")}, summary
+        )
         if reason is not None:
             raise ValueError(reason)
         if "sensor_data_x" not in data or "sensor_data_y" not in data:

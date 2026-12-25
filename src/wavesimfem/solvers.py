@@ -46,6 +46,7 @@ from wavesimfem.materials import (
     structure_from_config,
 )
 from wavesimfem.matrix_free.model import StructuredWaveModel, build_matrix_free_model
+from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D, build_matrix_free_model_3d
 from wavesimfem.matrix_free.runner import solve_matrix_free
 from wavesimfem.numerics import (
     normalize_step_bound,
@@ -91,18 +92,43 @@ __all__ = [
 
 
 def build_problem(cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None) -> Any:
-    """Build a standalone :class:`StructuredWaveModel` or :class:`UnstructuredWaveModel`."""
-    mesh_source = str(cfg.get("mesh_source", "layered")).strip().lower()
+    """Build a standalone 2D/3D :class:`StructuredWaveModel` or :class:`UnstructuredWaveModel`."""
+    cfg_dict = (
+        dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
+    )
+    mesh_source = str(cfg_dict.get("mesh_source", "layered")).strip().lower()
     if mesh_source != "layered":
         from wavesimfem.geometry_spec import parse_irregular_spec
         from wavesimfem.meshing import build_mesh_from_spec
+
+        resolved_summary = summary if summary is not None else structure_from_config(cfg_dict)
+        spec = parse_irregular_spec(cfg_dict, list(resolved_summary["all_regions"]))
+        mesh = build_mesh_from_spec(spec, output_dir=cfg_dict.get("output_dir"))
+        if spec.dim == 3:
+            use_uhex_mf = (
+                spec.element_type == "hex"
+                and str(cfg_dict.get("solver_type", "explicit")).lower() == "explicit"
+                and (
+                    spec.degree >= 3
+                    or str(cfg_dict.get("engine", "auto")).lower().strip().replace("-", "_")
+                    == "matrix_free"
+                )
+            )
+            if use_uhex_mf:
+                from wavesimfem.matrix_free.unstructured_hex3d import (
+                    build_unstructured_hex_model_3d,
+                )
+
+                return build_unstructured_hex_model_3d(cfg_dict, resolved_summary, spec, mesh)
+            from wavesimfem.unstructured_ops_3d import build_unstructured_model_3d
+
+            return build_unstructured_model_3d(cfg_dict, resolved_summary, spec, mesh)
         from wavesimfem.unstructured_ops import build_unstructured_model
 
-        resolved_summary = summary if summary is not None else structure_from_config(cfg)
-        spec = parse_irregular_spec(cfg, list(resolved_summary["all_regions"]))
-        mesh = build_mesh_from_spec(spec, output_dir=cfg.get("output_dir"))
-        return build_unstructured_model(cfg, resolved_summary, spec, mesh)
-    return build_matrix_free_model(cfg, summary)
+        return build_unstructured_model(cfg_dict, resolved_summary, spec, mesh)
+    if int(cfg_dict.get("dimension", 2)) == 3:
+        return build_matrix_free_model_3d(cfg_dict, summary)
+    return build_matrix_free_model(cfg_dict, summary)
 
 
 def _resolve_device(
@@ -112,10 +138,14 @@ def _resolve_device(
     requested = str(cfg.get("device", "auto"))
     precision = str(cfg.get("precision", "double"))
     if stype == "implicit":
-        if requested not in ("auto", "cpu") and not quiet:
-            warn(f"device '{requested}' is ignored by the implicit solver (SciPy CPU).")
         if precision != "double" and not quiet:
             warn("precision 'single' is ignored by the implicit solver (float64).")
+        if int(cfg.get("dimension", 2)) == 3:
+            if requested == "cpu":
+                return CPU_DEVICE
+            return select_device(requested, log_func=None if quiet else log)
+        if requested not in ("auto", "cpu") and not quiet:
+            warn(f"device '{requested}' is ignored by the implicit solver (SciPy CPU).")
         return None
     if requested == "cpu":
         return CPU_DEVICE
@@ -152,15 +182,29 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
             f"solver.subcycling requires integrator='rk4' (not supported with '{integrator}')."
         )
     if is_unstructured:
-        if requested == "matrix_free":
-            raise ValueError(
-                "engine='matrix_free' applies to flat layered grids only; use engine='auto' or "
-                "'csr' for unstructured/CAD/Gmsh meshes."
-            )
+        dim = int(cfg.get("dimension", 2))
+        deg = int(cfg.get("degree", 2))
+        raw_elem = str(cfg.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()
+        is_3d_hex = dim == 3 and raw_elem in ("hex", "hexahedron")
         if integrator == "central_diff":
             raise ValueError(
                 "integrator='central_diff' is currently supported on layered matrix_free runs; "
                 "use integrator='rk4' or 'rkl2_split' for unstructured meshes."
+            )
+        if is_3d_hex and (requested == "matrix_free" or (requested == "auto" and deg >= 3)):
+            if subcycling != "off":
+                raise ValueError(
+                    "solver.subcycling is not supported with 3D unstructured matrix_free hexahedra."
+                )
+            return "matrix_free"
+        if is_3d_hex and deg >= 3 and requested == "csr":
+            raise ValueError(
+                f"3D unstructured hex degree={deg} (Hex64/Hex125) requires engine='matrix_free' or 'auto'."
+            )
+        if requested == "matrix_free":
+            raise ValueError(
+                "engine='matrix_free' on unstructured meshes applies to 3D hexahedra (Hex8/27/64/125) "
+                "only; use engine='auto' or 'csr' for 2D or 3D tetrahedral meshes."
             )
         return "csr"
     if requested == "csr":
@@ -175,10 +219,13 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
         raise ValueError(
             f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
         )
-    # requested == "auto": matrix-free on CUDA GPUs, Q3-Q5 / collocated GLL, certified bounds,
-    # central_diff, or rkl2_split; compiled-C++ pure-SciPy CSR on CPU for default Q1/Q2 RK4 + Gershgorin.
+    # requested == "auto": matrix-free in 3D, on CUDA GPUs, Q3-Q5 / collocated GLL, certified bounds,
+    # central_diff, or rkl2_split; compiled-C++ pure-SciPy CSR on CPU for default 2D Q1/Q2 RK4 + Gershgorin.
+    dim = int(cfg.get("dimension", 2))
     deg = int(cfg.get("degree", 2))
-    quad = resolve_quadrature(deg, cfg.get("quadrature", "auto"))
+    quad = resolve_quadrature(deg, cfg.get("quadrature", "auto"), dim=dim)
+    if dim == 3:
+        return "matrix_free"
     if device is not None and (
         device.is_gpu
         or deg >= 3
@@ -194,12 +241,28 @@ def solve_implicit(
     problem: Any,
     ops: SparseWaveOperators | None = None,
     *,
+    device: DeviceInfo | str | None = None,
     history_store: HistoryStore | None = None,
     quiet: bool = False,
     vtk_writer: Any | None = None,
 ) -> SolveResult | AcousticSolveResult:
-    """Solve a structured or unstructured wave model via consistent-mass Newmark-beta."""
+    """Solve a structured or unstructured 2D/3D wave model via implicit Newmark/Generalized-alpha."""
     cfg = problem.cfg
+    dim = int(getattr(problem, "dim", cfg.get("dimension", 2)))
+    resolved_dev: DeviceInfo | None
+    if isinstance(device, DeviceInfo):
+        resolved_dev = device
+    elif device is not None:
+        resolved_dev = (
+            CPU_DEVICE
+            if str(device) == "cpu"
+            else select_device(str(device), log_func=None if quiet else log)
+        )
+    elif dim == 3:
+        resolved_dev = _resolve_device(cfg, "implicit", quiet=quiet)
+    else:
+        resolved_dev = None
+
     want_vtk = bool(cfg.get("write_vtk", False) or cfg.get("write_vtx", False))
     with contextlib.ExitStack() as stack:
         active_vtk = vtk_writer
@@ -219,6 +282,7 @@ def solve_implicit(
             history_store=history_store,
             quiet=quiet,
             vtk_writer=active_vtk,
+            device=resolved_dev,
         )
 
 
@@ -263,9 +327,14 @@ def solve_explicit_csr(
     if ops is not None:
         sparse_ops = ops
     elif is_unstruct:
-        from wavesimfem.unstructured_ops import assemble_unstructured_operators
+        if int(getattr(model, "dim", cfg.get("dimension", 2))) == 3:
+            from wavesimfem.unstructured_ops_3d import assemble_unstructured_operators_3d
 
-        sparse_ops = assemble_unstructured_operators(model)
+            sparse_ops = assemble_unstructured_operators_3d(model)
+        else:
+            from wavesimfem.unstructured_ops import assemble_unstructured_operators
+
+            sparse_ops = assemble_unstructured_operators(model)
     else:
         sparse_ops = assemble_sparse_operators(model)
     backend = make_backend(dev, cfg["precision"], None if quiet else log)
@@ -317,9 +386,17 @@ def solve_explicit_csr(
             log(
                 f"  Sensor observable: {model.observable}; material side: {model.sensor_region['name']}"
             )
-            log(
-                f"  Source: {cfg['source_kind']} at y={model.load_y:g} m; sensors at y={model.sensor_y:g} m"
+            sensor_desc = (
+                f"sensors: {len(model.sensor_x)} 3D points"
+                if np.ndim(model.sensor_y) > 0
+                and int(getattr(model, "dim", cfg.get("dimension", 2))) == 3
+                else (
+                    f"sensors: {len(model.sensor_x)} points"
+                    if np.ndim(model.sensor_y) > 0
+                    else f"sensors at y={float(model.sensor_y):g} m"
+                )
             )
+            log(f"  Source: {cfg['source_kind']} at y={model.load_y:g} m; {sensor_desc}")
             log(
                 f"  Coupled bounds: ω_max={omega_max:.2e} rad/s, "
                 f"damping={damping_bound:.2e} 1/s, coupling={bounds['coupling']:.2e} 1/s, "
@@ -478,7 +555,7 @@ def solve_explicit_csr(
                 coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
             )
 
-        if not model.field_layout:
+        if not model.field_layout and int(getattr(model, "dim", cfg.get("dimension", 2))) == 2:
             source_fn = compile_source(
                 cfg["source_type"], cfg["f_center"], cfg["traction_max"], cfg.get("n_cycles")
             )
@@ -600,7 +677,7 @@ def solve_explicit_csr(
 
 
 def solve_explicit(
-    problem: StructuredWaveModel,
+    problem: StructuredWaveModel | StructuredWaveModel3D,
     device: DeviceInfo | str | None = None,
     history_store: HistoryStore | None = None,
     *,
@@ -621,6 +698,24 @@ def solve_explicit(
         )
     )
     resolved_engine = _resolve_explicit_engine(cfg_eff, "explicit", dev)
+    is_unstruct = bool(getattr(problem, "is_unstructured", False))
+    is_uhex_mf = is_unstruct and hasattr(problem, "s_color_cells")
+    if is_uhex_mf:
+        if resolved_engine == "csr":
+            raise ValueError(
+                "engine='csr' cannot run an UnstructuredHexModel3D; rebuild the model with "
+                "engine='csr' (for degree <= 2) or solve with engine='matrix_free'/'auto'."
+            )
+        from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
+
+        return solve_unstructured_hex_3d(
+            problem, device=dev, history_store=history_store, quiet=quiet, vtk_writer=vtk_writer
+        )
+    if is_unstruct and resolved_engine == "matrix_free":
+        raise ValueError(
+            "engine='matrix_free' cannot run an UnstructuredWaveModel; rebuild the 3D hex model "
+            "with engine='matrix_free' or solve this model with engine='csr'/'auto'."
+        )
     if resolved_engine == "matrix_free":
         return solve_matrix_free(
             problem, device=dev, history_store=history_store, quiet=quiet, vtk_writer=vtk_writer
@@ -633,6 +728,8 @@ def solve_explicit(
 def run_simulation(
     args: argparse.Namespace | None = None,
     cfg: dict[str, Any] | None = None,
+    *,
+    mpi: bool = False,
 ) -> tuple[str, str]:
     """Run one configured simulation and write its outputs.
 
@@ -643,6 +740,9 @@ def run_simulation(
     cfg
         Configuration dictionary (sectioned or flat). Takes precedence over
         ``args.config``.
+    mpi
+        When ``True``, run structured 3D explicit simulations across
+        ``mpi4py.MPI.COMM_WORLD`` via :func:`wavesimfem.matrix_free.mpi_3d.solve_matrix_free_mpi_3d`.
 
     Returns
     -------
@@ -655,10 +755,80 @@ def run_simulation(
     else:
         resolved = parse_and_resolve_config(args=args, custom_cfg=cfg)
 
+    use_mpi = bool(mpi or getattr(args, "mpi", False))
     stype = resolved["solver_type"]
     out_dir = resolved["output_dir"] or f"results_wavesim_{stype}"
     resolved["output_dir"] = out_dir
     summary = structure_from_config(resolved)
+
+    if use_mpi:
+        if int(resolved.get("dimension", 2)) != 3 or resolved.get("mesh_source") != "layered":
+            raise ValueError("MPI execution (--mpi) supports structured 3D layered meshes only")
+        if stype != "explicit":
+            raise ValueError("MPI execution (--mpi) supports explicit time integration only")
+        if resolved.get("integrator", "rk4") not in ("rk4", "rkl2_split"):
+            raise ValueError(
+                f"MPI execution (--mpi) supports integrator='rk4' or 'rkl2_split', "
+                f"got {resolved.get('integrator')!r}"
+            )
+        if normalize_subcycling(resolved.get("subcycling", "off")) != "off":
+            raise ValueError(
+                "MPI execution (--mpi) does not support solver.subcycling; set subcycling='off'"
+            )
+        from wavesimfem.matrix_free.mpi_3d import _wrap_comm, solve_matrix_free_mpi_3d
+
+        wcomm = _wrap_comm(None, cuda_aware=resolved.get("cuda_aware_mpi", "auto"))
+        rank = wcomm.Get_rank()
+        wall_t0 = pytime.perf_counter()
+        if rank == 0:
+            os.makedirs(out_dir, exist_ok=True)
+            log(
+                format_banner_box(
+                    [
+                        f"WaveSimFEM solver: EXPLICIT MPI 3D ({wcomm.Get_size()} ranks)",
+                        f"Mode: {summary['structure_mode']}",
+                        f"Config: {resolved.get('_config_source', 'Defaults')}",
+                    ]
+                )
+            )
+            print_structure_table(summary, rank=0, f0=resolved["f_center"])
+        wcomm.Barrier()
+        result = solve_matrix_free_mpi_3d(
+            resolved,
+            comm=wcomm,
+            device=resolved["device"],
+            quiet=(rank != 0),
+        )
+        sensor_file = os.path.join(out_dir, "sensor_data.npz")
+        publish_err: BaseException | None = None
+        if rank == 0:
+            try:
+                model_meta = getattr(result, "_mpi_model_meta", None)
+                if model_meta is None:
+                    raise RuntimeError(
+                        "3D MPI solver did not attach lightweight _mpi_model_meta on rank 0"
+                    )
+                sensor_file, out_dir = publish_simulation_result(
+                    resolved,
+                    model_meta,
+                    result,
+                    out_dir,
+                    wall_t0,
+                    f"EXPLICIT, MPI 3D ({wcomm.Get_size()} ranks)",
+                    setup_label="Setup / bounds   ",
+                )
+            except BaseException as exc:
+                publish_err = exc
+        err_msg = wcomm.bcast(
+            f"{type(publish_err).__name__}: {publish_err}" if publish_err is not None else None,
+            root=0,
+        )
+        if publish_err is not None:
+            raise publish_err
+        if err_msg is not None:
+            raise RuntimeError(f"Rank 0 failed during archive publishing: {err_msg}")
+        return sensor_file, out_dir
+
     device = _resolve_device(resolved, stype)
     engine = _resolve_explicit_engine(resolved, stype, device)
 
@@ -681,7 +851,10 @@ def run_simulation(
     if getattr(model, "is_unstructured", False):
         # Publish the same resolved source used for elimination and assembly so
         # archived configs reproduce inferred boundary positions exactly.
-        for key in ("source_center", "source_x", "source_y", "source_physical_group"):
+        pub_keys = ("source_center", "source_x", "source_y", "source_physical_group")
+        if int(getattr(model, "dim", resolved.get("dimension", 2))) == 3:
+            pub_keys = (*pub_keys, "source_z")
+        for key in pub_keys:
             resolved[key] = model.cfg.get(key)
     build_seconds = pytime.perf_counter() - t_build
     layout = model.layout
@@ -700,19 +873,34 @@ def run_simulation(
         log(
             f"  Element sizes dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}"
         )
-        log(f"  Mesh: {layout.nx} × {layout.ny} elements, ny_per_region = {layout.ny_per_region}")
+        if layout.dim == 3:
+            log(f"  Element size dz = {fmt_length(float(layout.h_z))}")
+            log(
+                f"  Mesh: {layout.nx} × {layout.ny} × {layout.nz} elements, "
+                f"ny_per_region = {layout.ny_per_region}"
+            )
+        else:
+            log(
+                f"  Mesh: {layout.nx} × {layout.ny} elements, ny_per_region = {layout.ny_per_region}"
+            )
         log(f"  DOFs: {model.ndofs_global} global (model build {build_seconds * 1e3:.1f} ms)")
         if len(model.sensor_x) > 0:
-            log(
-                f"  Sensors: {len(model.sensor_x)} at y = {fmt_length(model.sensor_y)}, "
-                f"x = {fmt_length(model.sensor_x[0])} … {fmt_length(model.sensor_x[-1])}; "
-                f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(resolved['source_x'])}"
-            )
+            if layout.dim == 3 and np.ndim(model.sensor_y) > 0:
+                log(
+                    f"  Sensors: {len(model.sensor_x)} 3D points; "
+                    f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(resolved['source_x'])}"
+                )
+            else:
+                log(
+                    f"  Sensors: {len(model.sensor_x)} at y = {fmt_length(float(model.sensor_y))}, "
+                    f"x = {fmt_length(model.sensor_x[0])} … {fmt_length(model.sensor_x[-1])}; "
+                    f"load at y = {fmt_length(model.load_y)}, x = {fmt_length(resolved['source_x'])}"
+                )
     os.makedirs(out_dir, exist_ok=True)
 
     with HistoryStore(resolved["history_storage"], directory=out_dir) as histories:
         if stype == "implicit":
-            result = solve_implicit(model, history_store=histories)
+            result = solve_implicit(model, device=device, history_store=histories)
             imp_name = (
                 "SciPy Generalized-alpha"
                 if resolved.get("rho_inf") is not None
@@ -721,8 +909,16 @@ def run_simulation(
             label = f"IMPLICIT, {imp_name}" + (", acoustic" if model.field_layout else "")
             setup_label = "Assembly / setup "
         elif engine == "matrix_free":
-            result = solve_matrix_free(model, device=device, history_store=histories)
-            label = "EXPLICIT, matrix-free" + (", acoustic" if model.field_layout else "")
+            if getattr(model, "is_unstructured", False) and hasattr(model, "s_color_cells"):
+                from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
+
+                result = solve_unstructured_hex_3d(model, device=device, history_store=histories)
+                label = f"EXPLICIT, matrix-free curved hex (Q{model.degree})" + (
+                    ", acoustic" if model.field_layout else ""
+                )
+            else:
+                result = solve_matrix_free(model, device=device, history_store=histories)
+                label = "EXPLICIT, matrix-free" + (", acoustic" if model.field_layout else "")
             setup_label = "Setup / bounds   "
         else:
             result = solve_explicit_csr(model, device=device, history_store=histories)

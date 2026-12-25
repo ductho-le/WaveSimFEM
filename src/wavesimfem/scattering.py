@@ -17,16 +17,20 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.special import h1vp, hankel1, jv, jvp
+from scipy.special import eval_legendre, h1vp, hankel1, jv, jve, jvp, yv
 
 from wavesimfem.sources import acoustic_waveform_vec as _acoustic_waveform_vec
 
 __all__ = [
     "faran_cylinder_modal_coefficients",
     "faran_form_function",
+    "faran_sphere_form_function",
+    "faran_sphere_modal_coefficients",
     "faran_transient_monopole_pressure",
+    "faran_transient_sphere_monopole_pressure",
     "polar_directivity",
     "rigid_cylinder_modal_coefficients",
+    "rigid_sphere_modal_coefficients",
     "subtract_baseline",
 ]
 
@@ -408,6 +412,548 @@ def faran_transient_monopole_pressure(
     )
 
 
+# ---------------------------------------------------------------------------
+# 3D Exact Cancellation-Free Faran Elastic / Rigid Sphere Scattering Oracle
+# ---------------------------------------------------------------------------
+def _spherical_jn_c(n: int, x: np.ndarray) -> np.ndarray:
+    """Complex-argument spherical Bessel function ``j_n(x) = sqrt(pi/(2x)) J_{n+1/2}(x)``."""
+    return np.sqrt(0.5 * math.pi / x) * jv(n + 0.5, x)
+
+
+def _spherical_h1n_c(n: int, x: np.ndarray) -> np.ndarray:
+    """Complex-argument spherical Hankel function ``h_n^(1)(x) = sqrt(pi/(2x)) H_{n+1/2}^(1)(x)``."""
+    return np.sqrt(0.5 * math.pi / x) * hankel1(n + 0.5, x)
+
+
+def _spherical_bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
+    """Return ``d_n(x) = x * j_{n+1}(x) / j_n(x)`` without small-argument cancellation.
+
+    Uses exponentially scaled ``jve`` (preventing complex-Im overflow) and the exact
+    Gauss continued fraction when ``|jve(n + 1/2, x)|`` underflows.
+    """
+    jn = jve(n + 0.5, x)
+    jn1 = jve(n + 1.5, x)
+    good = np.isfinite(jn) & np.isfinite(jn1) & (np.abs(jn) > 1e-200)
+    out = np.empty_like(x, dtype=np.complex128)
+    if np.any(good):
+        out[good] = x[good] * (jn1[good] / jn[good])
+    if not np.all(good):
+        xg = x[~good]
+        xg2 = xg * xg
+        cf = np.zeros_like(xg, dtype=np.complex128)
+        for k in range(24, 0, -1):
+            cf = xg2 / ((2.0 * (n + k) + 1.0) - cf)
+        out[~good] = cf
+    return out
+
+
+def _faran_sphere_elastic_minors(
+    n: int, x1: np.ndarray, x2: np.ndarray, u: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Cancellation-free elastic sphere boundary minors ``(S_n, U_n)``."""
+    d1 = _spherical_bessel_correction(n, x1)
+    if n == 0:
+        return 2.0 * d1 - u, -d1
+    d2 = _spherical_bessel_correction(n, x2)
+    S_n = (
+        -u * (2 * n * n - n - 1)
+        + u * u
+        + d1 * ((n - 1) * (n + 1) * (n + 2) - 2.0 * u)
+        + d2 * (n * (n - 1) * (n + 2) - u)
+        - (n * n + n - 2) * d1 * d2
+    )
+    U_n = -n * u + n * d2 + d1 * (n + 1.0 + u - d2)
+    return S_n, U_n
+
+
+def _safe_spherical_h1_logderiv(n: int, x: np.ndarray) -> np.ndarray:
+    """Compute ``gamma_n(x) = x * h_n^(1)'(x) / h_n^(1)(x)`` without overflow for small ``|x|``.
+
+    Exact recurrence: ``x h_n'(x) / h_n(x) = n - x h_{n+1}(x) / h_n(x)``.
+    Small-``|x|`` asymptotic: ``-(n + 1)``.
+    """
+    hn = hankel1(n + 0.5, x)
+    hn1 = hankel1(n + 1.5, x)
+    good = np.isfinite(hn) & np.isfinite(hn1) & (np.abs(hn) > 1e-200) & (np.abs(hn) < 1e200)
+    out = np.empty_like(x, dtype=np.complex128)
+    out[good] = n - x[good] * (hn1[good] / hn[good])
+    out[~good] = -float(n + 1)
+    return out
+
+
+def rigid_sphere_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int) -> np.ndarray:
+    """Exact rigid-sphere partial-wave coefficients ``R_n = -j_n'(ka) / h_n^(1)'(ka)``.
+
+    Returns complex array of shape ``(n_max + 1, len(k_f))``. Every lossless mode
+    satisfies exact unitarity ``|1 + 2 R_n(ka)| = 1``. Negative real wavenumbers
+    use causal upper-half-plane conjugate symmetry ``R_n(-|k|) = conj(R_n(|k|))``.
+    """
+    _positive_parameters(radius=radius)
+    _check_modes(n_max)
+    kf = np.asarray(k_f, dtype=np.complex128)
+    if kf.ndim != 1 or not np.isfinite(kf).all():
+        raise ValueError("k_f must be a finite 1D array")
+    x = kf * float(radius)
+    out = np.zeros((n_max + 1, len(kf)), dtype=np.complex128)
+    nz = np.abs(x) > 1e-12
+    if not np.any(nz):
+        return out
+    xz = x[nz]
+    is_real_pos = bool(np.all((np.imag(xz) == 0.0) & (np.real(xz) > 0.0)))
+    is_real_any = bool(np.all(np.imag(xz) == 0.0))
+    if not is_real_any:
+        neg_real = (np.imag(x) == 0.0) & (np.real(x) < -1e-12)
+        if np.any(neg_real):
+            out[:, neg_real] = np.conj(
+                rigid_sphere_modal_coefficients(-kf[neg_real], radius=radius, n_max=n_max)
+            )
+            nz = nz & ~neg_real
+            if not np.any(nz):
+                return out
+            xz = x[nz]
+    neg_mask = (np.real(xz) < 0.0) if (is_real_any and not is_real_pos) else None
+    for n in range(n_max + 1):
+        if is_real_any:
+            xr = np.abs(np.real(xz))
+            jr = np.sqrt(0.5 * math.pi / xr) * jv(n + 0.5, xr)
+            jr1 = np.sqrt(0.5 * math.pi / xr) * jv(n + 1.5, xr)
+            yr = np.sqrt(0.5 * math.pi / xr) * yv(n + 0.5, xr)
+            yr1 = np.sqrt(0.5 * math.pi / xr) * yv(n + 1.5, xr)
+            re_den = n * jr - xr * jr1
+            im_den = n * yr - xr * yr1
+            den = re_den + 1j * im_den
+            ok = (
+                np.isfinite(re_den)
+                & np.isfinite(im_den)
+                & (np.abs(yr) < 1e150)
+                & (np.abs(yr1) < 1e150)
+                & (np.abs(den) > 1e-300)
+            )
+            vals = np.zeros_like(xz, dtype=np.complex128)
+            if np.any(ok):
+                vals[ok] = -re_den[ok] / den[ok]
+            if neg_mask is not None:
+                vals = np.where(neg_mask, np.conj(vals), vals)
+            out[n, nz] = vals
+        else:
+            jn = _spherical_jn_c(n, xz)
+            jn1 = _spherical_jn_c(n + 1, xz)
+            hn = _spherical_h1n_c(n, xz)
+            gamma = _safe_spherical_h1_logderiv(n, xz)
+            xjp = n * jn - xz * jn1
+            ok = (
+                np.isfinite(xjp)
+                & np.isfinite(hn)
+                & np.isfinite(gamma)
+                & (np.abs(hn) > 1e-200)
+                & (np.abs(gamma) > 1e-200)
+            )
+            vals = np.zeros_like(xz, dtype=np.complex128)
+            if np.any(ok):
+                vals[ok] = -(xjp[ok] / gamma[ok]) / hn[ok]
+            out[n, nz] = vals
+    return out
+
+
+def faran_sphere_modal_coefficients(
+    omega: np.ndarray,
+    *,
+    radius: float,
+    rho_s: float,
+    c_L: float,
+    c_T: float,
+    rho_f: float,
+    c_f: float,
+    n_max: int,
+) -> np.ndarray:
+    """Exact cancellation-free Faran (1951) 3D elastic sphere scattering coefficients ``R_n(omega)``.
+
+    Uses exact dimensionless minors in ``d_j = x_j j_{n+1}(x_j) / j_n(x_j)`` to
+    eliminate small-``ka`` ``O(n^4)/O(n^3)`` subtractive cancellation. Every
+    lossless mode satisfies exact unitarity ``|1 + 2 R_n(omega)| = 1`` across
+    arbitrary ``ka`` and modal order ``n``. Negative real frequencies use causal
+    upper-half-plane conjugate symmetry ``R_n(-|omega|) = conj(R_n(|omega|))``.
+
+    Returns
+    -------
+    R_n : ndarray of complex128, shape ``(n_max + 1, len(omega))``
+    """
+    _positive_parameters(radius=radius, rho_s=rho_s, c_L=c_L, c_T=c_T, rho_f=rho_f, c_f=c_f)
+    _check_modes(n_max)
+    w = np.asarray(omega, dtype=np.complex128)
+    if w.ndim != 1 or not np.isfinite(w).all():
+        raise ValueError("omega must be a finite 1D array")
+    out = np.zeros((n_max + 1, len(w)), dtype=np.complex128)
+    nz = np.abs(w) > 1e-12
+    if not np.any(nz):
+        return out
+
+    wz = w[nz]
+    is_real_pos = bool(np.all((np.imag(wz) == 0.0) & (np.real(wz) > 0.0)))
+    is_real_any = bool(np.all(np.imag(wz) == 0.0))
+    if not is_real_any:
+        neg_real = (np.imag(w) == 0.0) & (np.real(w) < -1e-12)
+        if np.any(neg_real):
+            out[:, neg_real] = np.conj(
+                faran_sphere_modal_coefficients(
+                    -w[neg_real],
+                    radius=radius,
+                    rho_s=rho_s,
+                    c_L=c_L,
+                    c_T=c_T,
+                    rho_f=rho_f,
+                    c_f=c_f,
+                    n_max=n_max,
+                )
+            )
+            nz = nz & ~neg_real
+            if not np.any(nz):
+                return out
+            wz = w[nz]
+    neg_mask = (np.real(wz) < 0.0) if (is_real_any and not is_real_pos) else None
+    wa = np.abs(np.real(wz)) * float(radius) if is_real_any else wz * float(radius)
+    xf, x1, x2 = wa / float(c_f), wa / float(c_L), wa / float(c_T)
+    u = 0.5 * x2 * x2
+    iota = (float(rho_f) / float(rho_s)) * u
+
+    for n in range(n_max + 1):
+        S_n, U_n = _faran_sphere_elastic_minors(n, x1, x2, u)
+        if is_real_any:
+            xf_r = np.real(xf)
+            jf_r = np.sqrt(0.5 * math.pi / xf_r) * jv(n + 0.5, xf_r)
+            jf1_r = np.sqrt(0.5 * math.pi / xf_r) * jv(n + 1.5, xf_r)
+            yf_r = np.sqrt(0.5 * math.pi / xf_r) * yv(n + 0.5, xf_r)
+            yf1_r = np.sqrt(0.5 * math.pi / xf_r) * yv(n + 1.5, xf_r)
+            s_r = np.real(S_n)
+            iu_r = np.real(iota * U_n)
+            ok = (
+                np.isfinite(jf_r)
+                & np.isfinite(jf1_r)
+                & np.isfinite(yf_r)
+                & np.isfinite(yf1_r)
+                & (np.abs(yf_r) < 1e150)
+                & (np.abs(yf1_r) < 1e150)
+            )
+            if not np.any(ok):
+                continue
+            re_den = (n * jf_r - xf_r * jf1_r) * s_r + jf_r * iu_r
+            im_den = (n * yf_r - xf_r * yf1_r) * s_r + yf_r * iu_r
+            den = re_den + 1j * im_den
+            good = ok & np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
+            rn = np.zeros_like(wz, dtype=np.complex128)
+            rn[good] = -re_den[good] / den[good]
+            if neg_mask is not None:
+                rn = np.where(neg_mask, np.conj(rn), rn)
+            out[n, nz] = rn
+        else:
+            jf = _spherical_jn_c(n, xf)
+            jf1 = _spherical_jn_c(n + 1, xf)
+            hf = _spherical_h1n_c(n, xf)
+            hf1 = _spherical_h1n_c(n + 1, xf)
+            ok = (
+                np.isfinite(jf)
+                & np.isfinite(jf1)
+                & np.isfinite(hf)
+                & np.isfinite(hf1)
+                & (np.abs(hf) > 1e-200)
+                & (np.abs(hf) < 1e150)
+                & (np.abs(hf1) < 1e150)
+            )
+            if not np.any(ok):
+                continue
+            xjp = n * jf - xf * jf1
+            xhp = n * hf - xf * hf1
+            num = xjp * S_n + jf * (iota * U_n)
+            den = xhp * S_n + hf * (iota * U_n)
+            good = ok & np.isfinite(num) & np.isfinite(den) & (np.abs(den) > 1e-300)
+            rn = np.zeros_like(wz, dtype=np.complex128)
+            rn[good] = -num[good] / den[good]
+            out[n, nz] = rn
+    return out
+
+
+def faran_sphere_form_function(
+    frequencies: np.ndarray,
+    angles_rad: np.ndarray,
+    *,
+    radius: float,
+    rho_s: float,
+    c_L: float,
+    c_T: float,
+    rho_f: float,
+    c_f: float,
+    rigid: bool = False,
+    n_max: int | None = None,
+) -> np.ndarray:
+    """Far-field 3D plane-wave sphere form function ``f_inf(f, theta)`` of shape ``(len(f), len(theta))``.
+
+    With ``theta = 0`` forward scattering and ``theta = pi`` backscattering,
+    ``p_scat(r, theta) ~ (a / (2 r)) * f_inf(f, theta) * exp(i k r)``, so
+    ``f_inf(f, theta) = (2 / (i k a)) * sum_{n=0}^{N} (2n + 1) R_n(omega) P_n(cos theta)``.
+    """
+    _positive_parameters(radius=radius, c_f=c_f)
+    if n_max is not None:
+        _check_modes(n_max)
+    freqs = np.asarray(frequencies, dtype=np.float64)
+    ang = np.asarray(angles_rad, dtype=np.float64)
+    if freqs.ndim != 1 or not np.isfinite(freqs).all() or np.any(freqs < 0):
+        raise ValueError("frequencies must be a finite nonnegative 1D array")
+    if ang.ndim != 1 or not np.isfinite(ang).all():
+        raise ValueError("angles_rad must be a finite 1D array")
+    omega = 2.0 * math.pi * freqs
+    ka = omega * float(radius) / float(c_f)
+    ka_max = float(np.max(np.abs(ka), initial=0.0))
+    n_modes = int(
+        n_max
+        if n_max is not None
+        else max(16, math.ceil(ka_max + 4.5 * ka_max ** (1.0 / 3.0) + 12))
+    )
+    if rigid:
+        R_n = rigid_sphere_modal_coefficients(omega / float(c_f), radius=radius, n_max=n_modes)
+    else:
+        R_n = faran_sphere_modal_coefficients(
+            omega,
+            radius=radius,
+            rho_s=rho_s,
+            c_L=c_L,
+            c_T=c_T,
+            rho_f=rho_f,
+            c_f=c_f,
+            n_max=n_modes,
+        )
+    cos_t = np.cos(ang)
+    P_mat = np.array([eval_legendre(n, cos_t) for n in range(n_modes + 1)], dtype=np.float64)
+    weights = (2.0 * np.arange(n_modes + 1, dtype=np.float64) + 1.0)[:, None]
+    modal_sum = (weights * R_n).T @ P_mat  # (len(f), len(ang))
+    pref = np.where(ka > 0.0, 2.0 / (1j * np.maximum(ka, 1e-30)), 0.0)
+    return pref[:, None] * modal_sum
+
+
+def faran_transient_sphere_monopole_pressure(
+    times: np.ndarray,
+    sensor_coords: np.ndarray,
+    *,
+    source_center: tuple[float, float, float],
+    excitation_width: float,
+    source_amplitude: float,
+    source_type: str,
+    f_center: float,
+    n_cycles: int | None = None,
+    sphere_center: tuple[float, float, float] = (0.0, 0.0, 0.0),
+    radius: float,
+    rho_s: float,
+    c_L: float,
+    c_T: float,
+    rho_f: float,
+    c_f: float,
+    rigid: bool = False,
+    n_max: int | None = None,
+    t_pad_factor: float = 4.0,
+    damp_ratio: float = 200.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact unscaled 3D transient incident & scattered pressure for a 3D Gaussian monopole.
+
+    Solves the exact 3D continuum PDE matching WaveSimFEM with zero free parameters:
+      ``(1/K_f) p_tt - (1/rho_f) laplacian(p) = A * s(t) * g_sigma(x - x_s)``
+    where ``g_sigma(r) = (2 pi sigma^2)^(-3/2) exp(-|r|^2 / (2 sigma^2))`` and
+    ``sigma = excitation_width / 3``, using the exact 3D Helmholtz Green's function
+    ``G_3D(R, omega) = exp(i k R) / (4 pi R) * exp(-0.5 k^2 sigma^2)``, the 3D
+    spherical addition theorem, and exact Faran (1951) elastic/rigid sphere
+    coefficients ``R_n(omega)``.
+
+    Returns
+    -------
+    p_inc, p_scat : tuple of ndarray, each shape ``(len(times), len(sensor_coords))``
+        Unscaled physical SI pressures [Pa]. Total pressure is ``p_inc + p_scat``.
+    """
+    t = np.asarray(times, dtype=np.float64)
+    if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
+        raise ValueError("times must be a finite 1D array with at least 2 samples")
+    coords = np.asarray(sensor_coords, dtype=np.float64)
+    if coords.ndim != 2 or coords.shape[1] != 3 or not np.isfinite(coords).all():
+        raise ValueError("sensor_coords must have shape (n_sensors, 3) and be finite")
+    for label, center in (("source_center", source_center), ("sphere_center", sphere_center)):
+        if np.shape(center) != (3,) or not np.isfinite(center).all():
+            raise ValueError(f"{label} must contain three finite coordinates")
+    _positive_parameters(
+        radius=radius, rho_f=rho_f, c_f=c_f, f_center=f_center, excitation_width=excitation_width
+    )
+    if not math.isfinite(source_amplitude):
+        raise ValueError("source_amplitude must be finite")
+    if not math.isfinite(t_pad_factor) or t_pad_factor < 1.0:
+        raise ValueError("t_pad_factor must be finite and >= 1")
+    if not math.isfinite(damp_ratio) or damp_ratio < 1.0:
+        raise ValueError("damp_ratio must be finite and >= 1")
+    if n_max is not None:
+        _check_modes(n_max)
+    dt = float(t[1] - t[0])
+    if dt <= 0.0 or not np.allclose(np.diff(t), dt, rtol=1e-6, atol=1e-15):
+        raise ValueError("times must be strictly increasing and uniformly spaced")
+    t0 = float(t[0])
+    if t0 < -1e-12 * dt:
+        raise ValueError(f"times must start at t >= 0 for causal synthesis, got t[0]={t0:g}")
+    t0_shift = max(0.0, t0)
+
+    n_t = len(t)
+    total_span = max(n_t, math.ceil(float(t[-1]) / dt) + 1)
+    n_fft = 1 << math.ceil(math.log2(max(256, math.ceil(t_pad_factor * total_span))))
+    T_fft = n_fft * dt
+    eta = math.log(float(damp_ratio)) / T_fft if damp_ratio > 1.0 else 0.0
+
+    t_full = np.arange(n_fft, dtype=np.float64) * dt
+    cfg_src = {
+        "source_type": source_type,
+        "f_center": float(f_center),
+        "n_cycles": n_cycles,
+    }
+    s_t, _, _ = _acoustic_waveform_vec(t_full, cfg_src)
+    s_damped = s_t * np.exp(-eta * t_full)
+    s_hat = dt * np.conj(np.fft.rfft(s_damped))
+    freqs = np.fft.rfftfreq(n_fft, d=dt)
+    omega = 2.0 * math.pi * freqs + 1j * eta
+
+    f_cut = min(float(freqs[-1]), 6.0 * float(f_center))
+    active = (freqs <= f_cut) & (np.abs(omega) > 1e-12)
+    w_act = omega[active]
+    kf = w_act / float(c_f)
+
+    sigma = float(excitation_width) / 3.0
+    # Common source factor: rho_f * A * s_hat(omega) * exp(-0.5 * k_f^2 * sigma^2) / (4 pi)
+    S_common = (
+        (float(rho_f) * float(source_amplitude) / (4.0 * math.pi))
+        * s_hat[active]
+        * np.exp(-0.5 * (kf * kf) * (sigma * sigma))
+    )
+
+    sc = np.asarray(sphere_center, dtype=np.float64)
+    src_v = np.asarray(source_center, dtype=np.float64) - sc
+    R_s = float(np.linalg.norm(src_v))
+    rec_v = coords - sc[None, :]
+    r_rec = np.linalg.norm(rec_v, axis=1)
+    d_src_rec = np.linalg.norm(
+        coords - np.asarray(source_center, dtype=np.float64)[None, :], axis=1
+    )
+
+    if R_s <= float(radius):
+        raise ValueError("Acoustic source center must lie outside the solid sphere")
+    if np.any(r_rec < float(radius) * (1.0 - 1e-9)):
+        raise ValueError("Fluid sensor coordinates must lie on or outside the sphere (r >= a)")
+    if np.any(d_src_rec <= 0.0):
+        raise ValueError("Fluid sensor coordinates cannot coincide with source_center")
+    if not kf.size:
+        raise ValueError("No frequency bins in the source band. Increase the time span or padding.")
+
+    if not rigid:
+        _positive_parameters(rho_s=rho_s, c_L=c_L, c_T=c_T)
+
+    cos_gamma = np.clip((rec_v @ src_v) / (r_rec * R_s), -1.0, 1.0)
+    a = float(radius)
+    ka_max = float(np.max(np.abs(kf)) * a)
+    if n_max is not None:
+        n_modes = int(n_max)
+    else:
+        n_wiscombe = max(18, math.ceil(ka_max + 4.5 * ka_max ** (1.0 / 3.0) + 14))
+        q_geom = (a * a) / (R_s * float(np.min(r_rec)))
+        n_geom = (
+            min(256, math.ceil(math.log(1e-12) / math.log(min(q_geom, 1.0 - 1e-12))))
+            if q_geom > 0.05
+            else 0
+        )
+        n_modes = int(max(n_wiscombe, n_geom))
+
+    n_act = int(np.sum(active))
+    n_rec = len(coords)
+    p_inc_hat = np.zeros((len(freqs), n_rec), dtype=np.complex128)
+    p_scat_hat = np.zeros((len(freqs), n_rec), dtype=np.complex128)
+
+    # Exact 3D incident pressure: S_common(w) * exp(i * kf * |x - x_s|) / |x - x_s|
+    p_inc_hat[active, :] = S_common[:, None] * (
+        np.exp(1j * np.outer(kf, d_src_rec)) / d_src_rec[None, :]
+    )
+
+    # Exact 3D spherical addition theorem + Faran scattered sum using overflow-free
+    # scaled Hankel ratios rho_n(x, y) = h_n^(1)(y) / h_n^(1)(x) and the exact
+    # Wronskian identity j_n(x) h_n^(1)(x) = i / (x (d_n(x) - g_n(x))), where
+    # g_n(x) = x h_{n+1}^(1)(x) / h_n^(1)(x) satisfies the stable forward recurrence
+    # g_n = (2n + 1) - x^2 / g_{n-1}, g_0 = 1 - i x.
+    xa = kf * a
+    xs = kf * R_s
+    xr = np.outer(kf, r_rec)
+    g_a = 1.0 - 1j * xa
+    g_s = 1.0 - 1j * xs
+    g_r = 1.0 - 1j * xr
+    hratio_s = (a / R_s) * np.exp(1j * (xs - xa))
+    hratio_r = (a / r_rec[None, :]) * np.exp(1j * (xr - xa[:, None]))
+
+    if not rigid:
+        wa = w_act * a
+        x1, x2 = wa / float(c_L), wa / float(c_T)
+        u = 0.5 * x2 * x2
+        iota = (float(rho_f) / float(rho_s)) * u
+
+    scat_act = np.zeros((n_act, n_rec), dtype=np.complex128)
+    for n in range(n_modes + 1):
+        if n > 0:
+            g_a = (2.0 * n + 1.0) - (xa * xa) / g_a
+            g_s = (2.0 * n + 1.0) - (xs * xs) / g_s
+            g_r = (2.0 * n + 1.0) - (xr * xr) / g_r
+
+        gamma_a = n - g_a
+        jf_e = jve(n + 0.5, xa)
+        jf1_e = jve(n + 1.5, xa)
+        ok_e = np.isfinite(jf_e) & np.isfinite(jf1_e) & (np.abs(jf_e) > 1e-200)
+        q_n = np.zeros(n_act, dtype=np.complex128)
+
+        if rigid:
+            if np.any(ok_e):
+                xa_e = xa[ok_e]
+                w_den = xa_e * (xa_e * jf1_e[ok_e] - g_a[ok_e] * jf_e[ok_e])
+                num_e = n * jf_e[ok_e] - xa_e * jf1_e[ok_e]
+                q_n[ok_e] = -(1j / w_den) * (num_e / gamma_a[ok_e])
+            if not np.all(ok_e):
+                u_mask = ~ok_e
+                da_u = _spherical_bessel_correction(n, xa[u_mask])
+                w_den = xa[u_mask] * (da_u - g_a[u_mask])
+                q_n[u_mask] = -(1j / w_den) * ((n - da_u) / gamma_a[u_mask])
+        else:
+            S_n, U_n = _faran_sphere_elastic_minors(n, x1, x2, u)
+            iu_n = iota * U_n
+            if np.any(ok_e):
+                xa_e = xa[ok_e]
+                w_den = xa_e * (xa_e * jf1_e[ok_e] - g_a[ok_e] * jf_e[ok_e])
+                num_e = (n * jf_e[ok_e] - xa_e * jf1_e[ok_e]) * S_n[ok_e] + jf_e[ok_e] * iu_n[ok_e]
+                den_e = gamma_a[ok_e] * S_n[ok_e] + iu_n[ok_e]
+                q_n[ok_e] = -(1j / w_den) * (num_e / den_e)
+            if not np.all(ok_e):
+                u_mask = ~ok_e
+                da_u = _spherical_bessel_correction(n, xa[u_mask])
+                w_den = xa[u_mask] * (da_u - g_a[u_mask])
+                num_u = (n - da_u) * S_n[u_mask] + iu_n[u_mask]
+                den_u = gamma_a[u_mask] * S_n[u_mask] + iu_n[u_mask]
+                q_n[u_mask] = -(1j / w_den) * (num_u / den_u)
+
+        p_leg = eval_legendre(n, cos_gamma)
+        term = ((2.0 * n + 1.0) * q_n * hratio_s)[:, None] * hratio_r * p_leg[None, :]
+        good_n = np.all(np.isfinite(term), axis=1)
+        if np.any(good_n):
+            scat_act[good_n] += term[good_n]
+
+        hratio_s = (a / R_s) * (g_s / g_a) * hratio_s
+        hratio_r = (a / r_rec[None, :]) * (g_r / g_a[:, None]) * hratio_r
+    p_scat_hat[active, :] = (S_common * (1j * kf))[:, None] * scat_act
+
+    if t0_shift > 0.0:
+        shift = np.exp(-2j * math.pi * freqs * t0_shift)[:, None]
+        p_inc_hat *= shift
+        p_scat_hat *= shift
+    exp_undamp = np.exp(eta * t)[:, None]
+    p_inc = (np.fft.irfft(np.conj(p_inc_hat), n=n_fft, axis=0)[:n_t, :] / dt) * exp_undamp
+    p_scat = (np.fft.irfft(np.conj(p_scat_hat), n=n_fft, axis=0)[:n_t, :] / dt) * exp_undamp
+    return np.ascontiguousarray(p_inc, dtype=np.float64), np.ascontiguousarray(
+        p_scat, dtype=np.float64
+    )
+
+
 def subtract_baseline(
     total_archive: dict[str, Any],
     baseline_archive: dict[str, Any],
@@ -434,7 +980,7 @@ def subtract_baseline(
     c_base = np.asarray(baseline_archive["sensor_coords"], dtype=np.float64)
     if (
         c_tot.ndim != 2
-        or c_tot.shape[1] != 2
+        or c_tot.shape[1] not in (2, 3)
         or c_tot.shape != c_base.shape
         or not np.isfinite(c_tot).all()
         or not np.isfinite(c_base).all()

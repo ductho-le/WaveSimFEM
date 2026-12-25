@@ -1,58 +1,34 @@
 # Security Policy
 
-WaveSimFEM takes the security and integrity of scientific simulation workflows
-seriously. This document outlines supported versions, responsible vulnerability
-reporting, and security boundaries when running WaveSimFEM locally or on HPC
-clusters.
+WaveSimFEM protects the safety and integrity of scientific simulation workflows. This policy states which versions receive security fixes, explains how to report vulnerabilities privately, and summarizes the security boundaries when running WaveSimFEM on workstations or computing clusters.
 
 ## Supported Versions
 
-Security fixes are prioritized for the latest release line:
+Security updates are delivered for the current minor release line. Older minor lines should upgrade to the latest release to receive fixes.
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.1.x   | :white_check_mark: |
-| < 1.1   | :x:                |
+| Version | Supported |
+| :-- | :-- |
+| 1.5.x | :white_check_mark: |
+| < 1.5 | :x: |
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability in WaveSimFEM, please report it
-responsibly:
+If you discover a security issue in WaveSimFEM, report it privately rather than opening a public GitHub issue. Email the maintainer directly at [ductho.le@outlook.com](mailto:ductho.le@outlook.com), or open a private draft report through [GitHub Security Advisories](https://github.com/ductho-le/WaveSimFEM/security/advisories/new). We aim to acknowledge every report within 48 hours and coordinate a fix before public disclosure.
 
-- **Primary Contact**: Email the maintainer directly at
-  [ductho.le@outlook.com](mailto:ductho.le@outlook.com).
-- **GitHub Security Advisory**: Open a private draft advisory via
-  [GitHub Security Advisories](https://github.com/ductho-le/WaveSimFEM/security/advisories/new).
+## Security Boundaries and Safe Usage
 
-Please **do not** open public GitHub issues for sensitive security
-vulnerabilities. We aim to acknowledge receipt within 48 hours and coordinate
-remediation prior to public disclosure.
+### Safe Archive Loading
 
----
+All WaveSimFEM postprocessing, verification, and utility readers open NumPy `.npz` archives strictly with `allow_pickle=False`. Disabling pickle deserialization prevents arbitrary Python bytecode execution when inspecting saved wavefield files. Even with this guard in place, verify checksums and treat archives received from untrusted sources with standard care.
 
-## Security Boundaries & Safe Usage
+### Strict Configuration Parsing
 
-### 1. Safe Archive Deserialization (`.npz`)
-All WaveSimFEM post-processing, verification, and utility readers open NumPy
-archives strictly with `allow_pickle=False`, preventing arbitrary Python
-bytecode execution when inspecting sensor archives. Still, treat archives from
-untrusted sources with standard caution and verify checksums before sharing.
+YAML configurations are parsed exclusively through `_UniqueSafeLoader`, which subclasses `yaml.SafeLoader` to block arbitrary YAML object tags, duplicate keys, and unrecognized schema fields. TOML and JSON configurations are read with Python's standard library `tomllib` and `json` modules. Strict validation rejects unexpected inputs before mesh generation or solver execution starts.
 
-### 2. Strict Configuration Parsing (YAML / TOML / JSON)
-YAML configurations are parsed exclusively with `_UniqueSafeLoader` (derived
-from `yaml.SafeLoader`), blocking arbitrary YAML object tags, duplicate keys,
-and unrecognized schema fields. TOML and JSON inputs use Python's standard
-library parsers (`tomllib`, `json`).
+### External LaTeX Rendering
 
-### 3. External LaTeX Rendering (`output.usetex`)
-External LaTeX rendering (`output.usetex: true`) invokes local `latex`,
-`dvipng`, and Ghostscript binaries via Matplotlib and is **disabled by default**
-(`output.usetex: false`). Do not enable `usetex: true` when post-processing
-archives or configurations supplied by untrusted parties.
+Enabling `output.usetex: true` invokes local `latex`, `dvipng`, and Ghostscript binaries through Matplotlib to render figure text. External TeX rendering is disabled by default so standard runs rely only on Matplotlib's built-in fonts. Do not enable `usetex: true` when plotting archives or configurations supplied by untrusted parties.
 
-### 4. Output Paths & HPC Environments
-- **Atomic writes**: Archives and reports are written atomically while honoring
-  the process umask and existing file permissions. Use dedicated `output_dir`
-  paths per run rather than shared world-writable directories.
-- **GPU execution**: Optional CUDA acceleration uses CuPy (`cupy-cuda12x`) and
-  runs custom matrix-free kernels locally on the selected NVIDIA GPU device.
+### Output Paths, GPUs, and Cluster Execution
+
+WaveSimFEM writes archives and reports atomically while respecting the process umask and existing file permissions. Assign a dedicated `output_dir` for each run rather than writing into shared world-writable directories. Optional GPU and multi-node execution run CuPy kernels and optional `mpi4py` collectives locally inside the user's allocated devices and cluster job, without opening external network services.

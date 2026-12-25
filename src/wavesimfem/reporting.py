@@ -129,7 +129,10 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
             f"N layers between 2 halfspaces ({n_plate} plate layers between "
             "substrate & superstrate)"
         ),
-        "custom_mesh": f"Custom unstructured 2D mesh ({len(summary['all_regions'])} regions)",
+        "custom_mesh": (
+            f"Custom unstructured {int(summary.get('dimension', 2))}D mesh "
+            f"({len(summary['all_regions'])} regions)"
+        ),
     }
     log(
         "  Configuration mode: "

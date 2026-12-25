@@ -27,9 +27,16 @@ from wavesimfem.matrix_free.bounds import (
     matrix_free_gershgorin_bounds,
     matrix_free_lanczos_bounds,
 )
+from wavesimfem.matrix_free.bounds_3d import (
+    matrix_free_certified_bounds_3d,
+    matrix_free_gershgorin_bounds_3d,
+)
 from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
+from wavesimfem.matrix_free.cpu_3d import MatrixFreeCPUExecutor3D
 from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
+from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
 from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
+from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D
 from wavesimfem.numerics import (
     normalize_step_bound,
     rkl2_stage_count,
@@ -65,7 +72,7 @@ def _resolve_mf_device(
 
 
 def solve_matrix_free(
-    model: StructuredWaveModel,
+    model: StructuredWaveModel | StructuredWaveModel3D,
     *,
     device: DeviceInfo | str | None = None,
     history_store: HistoryStore | None = None,
@@ -74,8 +81,24 @@ def solve_matrix_free(
     vtk_writer: Any | None = None,
     _precomputed_bounds: Mapping[str, float] | None = None,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
-    """Solve a :class:`StructuredWaveModel` using explicit lumped-mass RK4 or central_diff on CPU or CUDA."""
+    """Solve a 2D or 3D structured (or 3D curved hex) wave model via explicit matrix-free integration."""
+    if getattr(model, "is_unstructured", False):
+        if hasattr(model, "s_color_cells"):
+            from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
+
+            return solve_unstructured_hex_3d(
+                model,
+                device=device,
+                history_store=history_store,
+                quiet=quiet,
+                vtk_writer=vtk_writer,
+            )
+        raise ValueError(
+            "solve_matrix_free supports structured layered models and 3D unstructured hexahedral "
+            "models (UnstructuredHexModel3D); use solve_explicit_csr for UnstructuredWaveModel."
+        )
     cfg = model.cfg
+    is_3d = isinstance(model, StructuredWaveModel3D)
     dev = _resolve_mf_device(cfg, device, quiet=quiet)
     precision = _normalize_precision(str(cfg.get("precision", "double")))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
@@ -91,14 +114,35 @@ def solve_matrix_free(
     cuda_graphs = bool(cfg.get("cuda_graphs", True))
 
     t_setup = pytime.perf_counter()
-    executor: MatrixFreeCPUExecutor | MatrixFreeCUDAExecutor
-    if dev.is_gpu:
+    executor: (
+        MatrixFreeCPUExecutor
+        | MatrixFreeCUDAExecutor
+        | MatrixFreeCPUExecutor3D
+        | MatrixFreeCUDAExecutor3D
+    )
+    if is_3d:
+        if dev.is_gpu:
+            executor = MatrixFreeCUDAExecutor3D(
+                model, dev, precision=precision, cuda_graphs=cuda_graphs
+            )
+        else:
+            executor = MatrixFreeCPUExecutor3D(model, precision=precision)
+    elif dev.is_gpu:
         executor = MatrixFreeCUDAExecutor(model, dev, precision=precision, cuda_graphs=cuda_graphs)
     else:
         executor = MatrixFreeCPUExecutor(model, precision=precision)
 
     if _precomputed_bounds is not None:
         bounds = {k: float(v) for k, v in _precomputed_bounds.items()}
+    elif is_3d:
+        if step_bound == "certified":
+            bounds = matrix_free_certified_bounds_3d(model)
+        elif step_bound == "gershgorin":
+            bounds = matrix_free_gershgorin_bounds_3d(model)
+        else:
+            raise ValueError(
+                f"Unknown step_bound {step_bound!r}; choose 'gershgorin' or 'certified'"
+            )
     elif step_bound == "certified":
         bounds = matrix_free_lanczos_bounds(
             model,
@@ -157,7 +201,12 @@ def solve_matrix_free(
                 f"  Sensor observable: {model.observable}; material side: {model.sensor_region['name']}"
             )
             log(
-                f"  Source: {cfg['source_kind']} at y={model.load_y:g} m; sensors at y={model.sensor_y:g} m"
+                f"  Source: {cfg['source_kind']} at y={model.load_y:g} m; "
+                + (
+                    f"sensors: {len(model.sensor_x)} 3D points"
+                    if is_3d and np.ndim(model.sensor_y) > 0
+                    else f"sensors at y={float(model.sensor_y):g} m"
+                )
             )
             log(
                 f"  Coupled bounds ({step_bound}, {integrator}): ω_max={omega_max:.2e} rad/s, "
@@ -230,7 +279,10 @@ def solve_matrix_free(
             "vtk_writer": active_vtk,
             "save_every": save_every,
         }
-        if isinstance(executor, MatrixFreeCUDAExecutor) and stream is not None:
+        if (
+            isinstance(executor, (MatrixFreeCUDAExecutor, MatrixFreeCUDAExecutor3D))
+            and stream is not None
+        ):
             run_kwargs["stream"] = stream
         if slab_part is not None:
             times, raw_histories, fluid_energy, loop_seconds = executor.run_lts(
@@ -301,13 +353,21 @@ def run_matrix_free_simulation(
     """Run one complete simulation on the standalone matrix-free engine."""
     del summary  # run_simulation resolves structure consistently from cfg
     cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
-    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
-        raise ValueError("engine='matrix_free' supports structured layered meshes only")
+    is_unstruct = str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered"
+    dim = int(cfg_dict.get("dimension", 2))
+    raw_elem = str(cfg_dict.get("element_type", "tet" if dim == 3 else "quad")).strip().lower()
+    is_3d_hex = is_unstruct and dim == 3 and raw_elem in ("hex", "hexahedron")
+    if is_unstruct and not is_3d_hex:
+        raise ValueError(
+            "engine='matrix_free' supports structured layered meshes and 3D unstructured "
+            "hexahedral meshes (Hex8/27/64/125) only"
+        )
     if cfg_dict["solver_type"] != "explicit":
         raise ValueError("engine='matrix_free' supports solver.type='explicit' only")
-    if int(cfg_dict["degree"]) not in (1, 2, 3, 4, 5):
+    allowed_deg = (1, 2, 3, 4) if is_3d_hex else (1, 2, 3, 4, 5)
+    if int(cfg_dict["degree"]) not in allowed_deg:
         raise ValueError(
-            f"engine='matrix_free' supports Q1-Q5 elements (degree 1..5); "
+            f"engine='matrix_free' supports degree in {allowed_deg}; "
             f"got degree={int(cfg_dict['degree'])}"
         )
     dev = _resolve_mf_device(cfg_dict, device)

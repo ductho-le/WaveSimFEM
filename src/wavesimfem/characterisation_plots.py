@@ -37,22 +37,42 @@ def _save(fig: Figure, base: str, formats: Sequence[str], dpi: int) -> list[str]
 
 def render_characterisation(
     report: dict[str, Any],
-    arrays: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    arrays: tuple[np.ndarray, ...],
     destination: Path,
     formats: Sequence[str],
     dpi: int = 300,
+    *,
+    uz: np.ndarray | None = None,
 ) -> list[str]:
     """Render four 190 mm panel figures under the caller's typography lock."""
-    t, x, ux, uy, envelope = arrays
+    if len(arrays) == 6:
+        t, x, ux, uy, envelope, uz_arr = arrays
+    elif len(arrays) == 5:
+        t, x, ux, uy, envelope = arrays
+        uz_arr = None
+    else:
+        raise ValueError(f"Expected 5 or 6 characterisation arrays, got {len(arrays)}")
+    if uz is not None:
+        uz_arr = uz
     component = report["options"]["component"]
-    signal = ux if component == "x" else uy
+    if component == "x":
+        signal = ux
+    elif component == "z":
+        if uz_arr is None:
+            raise ValueError("component='z' requires transverse trace array 'uz'")
+        signal = uz_arr
+    else:
+        signal = uy
     rows, summary = report["receivers"], report["summary"]
     valid = np.array([row["included_in_fit"] for row in rows])
     arrival = np.array([r["arrival_s"] if r["arrival_s"] is not None else np.nan for r in rows])
     amplitude = np.array([r.get("peak_envelope_si", r.get("peak_envelope_m")) for r in rows])
     tu, xu = time_unit(np.max(np.abs(t))), length_unit(np.max(np.abs(x)))
     observable = report.get("observable", "displacement")
-    uu = observable_unit(max(np.max(np.abs(ux)), np.max(np.abs(uy))), observable)
+    peak_amp = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
+    if uz_arr is not None:
+        peak_amp = max(peak_amp, float(np.max(np.abs(uz_arr))))
+    uu = observable_unit(peak_amp, observable)
     symbol = "u" if observable == "displacement" else "v"
     component_label = "$p$" if observable == "pressure" else f"${symbol}_{component}$"
     td, xd = tu(t), xu(x)
@@ -166,9 +186,19 @@ def render_characterisation(
         ylim=(0, 1.12),
     )
     axes[0].legend(loc="upper right", ncols=2)
-    reference = amplitude.max() or 1
-    nonzero = amplitude > 0
-    amplitude_db = 20 * np.log10(np.maximum(amplitude / reference, 1e-15))
+    sp_exp = float(attenuation.get("spreading_exponent", 0.0)) if attenuation else 0.0
+    src_pos = attenuation.get("source_position_m") if attenuation else None
+    use_comp = bool(
+        attenuation and sp_exp > 0.0 and src_pos is not None and np.isfinite(float(src_pos))
+    )
+    if use_comp:
+        r_dist = np.abs(x - float(src_pos))
+        plot_amp = np.where(r_dist > 0.0, amplitude * (r_dist**sp_exp), 0.0)
+    else:
+        plot_amp = amplitude
+    reference = float(plot_amp.max()) or 1.0
+    nonzero = plot_amp > 0
+    amplitude_db = 20 * np.log10(np.maximum(plot_amp / reference, 1e-15))
     axes[1].plot(
         xd[nonzero & valid],
         amplitude_db[nonzero & valid],
@@ -185,7 +215,7 @@ def render_characterisation(
             color="#8A95A3",
             label="Excluded",
         )
-    if attenuation:
+    if attenuation and (sp_exp == 0.0 or use_comp):
         log_prediction = (
             attenuation["log_amplitude_intercept"]
             - attenuation["np_per_m"] * attenuation["propagation_direction"] * x
@@ -198,7 +228,7 @@ def render_characterisation(
         )
     axes[1].set(
         xlabel=_label("Receiver $x$", xu),
-        ylabel="Relative peak [dB]",
+        ylabel="Compensated peak [dB]" if use_comp else "Relative peak [dB]",
         title="(b) Amplitude decay" + ("" if attenuation else " (N/A)"),
     )
     if axes[1].get_legend_handles_labels()[0]:

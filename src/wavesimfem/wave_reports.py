@@ -48,7 +48,7 @@ from wavesimfem.storage import atomic_output
 from wavesimfem.structure_analysis import (
     _scalar,
     reference_dispersion,
-    resolve_archive_observable,
+    resolve_archive_observable_components,
     structure_profile,
 )
 from wavesimfem.units import (
@@ -77,10 +77,10 @@ def _finite(value: Any) -> float | None:
 
 def _read_record(
     path: str | Path,
-) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
     with np.load(path, allow_pickle=False) as archive:
         data = dict(archive)
-    observable, key_x, key_y, unit = resolve_archive_observable(data)
+    observable, (key_x, key_y, key_z), unit = resolve_archive_observable_components(data)
     keys = (key_x, key_y)
     data["sensor_observable"] = observable
     data.setdefault("sensor_units", unit)
@@ -105,7 +105,14 @@ def _read_record(
             raise ValueError("Invalid observable history shape or nonfinite values")
         values = values - values[:1]
         arrays.append(values - values.mean(axis=0))
-    return data, t, x, arrays[0], arrays[1]
+    uz: np.ndarray | None = None
+    if key_z is not None and key_z in data:
+        z_vals = np.asarray(data[key_z], dtype=float)
+        if z_vals.shape != (len(t), len(x)) or not np.isfinite(z_vals).all():
+            raise ValueError("Invalid observable history shape or nonfinite values")
+        z_vals = z_vals - z_vals[:1]
+        uz = z_vals - z_vals.mean(axis=0)
+    return data, t, x, arrays[0], arrays[1], uz
 
 
 def _unavailable_polarization(frequencies: np.ndarray, reason: str) -> dict[str, Any]:
@@ -168,9 +175,11 @@ def _array_spectra(
     ux: np.ndarray,
     uy: np.ndarray,
     band: tuple[float, float],
+    uz: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Unpadded temporal spectrum and signed, spatially tapered Fourier image."""
-    scale = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy)))) or 1.0
+    components = (ux, uy) if uz is None else (ux, uy, uz)
+    scale = max(float(np.max(np.abs(a))) for a in components) or 1.0
     dt, pitch = t[1] - t[0], x[1] - x[0]
     f = np.fft.rfftfreq(len(t), dt)
     select = np.flatnonzero(
@@ -179,7 +188,7 @@ def _array_spectra(
     if not len(select):
         raise ValueError("Report band contains no positive FFT bins below Nyquist")
     transforms = [
-        np.fft.rfft(a / scale * np.hanning(len(t))[:, None], axis=0)[select] for a in (ux, uy)
+        np.fft.rfft(a / scale * np.hanning(len(t))[:, None], axis=0)[select] for a in components
     ]
     power = [np.mean(np.abs(a) ** 2, axis=1) for a in transforms]
     reference = max(float(p.max()) for p in power) or 1.0
@@ -258,6 +267,8 @@ def _reference_selection(
         "bulk",
     )
     if profile["lamb_applicable"]:
+        if int(profile.get("dimension", 2)) == 3:
+            return [c for c in curves if c["kind"] in ("lamb", "sh")][:4]
         return [c for c in curves if c["kind"] == "lamb"]
     chosen, seen = [], set()
     for kind in priority:
@@ -284,7 +295,14 @@ def _short_reference(curve: Mapping[str, Any], profile: Mapping[str, Any]) -> st
         )
         if index:
             base += f" ({index})"
-    return base.replace("c_f", "$c_f$").replace("A0", "$A_0$").replace("S0", "$S_0$")
+    return (
+        base.replace("c_f", "$c_f$")
+        .replace("A0", "$A_0$")
+        .replace("S0", "$S_0$")
+        .replace("SH0", "$\\mathrm{SH}_0$")
+        .replace("SH1", "$\\mathrm{SH}_1$")
+        .replace("SH2", "$\\mathrm{SH}_2$")
+    )
 
 
 def _physics_diagnostic(
@@ -565,7 +583,7 @@ def write_structure_report(
     Phase analysis selects the larger one-sided receiver array when the source
     lies inside the array. All receivers remain visible in propagation panels.
     """
-    data, t, x, ux, uy = _read_record(archive_path)
+    data, t, x, ux, uy, uz = _read_record(archive_path)
     observable = str(data["sensor_observable"])
     scalar = observable == "pressure"
     observable_label = observable.replace("_", " ").capitalize()
@@ -573,13 +591,18 @@ def write_structure_report(
     band = _frequency_band(data, t, f_min, f_max)
     side, direction, direction_note, known_side = _one_side(data, x)
     xs, usx, usy = x[side], ux[:, side], uy[:, side]
+    usz = uz[:, side] if uz is not None else None
     component = 1
     energy_x = float(np.sum(usx**2))
     energy_y = float(np.sum(usy**2))
-    if profile["preferred_component"] == "auto" or energy_y <= 1e-20 * energy_x:
+    energy_z = float(np.sum(usz**2)) if usz is not None else 0.0
+    if not scalar and usz is not None and energy_z > max(energy_x, energy_y):
+        component = 2
+    elif profile["preferred_component"] == "auto" or energy_y <= 1e-20 * energy_x:
         component = int(energy_y >= energy_x)
-    chosen = usy if component else usx
-    spectra = _array_spectra(t, xs, usx, usy, band)
+    chosen = (usx, usy, usz)[component]
+    assert chosen is not None
+    spectra = _array_spectra(t, xs, usx, usy, band, uz=usz)
     # A fixed temporal taper changes amplitudes as a packet moves across the
     # record. Preserve translation-invariant amplitudes for spatial decay.
     raw_f = np.fft.rfftfreq(len(t), t[1] - t[0])
@@ -590,9 +613,11 @@ def write_structure_report(
     fref = np.linspace(max(band[0], 1 / (len(t) * (t[1] - t[0]))), band[1], 100)
     curves = reference_dispersion(profile, fref)
     visible_refs = _reference_selection(profile, curves)
+    # Exclude dispersive higher SH modes (mode > 0) whose phase velocity diverges at cutoff.
     speeds = [
         float(v)
         for curve in curves
+        if not (curve.get("kind") == "sh" and int(curve.get("mode", 0)) > 0)
         for v in curve["phase_velocity_m_s"]
         if np.isfinite(v) and v > 0
     ]
@@ -666,7 +691,7 @@ def write_structure_report(
     velocity_label = "Phase velocity [m/s]" if velocity_scale == 1 else "Phase velocity [km/s]"
     paths = []
     summary = dict(
-        selected_component="pressure" if scalar else "y" if component else "x",
+        selected_component="pressure" if scalar else ("x", "y", "z")[component],
         sensor_observable=observable,
         sensor_units=str(_scalar(data, "sensor_units")),
         direction=direction_note,
@@ -767,7 +792,7 @@ def write_structure_report(
                 np.array(curve["phase_velocity_m_s"]) / velocity_scale,
                 color=_COLORS[i % 4],
                 lw=1.25,
-                ls="-" if curve["kind"] in ("lamb", "rayleigh") else "--",
+                ls="-" if curve["kind"] in ("lamb", "rayleigh", "sh") else "--",
                 label=_short_reference(curve, profile),
             )
         ax.plot(
@@ -824,19 +849,34 @@ def write_structure_report(
             gs = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
             axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
             colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.32)[0])
-        uu = observable_unit(max(np.max(np.abs(ux)), np.max(np.abs(uy))), observable)
-        limit = _robust_limit(uu(uy) if scalar else np.stack((uu(ux), uu(uy))))
+        peak_amp = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
+        if uz is not None:
+            peak_amp = max(peak_amp, float(np.max(np.abs(uz))))
+        uu = observable_unit(peak_amp, observable)
+        base_sym = "u" if observable == "displacement" else "v"
+        all_comp_names = (
+            f"Horizontal ${base_sym}_1$",
+            f"Vertical ${base_sym}_2$",
+            f"Transverse ${base_sym}_3$",
+        )
+        if scalar:
+            limit = _robust_limit(uu(uy))
+            maps = [(axes[0], uy, "Pressure $p$", "a")]
+        elif component == 2 and uz is not None:
+            other_idx = 0 if energy_x > energy_y else 1
+            other_arr = ux if other_idx == 0 else uy
+            limit = _robust_limit(np.stack((uu(other_arr), uu(uz))))
+            maps = [
+                (axes[0], other_arr, all_comp_names[other_idx], "a"),
+                (axes[1], uz, all_comp_names[2], "b"),
+            ]
+        else:
+            limit = _robust_limit(np.stack((uu(ux), uu(uy))))
+            maps = [
+                (axes[0], ux, all_comp_names[0], "a"),
+                (axes[1], uy, all_comp_names[1], "b"),
+            ]
         norm = matplotlib.colors.Normalize(vmin=-limit, vmax=limit)
-        component_names = (
-            ("Horizontal $u_1$", "Vertical $u_2$")
-            if observable == "displacement"
-            else ("Horizontal $v_1$", "Vertical $v_2$")
-        )
-        maps = (
-            [(axes[0], uy, "Pressure $p$", "a")]
-            if scalar
-            else list(zip(axes[:2], (ux, uy), component_names, ("a", "b"), strict=True))
-        )
         for ax, values, name, letter in maps:
             artist = ax.pcolormesh(
                 tu(t),
@@ -877,7 +917,10 @@ def write_structure_report(
             ax.legend(loc="best")
             _line_axes(ax)
         ax = axes[2]
-        spectral_components = [(1, "Pressure $p$")] if scalar else list(enumerate(component_names))
+        n_spec = len(spectra["power"])
+        spectral_components = (
+            [(1, "Pressure $p$")] if scalar else list(enumerate(all_comp_names[:n_spec]))
+        )
         for i, label in spectral_components:
             db = 10 * np.log10(np.maximum(spectra["power"][i] / spectra["power_reference"], 1e-8))
             ax.plot(fu(spectra["frequency"]), db, color=_COLORS[i], label=label)

@@ -45,12 +45,21 @@ EXIT_DEVICE_UNAVAILABLE = 3
 
 
 def _exit_with_error(
-    message: str, code: int, *, exc: BaseException | None = None, verbose: bool = False
+    message: str,
+    code: int,
+    *,
+    exc: BaseException | None = None,
+    verbose: bool = False,
+    mpi_comm: Any | None = None,
 ) -> NoReturn:
     """Report a user-facing error and exit; in verbose mode re-raise ``exc``."""
     if verbose and exc is not None:
         raise exc
     print(f"wavesim: error: {message}", file=sys.stderr)
+    if mpi_comm is not None and int(mpi_comm.Get_size()) > 1:
+        abort = getattr(mpi_comm, "Abort", None)
+        if callable(abort):
+            abort(code)
     sys.exit(code)
 
 
@@ -127,16 +136,37 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow --generate-config to overwrite an existing file",
     )
     parser.add_argument(
+        "--dimension",
+        type=int,
+        choices=[2, 3],
+        default=None,
+        help="Spatial dimension override (2 = plane-strain 2D, 3 = full 3D)",
+    )
+    parser.add_argument(
         "--solver",
         choices=["implicit", "explicit"],
         default=None,
         help="Time integration solver scheme override (explicit | implicit)",
     )
     parser.add_argument(
+        "--implicit-solver",
+        type=_normalized_choice,
+        choices=["auto", "direct", "pcg", "minres", "gmres"],
+        default=None,
+        help="Implicit linear solver override (auto | direct | pcg | minres | gmres)",
+    )
+    parser.add_argument(
+        "--implicit-precond",
+        type=_normalized_choice,
+        choices=["auto", "block_jacobi", "schur", "spilu", "amg"],
+        default=None,
+        help="Implicit preconditioner override (auto | block_jacobi | schur | spilu | amg)",
+    )
+    parser.add_argument(
         "--device",
         type=str,
         default=None,
-        help=f"Compute device for the explicit solver ({DEVICE_CHOICES_HELP}). "
+        help=f"Compute device for explicit and 3D implicit solvers ({DEVICE_CHOICES_HELP}). "
         "'auto' falls back to CPU; an explicit GPU request fails if unavailable",
     )
     parser.add_argument(
@@ -207,10 +237,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="2-level LTS-RK4 local time stepping override (off | auto | N>=2)",
     )
     parser.add_argument(
+        "--mpi",
+        action="store_true",
+        help="Run structured 3D explicit solve across MPI ranks (requires mpi4py; launch via mpiexec/mpirun)",
+    )
+    parser.add_argument(
+        "--mpi-grid",
+        type=str,
+        default=None,
+        metavar="GRID",
+        help="3D MPI Cartesian decomposition override ('auto', 'PXxPZ', or 'PX,PZ')",
+    )
+    parser.add_argument(
         "--write-vtk",
         action=argparse.BooleanOptionalAction,
         default=None,
-        help="Write native binary ParaView VTK (.vtr / .pvd) wavefield snapshots",
+        help="Write native binary ParaView VTK (.vtr / .vtu / .pvd) wavefield snapshots",
+    )
+    parser.add_argument(
+        "--vtk-mode",
+        type=_normalized_choice,
+        choices=["auto", "slices", "surface", "volume"],
+        default=None,
+        help="3D VTK output mode override (auto | slices | surface | volume)",
     )
     parser.add_argument(
         "--write-vtx",
@@ -256,7 +305,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=str,
         default=None,
         metavar="PATH",
-        help="Inspect a 2D Gmsh .msh or CAD (.step/.iges/.brep) file and exit",
+        help="Inspect a 2D or 3D Gmsh .msh or CAD (.step/.iges/.brep) file and exit",
     )
     parser.add_argument(
         "--dry-run",
@@ -391,22 +440,78 @@ def main(argv: Sequence[str] | None = None) -> None:
                     _exit_with_error(f"invalid configuration: {error}", EXIT_USAGE)
                 warn(f"post-processing would fail on this machine: {error}")
 
+        mpi_rank = 0
+        mpi_comm = None
+        if args.mpi:
+            try:
+                from mpi4py import MPI
+
+                mpi_comm = MPI.COMM_WORLD
+                mpi_rank = int(mpi_comm.Get_rank())
+            except ImportError as exc:
+                if not args.dry_run:
+                    _exit_with_error(
+                        "Multi-GPU MPI execution requires 'mpi4py' (install with `pip install 'wavesimfem[mpi]'`)",
+                        EXIT_USAGE,
+                        exc=exc,
+                        verbose=args.verbose,
+                    )
+            if not args.postprocess:
+                if (
+                    int(cfg.get("dimension", 2)) != 3
+                    or str(cfg.get("mesh_source", "layered")) != "layered"
+                ):
+                    _exit_with_error(
+                        "invalid configuration: MPI execution (--mpi) supports structured 3D layered meshes only",
+                        EXIT_USAGE,
+                        mpi_comm=mpi_comm,
+                    )
+                if cfg.get("solver_type") != "explicit":
+                    _exit_with_error(
+                        "invalid configuration: MPI execution (--mpi) supports explicit time integration only",
+                        EXIT_USAGE,
+                        mpi_comm=mpi_comm,
+                    )
+                if cfg.get("integrator", "rk4") not in ("rk4", "rkl2_split"):
+                    _exit_with_error(
+                        f"invalid configuration: MPI execution (--mpi) supports integrator='rk4' or "
+                        f"'rkl2_split', got {cfg.get('integrator')!r}",
+                        EXIT_USAGE,
+                        mpi_comm=mpi_comm,
+                    )
+                if normalize_subcycling(cfg.get("subcycling", "off")) != "off":
+                    _exit_with_error(
+                        "invalid configuration: MPI execution (--mpi) does not support solver.subcycling; "
+                        "set subcycling='off'",
+                        EXIT_USAGE,
+                        mpi_comm=mpi_comm,
+                    )
+
         # Preflight dry-run path
         if args.dry_run:
             try:
-                preflight_estimate(cfg, rank=0)
+                preflight_estimate(cfg, rank=mpi_rank)
             except (ValueError, TypeError) as exc:
                 _exit_with_error(
-                    f"invalid configuration: {exc}", EXIT_USAGE, exc=exc, verbose=args.verbose
+                    f"invalid configuration: {exc}",
+                    EXIT_USAGE,
+                    exc=exc,
+                    verbose=args.verbose,
+                    mpi_comm=mpi_comm,
                 )
-            log("\n  Dry run complete: preflight estimation finished successfully.")
-            log("  Exiting without mesh generation or matrix assembly.\n")
+            if mpi_rank == 0:
+                log("\n  Dry run complete: preflight estimation finished successfully.")
+                log("  Exiting without mesh generation or matrix assembly.\n")
             return
 
         # Step 1: Simulation (if not postprocess-only)
         if args.postprocess:
             if not os.path.isfile(args.postprocess):
-                _exit_with_error(f"sensor data file not found: {args.postprocess}", EXIT_USAGE)
+                _exit_with_error(
+                    f"sensor data file not found: {args.postprocess}",
+                    EXIT_USAGE,
+                    mpi_comm=mpi_comm,
+                )
             sensor_data_file = args.postprocess
             out_dir = cfg["output_dir"] or os.path.dirname(sensor_data_file) or "."
         else:
@@ -414,11 +519,27 @@ def main(argv: Sequence[str] | None = None) -> None:
             if runner is None:
                 from wavesimfem.solvers import run_simulation as runner
             try:
-                sensor_data_file, out_dir = runner(cfg=cfg)
+                if args.mpi:
+                    sensor_data_file, out_dir = runner(cfg=cfg, mpi=True)
+                else:
+                    sensor_data_file, out_dir = runner(cfg=cfg)
             except DeviceUnavailableError as exc:
-                _exit_with_error(str(exc), EXIT_DEVICE_UNAVAILABLE, exc=exc, verbose=args.verbose)
-            except (OSError, ValueError, TypeError) as exc:
-                _exit_with_error(str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose)
+                _exit_with_error(
+                    str(exc),
+                    EXIT_DEVICE_UNAVAILABLE,
+                    exc=exc,
+                    verbose=args.verbose,
+                    mpi_comm=mpi_comm,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+                _exit_with_error(
+                    str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose, mpi_comm=mpi_comm
+                )
+
+        # Release non-root ranks before rank-0-only post-processing so rank-0 I/O or
+        # plotting failures can never deadlock peer ranks at a trailing barrier.
+        if mpi_rank != 0:
+            return
 
         # Step 2: Signal Processing
         if will_postprocess and str(cfg.get("mesh_source", "layered")) != "layered":
@@ -473,7 +594,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                         usetex=cfg["usetex"],
                     )
             except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
-                _exit_with_error(str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose)
+                _exit_with_error(
+                    str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose, mpi_comm=mpi_comm
+                )
 
         log(f"\n{'═' * 58}")
         log("  All tasks completed successfully!")

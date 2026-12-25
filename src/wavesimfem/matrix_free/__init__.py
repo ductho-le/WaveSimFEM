@@ -1,20 +1,27 @@
-"""Structured Q1/Q2 matrix-free explicit wave engine for CPU (NumPy) and CUDA (CuPy + Graphs).
+"""Structured 2D/3D (Q1-Q5) and curved 3D hex matrix-free explicit wave engines for CPU and CUDA.
 
 Submodules
 ----------
-* :mod:`~wavesimfem.matrix_free.model` — structured grid topology, 1D Lagrange
-  basis tables, source waveform tables, physical operators, and model builder.
-* :mod:`~wavesimfem.matrix_free.bounds` — certified Gershgorin, matrix-free
-  Lanczos, and Jury central-difference stability bounds.
-* :mod:`~wavesimfem.matrix_free.cpu` — pure-NumPy CPU executor.
-* :mod:`~wavesimfem.matrix_free.cuda` — single-run CuPy CUDA executor with
-  CUDA Graphs and native VTK snapshot streaming.
-* :mod:`~wavesimfem.matrix_free.batched` — concurrent 3D-grid ``blockIdx.z``
-  GPU parameter sweep engine.
-* :mod:`~wavesimfem.matrix_free.kernels` — modularized specialized CUDA C kernels.
+* :mod:`~wavesimfem.matrix_free.model` / :mod:`~wavesimfem.matrix_free.model_3d` —
+  structured 2D and 3D collocated GLL grid topology, basis tables, source tables,
+  physical operators, and model builders.
+* :mod:`~wavesimfem.matrix_free.bounds` / :mod:`~wavesimfem.matrix_free.bounds_3d` —
+  certified Gershgorin, matrix-free Lanczos, and Jury stability bounds.
+* :mod:`~wavesimfem.matrix_free.cpu` / :mod:`~wavesimfem.matrix_free.cpu_3d` —
+  pure-NumPy 2D and 3D CPU executors.
+* :mod:`~wavesimfem.matrix_free.cuda` / :mod:`~wavesimfem.matrix_free.cuda_3d` —
+  CuPy CUDA executors with CUDA Graphs and native VTK snapshot streaming.
+* :mod:`~wavesimfem.matrix_free.unstructured_hex3d` — curved 3D hexahedral
+  matrix-free GLL engine (Hex8/27/64/125) for CPU and CUDA.
+* :mod:`~wavesimfem.matrix_free.mpi_3d` — 2D ``(Px, Pz)`` MPI / multi-GPU
+  domain decomposition for structured 3D models.
+* :mod:`~wavesimfem.matrix_free.adjoint_3d` — 3D matrix-free discrete adjoint
+  and PyTorch autograd sensitivity engine.
+* :mod:`~wavesimfem.matrix_free.batched` — concurrent GPU parameter sweep engine.
+* :mod:`~wavesimfem.matrix_free.kernels` — specialized 2D and 3D CUDA C kernels.
 * :mod:`~wavesimfem.matrix_free.runner` — high-level single-run solver orchestration.
 
-Heavy dependencies (``cupy``, ``matplotlib``) are imported lazily.
+Heavy dependencies (``cupy``, ``matplotlib``, ``torch``, ``mpi4py``) are imported lazily.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ from wavesimfem._publishing import (
     MatrixFreeAcousticResult,
     MatrixFreeSolveResult,
 )
+from wavesimfem.matrix_free.adjoint_3d import MatrixFreeAdjoint3D
 from wavesimfem.matrix_free.batched import (
     BatchedMatrixFreeCUDAExecutor,
     run_batched_sweep,
@@ -64,8 +72,14 @@ from wavesimfem.matrix_free.bounds import (
     matrix_free_gershgorin_bounds,
     matrix_free_lanczos_bounds,
 )
+from wavesimfem.matrix_free.bounds_3d import (
+    matrix_free_certified_bounds_3d,
+    matrix_free_gershgorin_bounds_3d,
+)
 from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
+from wavesimfem.matrix_free.cpu_3d import MatrixFreeCPUExecutor3D
 from wavesimfem.matrix_free.cuda import MatrixFreeCUDAExecutor
+from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
 from wavesimfem.matrix_free.model import (
     RegionSlice,
     SlabSlice,
@@ -93,6 +107,18 @@ from wavesimfem.matrix_free.model import (
 from wavesimfem.matrix_free.model import (
     _ref_1d_basis as _ref_1d_basis,
 )
+from wavesimfem.matrix_free.model_3d import (
+    StructuredWaveModel3D,
+    build_matrix_free_model_3d,
+)
+from wavesimfem.matrix_free.mpi_3d import (
+    CartesianDecomp3D,
+    LocalMPIComm,
+    ParallelStructuredVTKWriter,
+    build_local_submodel_3d,
+    run_local_mpi_3d,
+    solve_matrix_free_mpi_3d,
+)
 from wavesimfem.matrix_free.runner import (
     _resolve_mf_device as _resolve_mf_device,
 )
@@ -100,21 +126,44 @@ from wavesimfem.matrix_free.runner import (
     run_matrix_free_simulation,
     solve_matrix_free,
 )
+from wavesimfem.matrix_free.unstructured_hex3d import (
+    UnstructuredHexModel3D,
+    build_unstructured_hex_model_3d,
+    solve_unstructured_hex_3d,
+    unstructured_hex3d_bounds,
+)
 from wavesimfem.storage import HISTORY_CHUNK_BYTES as HISTORY_CHUNK_BYTES
 
 __all__ = [
     "BatchedMatrixFreeCUDAExecutor",
+    "CartesianDecomp3D",
+    "LocalMPIComm",
     "MatrixFreeAcousticResult",
+    "MatrixFreeAdjoint3D",
     "MatrixFreeCPUExecutor",
+    "MatrixFreeCPUExecutor3D",
     "MatrixFreeCUDAExecutor",
+    "MatrixFreeCUDAExecutor3D",
     "MatrixFreeSolveResult",
+    "ParallelStructuredVTKWriter",
     "RegionSlice",
     "SlabSlice",
     "StructuredWaveModel",
+    "StructuredWaveModel3D",
+    "UnstructuredHexModel3D",
+    "build_local_submodel_3d",
     "build_matrix_free_model",
+    "build_matrix_free_model_3d",
+    "build_unstructured_hex_model_3d",
+    "matrix_free_certified_bounds_3d",
     "matrix_free_gershgorin_bounds",
+    "matrix_free_gershgorin_bounds_3d",
     "matrix_free_lanczos_bounds",
     "run_batched_sweep",
+    "run_local_mpi_3d",
     "run_matrix_free_simulation",
     "solve_matrix_free",
+    "solve_matrix_free_mpi_3d",
+    "solve_unstructured_hex_3d",
+    "unstructured_hex3d_bounds",
 ]

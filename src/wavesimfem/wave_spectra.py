@@ -373,3 +373,225 @@ def polarization_spectrum(
         "spectral_contrast_db": contrast_db[selected],
         "diagnostics": diagnostics,
     }
+
+
+def slowness_spectrum_3d(
+    times: np.ndarray,
+    sensor_coords: np.ndarray,
+    values: np.ndarray,
+    sx_grid: Sequence[float] | np.ndarray,
+    sz_grid: Sequence[float] | np.ndarray,
+    *,
+    frequency_band: Sequence[float] | np.ndarray | None = None,
+    max_frequencies: int = 160,
+) -> dict[str, Any]:
+    """3D planar-array frequency--slowness ``(f, s_x, s_z)`` phase-coherence spectrum.
+
+    Computes the amplitude-weighted 2D slowness beamformer on a planar ``(x, z)``
+    receiver array (accepting ``(N, 3)`` ``[x, y, z]`` or ``(N, 2)`` ``[x, z]``):
+
+    .. math::
+        C(f, s_x, s_z) = \\frac{\\left|\\sum_{m} U(f, \\mathbf{x}_m)
+        \\exp\\bigl(i 2\\pi f (s_x \\Delta x_m + s_z \\Delta z_m)\\bigr)\\right|^2}
+        {\\left(\\sum_{m} |U(f, \\mathbf{x}_m)|\\right)^2} \\in [0, 1].
+    """
+    times, (values,), dt = _validate_records(times, values)
+    coords = np.asarray(sensor_coords, dtype=float)
+    if coords.ndim != 2 or coords.shape[0] != values.shape[1] or coords.shape[1] not in (2, 3):
+        raise ValueError("sensor_coords must have shape (N, 3) or (N, 2) matching values.shape[1]")
+    if not np.isfinite(coords).all():
+        raise ValueError("sensor_coords must be finite")
+    sx = np.asarray(sx_grid, dtype=float)
+    sz = np.asarray(sz_grid, dtype=float)
+    for name, grid in (("sx_grid", sx), ("sz_grid", sz)):
+        if grid.ndim != 1 or len(grid) < 3 or not np.isfinite(grid).all():
+            raise ValueError(f"{name} must be a finite 1D array with at least 3 points")
+    if (
+        isinstance(max_frequencies, (bool, np.bool_))
+        or not isinstance(max_frequencies, (int, np.integer))
+        or int(max_frequencies) < 1
+    ):
+        raise ValueError("max_frequencies must be a positive integer")
+    max_frequencies = int(max_frequencies)
+
+    x_pos = coords[:, 0]
+    z_pos = coords[:, 2] if coords.shape[1] == 3 else coords[:, 1]
+    aperture_x = float(np.ptp(x_pos))
+    aperture_z = float(np.ptp(z_pos))
+    if aperture_x <= 0.0 and aperture_z <= 0.0:
+        raise ValueError("sensor_coords must have nonzero spatial aperture in x or z")
+    dx = x_pos - float(np.mean(x_pos))
+    dz = z_pos - float(np.mean(z_pos))
+
+    nt, n_rec = values.shape
+    transform = np.fft.rfft(values * np.hanning(nt)[:, None], axis=0)
+    all_freqs = np.fft.rfftfreq(nt, dt)
+    full_power = np.mean(np.abs(transform) ** 2, axis=1)
+    selected = _band_indices(all_freqs, frequency_band)
+    selected = selected[all_freqs[selected] < 0.5 / dt * (1.0 - 1e-12)]
+    if not len(selected):
+        raise ValueError("frequency_band contains no bins below the temporal Nyquist limit")
+    if len(selected) > max_frequencies:
+        selected = np.array(
+            [grp[np.argmax(full_power[grp])] for grp in np.array_split(selected, max_frequencies)]
+        )
+
+    frequencies = all_freqs[selected]
+    U = transform[selected]  # (nf, n_rec)
+    amp_sum = np.sum(np.abs(U), axis=1)
+    band_power = full_power[selected]
+
+    n_f = len(frequencies)
+    n_sx, n_sz = len(sx), len(sz)
+    coherence = np.zeros((n_f, n_sx, n_sz), dtype=np.float64)
+
+    for row in np.flatnonzero(amp_sum > 0.0):
+        w = 2.0 * np.pi * float(frequencies[row])
+        u_norm = U[row] / float(amp_sum[row])
+        E_x = np.exp(1j * w * np.outer(sx, dx)) * u_norm[None, :]
+        E_z = np.exp(1j * w * np.outer(dz, sz))
+        coherence[row] = np.abs(E_x @ E_z) ** 2
+    np.clip(coherence, 0.0, 1.0, out=coherence)
+
+    p_tot = float(np.sum(band_power))
+    if p_tot > 0.0:
+        w_f = band_power / p_tot
+        mean_coh = np.tensordot(w_f, coherence, axes=([0], [0]))
+    else:
+        mean_coh = np.mean(coherence, axis=0)
+
+    has_sig = amp_sum > 0.0
+    flat_idx = np.argmax(coherence.reshape(n_f, -1), axis=1)
+    ix_pk, iz_pk = np.divmod(flat_idx, n_sz)
+    peak_sx = np.where(has_sig, sx[ix_pk], np.nan)
+    peak_sz = np.where(has_sig, sz[iz_pk], np.nan)
+    peak_s_mag = np.hypot(peak_sx, peak_sz)
+    peak_speed = np.divide(
+        1.0,
+        peak_s_mag,
+        out=np.full(n_f, np.nan, dtype=np.float64),
+        where=has_sig & (peak_s_mag > 0.0),
+    )
+    peak_az = np.where(has_sig, np.arctan2(peak_sz, peak_sx), np.nan)
+    peak_coh = coherence[np.arange(n_f), ix_pk, iz_pk]
+
+    return {
+        "frequencies": frequencies,
+        "sx_grid": sx,
+        "sz_grid": sz,
+        "coherence": coherence,
+        "mean_coherence": mean_coh,
+        "band_power": band_power,
+        "peak_sx": peak_sx,
+        "peak_sz": peak_sz,
+        "peak_speed": peak_speed,
+        "peak_azimuth_rad": peak_az,
+        "peak_coherence": peak_coh,
+        "diagnostics": {
+            "method": "3D planar-array amplitude-weighted slowness phase-coherence beamformer",
+            "receiver_count": n_rec,
+            "aperture_x_m": aperture_x,
+            "aperture_z_m": aperture_z,
+            "evaluated_frequency_count": n_f,
+        },
+    }
+
+
+def polarization_spectrum_3d(
+    times: np.ndarray,
+    ux: np.ndarray,
+    uy: np.ndarray,
+    uz: np.ndarray,
+    *,
+    frequency_band: Sequence[float] | np.ndarray | None = None,
+) -> dict[str, Any]:
+    """3-component Welch spectral coherency matrix and SH vs. P-SV polarization decomposition."""
+    times, (ux, uy, uz), dt = _validate_records(times, ux, uy, uz)
+    nt, nx = ux.shape
+    segment = max(16, nt // 3)
+    overlap = segment // 2
+    opts = dict(fs=1.0 / dt, window="hann", nperseg=segment, noverlap=overlap, axis=0)
+    comps = (ux, uy, uz)
+    freqs, s00 = welch(ux, **opts)
+    nf_all = len(freqs)
+    S = np.zeros((nf_all, 3, 3), dtype=np.complex128)
+    S[:, 0, 0] = s00.mean(axis=1)
+    for i in range(3):
+        for j in range(i, 3):
+            if i == 0 and j == 0:
+                continue
+            if i == j:
+                _, pii = welch(comps[i], **opts)
+                S[:, i, i] = pii.mean(axis=1)
+            else:
+                _, pij = csd(comps[i], comps[j], **opts)
+                mean_ij = pij.mean(axis=1)
+                S[:, i, j] = mean_ij
+                S[:, j, i] = np.conj(mean_ij)
+
+    trace = np.real(S[:, 0, 0] + S[:, 1, 1] + S[:, 2, 2])
+    relative_db, contrast_db, supported = _spectral_support(trace)
+    selected = _band_indices(freqs, frequency_band)
+    selected = selected[freqs[selected] < 0.5 / dt * (1.0 - 1e-12)]
+    if not len(selected):
+        raise ValueError("frequency_band contains no bins below the temporal Nyquist limit")
+
+    S_sel = S[selected]
+    tr_sel = trace[selected]
+    eigvals, eigvecs = np.linalg.eigh(S_sel)
+    lam1 = np.maximum(np.real(eigvals[:, 2]), 0.0)
+    lam2 = np.maximum(np.real(eigvals[:, 1]), 0.0)
+    lam3 = np.maximum(np.real(eigvals[:, 0]), 0.0)
+    dop_ratio = np.divide(
+        lam2 + lam3,
+        2.0 * lam1,
+        out=np.full(len(selected), np.nan, dtype=np.float64),
+        where=lam1 > 0.0,
+    )
+    degree_of_polarization = np.clip(1.0 - dop_ratio, 0.0, 1.0)
+
+    # Real-part covariance eigenvalues distinguish linear (1.0) from circular (0.5) motion.
+    eigvals_real = np.linalg.eigvalsh(np.real(S_sel))
+    rlam1 = np.maximum(eigvals_real[:, 2], 0.0)
+    rlam2 = np.maximum(eigvals_real[:, 1], 0.0)
+    rlam3 = np.maximum(eigvals_real[:, 0], 0.0)
+    rect_ratio = np.divide(
+        rlam2 + rlam3,
+        2.0 * rlam1,
+        out=np.full(len(selected), np.nan, dtype=np.float64),
+        where=rlam1 > 0.0,
+    )
+    rect = np.clip(1.0 - rect_ratio, 0.0, 1.0)
+
+    sh_frac = np.divide(
+        np.real(S_sel[:, 2, 2]),
+        tr_sel,
+        out=np.full(len(selected), np.nan, dtype=np.float64),
+        where=tr_sel > 0.0,
+    )
+    psv_frac = np.divide(
+        np.real(S_sel[:, 0, 0] + S_sel[:, 1, 1]),
+        tr_sel,
+        out=np.full(len(selected), np.nan, dtype=np.float64),
+        where=tr_sel > 0.0,
+    )
+    principal_dir = eigvecs[:, :, 2]
+
+    return {
+        "frequencies": freqs[selected],
+        "coherency_matrix": S_sel,
+        "sh_fraction": sh_frac,
+        "psv_fraction": psv_frac,
+        "rectilinearity": rect,
+        "degree_of_polarization": degree_of_polarization,
+        "principal_direction": principal_dir,
+        "relative_power_db": relative_db[selected],
+        "spectral_contrast_db": contrast_db[selected],
+        "supported": supported[selected],
+        "diagnostics": {
+            "method": "3x3 Welch spectral coherency matrix averaged across receivers",
+            "receiver_count": nx,
+            "nperseg": segment,
+            "noverlap": overlap,
+        },
+    }

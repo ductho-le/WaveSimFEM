@@ -796,3 +796,21 @@ def test_lts_fp32_ring_flush_tail_steps_and_vtk_parity(tmp_path) -> None:
             )
         finally:
             storage.HISTORY_CHUNK_BYTES = orig_chunk
+
+
+def test_expand_hops_high_valence_no_int8_overflow() -> None:
+    """High-valence 3D Tet15 vertices (> 127 neighbors) must never overflow CSR hop expansion."""
+    import scipy.sparse as sp
+
+    from wavesimfem.lts import _adjacency_pattern, _expand_hops
+
+    n = 260  # hub node 0 connects to 259 neighbors (> int8 max 127!)
+    rows = np.concatenate([np.zeros(n - 1, dtype=np.int64), np.arange(1, n, dtype=np.int64)])
+    cols = np.concatenate([np.arange(1, n, dtype=np.int64), np.zeros(n - 1, dtype=np.int64)])
+    mat = sp.csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n, n))
+    adj = _adjacency_pattern(mat, sp.csr_matrix((n, n), dtype=np.float64))
+    mask = np.ones(n, dtype=bool)
+    mask[0] = False
+    expanded = _expand_hops(adj, mask, 1)
+    assert bool(expanded[0]), "Hub node with 259 active neighbors was dropped by integer overflow"
+    assert bool(np.all(expanded))

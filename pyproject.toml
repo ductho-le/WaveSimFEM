@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavesimfem"
-version = "1.4.0"
+version = "1.5.0"
 description = "A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -16,9 +16,11 @@ keywords = [
     "guided-waves",
     "lamb-waves",
     "rayleigh-waves",
+    "sh-waves",
     "ultrasonics",
     "finite-element-method",
     "matrix-free",
+    "3d-fem",
     "cuda",
     "gpu",
     "acoustics",
@@ -44,6 +46,8 @@ dependencies = ["numpy>=1.26", "scipy>=1.12", "matplotlib>=3.8", "PyYAML>=6"]
 cuda = ["cupy-cuda12x[ctk]>=14"]
 gmsh = ["gmsh>=4.12"]
 torch = ["torch>=2.2"]
+amg = ["pyamg>=5.1"]
+mpi = ["mpi4py>=3.1"]
 dev = [
     "pytest>=8",
     "pytest-cov>=5",
@@ -72,6 +76,7 @@ wavesimfem = ["py.typed"]
 
 [tool.pytest.ini_options]
 minversion = "8.0"
+pythonpath = ["."]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
 markers = [

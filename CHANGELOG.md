@@ -5,6 +5,44 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.5.0] — 2026-12-24 — Production 3D Coupled Acoustic-Elastic Wave Simulation
+
+### Added
+
+WaveSimFEM 1.5.0 adds full three-dimensional coupled acoustic-elastic wave simulation alongside all existing 2D workflows. Every 3D engine integrates directly into the standard YAML schema, Python API, and `wavesim` command-line interface without breaking 2D configurations or archives.
+
+**3D elasticity, configuration schema, and Archive Schema v2.** The new `constitutive_3d.py` module implements full 6×6 Voigt linear elasticity and Kelvin-Voigt viscoelasticity following IEEE-176 conventions. It also provides exact Bond matrix rotations for anisotropic plies, analytical Mandel wave-speed bounds, mirror-symmetry checks, and a Christoffel wave-speed solver. Configuration and CLI updates in `config.py`, `cli.py`, and `_publishing.py` add `geometry.dimension: 3`, transverse `sensing_width` and `absorb_width`, and `mesh.nz`. They also add six-face solid and fluid boundaries including `roller_z` and even-element `periodic` axes, 3D sensor layouts, 3D preflight sizing, and Archive Schema v2 storing 3D coordinates and z-axis wavefield components.
+
+**Structured 3D collocated GLL matrix-free engine.** New modules under `matrix_free/` (`model_3d.py`, `bounds_3d.py`, `cpu_3d.py`, `cuda_3d.py`, and `kernels/_sem_gll_3d.py`) solve coupled 3D layered waveguides across polynomial degrees 1 through 5. Supported integrators include certified Proposition 1 `rk4`, Jury-certified 3D `central_diff`, two-level horizontal-slab `LTS-RK4`, and Proposition 2 `rkl2_split`. Deterministic eight-color CUDA kernels run without atomics using multi-step CUDA Graphs in double and single precision. They match pure-NumPy CPU and 3D Kronecker CSR operators to better than 1e-12 while exporting native ParaView `.vtr` files in `slices`, `surface`, or `volume` mode.
+
+**Unstructured 3D Gmsh, CAD, cracks, and curved high-order hex engine.** Extensions to `meshing.py`, `geometry_spec.py`, `unstructured_ops_3d.py`, and `vtk_export.py` add standalone 3D Gmsh meshing and 3D STEP, IGES, and BREP CAD import. They also support embedded zero-thickness penny and planar cracks through Gmsh `Plugin(Crack)` and parametric 3D builders for spheres in fluid, cracked plates, and cavities. Isoparametric 3D CSR assembly supports linear and quadratic tetrahedra and hexahedra plus bubble-enriched `Tet15` elements with closed-form Cohen-Joly-Tordjman mass lumping, together with spherical and box sponges, CSR `LTS-RK4`, fused sparse CUDA Graphs, and native `.vtu` export. In addition, `matrix_free/unstructured_hex3d.py` adds a curved matrix-free GLL CUDA and CPU engine for 3D hexahedra up to degree 4 with greedy vertex-disjoint coloring, CUDA Graphs for `rk4` and `rkl2_split`, and exact GLL-to-equidistant resampling for VTK cell type 72.
+
+**Adaptive 3D implicit Newmark and Generalized-α solver.** New preconditioners in `implicit_precond.py` extend `implicit.py` and `solvers.py` to consistent-mass 3D implicit runs at degrees 1 and 2 on CPU and GPU. The solver chooses automatically among direct LU, nodal 3×3 block-Jacobi PCG for pure solids, and block-balanced Schur-complement MINRES for coupled fluid-solid problems. It escalates automatically to block-triangular SPILU-GMRES when Krylov iterations exceed 80, and supports optional algebraic multigrid via `wavesimfem[amg]`.
+
+**3D differentiable wave solver and zero-CSR matrix-free 3D GLL adjoint.** `DifferentiableWaveSolver` in `autograd.py` now supports 3D structured and unstructured explicit RK4 models with scalar, isotropic, and full 21-component Voigt sensitivities on CPU and zero-copy CUDA DLPack. For structured 3D grids, `matrix_free/adjoint_3d.py` provides a zero-CSR matrix-free GLL adjoint across degrees 1 through 5 with custom zero-spill CUDA sensitivity kernels. Setting `backend="auto"` activates the matrix-free adjoint automatically for 3D Q3–Q5 models, keeping forward-plus-backward GPU memory under 512 MB beyond 500,000 DOFs.
+
+**Multi-GPU CUDA-aware MPI 3D Cartesian decomposition.** The new `matrix_free/mpi_3d.py` engine decomposes structured 3D grids across horizontal process grids with strictly `O(N_global / P)` memory per rank, supporting both `rk4` and `rkl2_split` on CPU and CUDA. Exact shared-seam GLL masses and two-pass additive halo exchanges preserve `< 1e-12` single-rank parity across corner edges and periodic wrap boundaries, while `ParallelStructuredVTKWriter` exports native ParaView `.pvtr` and per-rank `.vtr` collections. CLI integration adds `--mpi`, `--mpi-grid`, `solver.mpi_grid`, `solver.cuda_aware_mpi`, and the `wavesimfem[mpi]` optional extra, alongside an in-process `LocalMPIComm` for single-node multi-rank verification.
+
+**3D analytical oracles, postprocessing, examples, and V&V tooling.** Exact cancellation-free 3D Faran elastic and rigid sphere scattering functions were added to `scattering.py`. Postprocessing modules now include exact SH plate dispersion in `lamb.py`, 3D-FFT slowness beamforming and 3×3 polarization coherency in `wave_spectra.py`, and spreading-compensated 3D attenuation in `characterisation.py`. Five turnkey 3D examples from `configs/11` to `configs/15` ship alongside the automated verification harnesses `tools/verify_3d_suite.py` and `tools/benchmark_3d.py`.
+
+### Fixed
+
+O-grid `Hex27` sphere meshes in `meshing.py` now size tangential subdivisions against both the sphere boundary and the active fluid annulus so outer shells stay well resolved. Gmsh Bezier high-order optimization is restricted to degree 2 so curved `Hex64` and `Hex125` meshes build in roughly 0.1 s with verified positive Jacobians. Custom-mesh banners and labels in `reporting.py` and `structure_analysis.py` now report the true spatial dimension rather than assuming 2D.
+
+### Verification
+
+All release checks passed on Windows x86_64 with Python 3.11.15 and an NVIDIA GeForce RTX 3060 Ti GPU with 8 GB memory. The environment used NumPy 2.4.4, SciPy 1.17.1, Gmsh 4.15.2, CuPy 14.2.0, and PyTorch 2.11.0. Static checks (`ruff check` and `ruff format --check`), fresh-process submodule/export imports, wheel and sdist builds, `twine check --strict`, `tools/smoke_installed.py` (2D + 3D), and `tools/check_release.py --tag v1.5.0` all exited cleanly across 135 files.
+
+| Verification Gate | Verified Result |
+| :-- | :-- |
+| Full 2D + 3D pytest suite (incl. slow & GPU) | 1,453 passed, 4 platform-skipped, 0 failed |
+| Tier 0 3D algebraic, VTK, and Faran unitarity invariants | 28/28 passed (`< 1e-14` unitarity) |
+| Tier 1 3D parity (structured, curved hex, implicit, adjoint, MPI, SH) | All passed (`< 1e-12` CPU/GPU/MPI parity) |
+| Tier 2 slow analytical physics benchmarks & 3D examples | 14/14 passed (`< 1.5%` Faran `Tet15` & `Hex27`, `< 1%` CFRP slowness, `< 2%` attenuation) |
+| Tier 3 GPU kernel audit (Q1–Q5 structured & adjoint, Q1–Q4 curved hex) | 0 B register spills, `<= 6.00 KB` FP64 shared memory |
+| Tier 3 CUDA-Graph leak check (5,000 Q4 steps) | 0 B memory delta (2.68 s) |
+| Tier 3 Q4 throughput (334,611 DOFs, RTX 3060 Ti) | 1.848 ms/RK4-step FP64 (18.9 MB VRAM); 0.484 ms/RK4-step FP32 (9.5 MB VRAM) |
+
 ## [1.4.0] — 2026-12-22 — High-order GLL spectral elements (Q1–Q5), Proposition 2 RKL2-split, Generalized-α
 
 ### Added

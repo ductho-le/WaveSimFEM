@@ -1,123 +1,90 @@
 # Contributing to WaveSimFEM
 
-Thank you for your interest in contributing to WaveSimFEM! This guide covers
-development setup, code quality standards, verification procedures, and the
-release workflow.
-
-## Ways to Contribute
-
-- **Bug Reports**: Open an issue with OS, Python/NumPy/SciPy/CuPy versions,
-  and a minimal YAML configuration to reproduce the problem.
-- **Feature Requests**: Propose new physics models, boundary conditions,
-  post-processing diagnostics, or backend optimizations.
-- **Code & Verification**: Submit pull requests with unit/physics tests.
-- **Documentation & Examples**: Improve guides, docstrings, or benchmark
-  configurations in [`configs/`](../configs/).
+Thank you for contributing to WaveSimFEM. This guide explains how to set up a local development environment, follow the repository's code standards, run the test and verification suites, and prepare a release. You can help by opening bug reports with your operating system, library versions, and a minimal YAML reproducer. You can also propose new physics models or speedups, submit pull requests with unit and physics tests, or improve guides and examples in [`configs/`](../configs/).
 
 ## Development Setup
 
-WaveSimFEM installs directly via `pip` in any Python 3.11+ environment:
+WaveSimFEM installs directly with `pip` in any Python 3.11 or newer environment. Create a virtual environment, install the package in editable mode with the extras matching your hardware, and enable pre-commit hooks so formatting and hygiene checks run automatically on every commit.
 
 ```bash
 # Clone the repository
 git clone https://github.com/ductho-le/WaveSimFEM.git
 cd WaveSimFEM
 
-# Create and activate a virtual environment (Python 3.11+)
+# Create and activate a virtual environment
 python -m venv .venv
 source .venv/bin/activate   # Windows: .venv\Scripts\activate
 
-# Install WaveSimFEM in editable mode with dev & test tooling
+# Install WaveSimFEM in editable mode with Gmsh and dev tooling
 python -m pip install -e ".[gmsh,dev]"
 
-# Optional: NVIDIA CUDA GPU support
-python -m pip install -e ".[cuda,gmsh,dev]"
+# Optional: add NVIDIA CUDA GPU and PyTorch adjoint support
+python -m pip install -e ".[cuda,gmsh,torch,dev]"
 
-# Install pre-commit hooks (recommended for all contributors)
+# Install pre-commit hooks
 pre-commit install
 ```
 
-Conda users may use `conda create -n wavesim python=3.11 pip -y` and
-`conda activate wavesim` instead of the virtual-environment commands.
-The optional Gmsh extra enables CAD/irregular-domain tests. On Ubuntu/Debian,
-install `libglu1-mesa` if the Gmsh library requires it. Without Gmsh or an NVIDIA
-GPU, relevant tests skip; inspect the skip summary before claiming full validation.
+Conda users may run `conda create -n wavesim python=3.11 pip -y` and `conda activate wavesim` instead of creating a virtual environment. Installing the `gmsh` extra unlocks CAD and irregular-domain tests; on Ubuntu or Debian, install `libglu1-mesa` if Gmsh reports a missing OpenGL library. Without Gmsh, PyTorch, or an NVIDIA GPU, the corresponding tests skip automatically, so always inspect the skip summary before reporting full validation.
 
 ### Verify Installation
 
+Confirm that the command-line entry point works, a dry run validates cleanly, fast tests pass, and Ruff reports zero warnings before starting edits.
+
 ```bash
-# Check package version and CLI entry point
 wavesim --version
-
-# Inspect a configuration without assembling the mesh
 wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run
-
-# Run fast local tests
 python -m pytest -m "not slow"
-
-# Run linting and formatting checks
 ruff check src tests tools
 ruff format --check src tests tools
 ```
 
 ## Code Quality
 
-WaveSimFEM uses **Ruff** (`0.16.9`) for linting and formatting, enforced by
-both pre-commit hooks and CI.
-
-### Automatic Checks (on every commit)
-
-Once `pre-commit install` is run, commits automatically check:
+WaveSimFEM uses Ruff `0.16.9` for linting and formatting, enforced locally by pre-commit hooks and remotely in continuous integration. Once `pre-commit install` has run, every commit checks style, import sorting, bugbear and simplify rules, YAML and JSON syntax, LF line endings, and junk files.
 
 | Check | Purpose |
-|-------|---------|
-| **`forbid-junk`** | Blocks committing caches, build artifacts, `.DS_Store`, or coverage files |
-| **Ruff linter & formatter** | Enforces style, import order, bugbear/simplify rules, and 100-char formatting |
-| **File & syntax hygiene** | YAML/TOML/JSON/AST validation, LF line endings, private-key detection, file size cap |
+| :-- | :-- |
+| `forbid-junk` | Blocks committing caches, build outputs, `.DS_Store`, or coverage files |
+| Ruff linter and formatter | Enforces PEP 8 style, import order, lint rules, and 100-character line width |
+| File and syntax hygiene | Validates YAML, TOML, JSON, and Python AST syntax, LF endings, and file size caps |
 
-An optional manual **`clean-junk`** hook removes regenerable caches from the working tree
-without touching tracked files, `results_*`, or `manuscript/`:
+An optional manual `clean-junk` hook removes regenerable cache folders without touching tracked files, `results_*` directories, or `manuscript/`. Run all hooks across the tree before pushing, or invoke the manual cleanup hook when needed.
 
 ```bash
-# Run all commit hooks before pushing
 pre-commit run --all-files
-
-# Optionally clean local caches / build artifacts manually
 pre-commit run clean-junk --hook-stage manual
 ```
 
 ### Code Style Guidelines
 
-- Follow PEP 8 (enforced by Ruff, `line-length = 100`, target Python 3.11+).
-- Add type annotations on public functions and classes (`py.typed` is shipped).
-- Preserve lazy top-level imports in `src/wavesimfem/__init__.py` so lightweight
-  modules (`config`, `units`, `sources`, `analysis`, `lamb`, `characterisation`)
-  import quickly without pulling in GPU or heavy solver modules.
-- Keep `ruff==0.16.9` aligned across `pyproject.toml`,
-  `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
+Follow PEP 8 with a 100-character line limit targeting Python 3.11 and newer, and include type annotations on all public functions and classes since `py.typed` is shipped with the package. Keep top-level exports in `src/wavesimfem/__init__.py` lazy so lightweight modules such as `config`, `units`, `sources`, `analysis`, `lamb`, and `characterisation` load quickly without importing GPU or heavy solver backends. Whenever Ruff is upgraded, keep the pinned version `ruff==0.16.9` synchronized across `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
 
-## Running Tests & Verification
+## Running Tests and Verification
 
-Run the full local suite before opening a pull request:
+Run the local test suite before opening a pull request. Use `python -m pytest` for the full suite including slow analytical physics benchmarks, or `python -m pytest -m "not slow"` for fast feedback during editing. When changing acoustic, 3D solver, or CUDA kernel code, also run the dedicated verification and GPU benchmark scripts.
 
 ```bash
-# Full local test suite (CPU + live CUDA if available)
+# Full local test suite
 python -m pytest
 
-# Fast local subset (excludes slow end-to-end physics verification)
+# Fast local subset excluding slow physics benchmarks
 python -m pytest -m "not slow"
 
-# Continuum acoustic verification suite
+# Analytical 2D acoustic verification
 python tools/verify_acoustics.py --case all
+
+# Multi-tier 3D verification and Tier 3 GPU gate
+python tools/verify_3d_suite.py --tier all
+python tools/benchmark_3d.py
 ```
 
-Validate packaging and isolated wheel/sdist installation outside the source tree:
+Before cutting a release or changing packaging metadata, build the wheel and source distribution, validate metadata with `twine`, and run the installed smoke test from outside the source checkout.
 
 ```bash
 python -m build
 python -m twine check --strict dist/*
 
-# Smoke-test the built wheel and sdist from an isolated directory & venv
 SMOKE_DIR=$(mktemp -d)
 python -m venv "$SMOKE_DIR/venv"
 "$SMOKE_DIR/venv/bin/pip" install dist/*.whl
@@ -129,75 +96,33 @@ rm -rf "$SMOKE_DIR"
 
 ### Continuous Integration
 
-- **Every push to `main`, Pull Request, weekly schedule, and release tag** runs
-  the pure-`pip` workflow in [`tests.yml`](workflows/tests.yml): Ruff lint &
-   format checks, full CPU pytest matrix on Python 3.11 & 3.12 with coverage and Gmsh,
-  CLI `--dry-run` checks across bundled configs, wheel/sdist build, `twine
-  check --strict`, and isolated `smoke_installed.py` verification from outside
-  the checkout.
+Every push to `main`, pull request, weekly schedule, and release tag runs the pure-`pip` workflow in [`tests.yml`](workflows/tests.yml). That job checks Ruff lint and formatting, then runs the CPU pytest suite with coverage and Gmsh on Python 3.11 and 3.12. It also runs `--dry-run` on bundled examples, builds and verifies the wheel and source archive with `twine check --strict`, and executes `tools/smoke_installed.py` from an isolated directory outside the repository.
 
 ## Pull Request Process
 
-1. Fork the repository and create a branch (`git checkout -b feat/your-feature`).
-2. Keep changes focused and add/update tests in [`tests/`](../tests/).
-3. Update [`CHANGELOG.md`](../CHANGELOG.md) under `## [Unreleased]` for
-   user-visible changes.
-4. Run `pre-commit run --all-files` and `python -m pytest`.
-5. Open a pull request describing the motivation, numerical/physical impact, and
-   verification performed.
+Start by forking the repository and creating a focused feature branch with `git checkout -b feat/your-feature`. Keep each pull request scoped to one clear change, add or update unit and physics tests under [`tests/`](../tests/), and record user-visible changes under `## [Unreleased]` in [`CHANGELOG.md`](../CHANGELOG.md). Run `pre-commit run --all-files` and `python -m pytest` locally, then open a pull request explaining the motivation, numerical or physical impact, and exact verification performed.
 
 ## Adding Example Configurations
 
-When contributing a new configuration under [`configs/`](../configs/):
+Any new example configuration added under [`configs/`](../configs/) should follow the header, SI unit, and explicit mesh conventions documented in [`configs/README.md`](../configs/README.md). Layered configurations specify `mesh.nx`, `mesh.ny_per_region`, and in 3D `mesh.nz`, while custom-mesh configurations specify their mesh source, geometry, and element sizes. Always verify resource sizing with `wavesim -c configs/<your_file>.yaml --dry-run`, ensure `tests/solvers/test_examples.py` passes, and leave `output.usetex: false` unless the example specifically tests external TeX rendering.
 
-- Follow the header, unit, and mesh conventions documented in
-  [`configs/README.md`](../configs/README.md). Layered models use `mesh.nx` and
-  `mesh.ny_per_region`; custom models specify their source, geometry, and sizing.
-- Verify dry-run sizing with `wavesim -c configs/<your_file>.yaml --dry-run`.
-- Ensure the configuration passes `tests/solvers/test_examples.py` and uses
-  `output.usetex: false` unless testing external LaTeX output explicitly.
+## Releasing
 
-## Releasing (Maintainers)
+Releases are automated by [`.github/workflows/release.yml`](workflows/release.yml). Pushing a semantic version tag `vX.Y.Z` checks metadata, runs linting, and tests Python 3.11 and 3.12. After verifying isolated wheel and source-archive installs, the job publishes to PyPI via OIDC Trusted Publishing and creates a GitHub Release from `CHANGELOG.md`.
 
-Releases are automated via [`.github/workflows/release.yml`](workflows/release.yml).
-Pushing a semantic version tag (`vX.Y.Z`) validates metadata, runs lint and the
-full Python 3.11/3.12 test matrix, verifies wheel/sdist installations, publishes
-to PyPI via OIDC Trusted Publishing, and creates a GitHub Release with notes
-extracted from `CHANGELOG.md`.
+Before pushing a release tag, move finished entries from `## [Unreleased]` into a dated `## [X.Y.Z]` section in [`CHANGELOG.md`](../CHANGELOG.md). Update the version string in [`pyproject.toml`](../pyproject.toml) and [`CITATION.cff`](../CITATION.cff) along with `date-released`. Validate the release metadata locally with `tools/check_release.py`, then commit, tag, and push so GitHub Actions executes the full release pipeline.
 
-### Release Checklist
+```bash
+python tools/check_release.py --tag vX.Y.Z --notes-file /tmp/wavesimfem-notes.md
 
-1. **Update [`CHANGELOG.md`](../CHANGELOG.md)**: Move items from
-   `## [Unreleased]` into a dated `## [X.Y.Z] — YYYY-MM-DD` section.
-2. **Bump version** in [`pyproject.toml`](../pyproject.toml) (`version = "X.Y.Z"`)
-   and [`CITATION.cff`](../CITATION.cff) (`version: X.Y.Z`, `date-released`).
-3. **Validate the tag locally** before tagging:
+git add CHANGELOG.md pyproject.toml CITATION.cff
+git commit -m "Release vX.Y.Z"
+git tag vX.Y.Z
+git push origin main vX.Y.Z
+```
 
-   ```bash
-   python tools/check_release.py --tag vX.Y.Z --notes-file /tmp/wavesimfem-notes.md
-   ```
+WaveSimFEM follows [Semantic Versioning](https://semver.org/). Major releases mark incompatible schema or public API changes. Minor releases add backward-compatible physics models and features, while patch releases deliver backward-compatible bug fixes.
 
-4. **Commit, tag, and push**:
+## Questions
 
-   ```bash
-   git add CHANGELOG.md pyproject.toml CITATION.cff
-   git commit -m "Release vX.Y.Z"
-   git tag vX.Y.Z
-   git push origin main vX.Y.Z
-   ```
-
-5. **GitHub Actions** runs the full release gate before publishing to PyPI
-   (requires PyPI Trusted Publishing configured for the `pypi` environment) and
-   creating the GitHub Release.
-
-### Versioning
-
-WaveSimFEM follows [Semantic Versioning](https://semver.org/):
-- **MAJOR** (`1.0.0` → `2.0.0`): Incompatible schema or public API changes.
-- **MINOR** (`0.4.0` → `0.5.0`): Backward-compatible features and physics models.
-- **PATCH** (`0.4.0` → `0.4.1`): Backward-compatible bug fixes.
-
-## Questions?
-
-Open an [issue](https://github.com/ductho-le/WaveSimFEM/issues) or start a
-[GitHub Discussion](https://github.com/ductho-le/WaveSimFEM/discussions).
+If you have questions about setup, numerical conventions, or a planned contribution, open an [issue](https://github.com/ductho-le/WaveSimFEM/issues) or start a [GitHub Discussion](https://github.com/ductho-le/WaveSimFEM/discussions).

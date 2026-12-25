@@ -21,8 +21,15 @@ from wavesimfem.numerics import validate_uniform_axis
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import parse_quantity
 
+_SPREADING_EXPONENTS: dict[str, float] = {
+    "none": 0.0,
+    "2d_body": 0.5,
+    "3d_guided": 0.5,
+    "3d_body": 1.0,
+}
 
-def validate_options(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
+
+def validate_options(value: Mapping[str, Any] | None, *, dim: int = 2) -> dict[str, Any] | None:
     """Validate report settings without importing plotting or FEM dependencies."""
     if value is None:
         return None
@@ -34,6 +41,7 @@ def validate_options(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
         frequency_band=None,
         time_window=None,
         min_relative_amplitude=0.01,
+        spreading_model="none",
     )
     unknown = set(value) - set(defaults)
     if unknown:
@@ -42,8 +50,19 @@ def validate_options(value: Mapping[str, Any] | None) -> dict[str, Any] | None:
     if not isinstance(options["enabled"], (bool, np.bool_)):
         raise ValueError("wave_characterisation.enabled must be boolean")
     options["enabled"] = bool(options["enabled"])
-    if options["component"] not in (None, "x", "y", "pressure"):
-        raise ValueError("wave_characterisation.component must be x, y, pressure or null")
+    valid_components = (
+        (None, "x", "y", "z", "pressure") if int(dim) == 3 else (None, "x", "y", "pressure")
+    )
+    if options["component"] not in valid_components:
+        allowed = "x, y, z, pressure or null" if int(dim) == 3 else "x, y, pressure or null"
+        raise ValueError(f"wave_characterisation.component must be {allowed}")
+    sp_model = str(options["spreading_model"]).strip().lower()
+    if sp_model not in _SPREADING_EXPONENTS:
+        raise ValueError(
+            f"wave_characterisation.spreading_model must be one of {tuple(_SPREADING_EXPONENTS)}, "
+            f"got {options['spreading_model']!r}"
+        )
+    options["spreading_model"] = sp_model
     for key in ("frequency_band", "time_window"):
         pair = options[key]
         if pair is None:
@@ -111,7 +130,10 @@ def measure_packets(
     ux: np.ndarray,
     uy: np.ndarray,
     options: Mapping[str, Any] | None = None,
-) -> tuple[dict[str, Any], tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+    *,
+    uz: np.ndarray | None = None,
+    source_position: float | None = None,
+) -> tuple[dict[str, Any], tuple[np.ndarray, ...]]:
     """Measure isolated packets and report only resolved, coherent spatial fits.
 
     A constant baseline is removed from each complete trace before optional
@@ -120,28 +142,61 @@ def measure_packets(
     weak, truncated (gate endpoint exceeds 10% of the peak), or ambiguous (a
     second resolved peak reaches 50% of the primary). Velocity needs at least
     three complete packets, R² >= 0.9, and a fitted arrival span >= two samples.
-    These are deterministic quality checks, not statistical confidence limits.
+    When ``spreading_model`` is ``'2d_body'``, ``'3d_guided'``, or ``'3d_body'``,
+    amplitudes are multiplied by ``r^p`` (``p = 0.5, 0.5, 1.0``) relative to
+    ``source_position`` before log-linear attenuation regression.
     """
-    resolved_options = validate_options({} if options is None else options)
+    raw_opts = {} if options is None else options
+    use_3d = uz is not None or (isinstance(raw_opts, Mapping) and raw_opts.get("component") == "z")
+    resolved_options = validate_options(raw_opts, dim=3 if use_3d else 2)
     assert resolved_options is not None
     if resolved_options["component"] is None:
         resolved_options["component"] = "y"
     options = resolved_options
+    if options["component"] == "z" and uz is None:
+        raise ValueError("component='z' requires supplying the 3D transverse trace array 'uz'")
+    sp_model = options["spreading_model"]
+    sp_exp = _SPREADING_EXPONENTS[sp_model]
+    resolved_source_pos: float | None = None
+    if source_position is not None:
+        if isinstance(source_position, (bool, np.bool_)):
+            raise ValueError(f"source_position must be a finite number, got {source_position!r}")
+        try:
+            resolved_source_pos = float(source_position)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"source_position must be a finite number, got {source_position!r}"
+            ) from exc
+        if not np.isfinite(resolved_source_pos):
+            raise ValueError(f"source_position must be finite, got {source_position!r}")
+    if sp_exp > 0.0 and resolved_source_pos is None:
+        raise ValueError(
+            f"spreading_model={sp_model!r} requires a finite source_position (or archive 'source_x')"
+        )
     times, positions, ux, uy = [np.asarray(a, dtype=float) for a in (times, positions, ux, uy)]
+    uz_arr = np.asarray(uz, dtype=float) if uz is not None else None
     if times.ndim != 1 or positions.ndim != 1 or len(times) < 32 or len(positions) < 3:
         raise ValueError("Characterisation requires >=32 time samples and >=3 receivers")
-    if not all(np.isfinite(a).all() for a in (times, positions, ux, uy)):
+    arrays_chk = (
+        (times, positions, ux, uy) if uz_arr is None else (times, positions, ux, uy, uz_arr)
+    )
+    if not all(np.isfinite(a).all() for a in arrays_chk):
         raise ValueError("Characterisation inputs must be finite")
     dt0 = validate_uniform_axis(times, message="Characterisation requires uniform increasing times")
     if np.any(np.diff(positions) <= 0):
         raise ValueError("Receiver positions must be increasing")
     if ux.shape != (len(times), len(positions)) or uy.shape != ux.shape:
         raise ValueError("Displacement histories must have shape (time, receiver)")
+    if uz_arr is not None and uz_arr.shape != ux.shape:
+        raise ValueError("Transverse displacement history uz must match shape (time, receiver)")
     # Subtract a reference first: this also makes a truly constant trace exactly
     # zero, without roundoff left by summing a repeated large constant.
     ux, uy = [a - a[:1] for a in (ux, uy)]
     baselines = [a.mean(axis=0) for a in (ux, uy)]
     ux, uy = [a - baseline for a, baseline in zip((ux, uy), baselines, strict=True)]
+    if uz_arr is not None:
+        uz_arr = uz_arr - uz_arr[:1]
+        uz_arr = uz_arr - uz_arr.mean(axis=0)
     fs = 1 / dt0
     band = options["frequency_band"]
     if band is not None:
@@ -153,6 +208,8 @@ def measure_packets(
             else butter(4, band, btype="bandpass", fs=fs, output="sos")
         )
         ux, uy = [sosfiltfilt(sos, a, axis=0) for a in (ux, uy)]
+        if uz_arr is not None:
+            uz_arr = sosfiltfilt(sos, uz_arr, axis=0)
     window = options["time_window"] or [float(times[0]), float(times[-1])]
     tolerance = 8 * np.finfo(float).eps * max(abs(times[0]), abs(times[-1]), dt0)
     if window[0] < times[0] - tolerance or window[1] > times[-1] + tolerance:
@@ -160,7 +217,13 @@ def measure_packets(
     mask = (times >= window[0] - tolerance) & (times <= window[1] + tolerance)
     if mask.sum() < 16:
         raise ValueError("time_window must contain at least 16 stored samples")
-    signal = ux if options["component"] == "x" else uy
+    if options["component"] == "x":
+        signal = ux
+    elif options["component"] == "z":
+        assert uz_arr is not None
+        signal = uz_arr
+    else:
+        signal = uy
     envelope = np.abs(hilbert(signal, axis=0))[mask]
     t = times[mask]
     measurements = [_peak_measurements(t, envelope[:, i]) for i in range(len(positions))]
@@ -275,28 +338,38 @@ def measure_packets(
             # Distance increases in the measured propagation direction, so a
             # decaying left-going packet has positive apparent attenuation too.
             direction = np.sign(arrival_fit.slope)
-            fit = linregress(direction * positions[valid], np.log(amplitudes[valid]))
+            amp_fit = amplitudes[valid].copy()
+            if sp_exp > 0.0:
+                assert resolved_source_pos is not None
+                r_dist = np.abs(positions[valid] - resolved_source_pos)
+                if np.any(r_dist <= 0.0):
+                    raise ValueError(
+                        "All valid receivers must have nonzero distance from source_position "
+                        f"for spreading_model={sp_model!r}"
+                    )
+                amp_fit = amp_fit * (r_dist**sp_exp)
+            log_amp = np.log(amp_fit)
+            fit = linregress(direction * positions[valid], log_amp)
             summary["apparent_attenuation"] = dict(
                 np_per_m=float(-fit.slope),
                 db_per_m=float(-fit.slope * 20 / np.log(10)),
                 log_amplitude_intercept=float(fit.intercept),
                 propagation_direction=int(direction),
+                spreading_model=sp_model,
+                spreading_exponent=float(sp_exp),
+                source_position_m=resolved_source_pos if sp_exp > 0.0 else None,
                 r_squared=float(fit.rvalue**2) if np.isfinite(fit.rvalue) else 0.0,
                 log_amplitude_residual_rms=float(
                     np.sqrt(
                         np.mean(
-                            (
-                                np.log(amplitudes[valid])
-                                - fit.intercept
-                                - fit.slope * direction * positions[valid]
-                            )
+                            (log_amp - fit.intercept - fit.slope * direction * positions[valid])
                             ** 2
                         )
                     )
                 ),
             )
             amplitude_r2 = summary["apparent_attenuation"]["r_squared"]
-            log_range = float(np.ptp(np.log(amplitudes[valid])))
+            log_range = float(np.ptp(log_amp))
             summary["amplitude_fit_diagnostics"] = dict(
                 r_squared=amplitude_r2,
                 min_r_squared=0.8,
@@ -336,6 +409,8 @@ def measure_packets(
             gated_samples=len(t),
         ),
     )
+    if uz_arr is not None:
+        return report, (t, positions, ux[mask], uy[mask], envelope, uz_arr[mask])
     return report, (t, positions, ux[mask], uy[mask], envelope)
 
 
@@ -361,12 +436,18 @@ def write_characterisation(
     )
     from wavesimfem.analysis import resolve_usetex
     from wavesimfem.characterisation_plots import render_characterisation
-    from wavesimfem.structure_analysis import _scalar, resolve_archive_observable
+    from wavesimfem.structure_analysis import (
+        _number,
+        _scalar,
+        resolve_archive_observable_components,
+    )
 
-    validated_options = validate_options({} if options is None else options)
-    assert validated_options is not None
     with np.load(archive_path, allow_pickle=False) as archive:
-        observable, key_x, key_y, _ = resolve_archive_observable(archive)
+        dim = int(_scalar(archive, "dimension", 2))
+        validated_options = validate_options({} if options is None else options, dim=dim)
+        assert validated_options is not None
+        observable, (key_x, key_y, key_z), _ = resolve_archive_observable_components(archive)
+        src_pos = _number(archive, "source_x")
         required = (
             ("times", "sensor_x", key_y) if key_x is None else ("times", "sensor_x", key_x, key_y)
         )
@@ -374,9 +455,9 @@ def write_characterisation(
         if missing:
             raise ValueError(f"Characterisation archive is missing {sorted(missing)}")
         if observable == "pressure":
-            if validated_options["component"] in ("x", "y"):
+            if validated_options["component"] in ("x", "y", "z"):
                 raise ValueError(
-                    "Pressure archives do not contain horizontal/vertical motion components"
+                    "Pressure archives do not contain horizontal/vertical/transverse motion components"
                 )
             resolved_options = {**validated_options, "component": "pressure"}
             signal = archive["sensor_data_pressure"]
@@ -386,6 +467,7 @@ def write_characterisation(
                 np.zeros_like(signal),
                 signal,
                 options=resolved_options,
+                source_position=src_pos,
             )
         else:
             if validated_options["component"] == "pressure":
@@ -395,8 +477,12 @@ def write_characterisation(
                 if validated_options["component"] is None
                 else validated_options
             )
+            uz_data = archive[key_z] if key_z is not None else None
             report, arrays = measure_packets(
-                *(archive[k] for k in required), options=resolved_options
+                *(archive[k] for k in required),
+                options=resolved_options,
+                uz=uz_data,
+                source_position=src_pos,
             )
         raw_prov = _scalar(archive, "provenance", None)
         provenance = str(raw_prov) if raw_prov is not None else None

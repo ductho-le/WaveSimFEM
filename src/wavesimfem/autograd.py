@@ -12,6 +12,8 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
+from wavesimfem.config import normalize_subcycling
+from wavesimfem.constitutive_3d import lame_voigt_3d, voigt21_to_matrix
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.model import _precompute_source_table
@@ -24,7 +26,16 @@ from wavesimfem.sparse_ops import (
     coupled_lanczos_bounds_from_sparse,
 )
 
-__all__ = ["DifferentiableWaveSolver"]
+__all__ = ["DifferentiableWaveSolver", "StabilityBoundError"]
+
+
+class StabilityBoundError(ValueError):
+    """Raised when trial parameters violate positivity or Proposition 1 RK4 stability.
+
+    Subclass of :class:`ValueError` so existing ``except ValueError:`` handlers
+    remain backward compatible while ``LBFGS(line_search_fn='strong_wolfe')``
+    closures can catch ``StabilityBoundError`` and return ``+inf`` cleanly.
+    """
 
 
 def _import_torch() -> Any:
@@ -207,11 +218,24 @@ class DifferentiableWaveSolver:
         checkpoint_every: int | None = None,
         out_of_box_mode: str = "raise",
         step_bound: str = "certified",
+        parameterization: str = "auto",
+        backend: str = "auto",
     ) -> None:
-        if out_of_box_mode not in ("raise", "nan"):
-            raise ValueError(f"out_of_box_mode must be 'raise' or 'nan', got {out_of_box_mode!r}")
+        if out_of_box_mode not in ("raise", "nan", "inf"):
+            raise ValueError(
+                f"out_of_box_mode must be 'raise', 'nan', or 'inf', got {out_of_box_mode!r}"
+            )
+        if checkpoint_every is not None and (
+            isinstance(checkpoint_every, (bool, np.bool_)) or int(checkpoint_every) < 1
+        ):
+            raise ValueError(
+                f"checkpoint_every must be a positive integer, got {checkpoint_every!r}"
+            )
         if step_bound not in ("gershgorin", "certified"):
             raise ValueError(f"step_bound must be 'gershgorin' or 'certified', got {step_bound!r}")
+        backend_req = str(backend).strip().lower().replace("-", "_")
+        if backend_req not in ("auto", "csr", "matrix_free"):
+            raise ValueError(f"backend must be 'auto', 'csr', or 'matrix_free', got {backend!r}")
         for name, val in (
             ("max_stiffness_scale", max_stiffness_scale),
             ("min_density_scale", min_density_scale),
@@ -224,6 +248,7 @@ class DifferentiableWaveSolver:
 
         self.model = model
         self.cfg = model.cfg
+        self.dim = int(getattr(model, "dim", self.cfg.get("dimension", 2)))
         # shortcut: DifferentiableWaveSolver implements single-rate explicit RK4 adjoint only
         solver_type = str(self.cfg.get("solver_type", "explicit")).lower().strip()
         if solver_type != "explicit":
@@ -236,6 +261,121 @@ class DifferentiableWaveSolver:
                 f"DifferentiableWaveSolver supports explicit integrator='rk4' only, "
                 f"got {integrator!r}"
             )
+        subcycling = normalize_subcycling(self.cfg.get("subcycling", "off"))
+        if subcycling != "off":
+            raise ValueError(
+                f"DifferentiableWaveSolver requires single-rate RK4 (solver.subcycling='off'), "
+                f"got subcycling={subcycling!r}"
+            )
+        if type(model).__name__ == "UnstructuredHexModel3D" or hasattr(model, "s_color_cells"):
+            raise ValueError(
+                "DifferentiableWaveSolver does not support matrix-free UnstructuredHexModel3D; "
+                "rebuild the 3D hex model with engine='csr' (supported for degree <= 2)."
+            )
+        mpi_grid = self.cfg.get("mpi_grid")
+        if mpi_grid not in (None, "auto", [1, 1], (1, 1), "1x1"):
+            raise ValueError(
+                f"DifferentiableWaveSolver is single-process only; MPI domain decomposition "
+                f"(mpi_grid={mpi_grid!r}) is not supported."
+            )
+
+        from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D
+
+        is_struct_3d = isinstance(model, StructuredWaveModel3D)
+        if backend_req == "matrix_free":
+            if not is_struct_3d:
+                raise ValueError(
+                    "backend='matrix_free' requires a 3D StructuredWaveModel3D (Q1-Q5); "
+                    "use backend='csr' or 'auto' for 2D or unstructured meshes."
+                )
+            use_mf = True
+        elif backend_req == "auto":
+            use_mf = is_struct_3d and int(model.degree) >= 3
+        else:
+            if is_struct_3d and int(model.degree) >= 3:
+                raise ValueError(
+                    f"backend='csr' is unsupported for 3D structured degree={model.degree} (Q3-Q5); "
+                    "use backend='matrix_free' or 'auto'."
+                )
+            use_mf = False
+
+        if use_mf:
+            from wavesimfem.matrix_free.adjoint_3d import MatrixFreeAdjoint3D
+
+            mf = MatrixFreeAdjoint3D(
+                model,
+                device=device,
+                precision=precision,
+                max_stiffness_scale=max_stiffness_scale,
+                min_density_scale=min_density_scale,
+                max_damping_scale=max_damping_scale,
+                max_fluid_bulk_scale=max_fluid_bulk_scale,
+                min_fluid_density_scale=min_fluid_density_scale,
+                cfl=cfl,
+                dt=dt,
+                n_steps=n_steps,
+                sample_every=sample_every,
+                checkpoint_every=checkpoint_every,
+                out_of_box_mode=out_of_box_mode,
+                step_bound=step_bound,
+                parameterization=parameterization,
+            )
+            self.engine = "matrix_free"
+            self._mf: Any = mf
+            self.parameterization = mf.parameterization
+            self._n_voigt = mf._n_voigt
+            self._n_k_basis = mf._n_k_basis
+            self.precision = mf.precision
+            self.out_of_box_mode = mf.out_of_box_mode
+            self.step_bound = mf.step_bound
+            self.device_info = mf.device_info
+            self.backend = mf.backend
+            self.is_cuda = mf.is_cuda
+            self.device_id = mf.device_id
+            self.n_solid_regions = mf.n_solid_regions
+            self.n_fluid_regions = mf.n_fluid_regions
+            self.observable = mf.observable
+            self.n_sensors = mf.n_sensors
+            self.need_p_int = mf.need_p_int
+            self._basis_base = mf._basis_base
+            self.box_bounds = mf.box_bounds
+            self.dt = mf.dt
+            self.n_steps = mf.n_steps
+            self.sample_every = mf.sample_every
+            self.n_samples = mf.n_samples
+            self.times = mf.times
+            self.checkpoint_every = mf.checkpoint_every
+            self._default_src_table = mf._default_src_table
+            self._out_shape = mf._out_shape
+            self._has_pres_field = mf.has_pres_field
+            return
+
+        self.engine = "csr"
+        self._mf = None
+        req_param = str(parameterization).strip().lower()
+        if self.dim == 2:
+            if req_param not in ("auto", "voigt"):
+                raise ValueError(
+                    f"2D DifferentiableWaveSolver supports parameterization='auto' or 'voigt', "
+                    f"got {parameterization!r}"
+                )
+            self.parameterization = "voigt"
+        else:
+            if req_param == "auto":
+                self.parameterization = "scalar"
+            elif req_param in ("scalar", "isotropic", "voigt"):
+                self.parameterization = req_param
+            else:
+                raise ValueError(
+                    f"3D DifferentiableWaveSolver parameterization must be 'auto', 'scalar', "
+                    f"'isotropic', or 'voigt', got {parameterization!r}"
+                )
+        self._n_voigt = 21 if self.dim == 3 else 6
+        self._n_k_basis = (
+            1
+            if self.parameterization == "scalar"
+            else (2 if self.parameterization == "isotropic" else self._n_voigt)
+        )
         self.precision = str(precision).lower().strip()
         self.out_of_box_mode = out_of_box_mode
         self.step_bound = step_bound
@@ -249,8 +389,11 @@ class DifferentiableWaveSolver:
         self.is_cuda = isinstance(self.backend, _CupyBackend)
         self.device_id = self.backend.device_id if self.is_cuda else -1
 
-        self.basis: RegionOperatorBasis = assemble_region_basis(model)
+        self.basis: RegionOperatorBasis = assemble_region_basis(
+            model, parameterization=self.parameterization
+        )
         self.ops: SparseWaveOperators = self.basis.ops
+        self._has_pres_field = self.ops.pres_vec is not None
         self.ns = self.ops.n_solid_dofs
         self.np_ = self.ops.n_fluid_dofs
         self.n_total = 2 * self.ns + 2 * self.np_
@@ -277,24 +420,63 @@ class DifferentiableWaveSolver:
             self._sens_f_indices = tuple(int(r) for r in sf_idx)
             row_groups: dict[int, list[int]] = {}
             for si, r in enumerate(self._sens_f_indices):
-                row_groups.setdefault(r, []).extend((2 * si, 2 * si + 1))
+                row_groups.setdefault(r, []).extend(range(self.dim * si, self.dim * si + self.dim))
             self._sens_rows_by_fregion = [
                 (r, np.asarray(rows, dtype=np.int64)) for r, rows in sorted(row_groups.items())
             ]
+
+        # Baseline stiffness basis weights per solid region
+        if self.parameterization == "scalar":
+            self._basis_base = np.ones((self.n_solid_regions, 1), dtype=np.float64)
+            self._lame_base = np.zeros((self.n_solid_regions, 2), dtype=np.float64)
+        elif self.parameterization == "isotropic":
+            lame_rows = []
+            for sr in self.basis.solid_regions:
+                C_ref = voigt21_to_matrix(sr.D_base)
+                lam0 = float(C_ref[0, 1])
+                mu0 = float(C_ref[3, 3])
+                C_iso = lame_voigt_3d(lam0, mu0)
+                scale_c = max(float(np.max(np.abs(C_ref))), 1.0)
+                if float(np.max(np.abs(C_ref - C_iso))) > 1e-8 * scale_c:
+                    raise ValueError(
+                        f"Solid region '{sr.name}' is anisotropic and cannot use "
+                        "parameterization='isotropic'; use 'scalar' or 'voigt'."
+                    )
+                lame_rows.append((lam0, mu0))
+            self._lame_base = (
+                np.array(lame_rows, dtype=np.float64)
+                if lame_rows
+                else np.zeros((0, 2), dtype=np.float64)
+            )
+            self._basis_base = self._lame_base.copy()
+        else:
+            self._basis_base = (
+                np.array([sr.D_base for sr in self.basis.solid_regions], dtype=np.float64)
+                if self.n_solid_regions > 0
+                else np.zeros((0, self._n_voigt), dtype=np.float64)
+            )
+            self._lame_base = np.zeros((self.n_solid_regions, 2), dtype=np.float64)
 
         # Build union-pattern CSR tables on host & device
         self._ks_matrices: list[sp.csr_matrix] = []
         self._ds_matrices: list[sp.csr_matrix] = []
         for sr in self.basis.solid_regions:
-            self._ks_matrices.extend(sr.K_voigt_unit)
-            self._ds_matrices.append(sr.D_visc)
-            self._ds_matrices.append(sr.D_msponge)
-            if sr.D_ksponge_voigt_unit is not None:
-                self._ds_matrices.extend(sr.D_ksponge_voigt_unit)
+            if self.parameterization == "scalar":
+                self._ks_matrices.append(sr.K)
+                self._ds_matrices.append(sr.D_visc)
+                self._ds_matrices.append(sr.D_msponge)
+                self._ds_matrices.append(sr.D_ksponge)
             else:
-                self._ds_matrices.extend(
-                    sp.csr_matrix((self.ns, self.ns), dtype=np.float64) for _ in range(6)
-                )
+                self._ks_matrices.extend(sr.K_voigt_unit)
+                self._ds_matrices.append(sr.D_visc)
+                self._ds_matrices.append(sr.D_msponge)
+                if sr.D_ksponge_voigt_unit is not None:
+                    self._ds_matrices.extend(sr.D_ksponge_voigt_unit)
+                else:
+                    self._ds_matrices.extend(
+                        sp.csr_matrix((self.ns, self.ns), dtype=np.float64)
+                        for _ in range(self._n_k_basis)
+                    )
 
         self._kp_matrices = [fr.K for fr in self.basis.fluid_regions]
         self._dp_matrices: list[sp.csr_matrix] = []
@@ -308,10 +490,9 @@ class DifferentiableWaveSolver:
 
         # Compute worst-case Proposition 1 stability bound across the optimization box
         box_ops = self._build_host_ops(
-            voigt_eff=np.array(
-                [max_stiffness_scale * sr.D_base for sr in self.basis.solid_regions],
-                dtype=np.float64,
-            ).reshape(self.n_solid_regions, 6),
+            basis_weights=(max_stiffness_scale * self._basis_base).reshape(
+                self.n_solid_regions, self._n_k_basis
+            ),
             density_scale=np.full(self.n_solid_regions, min_density_scale, dtype=np.float64),
             damping_scale=np.full(self.n_solid_regions, max_damping_scale, dtype=np.float64),
             fluid_bulk_scale=np.full(self.n_fluid_regions, max_fluid_bulk_scale, dtype=np.float64),
@@ -354,7 +535,7 @@ class DifferentiableWaveSolver:
         self.checkpoint_every = int(
             max(1, round(math.sqrt(self.n_steps / 6.0)))
             if checkpoint_every is None
-            else max(1, checkpoint_every)
+            else checkpoint_every
         )
 
         # Precompute baseline source table
@@ -373,12 +554,13 @@ class DifferentiableWaveSolver:
         obs = self.observable
         ops = self.ops
         n_s = self.n_sensors
+        dim = self.dim
         self._s_pres_h: np.ndarray | None = None
         if obs in ("displacement", "velocity"):
             S_base = ops.S_disp if obs == "displacement" else ops.S_vel
             assert S_base is not None
             self._S_h = S_base.tocsr()
-            self._out_shape = (self.n_samples, n_s, 2)
+            self._out_shape = (self.n_samples, n_s, dim)
         elif obs == "pressure":
             assert ops.S_pres is not None
             self._S_h = ops.S_pres.tocsr()
@@ -386,24 +568,28 @@ class DifferentiableWaveSolver:
             self._out_shape = (self.n_samples, n_s)
         else:
             assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
-            sx = ops.S_pvel_x.tocoo()
-            sy = ops.S_pvel_y.tocoo()
+            comps = [ops.S_pvel_x.tocoo(), ops.S_pvel_y.tocoo()]
+            if dim == 3:
+                assert ops.S_pvel_z is not None
+                comps.append(ops.S_pvel_z.tocoo())
             self._S_h = sp.coo_matrix(
                 (
-                    np.concatenate([sx.data, sy.data]),
+                    np.concatenate([c.data for c in comps]),
                     (
-                        np.concatenate([2 * sx.row, 2 * sy.row + 1]),
-                        np.concatenate([sx.col, sy.col]),
+                        np.concatenate([dim * c.row + idx for idx, c in enumerate(comps)]),
+                        np.concatenate([c.col for c in comps]),
                     ),
                 ),
-                shape=(2 * n_s, self.np_),
+                shape=(dim * n_s, self.np_),
             ).tocsr()
             if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-                sp_g = np.empty(2 * n_s, dtype=np.float64)
-                sp_g[0::2] = ops.sens_pres_grad_x
-                sp_g[1::2] = ops.sens_pres_grad_y
+                sp_g = np.empty(dim * n_s, dtype=np.float64)
+                sp_g[0::dim] = ops.sens_pres_grad_x
+                sp_g[1::dim] = ops.sens_pres_grad_y
+                if dim == 3 and ops.sens_pres_grad_z is not None:
+                    sp_g[2::dim] = ops.sens_pres_grad_z
                 self._s_pres_h = sp_g
-            self._out_shape = (self.n_samples, n_s, 2)
+            self._out_shape = (self.n_samples, n_s, dim)
         self._S_h.eliminate_zeros()
         self._ST_h = self._S_h.T.tocsr()
 
@@ -463,7 +649,7 @@ class DifferentiableWaveSolver:
 
     def _coeffs_from_params(
         self,
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
@@ -472,11 +658,11 @@ class DifferentiableWaveSolver:
         ks_c: list[float] = []
         ds_c: list[float] = []
         for r in range(self.n_solid_regions):
-            dv = [float(voigt_eff[r, c]) for c in range(6)]
-            ks_c.extend(dv)
+            bw = [float(basis_weights[r, c]) for c in range(self._n_k_basis)]
+            ks_c.extend(bw)
             ds_c.append(float(damping_scale[r]))
             ds_c.append(float(density_scale[r]))
-            ds_c.extend(dv)
+            ds_c.extend(bw)
         kp_c = [1.0 / float(fluid_density_scale[r]) for r in range(self.n_fluid_regions)]
         dp_c: list[float] = []
         for r in range(self.n_fluid_regions):
@@ -487,14 +673,14 @@ class DifferentiableWaveSolver:
 
     def _build_host_ops(
         self,
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
         fluid_density_scale: np.ndarray,
     ) -> SparseWaveOperators:
         ks_c, ds_c, kp_c, dp_c = self._coeffs_from_params(
-            voigt_eff, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
         )
         ms_l = (
             sum(float(density_scale[r]) * sr.M_L for r, sr in enumerate(self.basis.solid_regions))
@@ -540,24 +726,32 @@ class DifferentiableWaveSolver:
             S_pres=o.S_pres,
             S_pvel_x=o.S_pvel_x,
             S_pvel_y=o.S_pvel_y,
+            S_pvel_z=o.S_pvel_z,
             sens_pres_val=o.sens_pres_val,
             sens_pres_grad_x=o.sens_pres_grad_x,
             sens_pres_grad_y=o.sens_pres_grad_y,
+            sens_pres_grad_z=o.sens_pres_grad_z,
             x_coords=o.x_coords,
             y_solid=o.y_solid,
             y_fluid=o.y_fluid,
+            z_coords=o.z_coords,
+            dim=o.dim,
             element_bounds=None,
         )
 
     def _validate_trial_stability(
         self,
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
         fluid_density_scale: np.ndarray,
     ) -> str | None:
         """Return error message if trial parameters violate positivity or Proposition 1 stability."""
+        if self._mf is not None:
+            return self._mf._validate_trial_stability(
+                basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            )
         for label, arr, strict_pos in (
             ("density_scale", density_scale, True),
             ("damping_scale", damping_scale, False),
@@ -572,13 +766,27 @@ class DifferentiableWaveSolver:
                 if not strict_pos and np.any(arr < 0.0):
                     return f"{label} must be non-negative"
         for r in range(self.n_solid_regions):
-            if not np.all(np.isfinite(voigt_eff[r])):
-                return f"Non-finite Voigt elasticity in region {r}"
-            if float(np.linalg.eigvalsh(_voigt6_to_3x3(voigt_eff[r]))[0]) <= 0.0:
-                return f"Non-positive-definite elasticity tensor in solid region {r}"
+            if not np.all(np.isfinite(basis_weights[r])):
+                return f"Non-finite elasticity parameters in solid region {r}"
+            if self.parameterization == "scalar":
+                if float(basis_weights[r, 0]) <= 0.0:
+                    return f"Non-positive stiffness_scale in solid region {r}"
+            elif self.parameterization == "isotropic":
+                lam_r = float(basis_weights[r, 0])
+                mu_r = float(basis_weights[r, 1])
+                if mu_r <= 0.0 or (3.0 * lam_r + 2.0 * mu_r) <= 0.0:
+                    return f"Non-positive-definite isotropic Lame parameters in solid region {r}"
+            else:
+                mat = (
+                    voigt21_to_matrix(basis_weights[r])
+                    if self.dim == 3
+                    else _voigt6_to_3x3(basis_weights[r])
+                )
+                if float(np.linalg.eigvalsh(mat)[0]) <= 0.0:
+                    return f"Non-positive-definite elasticity tensor in solid region {r}"
 
         trial_ops = self._build_host_ops(
-            voigt_eff, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
         )
         gersh = coupled_bounds_from_sparse(trial_ops)
         if self.dt <= float(gersh["dt_limit"]) * (1.0 + 1e-12):
@@ -593,7 +801,7 @@ class DifferentiableWaveSolver:
 
     def _activate_device_ops(
         self,
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
@@ -603,7 +811,7 @@ class DifferentiableWaveSolver:
         xp = bk.xp
         dt_s = bk.dtype.type
         ks_c, ds_c, kp_c, dp_c = self._coeffs_from_params(
-            voigt_eff, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
         )
         K_s_d = self._ks_union_d.update(ks_c)
         D_s_d = self._ds_union_d.update(ds_c)
@@ -782,14 +990,14 @@ class DifferentiableWaveSolver:
         """Per-sensor-row ``1 / fluid_density_scale[r(si)]`` vector for ``particle_velocity``."""
         if self.observable != "particle_velocity" or self._sens_f_indices is None:
             return None
-        row_scale = np.empty(2 * self.n_sensors, dtype=np.float64)
+        dim = self.dim
+        row_scale = np.empty(dim * self.n_sensors, dtype=np.float64)
         all_unit = True
         for si, r in enumerate(self._sens_f_indices):
             inv_rf = 1.0 / float(fluid_density_scale[r])
             if inv_rf != 1.0:
                 all_unit = False
-            row_scale[2 * si] = inv_rf
-            row_scale[2 * si + 1] = inv_rf
+            row_scale[dim * si : dim * si + dim] = inv_rf
         if all_unit:
             return None
         return self.backend.from_host(row_scale)
@@ -836,17 +1044,26 @@ class DifferentiableWaveSolver:
 
     def _run_forward_core(
         self,
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
         fluid_density_scale: np.ndarray,
         src_table: np.ndarray,
     ) -> tuple[Any, list[tuple[Any, Any | None]]]:
+        if self._mf is not None:
+            return self._mf._run_forward_core(
+                basis_weights,
+                density_scale,
+                damping_scale,
+                fluid_bulk_scale,
+                fluid_density_scale,
+                src_table,
+            )
         bk = self.backend
         xp = bk.xp
         inv_ms, K_s_d, D_s_d, inv_mp, K_p_d, D_p_d = self._activate_device_ops(
-            voigt_eff, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
         )
         inv_sens_row_d = self._sensor_inv_rho_row_dev(fluid_density_scale)
 
@@ -882,14 +1099,14 @@ class DifferentiableWaveSolver:
         if self.observable == "pressure":
             out_dev = y_dev
         else:
-            out_dev = y_dev.reshape(self.n_samples, self.n_sensors, 2)
+            out_dev = y_dev.reshape(self.n_samples, self.n_sensors, self.dim)
         return out_dev, ckpts
 
     def _run_backward_core(
         self,
         grad_out_dev: Any,
         ckpts: list[tuple[Any, Any | None]],
-        voigt_eff: np.ndarray,
+        basis_weights: np.ndarray,
         density_scale: np.ndarray,
         damping_scale: np.ndarray,
         fluid_bulk_scale: np.ndarray,
@@ -897,14 +1114,33 @@ class DifferentiableWaveSolver:
         src_table: np.ndarray,
         *,
         need_stiff: bool,
-        need_voigt: bool,
-        need_voigt_mask: np.ndarray | None,
+        need_basis: bool,
+        need_basis_mask: np.ndarray | None,
         need_dens: bool,
         need_damp: bool,
         need_fbulk: bool,
         need_fdens: bool,
         need_src: bool,
     ) -> dict[str, np.ndarray | None]:
+        if self._mf is not None:
+            return self._mf._run_backward_core(
+                grad_out_dev,
+                ckpts,
+                basis_weights,
+                density_scale,
+                damping_scale,
+                fluid_bulk_scale,
+                fluid_density_scale,
+                src_table,
+                need_stiff=need_stiff,
+                need_basis=need_basis,
+                need_basis_mask=need_basis_mask,
+                need_dens=need_dens,
+                need_damp=need_damp,
+                need_fbulk=need_fbulk,
+                need_fdens=need_fdens,
+                need_src=need_src,
+            )
         bk = self.backend
         xp = bk.xp
         dt_s = bk.dtype.type
@@ -913,7 +1149,7 @@ class DifferentiableWaveSolver:
         K = self.checkpoint_every
 
         inv_ms, K_s_d, D_s_d, inv_mp, K_p_d, D_p_d = self._activate_device_ops(
-            voigt_eff, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
+            basis_weights, density_scale, damping_scale, fluid_bulk_scale, fluid_density_scale
         )
         inv_sens_row_d = self._sensor_inv_rho_row_dev(fluid_density_scale)
 
@@ -921,7 +1157,11 @@ class DifferentiableWaveSolver:
 
         # Accumulate all parameter gradients on-device (ZERO CPU-GPU sync stalls inside loop!)
         g_stiff_d = xp.zeros(self.n_solid_regions, dtype=xp.float64) if need_stiff else None
-        g_voigt_d = xp.zeros((self.n_solid_regions, 6), dtype=xp.float64) if need_voigt else None
+        g_basis_d = (
+            xp.zeros((self.n_solid_regions, self._n_k_basis), dtype=xp.float64)
+            if need_basis
+            else None
+        )
         g_dens_d = xp.zeros(self.n_solid_regions, dtype=xp.float64) if need_dens else None
         g_damp_d = xp.zeros(self.n_solid_regions, dtype=xp.float64) if need_damp else None
         g_fbulk_d = xp.zeros(self.n_fluid_regions, dtype=xp.float64) if need_fbulk else None
@@ -1056,18 +1296,18 @@ class DifferentiableWaveSolver:
                                     g_stiff_d[r] -= xp.dot(nu_v, bk.spmv(sd["K"], su_j))
                                 if sd["D_ksponge"] is not None:
                                     g_stiff_d[r] -= xp.dot(nu_v, bk.spmv(sd["D_ksponge"], sv_j))
-                        if g_voigt_d is not None:
+                        if g_basis_d is not None:
                             for r in range(self.n_solid_regions):
                                 sd = self._solid_dev[r]
                                 kv = sd["K_voigt"]
                                 dksv = sd["D_ksponge_voigt"]
-                                for c in range(6):
-                                    if need_voigt_mask is not None and not need_voigt_mask[r, c]:
+                                for c in range(self._n_k_basis):
+                                    if need_basis_mask is not None and not need_basis_mask[r, c]:
                                         continue
                                     if kv[c] is not None:
-                                        g_voigt_d[r, c] -= xp.dot(nu_v, bk.spmv(kv[c], su_j))
+                                        g_basis_d[r, c] -= xp.dot(nu_v, bk.spmv(kv[c], su_j))
                                     if dksv is not None and dksv[c] is not None:
-                                        g_voigt_d[r, c] -= xp.dot(nu_v, bk.spmv(dksv[c], sv_j))
+                                        g_basis_d[r, c] -= xp.dot(nu_v, bk.spmv(dksv[c], sv_j))
                         if g_dens_d is not None and a_u_j is not None:
                             for r in range(self.n_solid_regions):
                                 sd = self._solid_dev[r]
@@ -1137,7 +1377,7 @@ class DifferentiableWaveSolver:
 
         return {
             "stiffness_scale": bk.to_host(g_stiff_d) if g_stiff_d is not None else None,
-            "voigt_eff": bk.to_host(g_voigt_d) if g_voigt_d is not None else None,
+            "basis_eff": bk.to_host(g_basis_d) if g_basis_d is not None else None,
             "density_scale": bk.to_host(g_dens_d) if g_dens_d is not None else None,
             "damping_scale": bk.to_host(g_damp_d) if g_damp_d is not None else None,
             "fluid_bulk_scale": bk.to_host(g_fbulk_d) if g_fbulk_d is not None else None,
@@ -1149,6 +1389,8 @@ class DifferentiableWaveSolver:
         self,
         *,
         stiffness_scale: Any | None = None,
+        lame_scale: Any | None = None,
+        lame_params: Any | None = None,
         voigt_scale: Any | None = None,
         voigt_C: Any | None = None,
         density_scale: Any | None = None,
@@ -1159,10 +1401,26 @@ class DifferentiableWaveSolver:
     ) -> Any:
         """Evaluate differentiable sensor histories with exact checkpointed RK4 adjoint."""
         torch = _import_torch()
-        stiff_args = sum(x is not None for x in (stiffness_scale, voigt_scale, voigt_C))
+        stiff_args = sum(
+            x is not None for x in (stiffness_scale, lame_scale, lame_params, voigt_scale, voigt_C)
+        )
         if stiff_args > 1:
-            raise ValueError("Pass at most one of stiffness_scale, voigt_scale, or voigt_C")
-        if self.ops.pres_vec is not None and (
+            raise ValueError(
+                "Pass at most one of stiffness_scale, lame_scale, lame_params, voigt_scale, or voigt_C"
+            )
+        if (lame_scale is not None or lame_params is not None) and (
+            self.parameterization != "isotropic"
+        ):
+            raise ValueError(
+                "lame_scale / lame_params require parameterization='isotropic' "
+                f"(current parameterization={self.parameterization!r})"
+            )
+        if (voigt_scale is not None or voigt_C is not None) and (self.parameterization != "voigt"):
+            raise ValueError(
+                "voigt_scale / voigt_C require parameterization='voigt' "
+                f"(current parameterization={self.parameterization!r})"
+            )
+        if self._has_pres_field and (
             fluid_bulk_scale is not None
             or fluid_density_scale is not None
             or source_waveform is not None
@@ -1180,6 +1438,8 @@ class DifferentiableWaveSolver:
             def forward(
                 ctx: Any,
                 stiff_t: Any,
+                lame_sc_t: Any,
+                lame_p_t: Any,
                 voigt_sc_t: Any,
                 voigt_c_t: Any,
                 dens_t: Any,
@@ -1197,30 +1457,42 @@ class DifferentiableWaveSolver:
                         raise ValueError(f"Expected parameter length {n}, got {len(arr)}")
                     return arr.copy()
 
-                d_base = (
-                    np.array([sr.D_base for sr in solver.basis.solid_regions], dtype=np.float64)
-                    if solver.n_solid_regions > 0
-                    else np.zeros((0, 6), dtype=np.float64)
-                )
+                b_base = solver._basis_base
                 if stiff_t is not None:
                     sc = _vec_np(stiff_t, solver.n_solid_regions, 1.0)
-                    voigt_eff = sc[:, None] * d_base
+                    basis_w = sc[:, None] * b_base
+                elif lame_sc_t is not None:
+                    ls = lame_sc_t.detach().to(device="cpu", dtype=torch.float64).numpy()
+                    if ls.shape != (solver.n_solid_regions, 2):
+                        raise ValueError(
+                            f"Expected lame_scale shape {(solver.n_solid_regions, 2)}, got {ls.shape}"
+                        )
+                    basis_w = ls * b_base
+                elif lame_p_t is not None:
+                    lp = lame_p_t.detach().to(device="cpu", dtype=torch.float64).numpy()
+                    if lp.shape != (solver.n_solid_regions, 2):
+                        raise ValueError(
+                            f"Expected lame_params shape {(solver.n_solid_regions, 2)}, got {lp.shape}"
+                        )
+                    basis_w = lp.copy()
                 elif voigt_sc_t is not None:
                     vs = voigt_sc_t.detach().to(device="cpu", dtype=torch.float64).numpy()
-                    if vs.shape != (solver.n_solid_regions, 6):
+                    if vs.shape != (solver.n_solid_regions, solver._n_voigt):
                         raise ValueError(
-                            f"Expected voigt_scale shape {(solver.n_solid_regions, 6)}, got {vs.shape}"
+                            f"Expected voigt_scale shape {(solver.n_solid_regions, solver._n_voigt)}, "
+                            f"got {vs.shape}"
                         )
-                    voigt_eff = vs * d_base
+                    basis_w = vs * b_base
                 elif voigt_c_t is not None:
                     vc = voigt_c_t.detach().to(device="cpu", dtype=torch.float64).numpy()
-                    if vc.shape != (solver.n_solid_regions, 6):
+                    if vc.shape != (solver.n_solid_regions, solver._n_voigt):
                         raise ValueError(
-                            f"Expected voigt_C shape {(solver.n_solid_regions, 6)}, got {vc.shape}"
+                            f"Expected voigt_C shape {(solver.n_solid_regions, solver._n_voigt)}, "
+                            f"got {vc.shape}"
                         )
-                    voigt_eff = vc.copy()
+                    basis_w = vc.copy()
                 else:
-                    voigt_eff = d_base.copy()
+                    basis_w = b_base.copy()
 
                 dens = _vec_np(dens_t, solver.n_solid_regions, 1.0)
                 damp = _vec_np(damp_t, solver.n_solid_regions, 1.0)
@@ -1246,8 +1518,12 @@ class DifferentiableWaveSolver:
                 else:
                     src_table = solver._default_src_table
 
-                # Verify Proposition 1 stability on trial parameters
-                err_msg = solver._validate_trial_stability(voigt_eff, dens, damp, fbulk, fdens)
+                # Verify finiteness of source_waveform and Proposition 1 stability on trial parameters
+                err_msg = (
+                    "Non-finite source_waveform"
+                    if not np.all(np.isfinite(src_table))
+                    else solver._validate_trial_stability(basis_w, dens, damp, fbulk, fdens)
+                )
                 t_dtype = (
                     torch.float32 if solver.backend.dtype == np.dtype(np.float32) else torch.float64
                 )
@@ -1256,48 +1532,42 @@ class DifferentiableWaveSolver:
                     if solver.is_cuda
                     else torch.device("cpu")
                 )
+                all_in = (
+                    stiff_t,
+                    lame_sc_t,
+                    lame_p_t,
+                    voigt_sc_t,
+                    voigt_c_t,
+                    dens_t,
+                    damp_t,
+                    fbulk_t,
+                    fdens_t,
+                    src_t,
+                )
                 if err_msg is not None:
                     if solver.out_of_box_mode == "raise":
-                        raise ValueError(err_msg)
+                        raise StabilityBoundError(err_msg)
                     ctx.invalid_trial = True
+                    ctx.oob_mode = solver.out_of_box_mode
                     ctx.input_metas = [
-                        (x.shape, x.dtype, x.device) if x is not None else None
-                        for x in (
-                            stiff_t,
-                            voigt_sc_t,
-                            voigt_c_t,
-                            dens_t,
-                            damp_t,
-                            fbulk_t,
-                            fdens_t,
-                            src_t,
-                        )
+                        (x.shape, x.dtype, x.device) if x is not None else None for x in all_in
                     ]
-                    return torch.full(solver._out_shape, float("nan"), dtype=t_dtype, device=t_dev)
+                    fill_val = float("inf") if solver.out_of_box_mode == "inf" else float("nan")
+                    return torch.full(solver._out_shape, fill_val, dtype=t_dtype, device=t_dev)
 
                 ctx.invalid_trial = False
                 ctx.saved_params = (
-                    voigt_eff,
+                    basis_w,
                     dens,
                     damp,
                     fbulk,
                     fdens,
                     src_table,
                     src_ndim,
-                    d_base,
+                    b_base,
                 )
                 ctx.input_metas = [
-                    (x.shape, x.dtype, x.device) if x is not None else None
-                    for x in (
-                        stiff_t,
-                        voigt_sc_t,
-                        voigt_c_t,
-                        dens_t,
-                        damp_t,
-                        fbulk_t,
-                        fdens_t,
-                        src_t,
-                    )
+                    (x.shape, x.dtype, x.device) if x is not None else None for x in all_in
                 ]
 
                 if solver.is_cuda:
@@ -1308,12 +1578,12 @@ class DifferentiableWaveSolver:
                         cp_stream = _wrap_torch_cuda_stream(cp, t_stream, solver.device_id)
                         with cp_stream:
                             out_dev, ckpts = solver._run_forward_core(
-                                voigt_eff, dens, damp, fbulk, fdens, src_table
+                                basis_w, dens, damp, fbulk, fdens, src_table
                             )
                             out_t = torch.from_dlpack(cp.ascontiguousarray(out_dev))
                 else:
                     out_dev, ckpts = solver._run_forward_core(
-                        voigt_eff, dens, damp, fbulk, fdens, src_table
+                        basis_w, dens, damp, fbulk, fdens, src_table
                     )
                     out_t = torch.from_numpy(np.ascontiguousarray(out_dev)).clone()
 
@@ -1325,31 +1595,38 @@ class DifferentiableWaveSolver:
                 metas = ctx.input_metas
                 needs = ctx.needs_input_grad
                 if getattr(ctx, "invalid_trial", False):
+                    g_fill = 0.0 if getattr(ctx, "oob_mode", "nan") == "inf" else float("nan")
                     return tuple(
                         (
-                            torch.full(m[0], float("nan"), dtype=m[1], device=m[2])
+                            torch.full(m[0], g_fill, dtype=m[1], device=m[2])
                             if (m is not None and needs[i])
                             else None
                         )
                         for i, m in enumerate(metas)
                     )
 
-                voigt_eff, dens, damp, fbulk, fdens, src_table, src_ndim, d_base = ctx.saved_params
+                basis_w, dens, damp, fbulk, fdens, src_table, src_ndim, b_base = ctx.saved_params
                 ckpts = ctx.ckpts
                 t_dtype = (
                     torch.float32 if solver.backend.dtype == np.dtype(np.float32) else torch.float64
                 )
 
                 need_stiff = bool(needs[0] and metas[0] is not None)
-                need_voigt_sc = bool(needs[1] and metas[1] is not None)
-                need_voigt_c = bool(needs[2] and metas[2] is not None)
-                need_voigt = need_voigt_sc or need_voigt_c
-                need_voigt_mask = (d_base != 0.0) if (need_voigt_sc and not need_voigt_c) else None
-                need_dens = bool(needs[3] and metas[3] is not None)
-                need_damp = bool(needs[4] and metas[4] is not None)
-                need_fbulk = bool(needs[5] and metas[5] is not None)
-                need_fdens = bool(needs[6] and metas[6] is not None)
-                need_src = bool(needs[7] and metas[7] is not None)
+                need_lame_sc = bool(needs[1] and metas[1] is not None)
+                need_lame_p = bool(needs[2] and metas[2] is not None)
+                need_voigt_sc = bool(needs[3] and metas[3] is not None)
+                need_voigt_c = bool(needs[4] and metas[4] is not None)
+                need_basis = need_lame_sc or need_lame_p or need_voigt_sc or need_voigt_c
+                need_basis_mask = (
+                    (b_base != 0.0)
+                    if ((need_lame_sc or need_voigt_sc) and not (need_lame_p or need_voigt_c))
+                    else None
+                )
+                need_dens = bool(needs[5] and metas[5] is not None)
+                need_damp = bool(needs[6] and metas[6] is not None)
+                need_fbulk = bool(needs[7] and metas[7] is not None)
+                need_fdens = bool(needs[8] and metas[8] is not None)
+                need_src = bool(needs[9] and metas[9] is not None)
 
                 if solver.is_cuda:
                     import cupy as cp
@@ -1367,15 +1644,15 @@ class DifferentiableWaveSolver:
                             grads = solver._run_backward_core(
                                 grad_dev,
                                 ckpts,
-                                voigt_eff,
+                                basis_w,
                                 dens,
                                 damp,
                                 fbulk,
                                 fdens,
                                 src_table,
                                 need_stiff=need_stiff,
-                                need_voigt=need_voigt,
-                                need_voigt_mask=need_voigt_mask,
+                                need_basis=need_basis,
+                                need_basis_mask=need_basis_mask,
                                 need_dens=need_dens,
                                 need_damp=need_damp,
                                 need_fbulk=need_fbulk,
@@ -1389,15 +1666,15 @@ class DifferentiableWaveSolver:
                     grads = solver._run_backward_core(
                         grad_np,
                         ckpts,
-                        voigt_eff,
+                        basis_w,
                         dens,
                         damp,
                         fbulk,
                         fdens,
                         src_table,
                         need_stiff=need_stiff,
-                        need_voigt=need_voigt,
-                        need_voigt_mask=need_voigt_mask,
+                        need_basis=need_basis,
+                        need_basis_mask=need_basis_mask,
                         need_dens=need_dens,
                         need_damp=need_damp,
                         need_fbulk=need_fbulk,
@@ -1411,32 +1688,36 @@ class DifferentiableWaveSolver:
                     shape, dtype, dev = metas[idx]
                     return torch.as_tensor(arr, dtype=dtype, device=dev).reshape(shape)
 
-                g_voigt_eff = grads["voigt_eff"]
+                g_basis = grads["basis_eff"]
+                g_lame_sc = (
+                    (g_basis * b_base) if (g_basis is not None and metas[1] is not None) else None
+                )
+                g_lame_p = g_basis if (g_basis is not None and metas[2] is not None) else None
                 g_voigt_sc = (
-                    (g_voigt_eff * d_base)
-                    if (g_voigt_eff is not None and metas[1] is not None)
-                    else None
+                    (g_basis * b_base) if (g_basis is not None and metas[3] is not None) else None
                 )
-                g_voigt_c = (
-                    g_voigt_eff if (g_voigt_eff is not None and metas[2] is not None) else None
-                )
+                g_voigt_c = g_basis if (g_basis is not None and metas[4] is not None) else None
                 g_src = grads["source_waveform"]
                 if g_src is not None and src_ndim == 1:
                     g_src = np.sum(g_src, axis=1)
 
                 return (
                     _pack(grads["stiffness_scale"], 0),
-                    _pack(g_voigt_sc, 1),
-                    _pack(g_voigt_c, 2),
-                    _pack(grads["density_scale"], 3),
-                    _pack(grads["damping_scale"], 4),
-                    _pack(grads["fluid_bulk_scale"], 5),
-                    _pack(grads["fluid_density_scale"], 6),
-                    _pack(g_src, 7),
+                    _pack(g_lame_sc, 1),
+                    _pack(g_lame_p, 2),
+                    _pack(g_voigt_sc, 3),
+                    _pack(g_voigt_c, 4),
+                    _pack(grads["density_scale"], 5),
+                    _pack(grads["damping_scale"], 6),
+                    _pack(grads["fluid_bulk_scale"], 7),
+                    _pack(grads["fluid_density_scale"], 8),
+                    _pack(g_src, 9),
                 )
 
         return _WaveRK4AdjointFn.apply(
             stiffness_scale,
+            lame_scale,
+            lame_params,
             voigt_scale,
             voigt_C,
             density_scale,
@@ -1444,6 +1725,30 @@ class DifferentiableWaveSolver:
             fluid_bulk_scale,
             fluid_density_scale,
             source_waveform,
+        )
+
+    def forward_cell_field(
+        self,
+        cell_lame: Any,
+        cell_rho: Any | None = None,
+        *,
+        source_waveform: Any | None = None,
+        load_p0: np.ndarray | None = None,
+        load_u: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] | None = None,
+        check_stability: bool = True,
+    ) -> Any:
+        """Differentiable 3D per-cell heterogeneous isotropic voxel-field forward pass."""
+        if self._mf is None:
+            raise NotImplementedError(
+                "forward_cell_field requires the 3D matrix-free GLL engine (backend='matrix_free')"
+            )
+        return self._mf.forward_cell_field(
+            cell_lame,
+            cell_rho,
+            source_waveform=source_waveform,
+            load_p0=load_p0,
+            load_u=load_u,
+            check_stability=check_stability,
         )
 
     __call__ = forward

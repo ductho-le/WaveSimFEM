@@ -88,6 +88,86 @@ def _mini_plate_cfg(
     }
 
 
+def _mini_plate_3d_cfg(
+    out_dir: Path,
+    *,
+    device: str = "cpu",
+    write_vtk: bool = False,
+) -> dict:
+    return {
+        "solver": {
+            "type": "explicit",
+            "integrator": "rk4",
+            "step_bound": "certified",
+            "CFL": 0.6,
+            "device": device,
+            "engine": "matrix_free",
+            "precision": "double",
+            "duration": 0.5e-6,
+        },
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.012,
+            "absorb_length": 0.004,
+            "sensing_width": 0.012,
+            "absorb_width": 0.004,
+        },
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "Aluminium",
+                "thickness": 2.0e-3,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70.0e9,
+                "nu": 0.33,
+            },
+        },
+        "excitation": {
+            "source_kind": "traction",
+            "source_type": "ricker",
+            "f_center": 500.0e3,
+            "traction_max": 1.0e6,
+            "excitation_width": 3.0e-3,
+            "source_fx": 0.0,
+            "source_fy": -1.0,
+            "source_fz": 0.5,
+            "source_boundary": "top",
+        },
+        "mesh": {
+            "nx": 4,
+            "nz": 4,
+            "ny_per_region": [1],
+            "degree": 2,
+            "quadrature": "gll",
+            "max_frequency": 1.0e6,
+        },
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 3,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.002,
+            "sensor_y": 2.0e-3,
+            "sensor_z": 0.010,
+            "sample_rate": "10 MHz",
+        },
+        "postprocess": {
+            "run_postprocess": False,
+            "structure_analysis": False,
+            "lamb_modes": False,
+            "wave_characterisation": {"enabled": False},
+        },
+        "output": {
+            "output_dir": str(out_dir),
+            "write_vtk": write_vtk,
+            "vtk_mode": "slices",
+            "target_snapshots": 2,
+            "quick_plot": False,
+            "usetex": False,
+        },
+    }
+
+
 def _check_python_api() -> str:
     import wavesimfem
 
@@ -176,6 +256,24 @@ def _check_python_api() -> str:
             if res.sensor_data_y is None or not np.all(np.isfinite(res.sensor_data_y)):
                 raise RuntimeError("Batched sweep produced invalid sensor output")
 
+        # 5. 3D structured Q2 GLL explicit simulation + VTK export (v1.5.0)
+        exp_3d_dir = tmp_path / "explicit_3d"
+        cfg_3d = wavesimfem.parse_and_resolve_config(
+            custom_cfg=_mini_plate_3d_cfg(exp_3d_dir, device="cpu", write_vtk=True)
+        )
+        archive_3d, _ = wavesimfem.run_simulation(cfg=cfg_3d)
+        with np.load(archive_3d, allow_pickle=False) as d:
+            if (
+                int(d["dimension"]) != 3
+                or d["sensor_coords"].shape != (3, 3)
+                or d["sensor_data_y"].size == 0
+                or not np.all(np.isfinite(d["sensor_data_y"]))
+                or not np.all(np.isfinite(d["sensor_data_z"]))
+            ):
+                raise RuntimeError("3D structured Q2 smoke run produced invalid sensor data")
+        if not list(exp_3d_dir.glob("*.pvd")) or not list(exp_3d_dir.rglob("*.vtr")):
+            raise RuntimeError(f"Expected 3D .pvd and .vtr snapshots in {exp_3d_dir}")
+
         # Optional Gmsh installation must exercise the packaged irregular path,
         # not merely import its modules. The base wheel remains Gmsh-free.
         if importlib.util.find_spec("gmsh") is not None:
@@ -250,9 +348,23 @@ def _check_cli(version: str) -> None:
             env=env,
         )
 
-        # Short real CLI run with --write-vtk
         import yaml
 
+        # 3D CLI --dry-run smoke check
+        cli_3d_yaml = tmp_path / "mini_3d.yaml"
+        cli_3d_yaml.write_text(
+            yaml.safe_dump(_mini_plate_3d_cfg(tmp_path / "cli_3d_dry", device="cpu")),
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [wavesim, "-c", str(cli_3d_yaml), "--dry-run", "-q"],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+        # Short real CLI run with --write-vtk
         cli_cfg = _mini_plate_cfg(tmp_path / "cli_run", solver_type="explicit", device="cpu")
         cli_yaml = tmp_path / "mini.yaml"
         cli_yaml.write_text(yaml.safe_dump(cli_cfg), encoding="utf-8")

@@ -18,6 +18,19 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.constitutive_3d import (
+    bunge_zxz_rotation_matrix,
+    christoffel_speed_bounds_3d,
+    has_x_mirror_symmetry,
+    has_z_mirror_symmetry,
+    isotropic_voigt_3d,
+    lame_voigt_3d,
+    mandel_speed_bounds_3d,
+    matrix_to_voigt21,
+    rotate_voigt_3d,
+    rotation_matrix_y,
+    validate_tensor_3d,
+)
 from wavesimfem.numerics import (
     RK4_STABILITY_RADIUS,
     normalize_step_bound,
@@ -54,6 +67,8 @@ REGION_KEYS = frozenset(
         "nu",
         "C",
         "Cv",
+        "ply_angle_deg",
+        "orientation_deg",
         "fluid_shear_reg",
         "fluid_formulation",
         "absorb_depth",
@@ -67,8 +82,8 @@ REGION_KEYS = frozenset(
 #: that parameters are never silently ignored).
 _MODEL_FIELDS: dict[str, frozenset[str]] = {
     "isotropic": frozenset({"E", "nu"}),
-    "anisotropic": frozenset({"C"}),
-    "viscoelastic": frozenset({"C", "Cv"}),
+    "anisotropic": frozenset({"C", "ply_angle_deg", "orientation_deg"}),
+    "viscoelastic": frozenset({"C", "Cv", "ply_angle_deg", "orientation_deg"}),
     "fluid": frozenset(
         {"E", "nu", "fluid_formulation", "fluid_shear_reg", *_FLUID_SPEED_KEYS, *_FLUID_BULK_KEYS}
     ),
@@ -228,10 +243,14 @@ def _normalize_region(
     y_bot: float,
     *,
     require_thickness: bool = True,
+    dim: int = 2,
 ) -> dict[str, Any]:
     """Validate one subdomain region and precompute its material constants."""
     if not isinstance(item, Mapping):
         raise ValueError(f"{role} definition must be a mapping, got {type(item).__name__}")
+    dim_int = int(dim)
+    if dim_int not in (2, 3):
+        raise ValueError(f"dimension must be 2 or 3, got {dim!r}")
     name = str(item.get("name", default_name))
     if "min_elems_y" in item:
         raise ValueError(
@@ -246,6 +265,10 @@ def _normalize_region(
         )
     if "absorb_depth" in item and not is_halfspace:
         raise ValueError(f"Region '{name}': 'absorb_depth' is only valid for halfspaces")
+    if dim_int == 2 and ("ply_angle_deg" in item or "orientation_deg" in item):
+        raise ValueError(
+            f"Region '{name}': 'ply_angle_deg' and 'orientation_deg' require geometry.dimension=3"
+        )
 
     if require_thickness or item.get("thickness") is not None:
         h = _region_float(item, "thickness", name)
@@ -352,6 +375,11 @@ def _normalize_region(
             is_acoustic=formulation == "acoustic",
             is_legacy_fluid=formulation == "regularized_elastic",
         )
+        if dim_int == 3:
+            entry.update(
+                z_mirror_symmetric=True,
+                x_mirror_symmetric=True,
+            )
         if formulation == "regularized_elastic":
             fluid_shear_reg = _region_float(
                 {"fluid_shear_reg": item.get("fluid_shear_reg", DEFAULT_FLUID_SHEAR_REG)},
@@ -374,6 +402,8 @@ def _normalize_region(
                 c_L=float(np.sqrt((lmbda + 2 * mu) / rho)),
                 c_T=float(np.sqrt(mu / rho)),
             )
+            if dim_int == 3:
+                entry["C_mat"] = lame_voigt_3d(lmbda, mu)
     elif model == "isotropic":
         E = _region_float(item, "E", name)
         nu = _region_float(item, "nu", name)
@@ -391,6 +421,84 @@ def _normalize_region(
             c_T=c_T,
             c_physical_min=c_T,
         )
+        if dim_int == 3:
+            entry.update(
+                C_mat=isotropic_voigt_3d(E, nu),
+                z_mirror_symmetric=True,
+                x_mirror_symmetric=True,
+            )
+    elif dim_int == 3:
+        if "C" not in item or item["C"] is None:
+            raise ValueError(f"Region '{name}' is missing required field 'C'")
+        C_mat = validate_tensor_3d(item["C"], f"Region '{name}' C", positive=True)
+        has_ply = item.get("ply_angle_deg") is not None
+        has_ori = item.get("orientation_deg") is not None
+        if has_ply and has_ori:
+            raise ValueError(
+                f"Region '{name}': specify at most one of 'ply_angle_deg' and 'orientation_deg'"
+            )
+        rot: np.ndarray | None = None
+        if has_ply:
+            rot = rotation_matrix_y(_region_float(item, "ply_angle_deg", name))
+            entry["ply_angle_deg"] = float(item["ply_angle_deg"])
+        elif has_ori:
+            raw_ori = item["orientation_deg"]
+            if isinstance(raw_ori, (str, bytes, Mapping)):
+                raise ValueError(
+                    f"Region '{name}' orientation_deg must be a 3-element list [phi1, Phi, phi2]"
+                )
+            try:
+                ori_vals = list(raw_ori)
+            except TypeError as exc:
+                raise ValueError(
+                    f"Region '{name}' orientation_deg must be a 3-element list [phi1, Phi, phi2]"
+                ) from exc
+            if len(ori_vals) != 3 or any(isinstance(v, (bool, np.bool_)) for v in ori_vals):
+                raise ValueError(
+                    f"Region '{name}' orientation_deg must have 3 finite angles [phi1, Phi, phi2]"
+                )
+            try:
+                ori_floats = [float(v) for v in ori_vals]
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"Region '{name}' orientation_deg must have 3 finite angles [phi1, Phi, phi2]"
+                ) from exc
+            rot = bunge_zxz_rotation_matrix(*ori_floats)
+            entry["orientation_deg"] = ori_floats
+        C_local_mat = C_mat
+        if rot is not None:
+            entry["C_local_mat"] = C_local_mat
+            entry["orientation_R"] = rot
+            C_mat = rotate_voigt_3d(C_local_mat, rot)
+        # Evaluate bulk-speed bounds on unrotated C_local_mat so c_L/c_T/c_physical_min are SO(3)-invariant.
+        c_mandel_min, c_mandel_max = mandel_speed_bounds_3d(C_local_mat, rho)
+        c_min, c_max = christoffel_speed_bounds_3d(C_local_mat, rho)
+        z_sym = has_z_mirror_symmetry(C_mat)
+        x_sym = has_x_mirror_symmetry(C_mat)
+        entry.update(
+            C=matrix_to_voigt21(C_mat).tolist(),
+            C_mat=C_mat,
+            c_L=c_max,
+            c_T=c_min,
+            c_physical_min=c_min,
+            c_mandel_min=c_mandel_min,
+            c_mandel_max=c_mandel_max,
+            z_mirror_symmetric=z_sym,
+            x_mirror_symmetric=x_sym,
+        )
+        if model == "viscoelastic":
+            if "Cv" not in item or item["Cv"] is None:
+                raise ValueError(f"Region '{name}' is missing required field 'Cv'")
+            Cv_mat = validate_tensor_3d(item["Cv"], f"Region '{name}' Cv", positive=False)
+            if rot is not None:
+                entry["Cv_local_mat"] = Cv_mat
+                Cv_mat = rotate_voigt_3d(Cv_mat, rot)
+            entry.update(
+                Cv=matrix_to_voigt21(Cv_mat).tolist(),
+                Cv_mat=Cv_mat,
+                z_mirror_symmetric=z_sym and has_z_mirror_symmetry(Cv_mat),
+                x_mirror_symmetric=x_sym and has_x_mirror_symmetry(Cv_mat),
+            )
     else:
         C = _region_voigt(item, "C", name)
         C_mat = validate_tensor(C, f"Region '{name}' C")
@@ -450,6 +558,8 @@ def normalize_structure(
     top_hs_input: dict[str, Any] | None = None,
     regions_input: list[dict[str, Any]] | None = None,
     parametric_input: Mapping[str, Any] | None = None,
+    *,
+    dim: int = 2,
 ) -> dict[str, Any]:
     """Normalize plates, a pristine halfspace, plate-halfspace, or custom-mesh systems.
 
@@ -457,6 +567,7 @@ def normalize_structure(
     domain extents, and wave-speed bounds used for mesh and time-step sizing.
     """
     mode = canonicalize_mode(mode or "N_layers")
+    dim_int = int(dim)
 
     if mode == "custom_mesh":
         if not regions_input or not isinstance(regions_input, list):
@@ -473,6 +584,7 @@ def normalize_structure(
                 None,
                 0.0,
                 require_thickness=False,
+                dim=dim_int,
             )
             entry["tag"] = int(entry.get("physical_tag", idx + 1))
             norm_regions.append(entry)
@@ -481,23 +593,30 @@ def normalize_structure(
         y_min_est, y_max_est = 0.0, 1.0
         if isinstance(parametric_input, Mapping):
             geom = str(parametric_input.get("geometry", "")).strip().lower()
-            if geom == "cylinder_in_fluid" and "radius_outer" in parametric_input:
+            if (
+                geom in ("cylinder_in_fluid", "sphere_in_fluid")
+                and "radius_outer" in parametric_input
+            ):
                 r_out = float(parametric_input["radius_outer"])
-                center = parametric_input.get("center", (0.0, 0.0))
+                center = parametric_input.get("center", (0.0, 0.0, 0.0))
                 cy = (
                     float(center[1])
-                    if isinstance(center, (list, tuple)) and len(center) == 2
+                    if isinstance(center, (list, tuple)) and len(center) >= 2
                     else 0.0
                 )
                 y_min_est, y_max_est = cy - r_out, cy + r_out
-            elif geom == "plate_with_defect" and "thickness" in parametric_input:
+            elif (
+                geom in ("plate_with_defect", "plate_with_defect_3d")
+                and "thickness" in parametric_input
+            ):
                 y_min_est, y_max_est = 0.0, float(parametric_input["thickness"])
-            elif geom == "irregular_cavity":
+            elif geom in ("irregular_cavity", "irregular_cavity_3d"):
                 y_min_est, y_max_est = 0.0, float(parametric_input.get("height", 1.0))
         elif sum(r["thickness"] for r in norm_regions) > 0.0:
             y_min_est, y_max_est = 0.0, float(sum(r["thickness"] for r in norm_regions))
         h_domain_est = max(y_max_est - y_min_est, 1e-12)
         return {
+            "dimension": dim_int,
             "structure_mode": mode,
             "all_regions": norm_regions,
             "plate_layers": norm_regions,
@@ -532,7 +651,9 @@ def normalize_structure(
         if not isinstance(hs_cfg, Mapping):
             raise ValueError(f"Halfspace definition must be a mapping, got {type(hs_cfg).__name__}")
         h_hs = _region_float(hs_cfg, "thickness", str(hs_cfg.get("name", "Halfspace")))
-        norm_hs = _normalize_region(hs_cfg, "Halfspace", "Halfspace", True, "bottom", -h_hs)
+        norm_hs = _normalize_region(
+            hs_cfg, "Halfspace", "Halfspace", True, "bottom", -h_hs, dim=dim_int
+        )
         norm_hs["absorb_depth"] = _halfspace_absorb_depth(hs_cfg, h_hs, 0.6, "Halfspace")
         norm_hs["tag"] = 1
         is_solid_iso = norm_hs["material_model"] == "isotropic"
@@ -544,6 +665,7 @@ def normalize_structure(
         norm_hs["c_R"] = c_R
         speeds = _speed_summary([norm_hs], "")
         return {
+            "dimension": dim_int,
             "structure_mode": mode,
             "all_regions": [norm_hs],
             "plate_layers": [],
@@ -615,7 +737,7 @@ def normalize_structure(
     y_curr = 0.0
     for idx, lyr in enumerate(plate_cfg):
         role = f"Plate L{idx + 1}" if len(plate_cfg) > 1 else "Plate (Single)"
-        entry = _normalize_region(lyr, f"Layer {idx + 1}", role, False, None, y_curr)
+        entry = _normalize_region(lyr, f"Layer {idx + 1}", role, False, None, y_curr, dim=dim_int)
         y_curr += entry["thickness"]
         norm_plate_layers.append(entry)
     H_plate = y_curr
@@ -630,7 +752,7 @@ def normalize_structure(
             bot_hs_dict, "thickness", str(bot_hs_dict.get("name", "Bottom Substrate"))
         )
         norm_bot_hs = _normalize_region(
-            bot_hs_dict, "Bottom Substrate", "Substrate", True, "bottom", -h_sub
+            bot_hs_dict, "Bottom Substrate", "Substrate", True, "bottom", -h_sub, dim=dim_int
         )
         norm_bot_hs["absorb_depth"] = _halfspace_absorb_depth(
             bot_hs_dict, h_sub, 0.75, "Bottom halfspace"
@@ -644,7 +766,7 @@ def normalize_structure(
             top_hs_dict, "thickness", str(top_hs_dict.get("name", "Top Superstrate"))
         )
         norm_top_hs = _normalize_region(
-            top_hs_dict, "Top Superstrate", "Superstrate", True, "top", H_plate
+            top_hs_dict, "Top Superstrate", "Superstrate", True, "top", H_plate, dim=dim_int
         )
         norm_top_hs["absorb_depth"] = _halfspace_absorb_depth(
             top_hs_dict, h_sup, 0.75, "Top halfspace"
@@ -658,6 +780,7 @@ def normalize_structure(
     y_max = all_regions[-1]["y_top"]
     top_plate = norm_plate_layers[-1]
     return {
+        "dimension": dim_int,
         "structure_mode": mode,
         "all_regions": all_regions,
         "plate_layers": norm_plate_layers,
@@ -693,6 +816,7 @@ def structure_from_config(cfg: Mapping[str, Any], mode: str | None = None) -> di
         top_hs_input=cfg.get("top_halfspace"),
         regions_input=cfg.get("regions"),
         parametric_input=cfg.get("parametric"),
+        dim=int(cfg.get("dimension", 2)),
     )
 
 
@@ -853,10 +977,18 @@ class MeshLayout:
     ny_per_region: list[int]
     h_min: float
     duration: float
+    nz: int = 1
+    h_z: float | None = None
+    plate_width: float | None = None
+    dim: int = 2
 
     @property
     def ny(self) -> int:
         return sum(self.ny_per_region)
+
+    @property
+    def total_elements(self) -> int:
+        return self.nx * self.ny * self.nz
 
 
 def mesh_resolution(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> tuple[int, list[int]]:
@@ -954,6 +1086,7 @@ def resolve_sensor_region(
 
 def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> MeshLayout:
     """Use the exact user-supplied mesh, preserving every material interface."""
+    dim = int(cfg.get("dimension", summary.get("dimension", 2)))
     f_center = float(cfg["f_center"])
     mesh_frequency = float(cfg.get("max_frequency") or 3.0 * f_center)
     plate_length = 2.0 * float(cfg["absorb_length"]) + float(cfg["sensing_length"])
@@ -961,7 +1094,20 @@ def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> M
     regions = summary["all_regions"]
     h_x = plate_length / nx
     h_y_per_region = [r["thickness"] / n for r, n in zip(regions, ny_per_region, strict=True)]
-    h_min = min(h_x, *h_y_per_region)
+    if dim == 3:
+        if cfg.get("nz") is None:
+            raise ValueError("3D structured mesh requires mesh.nz")
+        nz = int(cfg["nz"])
+        if nz < 1:
+            raise ValueError(f"mesh.nz must be a positive integer, got {cfg['nz']!r}")
+        plate_width: float | None = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
+        h_z: float | None = plate_width / nz
+        h_min = min(h_x, *h_y_per_region, h_z)
+    else:
+        nz = 1
+        plate_width = None
+        h_z = None
+        h_min = min(h_x, *h_y_per_region)
     if cfg.get("duration") is not None:
         duration = float(cfg["duration"])
     else:
@@ -982,6 +1128,10 @@ def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> M
         ny_per_region=ny_per_region,
         h_min=h_min,
         duration=duration,
+        nz=nz,
+        h_z=h_z,
+        plate_width=plate_width,
+        dim=dim,
     )
 
 
@@ -1014,11 +1164,12 @@ def _voigt_stiffness(region: Mapping[str, Any]) -> np.ndarray:
     return np.asarray(region["C_mat"], dtype=float)
 
 
-def resolve_quadrature(degree: int, quadrature: str | None = "auto") -> str:
+def resolve_quadrature(degree: int, quadrature: str | None = "auto", *, dim: int = 2) -> str:
     """Resolve element quadrature mode to ``'exact'`` or ``'gll'``.
 
-    ``'auto'`` preserves exact Gauss-Legendre integration for Q1/Q2 (bit-identical
-    to v1.3.1) and selects collocated GLL spectral elements for Q3-Q5.
+    In 2D, ``'auto'`` preserves exact Gauss-Legendre integration for Q1/Q2
+    (bit-identical to v1.4.0) and selects collocated GLL for Q3-Q5.
+    In 3D, ``'auto'`` selects collocated GLL across Q1-Q5.
     """
     deg = int(degree)
     if deg < 1:
@@ -1027,6 +1178,8 @@ def resolve_quadrature(degree: int, quadrature: str | None = "auto") -> str:
     if q not in ("auto", "exact", "gll"):
         raise ValueError(f"quadrature must be 'auto', 'exact', or 'gll', got {quadrature!r}")
     if q == "auto":
+        if int(dim) == 3:
+            return "gll"
         return "exact" if deg <= 2 else "gll"
     if q == "exact" and deg >= 3:
         raise ValueError(
@@ -1140,6 +1293,107 @@ def _tensor_row_sums(
     return np.abs(np.einsum("q,qij->ij", weights, per_q)).sum(axis=1)
 
 
+def _voigt_stiffness_3d(region: Mapping[str, Any]) -> np.ndarray:
+    if "C_mat" in region:
+        return np.asarray(region["C_mat"], dtype=np.float64)
+    return lame_voigt_3d(float(region["lmbda"]), float(region["mu"]))
+
+
+def _element_operator_bounds_3d(
+    cfg: Mapping[str, Any], summary: Mapping[str, Any], layout: MeshLayout
+) -> tuple[float, float]:
+    """Memory-lean exact 3D element Gershgorin bounds ``(B_K, B_C)`` for Q1-Q5 hexes."""
+    degree = int(cfg.get("degree", 2))
+    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=3)
+    alpha = float(cfg.get("absorb_alpha") or 0.0)
+    beta = float(cfg.get("absorb_beta") or 0.0)
+    hx = layout.h_x
+    hz = float(layout.h_z)
+    if quadrature == "gll":
+        _, wq, dbasis = _gll_1d(degree)
+        basis = np.eye(len(wq), dtype=np.float64)
+    else:
+        wq, basis, dbasis = _gll_reference_1d(degree)
+    nq1, n1 = basis.shape
+    nq = nq1**3
+    nn = n1**3
+    w_ref = np.einsum("a,b,c->abc", wq, wq, wq).ravel()  # (nq,)
+    shape = np.einsum("ai,bj,ck->abcijk", basis, basis, basis).reshape(nq, nn)
+    dx_ref = np.einsum("ai,bj,ck->abcijk", dbasis, basis, basis).reshape(nq, nn)
+    dy_ref = np.einsum("ai,bj,ck->abcijk", basis, dbasis, basis).reshape(nq, nn)
+    dz_ref = np.einsum("ai,bj,ck->abcijk", basis, basis, dbasis).reshape(nq, nn)
+    m_ref = np.einsum("q,qi,qj->i", w_ref, shape, shape)
+    abs_m_ref = np.einsum("q,qi,qj->i", w_ref, np.abs(shape), np.abs(shape))
+
+    has_x = float(float(cfg.get("absorb_length") or 0.0) > 0.0)
+    has_z = float(float(cfg.get("absorb_width") or 0.0) > 0.0)
+    bound_k = bound_c = 0.0
+
+    def _row_sums_chunked(
+        b_mat: np.ndarray, tensor: np.ndarray, weights: np.ndarray, *, abs_integrand: bool
+    ) -> np.ndarray:
+        """Compute exact row sums of ``sum_q w_q B_q^T D B_q`` (or entrywise abs) in O(chunk) RAM."""
+        ndof = b_mat.shape[2]
+        ncomp = b_mat.shape[1]
+        if not abs_integrand:
+            # Form (nq*ncomp, ndof) scaled by w_q and D using BLAS GEMM
+            db = np.einsum("ab,qbj->qaj", tensor, b_mat) * weights[:, None, None]
+            k_e = b_mat.reshape(nq * ncomp, ndof).T @ db.reshape(nq * ncomp, ndof)
+            return np.sum(np.abs(k_e), axis=1)
+        row_sum = np.zeros(ndof, dtype=np.float64)
+        chunk = 16
+        for q0 in range(0, nq, chunk):
+            bq = b_mat[q0 : q0 + chunk]  # (c, ncomp, ndof)
+            wq_c = weights[q0 : q0 + chunk]
+            dbq = np.einsum("ab,qbj->qaj", tensor, bq)
+            ke_q = np.einsum("qai,qaj->qij", bq, dbq)
+            row_sum += np.einsum("q,qij->i", wq_c, np.abs(ke_q))
+        return row_sum
+
+    for region, ny in zip(summary["all_regions"], layout.ny_per_region, strict=True):
+        hy = region["thickness"] / ny
+        vol = hx * hy * hz
+        weights = w_ref * vol
+        d_dx = dx_ref / hx
+        d_dy = dy_ref / hy
+        d_dz = dz_ref / hz
+        if region.get("is_acoustic", False):
+            factor = 1.0 / float(region["K"])
+            mass_rows = factor * vol * m_ref
+            abs_mass_rows = factor * vol * abs_m_ref
+            grad = np.stack((d_dx, d_dy, d_dz), axis=1)  # (nq, 3, nn)
+            scalar_tensor = np.eye(3, dtype=np.float64) / float(region["rho"])
+            k_rows = _row_sums_chunked(grad, scalar_tensor, weights, abs_integrand=False)
+            abs_k_rows = _row_sums_chunked(grad, scalar_tensor, weights, abs_integrand=True)
+        else:
+            rho = float(region["rho"])
+            mass_rows = np.repeat(rho * vol * m_ref, 3)
+            abs_mass_rows = np.repeat(rho * vol * abs_m_ref, 3)
+            strain = np.zeros((nq, 6, 3 * nn), dtype=np.float64)
+            # IEEE-176: [exx, eyy, ezz, gyz, gxz, gxy]
+            strain[:, 0, 0::3] = d_dx
+            strain[:, 1, 1::3] = d_dy
+            strain[:, 2, 2::3] = d_dz
+            strain[:, 3, 1::3] = d_dz
+            strain[:, 3, 2::3] = d_dy
+            strain[:, 4, 0::3] = d_dz
+            strain[:, 4, 2::3] = d_dx
+            strain[:, 5, 0::3] = d_dy
+            strain[:, 5, 1::3] = d_dx
+            stiffness = _voigt_stiffness_3d(region)
+            k_rows = _row_sums_chunked(strain, stiffness, weights, abs_integrand=False)
+            abs_k_rows = _row_sums_chunked(strain, stiffness, weights, abs_integrand=True)
+        bound_k = max(bound_k, float(np.max(k_rows / mass_rows)))
+        indicator = has_x + has_z + float(bool(region.get("is_halfspace")))
+        damping_rows = indicator * (alpha * abs_mass_rows + beta * abs_k_rows)
+        if region["material_model"] == "viscoelastic":
+            damping_rows = damping_rows + _row_sums_chunked(
+                strain, np.asarray(region["Cv_mat"], dtype=np.float64), weights, abs_integrand=False
+            )
+        bound_c = max(bound_c, float(np.max(damping_rows / mass_rows)))
+    return bound_k, bound_c
+
+
 def element_operator_bounds(
     cfg: Mapping[str, Any], summary: Mapping[str, Any], layout: MeshLayout
 ) -> tuple[float, float]:
@@ -1150,14 +1404,17 @@ def element_operator_bounds(
     For row-sum lumping, ``Σ_j |Σ_e Aᵉ_ij| / Σ_e mᵉ_i ≤ max_e Σ_j |Aᵉ_ij| / mᵉ_i``,
     so element-level bounds of each region's (uniform) cell bound the solver's
     assembled values from above. The sponge indicator is bounded by the number of
-    active sponge axes (lateral when ``absorb_length > 0``, plus vertical in
-    halfspace regions); integrands are bounded entry-wise by their absolute values.
+    active sponge axes (lateral when ``absorb_length > 0``, transverse when
+    ``absorb_width > 0`` in 3D, plus vertical in halfspace regions); integrands
+    are bounded entry-wise by their absolute values.
 
     Returns
     -------
     (B_K, B_C)
         Bounds of ``ρ(M_L⁻¹K)`` [rad²/s²] and ``ρ(M_L⁻¹C)`` [1/s].
     """
+    if layout.dim == 3:
+        return _element_operator_bounds_3d(cfg, summary, layout)
     degree = int(cfg.get("degree", 2))
     quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"))
     alpha = float(cfg.get("absorb_alpha") or 0.0)
@@ -1263,8 +1520,36 @@ def sampled_time_grid(
     return dt, n_steps, stride
 
 
+def _axis_is_periodic(
+    cfg: Mapping[str, Any] | None,
+    axis: str,
+    *,
+    has_solid: bool = True,
+    has_acoustic: bool = True,
+) -> bool:
+    if not cfg:
+        return False
+    sides = ("left", "right") if axis == "x" else ("back", "front")
+    keys: list[str] = []
+    if has_solid:
+        keys.append("solid_boundaries")
+    if has_acoustic:
+        keys.append("acoustic_boundaries")
+    for key in keys:
+        bcs = cfg.get(key)
+        if isinstance(bcs, Mapping) and any(
+            str(bcs.get(side, "")).strip().lower() == "periodic" for side in sides
+        ):
+            return True
+    return False
+
+
 def restricted_field_dof_counts(
-    summary: Mapping[str, Any], layout: MeshLayout, degree: int
+    summary: Mapping[str, Any],
+    layout: MeshLayout,
+    degree: int,
+    *,
+    cfg: Mapping[str, Any] | None = None,
 ) -> dict[str, int]:
     """Exact unconstrained Q-degree field counts on the layered conforming mesh.
 
@@ -1278,6 +1563,19 @@ def restricted_field_dof_counts(
         field = "pressure" if region.get("is_acoustic", False) else "displacement"
         row_counts[field] += degree * ny + int(field != previous_field)
         previous_field = field
+    if layout.dim == 3:
+        has_solid = row_counts["displacement"] > 0
+        has_acoustic = row_counts["pressure"] > 0
+        nx_nodes = degree * layout.nx + (
+            0 if _axis_is_periodic(cfg, "x", has_solid=has_solid, has_acoustic=has_acoustic) else 1
+        )
+        nz_nodes = degree * layout.nz + (
+            0 if _axis_is_periodic(cfg, "z", has_solid=has_solid, has_acoustic=has_acoustic) else 1
+        )
+        return {
+            "displacement": 3 * nx_nodes * nz_nodes * row_counts["displacement"],
+            "pressure": nx_nodes * nz_nodes * row_counts["pressure"],
+        }
     nx_nodes = degree * layout.nx + 1
     return {
         "displacement": 2 * nx_nodes * row_counts["displacement"],
@@ -1324,9 +1622,9 @@ def preflight_estimate(
         }
     layout = compute_mesh_layout(cfg, summary)
     degree = int(cfg.get("degree", 2))
-    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"))
-    dim = 2
-    field_dofs = restricted_field_dof_counts(summary, layout, degree)
+    dim = layout.dim
+    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=dim)
+    field_dofs = restricted_field_dof_counts(summary, layout, degree, cfg=cfg)
     ndofs_est = sum(field_dofs.values())
 
     stype = str(cfg.get("solver_type", "explicit")).lower()
@@ -1347,7 +1645,8 @@ def preflight_estimate(
         if requested_engine in ("csr", "matrix_free"):
             engine_est = requested_engine
         elif mf_eligible and (
-            degree >= 3
+            dim == 3
+            or degree >= 3
             or requested_device.startswith("cuda")
             or step_bound == "certified"
             or integrator in ("central_diff", "rkl2_split")
@@ -1424,20 +1723,22 @@ def preflight_estimate(
             if candidates and all(r["is_acoustic"] for r in candidates)
             else "displacement"
         )
-    n_components = 1 if observable == "pressure" else 2
+    n_components = 1 if observable == "pressure" else dim
     if engine_est == "matrix_free":
         bytes_per_scalar = 4 if effective_precision == "single" else 8
         vec_mem_mb = ndofs_est * bytes_per_scalar / 1024**2
         mat_mem_mb = 0.0
         if integrator == "central_diff":
             n_state_vecs = 5.5 if observable == "particle_velocity" else 5.0
+        elif dim == 3:
+            n_state_vecs = 10.0 if observable == "particle_velocity" else 9.0
         else:
             n_state_vecs = 11.0 if observable == "particle_velocity" else 10.0
         total_mem_est_mb = vec_mem_mb * n_state_vecs
         solver_overhead_mb = 0.5 * vec_mem_mb
     else:
         vec_mem_mb = ndofs_est * 8 / 1024**2
-        nnz_per_row = ((2 * degree + 1) ** 2) * dim
+        nnz_per_row = ((2 * degree + 1) ** dim) * dim
         mat_mem_mb = ndofs_est * nnz_per_row * (8 + 4) / 1024**2
         n_mats = (
             (5 if stype == "implicit" else 6)
@@ -1445,8 +1746,26 @@ def preflight_estimate(
             else (1 if stype == "implicit" else 2)
         )
         total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)
-        # SuperLU sparse direct factorization fill on 2D structured grids scales as ~3-6x mat_mem_mb
-        solver_overhead_mb = (4.0 if stype == "implicit" else 2.0) * mat_mem_mb
+        if dim == 3 and stype == "implicit" and ndofs_est > 50_000:
+            # Iterative PCG/MINRES avoids SuperLU 3D fill-in blowup
+            solver_overhead_mb = 1.5 * mat_mem_mb
+        else:
+            solver_overhead_mb = (4.0 if stype == "implicit" else 2.0) * mat_mem_mb
+        if dim == 3 and total_mem_est_mb > 8192.0:
+            warnings.append(
+                f"3D CSR memory estimate ({total_mem_est_mb / 1024:.2f} GB) exceeds 8 GB; "
+                "prefer engine='matrix_free' for large 3D explicit runs."
+            )
+    if dim == 3 and cfg.get("write_vtk", False):
+        vtk_mode = str(cfg.get("vtk_mode", "auto")).lower().strip()
+        if vtk_mode == "volume":
+            n_snap = int(cfg.get("target_snapshots", 200))
+            vtk_disk_mb = n_snap * ndofs_est * 4 / 1024**2
+            if vtk_disk_mb > 2048.0:
+                warnings.append(
+                    f"3D full-volume VTK output ({n_snap} snapshots) projects ~{vtk_disk_mb / 1024:.2f} GB "
+                    "on disk; consider output.vtk_mode='slices' or 'surface'."
+                )
     history_size_mb = n_components * int(cfg["n_sensors"]) * n_samples * 8 / 1024**2
     timestamp_mem_mb = n_samples * 8 / 1024**2
     history_storage = str(cfg.get("history_storage", "memory"))
@@ -1473,13 +1792,14 @@ def preflight_estimate(
     )
 
     estimates = {
+        "dimension": dim,
         "mesh_frequency": layout.mesh_frequency,
         "h_x": layout.h_x,
         "h_y_per_region": layout.h_y_per_region,
         "h_min": layout.h_min,
         "nx": layout.nx,
         "ny_per_region": layout.ny_per_region,
-        "total_elements": layout.nx * layout.ny,
+        "total_elements": layout.total_elements,
         "ndofs_est": ndofs_est,
         "field_dofs_est": field_dofs,
         "sensor_components_est": n_components,
@@ -1511,6 +1831,10 @@ def preflight_estimate(
         "collection_mem_mb": collection_mem_mb,
         "solver_overhead_mb": solver_overhead_mb,
     }
+    if dim == 3:
+        estimates["nz"] = layout.nz
+        estimates["h_z"] = layout.h_z
+        estimates["plate_width"] = layout.plate_width
 
     if rank == 0:
         mem_str = (
@@ -1544,16 +1868,33 @@ def preflight_estimate(
             if engine_est == "matrix_free"
             else "RAM includes history buffers, timestamps and workspace; factorization fill may exceed it."
         )
+        if dim == 3:
+            elem_size_line = (
+                f"Element sizes:         dx = {fmt_length(layout.h_x)}, "
+                f"dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}, "
+                f"dz = {fmt_length(float(layout.h_z))}"
+            )
+            grid_res_line = (
+                f"Grid resolution:       {layout.nx} × {layout.ny} × {layout.nz} Q{degree} hex elements "
+                f"({layout.total_elements:,} total; user-supplied)"
+            )
+        else:
+            elem_size_line = (
+                f"Element sizes:         dx = {fmt_length(layout.h_x)}, "
+                f"dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}"
+            )
+            grid_res_line = (
+                f"Grid resolution:       {layout.nx} × {layout.ny} Q{degree} elements "
+                f"({layout.nx * layout.ny:,} total; user-supplied)"
+            )
         lines = [
-            f"PREFLIGHT NUMERICAL ESTIMATE ({stype.upper()})",
+            f"PREFLIGHT NUMERICAL ESTIMATE ({stype.upper()}{', 3D' if dim == 3 else ''})",
             f"Engine / integrator:   {engine_desc}",
             f"Excitation:            {describe_source(source_type, cfg.get('n_cycles'))}, "
             f"f₀ = {fmt_frequency(float(cfg['f_center']))}",
             f"Analysis max frequency: {fmt_frequency(layout.mesh_frequency)}",
-            f"Element sizes:         dx = {fmt_length(layout.h_x)}, "
-            f"dy by region = {', '.join(fmt_length(h) for h in layout.h_y_per_region)}",
-            f"Grid resolution:       {layout.nx} × {layout.ny} Q{degree} elements "
-            f"({layout.nx * layout.ny:,} total; user-supplied)",
+            elem_size_line,
+            grid_res_line,
             f"Estimated global DOFs: {ndofs_est:,}",
             f"Simulation duration:   {fmt_time(layout.duration)}",
             f"Duration basis:        {duration_basis}",

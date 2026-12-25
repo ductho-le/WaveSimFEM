@@ -355,14 +355,14 @@ def plot_full_analysis(
     from wavesimfem.structure_analysis import (
         _scalar,
         axial_christoffel_speeds,
-        resolve_archive_observable,
+        resolve_archive_observable_components,
         structure_profile,
     )
 
     with np.load(sensor_data_filepath, allow_pickle=False) as archive:
         data = {key: archive[key] for key in archive.files}
 
-    observable, key_x, key_y, _ = resolve_archive_observable(data)
+    observable, (key_x, key_y, key_z), _ = resolve_archive_observable_components(data)
     required = ("times", "sensor_x", key_y, "f_center", "c_L")
     missing = set(required) - set(data)
     if missing:
@@ -371,6 +371,7 @@ def plot_full_analysis(
     sensor_x = np.asarray(data["sensor_x"], dtype=float)
     sensor_data_y = np.asarray(data[key_y], dtype=float)
     sensor_data_x = np.asarray(data[key_x], dtype=float) if key_x in data else None
+    sensor_data_z = np.asarray(data[key_z], dtype=float) if key_z in data else None
     f_center = float(data["f_center"])
     c_L = float(data["c_L"])
     c_T = float(data["c_T"]) if "c_T" in data else None
@@ -422,7 +423,7 @@ def plot_full_analysis(
         validate_uniform_axis(
             axis, message="Postprocessing requires uniform increasing coordinates"
         )
-    for values in (sensor_data_y, sensor_data_x):
+    for values in (sensor_data_y, sensor_data_x, sensor_data_z):
         if values is not None and (
             values.shape != (len(times), len(sensor_x)) or not np.isfinite(values).all()
         ):
@@ -466,7 +467,27 @@ def plot_full_analysis(
         if sensor_data_x is not None
         else None
     )
-    dy, filter_band = bandpass_filter(raw_y, fs, f_center)
+    raw_z = (
+        sensor_data_z - np.mean(sensor_data_z, axis=0, keepdims=True)
+        if sensor_data_z is not None
+        else None
+    )
+    energy_x = float(np.sum(raw_x**2)) if raw_x is not None else 0.0
+    energy_y = float(np.sum(raw_y**2))
+    energy_z = float(np.sum(raw_z**2)) if raw_z is not None else 0.0
+    use_z_primary = (
+        observable != "pressure" and raw_z is not None and energy_z > max(energy_x, energy_y)
+    )
+    if use_z_primary:
+        assert raw_z is not None
+        raw_primary = raw_z
+        use_y_secondary = raw_x is None or energy_y > energy_x
+        raw_secondary = raw_y if use_y_secondary else raw_x
+    else:
+        raw_primary = raw_y
+        raw_secondary = raw_x
+        use_y_secondary = False
+    dy, filter_band = bandpass_filter(raw_primary, fs, f_center)
 
     log(f"\n{'=' * 58}")
     log(">> Generating publication 2x2 analysis figure...")
@@ -479,7 +500,7 @@ def plot_full_analysis(
     def spectrum(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return dispersion_spectrum(values[:, ::-1] if leftward else values, times, fft_positions)
 
-    freqs, wavenumbers, power_u2 = spectrum(raw_y)
+    freqs, wavenumbers, power_u2 = spectrum(raw_primary)
     # Keep every bin whose cell overlaps the plot range so the image fills the axes.
     half_df, half_dk = 0.5 * (freqs[1] - freqs[0]), 0.5 * (wavenumbers[1] - wavenumbers[0])
     f_mask = (freqs >= limits["f_min"] - half_df) & (freqs <= limits["f_max"] + half_df)
@@ -492,10 +513,17 @@ def plot_full_analysis(
     f_u = frequency_unit(limits["f_max"])
     k_u = wavenumber_unit(length_unit(2.0 * np.pi / limits["k_max"]))
     u_u = observable_unit(float(np.max(np.abs(dy))), observable)
-    amplitude_label = _AMPLITUDE_LABELS[observable]
-    symbol_x, symbol_y = ("u_1", "u_2") if observable == "displacement" else ("v_1", "v_2")
+    base_sym = "u" if observable == "displacement" else "v"
     if observable == "pressure":
-        symbol_y = "p"
+        amplitude_label = _AMPLITUDE_LABELS[observable]
+        symbol_x, symbol_y = f"{base_sym}_1", "p"
+    elif use_z_primary:
+        amplitude_label = _AMPLITUDE_LABELS[observable].replace("_2$", "_3$")
+        symbol_x = f"{base_sym}_2" if use_y_secondary else f"{base_sym}_1"
+        symbol_y = f"{base_sym}_3"
+    else:
+        amplitude_label = _AMPLITUDE_LABELS[observable]
+        symbol_x, symbol_y = f"{base_sym}_1", f"{base_sym}_2"
 
     # Extents come from bin edges, never from the requested plot limits.
     sel_f, sel_k = f_u(freqs[f_mask]), k_u(wavenumbers[k_mask])
@@ -509,7 +537,7 @@ def plot_full_analysis(
         return 10 * np.log10(np.maximum(relative, 1e-30))
 
     fk_db_u2 = _db(power_u2)
-    fk_db_u1 = _db(spectrum(raw_x)[2]) if raw_x is not None else None
+    fk_db_u1 = _db(spectrum(raw_secondary)[2]) if raw_secondary is not None else None
 
     n_sensors = dy.shape[1]
     x_u = length_unit(float(np.max(np.abs(probe_x))))
@@ -601,6 +629,7 @@ def plot_full_analysis(
             # physical P/S arrival guides; use axial Christoffel speeds instead.
             qp = top_region.get("axial_qP_m_s") if top_region is not None else None
             qsv = top_region.get("axial_qSV_m_s") if top_region is not None else None
+            qsh = top_region.get("axial_qSH_m_s") if top_region is not None else None
             if (qp is None or qsv is None) and "C_ij" in data and "rho" in data:
                 c_mat = np.asarray(data["C_ij"], dtype=float)
                 if c_mat.shape == (3, 3):
@@ -609,9 +638,22 @@ def plot_full_analysis(
                     )
                     if speeds is not None:
                         qp, qsv = speeds
+                elif c_mat.shape == (6, 6):
+                    from wavesimfem.constitutive_3d import christoffel_speeds_3d
+
+                    speeds_3d, pols = christoffel_speeds_3d(
+                        c_mat, float(data["rho"]), [1.0, 0.0, 0.0]
+                    )
+                    qsv_idx = 1 if abs(float(pols[1, 1])) >= abs(float(pols[1, 2])) else 2
+                    qp = float(speeds_3d[0])
+                    qsv = float(speeds_3d[qsv_idx])
+                    qsh = float(speeds_3d[3 - qsv_idx])
             if qp is not None and qsv is not None:
                 speed_lines.append((qp, "--", "#167D9A", _speed("c_{qP}", qp, top_note)))
-                speed_lines.append((qsv, ":", "#D97732", _speed("c_{qSV}", qsv, top_note)))
+                if use_z_primary and qsh is not None:
+                    speed_lines.append((qsh, ":", "#D97732", _speed("c_{qSH}", qsh, top_note)))
+                else:
+                    speed_lines.append((qsv, ":", "#D97732", _speed("c_{qSV}", qsv, top_note)))
         else:
             speed_lines.append((c_L, "--", "#167D9A", _speed("c_L", c_L, top_note)))
             speed_lines.append((c_T, ":", "#D97732", _speed("c_T", c_T, top_note)))

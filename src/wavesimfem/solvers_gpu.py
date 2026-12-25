@@ -1184,6 +1184,7 @@ def integrate_coupled_explicit_rk4(
         raise ValueError("dt must be finite and positive")
 
     m = ops.model
+    dim = int(getattr(m, "dim", m.cfg.get("dimension", 2)))
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
     if ns > 0 and (not np.isfinite(ops.M_s_lump).all() or np.any(np.asarray(ops.M_s_lump) <= 0.0)):
         raise ValueError("M_s_lump must be finite and strictly positive")
@@ -1192,14 +1193,14 @@ def integrate_coupled_explicit_rk4(
     n_total = 2 * ns + 2 * np_
     n_samples = n_steps // sample_every + 1
     times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt)
-    ncomp = 1 if m.observable == "pressure" else 2
+    ncomp = 1 if m.observable == "pressure" else dim
     n_sensors = len(m.sensor_x)
     alloc = history_store.zeros if history_store is not None else np.zeros
     histories = [alloc((n_samples, n_sensors), dtype=backend.dtype) for _ in range(ncomp)]
     fluid_energy = np.zeros((n_samples, 2), dtype=np.float64)
 
     src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
-        m.cfg, dt, n_steps, field_layout=True, n_stages=4
+        m.cfg, dt, n_steps, field_layout=bool(m.field_layout), n_stages=4
     )
     inv_sqrt_ms = 1.0 / np.sqrt(ops.M_s_lump) if ns > 0 else np.empty(0, dtype=np.float64)
     inv_sqrt_mp = 1.0 / np.sqrt(ops.M_p_lump) if np_ > 0 else np.empty(0, dtype=np.float64)
@@ -1231,21 +1232,29 @@ def integrate_coupled_explicit_rk4(
         s_host = (ops.S_pres @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocsr()
         s_pres_h = ops.sens_pres_val
     else:
-        # Interleave S_pvel_x and S_pvel_y rows -> (2 * n_sensors, np_)
+        # Interleave S_pvel_{x,y[,z]} rows -> (dim * n_sensors, np_)
         assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
-        sx = (ops.S_pvel_x @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
-        sy = (ops.S_pvel_y @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
+        pvel_mats = [ops.S_pvel_x, ops.S_pvel_y]
+        if dim == 3:
+            assert ops.S_pvel_z is not None
+            pvel_mats.append(ops.S_pvel_z)
+        coo_parts = [(pm @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo() for pm in pvel_mats]
         s_host = sp.coo_matrix(
             (
-                np.concatenate([sx.data, sy.data]),
-                (np.concatenate([2 * sx.row, 2 * sy.row + 1]), np.concatenate([sx.col, sy.col])),
+                np.concatenate([p.data for p in coo_parts]),
+                (
+                    np.concatenate([dim * p.row + c for c, p in enumerate(coo_parts)]),
+                    np.concatenate([p.col for p in coo_parts]),
+                ),
             ),
-            shape=(2 * n_sensors, np_),
+            shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(2 * n_sensors, dtype=np.float64)
-            s_pres_h[0::2] = ops.sens_pres_grad_x
-            s_pres_h[1::2] = ops.sens_pres_grad_y
+            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h[0::dim] = ops.sens_pres_grad_x
+            s_pres_h[1::dim] = ops.sens_pres_grad_y
+            if dim == 3 and ops.sens_pres_grad_z is not None:
+                s_pres_h[2::dim] = ops.sens_pres_grad_z
     s_host.eliminate_zeros()
     n_sensor_rows = s_host.shape[0]
 
@@ -1407,8 +1416,8 @@ def integrate_coupled_explicit_rk4(
                 if ncomp == 1:
                     histories[0][write_cursor:end] = vals
                 else:
-                    histories[0][write_cursor:end] = vals[:, 0::2]
-                    histories[1][write_cursor:end] = vals[:, 1::2]
+                    for c_i in range(ncomp):
+                        histories[c_i][write_cursor:end] = vals[:, c_i::ncomp]
             if e_ring is not None:
                 en = backend.to_host(e_ring[:count]).astype(np.float64, copy=False)
                 if e_dd_buf is not None:
@@ -1435,8 +1444,8 @@ def integrate_coupled_explicit_rk4(
                     if ncomp == 1:
                         histories[0][0] = vh
                     else:
-                        histories[0][0] = vh[0::2]
-                        histories[1][0] = vh[1::2]
+                        for c_i in range(ncomp):
+                            histories[c_i][0] = vh[c_i::ncomp]
                 else:
                     assert ring is not None
                     ring[pending] = sample
@@ -1473,22 +1482,36 @@ def integrate_coupled_explicit_rk4(
             if vtk_writer is None:
                 return
             is_unstruct = bool(getattr(m, "is_unstructured", False))
-            u1_h = u2_h = v1_h = v2_h = p_h = None
+            u1_h = u2_h = u3_h = v1_h = v2_h = v3_h = p_h = None
             if ns > 0:
                 u_ph = backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms
                 v_ph = backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
-                if is_unstruct:
-                    u_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
-                    v_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
+                if is_unstruct or hasattr(m, "free_s_idx"):
+                    n_all_s = int(getattr(m, "n_solid_all_dofs", ns))
+                    u_full = np.zeros(n_all_s, dtype=np.float64)
+                    v_full = np.zeros(n_all_s, dtype=np.float64)
                     u_full[m.free_s_idx] = u_ph
                     v_full[m.free_s_idx] = v_ph
-                    u1_h, u2_h = u_full[0::2], u_full[1::2]
-                    v1_h, v2_h = v_full[0::2], v_full[1::2]
                 else:
-                    u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
-                    v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
+                    u_full, v_full = u_ph, v_ph
+                if is_unstruct:
+                    u1_h, u2_h = u_full[0::dim], u_full[1::dim]
+                    v1_h, v2_h = v_full[0::dim], v_full[1::dim]
+                    if dim == 3:
+                        u3_h, v3_h = u_full[2::3], v_full[2::3]
+                elif dim == 3:
+                    shape_s = (m.Ny_s, m.Nz, m.Nx)
+                    u1_h = u_full[0::3].reshape(shape_s)
+                    u2_h = u_full[1::3].reshape(shape_s)
+                    u3_h = u_full[2::3].reshape(shape_s)
+                    v1_h = v_full[0::3].reshape(shape_s)
+                    v2_h = v_full[1::3].reshape(shape_s)
+                    v3_h = v_full[2::3].reshape(shape_s)
+                else:
+                    u1_h = u_full[0::2].reshape(m.Ny_s, m.Nx)
+                    u2_h = u_full[1::2].reshape(m.Ny_s, m.Nx)
+                    v1_h = v_full[0::2].reshape(m.Ny_s, m.Nx)
+                    v2_h = v_full[1::2].reshape(m.Ny_s, m.Nx)
             if m.Ny_f > 0:
                 p_full = np.zeros(m.n_fluid_all_dofs, dtype=np.float64)
                 if np_ > 0:
@@ -1499,10 +1522,17 @@ def integrate_coupled_explicit_rk4(
                     p_full[ops.free_p_idx] = p_free
                 if ops.pres_vec is not None and gk != 0.0:
                     p_full += gk * ops.pres_vec
-                p_h = p_full if is_unstruct else p_full.reshape(m.Ny_f, m.Nx)
-            vtk_writer.write_step(
-                step_idx, step_idx * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
-            )
+                if is_unstruct:
+                    p_h = p_full
+                elif dim == 3:
+                    p_h = p_full.reshape(m.Ny_f, m.Nz, m.Nx)
+                else:
+                    p_h = p_full.reshape(m.Ny_f, m.Nx)
+            kw: dict[str, Any] = {"u1": u1_h, "u2": u2_h, "v1": v1_h, "v2": v2_h, "p": p_h}
+            if dim == 3:
+                kw["u3"] = u3_h
+                kw["v3"] = v3_h
+            vtk_writer.write_step(step_idx, step_idx * dt, **kw)
 
         # Initial t = 0 recording
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
@@ -2028,6 +2058,7 @@ def integrate_coupled_explicit_rk4_lts(
         raise ValueError("dt_c must be finite and positive")
 
     m = ops.model
+    dim = int(getattr(m, "dim", m.cfg.get("dimension", 2)))
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
     p = int(partition.p)
     dt_f = float(dt_c) / p
@@ -2054,7 +2085,7 @@ def integrate_coupled_explicit_rk4_lts(
     n_samples = n_coarse // sample_every + 1
     times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt_c)
     obs = m.observable
-    ncomp = 1 if obs == "pressure" else 2
+    ncomp = 1 if obs == "pressure" else dim
     n_sensors = len(m.sensor_x)
     alloc = history_store.zeros if history_store is not None else np.zeros
     histories = [alloc((n_samples, n_sensors), dtype=backend.dtype) for _ in range(ncomp)]
@@ -2098,19 +2129,29 @@ def integrate_coupled_explicit_rk4_lts(
         s_pres_h = ops.sens_pres_val
     else:
         assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
-        sx = (ops.S_pvel_x[:, perm_p] @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
-        sy = (ops.S_pvel_y[:, perm_p] @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
+        pvel_mats = [ops.S_pvel_x, ops.S_pvel_y]
+        if dim == 3:
+            assert ops.S_pvel_z is not None
+            pvel_mats.append(ops.S_pvel_z)
+        coo_parts = [
+            (pm[:, perm_p] @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo() for pm in pvel_mats
+        ]
         s_host = sp.coo_matrix(
             (
-                np.concatenate([sx.data, sy.data]),
-                (np.concatenate([2 * sx.row, 2 * sy.row + 1]), np.concatenate([sx.col, sy.col])),
+                np.concatenate([p.data for p in coo_parts]),
+                (
+                    np.concatenate([dim * p.row + c for c, p in enumerate(coo_parts)]),
+                    np.concatenate([p.col for p in coo_parts]),
+                ),
             ),
-            shape=(2 * n_sensors, np_),
+            shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(2 * n_sensors, dtype=np.float64)
-            s_pres_h[0::2] = ops.sens_pres_grad_x
-            s_pres_h[1::2] = ops.sens_pres_grad_y
+            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h[0::dim] = ops.sens_pres_grad_x
+            s_pres_h[1::dim] = ops.sens_pres_grad_y
+            if dim == 3 and ops.sens_pres_grad_z is not None:
+                s_pres_h[2::dim] = ops.sens_pres_grad_z
     s_host.eliminate_zeros()
     n_sensor_rows = s_host.shape[0]
 
@@ -2303,8 +2344,8 @@ def integrate_coupled_explicit_rk4_lts(
                 if ncomp == 1:
                     histories[0][write_cursor:end] = vals
                 else:
-                    histories[0][write_cursor:end] = vals[:, 0::2]
-                    histories[1][write_cursor:end] = vals[:, 1::2]
+                    for c_i in range(ncomp):
+                        histories[c_i][write_cursor:end] = vals[:, c_i::ncomp]
             if e_ring is not None:
                 en = backend.to_host(e_ring[:count]).astype(np.float64, copy=False)
                 if e_dd_buf is not None:
@@ -2331,8 +2372,8 @@ def integrate_coupled_explicit_rk4_lts(
                     if ncomp == 1:
                         histories[0][0] = vh
                     else:
-                        histories[0][0] = vh[0::2]
-                        histories[1][0] = vh[1::2]
+                        for c_i in range(ncomp):
+                            histories[c_i][0] = vh[c_i::ncomp]
                 else:
                     assert ring is not None
                     ring[pending] = sample
@@ -2369,7 +2410,7 @@ def integrate_coupled_explicit_rk4_lts(
             if vtk_writer is None:
                 return
             is_unstruct = bool(getattr(m, "is_unstructured", False))
-            u1_h = u2_h = v1_h = v2_h = p_h = None
+            u1_h = u2_h = u3_h = v1_h = v2_h = v3_h = p_h = None
             if ns > 0:
                 u_ph = (backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms)[
                     inv_perm_s
@@ -2377,18 +2418,32 @@ def integrate_coupled_explicit_rk4_lts(
                 v_ph = (
                     backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
                 )[inv_perm_s]
-                if is_unstruct:
-                    u_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
-                    v_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
+                if is_unstruct or hasattr(m, "free_s_idx"):
+                    n_all_s = int(getattr(m, "n_solid_all_dofs", ns))
+                    u_full = np.zeros(n_all_s, dtype=np.float64)
+                    v_full = np.zeros(n_all_s, dtype=np.float64)
                     u_full[m.free_s_idx] = u_ph
                     v_full[m.free_s_idx] = v_ph
-                    u1_h, u2_h = u_full[0::2], u_full[1::2]
-                    v1_h, v2_h = v_full[0::2], v_full[1::2]
                 else:
-                    u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
-                    v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
+                    u_full, v_full = u_ph, v_ph
+                if is_unstruct:
+                    u1_h, u2_h = u_full[0::dim], u_full[1::dim]
+                    v1_h, v2_h = v_full[0::dim], v_full[1::dim]
+                    if dim == 3:
+                        u3_h, v3_h = u_full[2::3], v_full[2::3]
+                elif dim == 3:
+                    shape_s = (m.Ny_s, m.Nz, m.Nx)
+                    u1_h = u_full[0::3].reshape(shape_s)
+                    u2_h = u_full[1::3].reshape(shape_s)
+                    u3_h = u_full[2::3].reshape(shape_s)
+                    v1_h = v_full[0::3].reshape(shape_s)
+                    v2_h = v_full[1::3].reshape(shape_s)
+                    v3_h = v_full[2::3].reshape(shape_s)
+                else:
+                    u1_h = u_full[0::2].reshape(m.Ny_s, m.Nx)
+                    u2_h = u_full[1::2].reshape(m.Ny_s, m.Nx)
+                    v1_h = v_full[0::2].reshape(m.Ny_s, m.Nx)
+                    v2_h = v_full[1::2].reshape(m.Ny_s, m.Nx)
             if m.Ny_f > 0:
                 p_full = np.zeros(m.n_fluid_all_dofs, dtype=np.float64)
                 if np_ > 0:
@@ -2399,10 +2454,17 @@ def integrate_coupled_explicit_rk4_lts(
                     p_full[ops.free_p_idx] = p_free
                 if ops.pres_vec is not None and gk != 0.0:
                     p_full += gk * ops.pres_vec
-                p_h = p_full if is_unstruct else p_full.reshape(m.Ny_f, m.Nx)
-            vtk_writer.write_step(
-                step_idx, step_idx * dt_c, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
-            )
+                if is_unstruct:
+                    p_h = p_full
+                elif dim == 3:
+                    p_h = p_full.reshape(m.Ny_f, m.Nz, m.Nx)
+                else:
+                    p_h = p_full.reshape(m.Ny_f, m.Nx)
+            kw: dict[str, Any] = {"u1": u1_h, "u2": u2_h, "v1": v1_h, "v2": v2_h, "p": p_h}
+            if dim == 3:
+                kw["u3"] = u3_h
+                kw["v3"] = v3_h
+            vtk_writer.write_step(step_idx, step_idx * dt_c, **kw)
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
         I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
@@ -3380,6 +3442,7 @@ def integrate_coupled_rkl2_split(
         raise ValueError("dt must be finite and positive")
 
     m = ops.model
+    dim = int(getattr(m, "dim", m.cfg.get("dimension", 2)))
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
     if ns > 0 and (not np.isfinite(ops.M_s_lump).all() or np.any(np.asarray(ops.M_s_lump) <= 0.0)):
         raise ValueError("M_s_lump must be finite and strictly positive")
@@ -3398,7 +3461,7 @@ def integrate_coupled_rkl2_split(
     n_total = 2 * ns + 2 * np_
     n_samples = n_steps // sample_every + 1
     times = np.arange(n_samples, dtype=np.float64) * (sample_every * dt)
-    ncomp = 1 if m.observable == "pressure" else 2
+    ncomp = 1 if m.observable == "pressure" else dim
     n_sensors = len(m.sensor_x)
     alloc = history_store.zeros if history_store is not None else np.zeros
     histories = [alloc((n_samples, n_sensors), dtype=backend.dtype) for _ in range(ncomp)]
@@ -3438,19 +3501,27 @@ def integrate_coupled_rkl2_split(
         s_pres_h = ops.sens_pres_val
     else:
         assert ops.S_pvel_x is not None and ops.S_pvel_y is not None
-        sx = (ops.S_pvel_x @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
-        sy = (ops.S_pvel_y @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo()
+        pvel_mats = [ops.S_pvel_x, ops.S_pvel_y]
+        if dim == 3:
+            assert ops.S_pvel_z is not None
+            pvel_mats.append(ops.S_pvel_z)
+        coo_parts = [(pm @ sp.diags(inv_sqrt_mp, shape=(np_, np_))).tocoo() for pm in pvel_mats]
         s_host = sp.coo_matrix(
             (
-                np.concatenate([sx.data, sy.data]),
-                (np.concatenate([2 * sx.row, 2 * sy.row + 1]), np.concatenate([sx.col, sy.col])),
+                np.concatenate([p.data for p in coo_parts]),
+                (
+                    np.concatenate([dim * p.row + c for c, p in enumerate(coo_parts)]),
+                    np.concatenate([p.col for p in coo_parts]),
+                ),
             ),
-            shape=(2 * n_sensors, np_),
+            shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(2 * n_sensors, dtype=np.float64)
-            s_pres_h[0::2] = ops.sens_pres_grad_x
-            s_pres_h[1::2] = ops.sens_pres_grad_y
+            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h[0::dim] = ops.sens_pres_grad_x
+            s_pres_h[1::dim] = ops.sens_pres_grad_y
+            if dim == 3 and ops.sens_pres_grad_z is not None:
+                s_pres_h[2::dim] = ops.sens_pres_grad_z
     s_host.eliminate_zeros()
     n_sensor_rows = s_host.shape[0]
 
@@ -3584,8 +3655,8 @@ def integrate_coupled_rkl2_split(
                 if ncomp == 1:
                     histories[0][write_cursor:end] = vals
                 else:
-                    histories[0][write_cursor:end] = vals[:, 0::2]
-                    histories[1][write_cursor:end] = vals[:, 1::2]
+                    for c_i in range(ncomp):
+                        histories[c_i][write_cursor:end] = vals[:, c_i::ncomp]
             if e_ring is not None:
                 en = backend.to_host(e_ring[:count]).astype(np.float64, copy=False)
                 if e_dd_buf is not None:
@@ -3612,8 +3683,8 @@ def integrate_coupled_rkl2_split(
                     if ncomp == 1:
                         histories[0][0] = vh
                     else:
-                        histories[0][0] = vh[0::2]
-                        histories[1][0] = vh[1::2]
+                        for c_i in range(ncomp):
+                            histories[c_i][0] = vh[c_i::ncomp]
                 else:
                     assert ring is not None
                     ring[pending] = sample
@@ -3651,22 +3722,36 @@ def integrate_coupled_rkl2_split(
             if vtk_writer is None:
                 return
             is_unstruct = bool(getattr(m, "is_unstructured", False))
-            u1_h = u2_h = v1_h = v2_h = p_h = None
+            u1_h = u2_h = u3_h = v1_h = v2_h = v3_h = p_h = None
             if ns > 0:
                 u_ph = backend.to_host(z[:ns]).astype(np.float64, copy=False) * inv_sqrt_ms
                 v_ph = backend.to_host(z[ns : 2 * ns]).astype(np.float64, copy=False) * inv_sqrt_ms
-                if is_unstruct:
-                    u_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
-                    v_full = np.zeros(m.n_solid_all_dofs, dtype=np.float64)
+                if is_unstruct or hasattr(m, "free_s_idx"):
+                    n_all_s = int(getattr(m, "n_solid_all_dofs", ns))
+                    u_full = np.zeros(n_all_s, dtype=np.float64)
+                    v_full = np.zeros(n_all_s, dtype=np.float64)
                     u_full[m.free_s_idx] = u_ph
                     v_full[m.free_s_idx] = v_ph
-                    u1_h, u2_h = u_full[0::2], u_full[1::2]
-                    v1_h, v2_h = v_full[0::2], v_full[1::2]
                 else:
-                    u1_h = u_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    u2_h = u_ph[1::2].reshape(m.Ny_s, m.Nx)
-                    v1_h = v_ph[0::2].reshape(m.Ny_s, m.Nx)
-                    v2_h = v_ph[1::2].reshape(m.Ny_s, m.Nx)
+                    u_full, v_full = u_ph, v_ph
+                if is_unstruct:
+                    u1_h, u2_h = u_full[0::dim], u_full[1::dim]
+                    v1_h, v2_h = v_full[0::dim], v_full[1::dim]
+                    if dim == 3:
+                        u3_h, v3_h = u_full[2::3], v_full[2::3]
+                elif dim == 3:
+                    shape_s = (m.Ny_s, m.Nz, m.Nx)
+                    u1_h = u_full[0::3].reshape(shape_s)
+                    u2_h = u_full[1::3].reshape(shape_s)
+                    u3_h = u_full[2::3].reshape(shape_s)
+                    v1_h = v_full[0::3].reshape(shape_s)
+                    v2_h = v_full[1::3].reshape(shape_s)
+                    v3_h = v_full[2::3].reshape(shape_s)
+                else:
+                    u1_h = u_full[0::2].reshape(m.Ny_s, m.Nx)
+                    u2_h = u_full[1::2].reshape(m.Ny_s, m.Nx)
+                    v1_h = v_full[0::2].reshape(m.Ny_s, m.Nx)
+                    v2_h = v_full[1::2].reshape(m.Ny_s, m.Nx)
             if m.Ny_f > 0:
                 p_full = np.zeros(m.n_fluid_all_dofs, dtype=np.float64)
                 if np_ > 0:
@@ -3677,10 +3762,17 @@ def integrate_coupled_rkl2_split(
                     p_full[ops.free_p_idx] = p_free
                 if ops.pres_vec is not None and gk != 0.0:
                     p_full += gk * ops.pres_vec
-                p_h = p_full if is_unstruct else p_full.reshape(m.Ny_f, m.Nx)
-            vtk_writer.write_step(
-                step_idx, step_idx * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
-            )
+                if is_unstruct:
+                    p_h = p_full
+                elif dim == 3:
+                    p_h = p_full.reshape(m.Ny_f, m.Nz, m.Nx)
+                else:
+                    p_h = p_full.reshape(m.Ny_f, m.Nx)
+            kw: dict[str, Any] = {"u1": u1_h, "u2": u2_h, "v1": v1_h, "v2": v2_h, "p": p_h}
+            if dim == 3:
+                kw["u3"] = u3_h
+                kw["v3"] = v3_h
+            vtk_writer.write_step(step_idx, step_idx * dt, **kw)
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
         I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
@@ -4112,8 +4204,8 @@ def integrate_coupled_rkl2_split(
                         if ncomp == 1:
                             histories[0][write_cursor:end] = vals
                         else:
-                            histories[0][write_cursor:end] = vals[:, 0::2]
-                            histories[1][write_cursor:end] = vals[:, 1::2]
+                            for c_i in range(ncomp):
+                                histories[c_i][write_cursor:end] = vals[:, c_i::ncomp]
                     if e_ring is not None:
                         fluid_energy[write_cursor:end] = backend.to_host(e_ring[:count]).astype(
                             np.float64, copy=False
