@@ -212,6 +212,7 @@ class UnstructuredHexCUDAExecutor3D:
         """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
         cap = _max_graph_nodes()
         facade_warn = _resolve_uhex_warn()
+        fallbacks: list[str] | None = getattr(self, "_last_fallbacks", None)
         graphs_mod: Any = _gpu_graphs
         prev_warn = graphs_mod.warn
         if facade_warn is not prev_warn:
@@ -224,7 +225,7 @@ class UnstructuredHexCUDAExecutor3D:
                     warn_prefix="3D uhex CUDA Graph capture",
                     est_nodes=est_nodes,
                     warn_on_node_cap=True,
-                    fallbacks=self._last_fallbacks,
+                    fallbacks=fallbacks,
                 )
             else:
                 cp.cuda.get_current_stream().synchronize()
@@ -237,7 +238,7 @@ class UnstructuredHexCUDAExecutor3D:
                         stream=cap_stream,
                         est_nodes=est_nodes,
                         warn_on_node_cap=True,
-                        fallbacks=self._last_fallbacks,
+                        fallbacks=fallbacks,
                     )
         finally:
             if facade_warn is not prev_warn:
