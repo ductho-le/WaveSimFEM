@@ -262,7 +262,7 @@ def _run_forward_core(
 
     ckpts: list[tuple[list[Any], Any | None]] = []
     K = self.checkpoint_every
-    rep = max(1, self.n_steps // 10)
+    rep = max(50, self.n_steps // 10)
     for step_idx in range(self.n_steps):
         if step_idx % K == 0:
             ckpts.append((self._copy_state(st), p_int.copy() if p_int is not None else None))
@@ -369,7 +369,7 @@ def _run_backward_core(
 
     # Solid/fluid parameterization mode for strain kernel
     basis_param_mode = 1 if self.parameterization == "isotropic" else 2
-    rep = max(1, self.n_steps // 10)
+    rep = max(50, self.n_steps // 10)
 
     for seg_idx in range(len(ckpts) - 1, -1, -1):
         seg_start = seg_idx * K
