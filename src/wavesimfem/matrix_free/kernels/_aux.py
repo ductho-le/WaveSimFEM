@@ -98,11 +98,11 @@ __global__ void solid_scaled_matvec(
     for (int ly = ty; ly < load_ny; ly += TILE_NY) {
         const int gy = y_min + ly;
         const REAL inv_y = inv_sqrt_wy_s[gy];
-        const int roff = gy * Nx + x_min;
+        const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
         for (int lx = tx; lx < load_nx; lx += TILE_NX) {
             const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
-            sh_f1[ly][lx] = X1[roff + lx] * inv_s;
-            sh_f2[ly][lx] = X2[roff + lx] * inv_s;
+            sh_f1[ly][lx] = X1[roff + (size_t)lx] * inv_s;
+            sh_f2[ly][lx] = X2[roff + (size_t)lx] * inv_s;
         }
     }
     for (int oy = ty; oy < BY; oy += TILE_NY) {
@@ -127,7 +127,7 @@ __global__ void solid_scaled_matvec(
             const int ly0 = ybase - y_min;
             const int lx0 = xbase - x_min;
             const REAL hy = cell_hy[ey];
-            const int doff = ey * 6;
+            const size_t doff = (size_t)ey * 6;
             if (mode == 0) {
                 active = 1;
                 #pragma unroll
@@ -218,7 +218,7 @@ __global__ void solid_scaled_matvec(
         for (int ox = tx; ox < BX; ox += TILE_NX) {
             const int gi = i0 + ox;
             if (gi >= Nx) continue;
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
             const REAL inv_s = inv_sqrt_wx[gi] * inv_wy;
             Y1[goff] = sh_r1[oy][ox] * inv_s;
             Y2[goff] = sh_r2[oy][ox] * inv_s;
@@ -316,9 +316,9 @@ __global__ void fluid_scaled_matvec(
     for (int ly = ty; ly < load_ny; ly += TILE_NY) {
         const int gy = y_min + ly;
         const REAL inv_y = inv_sqrt_wy_p[gy];
-        const int roff = gy * Nx + x_min;
+        const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
         for (int lx = tx; lx < load_nx; lx += TILE_NX) {
-            const int off = roff + lx;
+            const size_t off = roff + (size_t)lx;
 #if HAS_F_DIR
             if (free_mask[off]) {
                 sh_f[ly][lx] = X[off] * (inv_sqrt_wx[x_min + lx] * inv_y);
@@ -429,7 +429,7 @@ __global__ void fluid_scaled_matvec(
         for (int ox = tx; ox < BX; ox += TILE_NX) {
             const int gi = i0 + ox;
             if (gi >= Nx) continue;
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
 #if HAS_F_DIR
             if (!free_mask[goff]) {
                 Y[goff] = (REAL)0.0;
@@ -441,10 +441,19 @@ __global__ void fluid_scaled_matvec(
             if (rad_h != (REAL)0.0) {
 #if HAS_F_DIR
                 r += rad_h * contract_1d_x_row_masked(
-                    X + gj * Nx, free_mask + gj * Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
+                    X + (size_t)gj * (size_t)Nx,
+                    free_mask + (size_t)gj * (size_t)Nx,
+                    inv_sqrt_wx,
+                    inv_wy,
+                    gi,
+                    Nx,
+                    nx,
+                    hx
                 );
 #else
-                r += rad_h * contract_1d_x_row(X + gj * Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx);
+                r += rad_h * contract_1d_x_row(
+                    X + (size_t)gj * (size_t)Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
+                );
 #endif
             }
 #endif
@@ -500,13 +509,13 @@ __global__ void sample_sensors_kernel(
     if (pres_grad_x != 0) pres_grad_x += _b * (size_t)n_sensors;
     if (pres_grad_y != 0) pres_grad_y += _b * (size_t)n_sensors;
     if (pres_hist != 0) pres_hist += _b * (size_t)pres_hist_b_stride;
-    ring += _b * (size_t)chunk_rows * (size_t)((obs_mode == 1) ? n_sensors : (2 * n_sensors));
+    ring += _b * (size_t)chunk_rows * ((obs_mode == 1) ? (size_t)n_sensors : ((size_t)2 * (size_t)n_sensors));
 #endif
     const int xb = sens_xbase[k];
     const int yb = sens_ybase[k];
-    const int row = d_row[0] + row_offset;
-    const REAL* wx = sens_wx + k * P1;
-    const REAL* wy = sens_wy + k * P1;
+    const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+    const REAL* wx = sens_wx + (size_t)k * P1;
+    const REAL* wy = sens_wy + (size_t)k * P1;
 
     if (obs_mode == 0) {
         REAL v1 = (REAL)0.0, v2 = (REAL)0.0;
@@ -514,35 +523,36 @@ __global__ void sample_sensors_kernel(
         for (int by = 0; by < P1; ++by) {
             const int gj = yb + by;
             const REAL wy_s = wy[by] * inv_sqrt_wy[gj];
-            const int roff = gj * Nx + xb;
+            const size_t roff = (size_t)gj * (size_t)Nx + (size_t)xb;
             #pragma unroll
             for (int bx = 0; bx < P1; ++bx) {
                 const REAL w = wy_s * wx[bx] * inv_sqrt_wx[xb + bx];
-                v1 += w * F1[roff + bx];
-                v2 += w * F2[roff + bx];
+                v1 += w * F1[roff + (size_t)bx];
+                v2 += w * F2[roff + (size_t)bx];
             }
         }
-        ring[row * (2 * n_sensors) + 2 * k + 0] = v1;
-        ring[row * (2 * n_sensors) + 2 * k + 1] = v2;
+        const size_t out_off = row * ((size_t)2 * (size_t)n_sensors) + (size_t)2 * (size_t)k;
+        ring[out_off + 0] = v1;
+        ring[out_off + 1] = v2;
     } else if (obs_mode == 1) {
         REAL vp = (REAL)0.0;
         #pragma unroll
         for (int by = 0; by < P1; ++by) {
             const int gj = yb + by;
             const REAL wy_s = wy[by] * inv_sqrt_wy[gj];
-            const int roff = gj * Nx + xb;
+            const size_t roff = (size_t)gj * (size_t)Nx + (size_t)xb;
             #pragma unroll
             for (int bx = 0; bx < P1; ++bx) {
-                vp += (wy_s * wx[bx] * inv_sqrt_wx[xb + bx]) * F1[roff + bx];
+                vp += (wy_s * wx[bx] * inv_sqrt_wx[xb + bx]) * F1[roff + (size_t)bx];
             }
         }
         if (pres_val != 0 && pres_hist != 0) {
-            vp += pres_hist[d_sample_idx[0] + row_offset] * pres_val[k];
+            vp += pres_hist[(size_t)d_sample_idx[0] + (size_t)row_offset] * pres_val[k];
         }
-        ring[row * n_sensors + k] = vp;
+        ring[row * (size_t)n_sensors + (size_t)k] = vp;
     } else {
-        const REAL* dwx = sens_dwx + k * P1;
-        const REAL* dwy = sens_dwy + k * P1;
+        const REAL* dwx = sens_dwx + (size_t)k * P1;
+        const REAL* dwy = sens_dwy + (size_t)k * P1;
         REAL vx = (REAL)0.0, vy = (REAL)0.0;
         #pragma unroll
         for (int by = 0; by < P1; ++by) {
@@ -550,21 +560,22 @@ __global__ void sample_sensors_kernel(
             const REAL inv_y = inv_sqrt_wy[gj];
             const REAL wyb = wy[by] * inv_y;
             const REAL dwyb = dwy[by] * inv_y;
-            const int roff = gj * Nx + xb;
+            const size_t roff = (size_t)gj * (size_t)Nx + (size_t)xb;
             #pragma unroll
             for (int bx = 0; bx < P1; ++bx) {
-                const REAL val = F1[roff + bx] * inv_sqrt_wx[xb + bx];
+                const REAL val = F1[roff + (size_t)bx] * inv_sqrt_wx[xb + bx];
                 vx += (wyb * dwx[bx]) * val;
                 vy += (dwyb * wx[bx]) * val;
             }
         }
         if (pres_grad_x != 0 && pres_hist != 0) {
-            const REAL gI = pres_hist[d_sample_idx[0] + row_offset];
+            const REAL gI = pres_hist[(size_t)d_sample_idx[0] + (size_t)row_offset];
             vx += gI * pres_grad_x[k];
             vy += gI * pres_grad_y[k];
         }
-        ring[row * (2 * n_sensors) + 2 * k + 0] = vx;
-        ring[row * (2 * n_sensors) + 2 * k + 1] = vy;
+        const size_t out_off = row * ((size_t)2 * (size_t)n_sensors) + (size_t)2 * (size_t)k;
+        ring[out_off + 0] = vx;
+        ring[out_off + 1] = vy;
     }
 }
 
@@ -633,17 +644,17 @@ __global__ void fluid_energy_cells_kernel(
     const int load_nx = x_max - x_min + 1;
     const int load_ny = y_max - y_min + 1;
 
-    const int sidx = (pres_field != 0 && (pres_g_hist != 0 || pres_I_hist != 0))
-        ? (d_sample_idx[0] + row_offset) : 0;
+    const size_t sidx = (pres_field != 0 && (pres_g_hist != 0 || pres_I_hist != 0))
+        ? ((size_t)d_sample_idx[0] + (size_t)row_offset) : 0;
     const REAL g_val = (pres_field != 0 && pres_g_hist != 0) ? pres_g_hist[sidx] : (REAL)0.0;
     const REAL i_val = (pres_field != 0 && pres_I_hist != 0) ? pres_I_hist[sidx] : (REAL)0.0;
 
     for (int ly = ty; ly < load_ny; ly += 8) {
         const int gy = y_min + ly;
         const REAL inv_y = inv_sqrt_wy_p[gy];
-        const int roff = gy * Nx + x_min;
+        const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
         for (int lx = tx; lx < load_nx; lx += 32) {
-            const int off = roff + lx;
+            const size_t off = roff + (size_t)lx;
             const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
             REAL pv = P_in[off] * inv_s;
             REAL iv = I_in[off] * inv_s;
@@ -750,7 +761,7 @@ __global__ void fluid_energy_cells_kernel(
             sep += sh_wep[w];
             sek += sh_wek[w];
         }
-        const int row = d_row[0] + row_offset;
+        const size_t row = (size_t)d_row[0] + (size_t)row_offset;
         atomicAdd(&energy_ring[row * 2 + 0], sep);
         atomicAdd(&energy_ring[row * 2 + 1], sek);
     }
@@ -782,7 +793,7 @@ __global__ void zero_energy_row_kernel(
 #if BATCHED
         energy_ring += (size_t)blockIdx.z * (size_t)chunk_rows * 2;
 #endif
-        const int row = d_row[0] + row_offset + k;
+        const size_t row = (size_t)d_row[0] + (size_t)row_offset + (size_t)k;
         energy_ring[row * 2 + 0] = 0.0;
         energy_ring[row * 2 + 1] = 0.0;
     }
@@ -861,7 +872,7 @@ __global__ void wave_rk4_solid_update_exact(
     }
 #endif
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = ((((size_t)d_step[0] + (size_t)step_offset) * 4) + (size_t)stage_idx) * (size_t)src_stride_terms;
         const REAL sf = src_table[s_base + 0];
         if (sf != (REAL)0.0) {
             const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
@@ -956,7 +967,7 @@ __global__ void wave_rk4_fluid_update_exact(
 #endif
     if (H0 != 0) dp += H0[idx];
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = ((((size_t)d_step[0] + (size_t)step_offset) * 4) + (size_t)stage_idx) * (size_t)src_stride_terms;
         const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
         if (load_p0 != 0 && src_stride_terms >= 2) {
             const REAL s_ig = src_table[s_base + 1];

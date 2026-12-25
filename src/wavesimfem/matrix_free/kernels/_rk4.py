@@ -110,7 +110,7 @@ __global__ void solid_rk4_stage(
     + r"""
     // Stride-1 coalesced node epilogue: interface coupling, compact forcing, fused RK4 update.
     const REAL sf_val = (load_row_lo <= load_row_hi && src_table != 0)
-        ? src_table[(((size_t)(d_step[0] + step_offset)) * 4 + (size_t)stage_idx) * (size_t)src_stride_terms + 0]
+        ? src_table[((((size_t)d_step[0] + (size_t)step_offset) * 4) + (size_t)stage_idx) * (size_t)src_stride_terms + 0]
         : (REAL)0.0;
 
     for (int oy = ty; oy < BY; oy += TILE_NY) {
@@ -131,19 +131,19 @@ __global__ void solid_rk4_stage(
 #if HAS_IFACE
             if (frow >= 0) {
                 const REAL cp = contract_1d_x_row(
-                    P_in + frow * Nx, inv_sqrt_wx, inv_sqrt_wy_p[frow], gi, Nx, nx, hx
+                    P_in + (size_t)frow * (size_t)Nx, inv_sqrt_wx, inv_sqrt_wy_p[frow], gi, Nx, nx, hx
                 );
                 r2 += iface_sign[gj] * cp;
             }
 #endif
 
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
             const REAL inv_s = inv_sqrt_wx[gi] * inv_wy;
             REAL a1 = -r1 * inv_s;
             REAL a2 = -r2 * inv_s;
 
             if (row_has_load) {
-                const int loff = (gj - load_row_lo) * Nx + gi;
+                const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
                 if (load_u1 != 0) a1 += sf_val * load_u1[loff];
                 if (load_u2 != 0) a2 += sf_val * load_u2[loff];
             }
@@ -151,7 +151,7 @@ __global__ void solid_rk4_stage(
 #if HAS_IFACE
             if (au2_iface != 0 && frow >= 0) {
                 const int slot = iface_slot[gj];
-                au2_iface[slot * Nx + gi] = a2 * inv_s;
+                au2_iface[(size_t)slot * (size_t)Nx + (size_t)gi] = a2 * inv_s;
             }
 #endif
 
@@ -309,10 +309,10 @@ __global__ void fluid_rk4_stage(
     + r"""
     // Stride-1 coalesced node epilogue: horizontal radiation, coupling, compact forcing, RK4.
     const REAL s0_val = (load_row_lo <= load_row_hi && src_table != 0)
-        ? src_table[(((size_t)(d_step[0] + step_offset)) * 4 + (size_t)stage_idx) * (size_t)src_stride_terms + 0]
+        ? src_table[((((size_t)d_step[0] + (size_t)step_offset) * 4) + (size_t)stage_idx) * (size_t)src_stride_terms + 0]
         : (REAL)0.0;
     const REAL s1_val = (load_row_lo <= load_row_hi && src_table != 0 && src_stride_terms > 1)
-        ? src_table[(((size_t)(d_step[0] + step_offset)) * 4 + (size_t)stage_idx) * (size_t)src_stride_terms + 1]
+        ? src_table[((((size_t)d_step[0] + (size_t)step_offset) * 4) + (size_t)stage_idx) * (size_t)src_stride_terms + 1]
         : (REAL)0.0;
     const int track_I = (I_inout != 0);
 
@@ -333,7 +333,7 @@ __global__ void fluid_rk4_stage(
             const int gi = i0 + ox;
             if (gi >= Nx) continue;
 
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
 #if !BATCHED
             if ((poly_c0 != 0 && gj == poly_row0) || (poly_c1 != 0 && gj == poly_row1)) {
                 const REAL* pc = (poly_c0 != 0 && gj == poly_row0) ? poly_c0 : poly_c1;
@@ -400,7 +400,7 @@ __global__ void fluid_rk4_stage(
 #if HAS_F_RAD
             if (rad_h != (REAL)0.0) {
                 const REAL rw = contract_1d_x_row(
-                    W_in + gj * Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
+                    W_in + (size_t)gj * (size_t)Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
                 );
                 rp += rad_h * rw;
             }
@@ -409,7 +409,7 @@ __global__ void fluid_rk4_stage(
 #if HAS_IFACE
             if (slot >= 0) {
                 rp -= iface_sign[gj] * contract_1d_x_row_raw(
-                    au2_iface + slot * Nx, gi, nx, hx
+                    au2_iface + (size_t)slot * (size_t)Nx, gi, nx, hx
                 );
             }
 #endif
@@ -418,7 +418,7 @@ __global__ void fluid_rk4_stage(
             REAL ap = -rp * inv_s;
 
             if (row_has_load) {
-                const int loff = (gj - load_row_lo) * Nx + gi;
+                const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
                 if (load_p0 != 0 && s0_val != (REAL)0.0) ap += s0_val * load_p0[loff];
                 if (load_dp != 0 && s1_val != (REAL)0.0) ap += s1_val * load_dp[loff];
             }

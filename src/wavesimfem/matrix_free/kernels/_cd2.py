@@ -102,7 +102,7 @@ __global__ void solid_cd2_step(
     + r"""
     // Stride-1 coalesced leapfrog update: v^{n+1/2} = v^{n-1/2} + dt_v * a^n, u^{n+1} = u^n + dt_u * v^{n+1/2}
     const REAL sf_val = (load_row_lo <= load_row_hi && src_table != 0)
-        ? src_table[(size_t)(d_step[0] + step_offset) * (size_t)src_stride_terms + 0]
+        ? src_table[((size_t)d_step[0] + (size_t)step_offset) * (size_t)src_stride_terms + 0]
         : (REAL)0.0;
 
     for (int oy = ty; oy < BY; oy += TILE_NY) {
@@ -123,19 +123,19 @@ __global__ void solid_cd2_step(
 #if HAS_IFACE
             if (frow >= 0) {
                 const REAL cp = contract_1d_x_row(
-                    P_in + frow * Nx, inv_sqrt_wx, inv_sqrt_wy_p[frow], gi, Nx, nx, hx
+                    P_in + (size_t)frow * (size_t)Nx, inv_sqrt_wx, inv_sqrt_wy_p[frow], gi, Nx, nx, hx
                 );
                 r2 += iface_sign[gj] * cp;
             }
 #endif
 
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
             const REAL inv_s = inv_sqrt_wx[gi] * inv_wy;
             REAL a1 = -r1 * inv_s;
             REAL a2 = -r2 * inv_s;
 
             if (row_has_load) {
-                const int loff = (gj - load_row_lo) * Nx + gi;
+                const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
                 if (load_u1 != 0) a1 += sf_val * load_u1[loff];
                 if (load_u2 != 0) a2 += sf_val * load_u2[loff];
             }
@@ -143,7 +143,7 @@ __global__ void solid_cd2_step(
 #if HAS_IFACE
             if (au2_iface != 0 && frow >= 0) {
                 const int slot = iface_slot[gj];
-                au2_iface[slot * Nx + gi] = a2 * inv_s;
+                au2_iface[(size_t)slot * (size_t)Nx + (size_t)gi] = a2 * inv_s;
             }
 #endif
 
@@ -254,10 +254,10 @@ __global__ void fluid_cd2_step(
     + FLUID_TWO_PASS_BODY
     + r"""
     const REAL s0_val = (load_row_lo <= load_row_hi && src_table != 0)
-        ? src_table[(size_t)(d_step[0] + step_offset) * (size_t)src_stride_terms + 0]
+        ? src_table[((size_t)d_step[0] + (size_t)step_offset) * (size_t)src_stride_terms + 0]
         : (REAL)0.0;
     const REAL s1_val = (load_row_lo <= load_row_hi && src_table != 0 && src_stride_terms > 1)
-        ? src_table[(size_t)(d_step[0] + step_offset) * (size_t)src_stride_terms + 1]
+        ? src_table[((size_t)d_step[0] + (size_t)step_offset) * (size_t)src_stride_terms + 1]
         : (REAL)0.0;
 
     for (int oy = ty; oy < BY; oy += TILE_NY) {
@@ -277,7 +277,7 @@ __global__ void fluid_cd2_step(
             const int gi = i0 + ox;
             if (gi >= Nx) continue;
 
-            const int goff = gj * Nx + gi;
+            const size_t goff = (size_t)gj * (size_t)Nx + (size_t)gi;
 #if HAS_F_DIR
             if (!free_mask[goff]) {
                 P_out[goff] = (REAL)0.0;
@@ -292,7 +292,7 @@ __global__ void fluid_cd2_step(
 #if HAS_F_RAD
             if (rad_h != (REAL)0.0) {
                 const REAL rw = contract_1d_x_row(
-                    W_in + gj * Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
+                    W_in + (size_t)gj * (size_t)Nx, inv_sqrt_wx, inv_wy, gi, Nx, nx, hx
                 );
                 rp += rad_h * rw;
             }
@@ -301,7 +301,7 @@ __global__ void fluid_cd2_step(
 #if HAS_IFACE
             if (slot >= 0) {
                 rp -= iface_sign[gj] * contract_1d_x_row_raw(
-                    au2_iface + slot * Nx, gi, nx, hx
+                    au2_iface + (size_t)slot * (size_t)Nx, gi, nx, hx
                 );
             }
 #endif
@@ -310,7 +310,7 @@ __global__ void fluid_cd2_step(
             REAL ap = -rp * inv_s;
 
             if (row_has_load) {
-                const int loff = (gj - load_row_lo) * Nx + gi;
+                const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
                 if (load_p0 != 0 && s0_val != (REAL)0.0) ap += s0_val * load_p0[loff];
                 if (load_dp != 0 && s1_val != (REAL)0.0) ap += s1_val * load_dp[loff];
             }
@@ -364,24 +364,24 @@ __global__ void sample_velocity_blend_kernel(
     sens_ybase += _b * (size_t)n_sensors;
     sens_wx += _b * (size_t)n_sensors * P1;
     sens_wy += _b * (size_t)n_sensors * P1;
-    ring += _b * (size_t)chunk_rows * (size_t)(2 * n_sensors);
+    ring += _b * (size_t)chunk_rows * ((size_t)2 * (size_t)n_sensors);
 #endif
     const int xb = sens_xbase[k];
     const int yb = sens_ybase[k];
-    const int row = d_row[0] + row_offset;
-    const REAL* wx = sens_wx + k * P1;
-    const REAL* wy = sens_wy + k * P1;
+    const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+    const REAL* wx = sens_wx + (size_t)k * P1;
+    const REAL* wy = sens_wy + (size_t)k * P1;
 
     REAL v1 = (REAL)0.0, v2 = (REAL)0.0;
     #pragma unroll
     for (int by = 0; by < P1; ++by) {
         const int gj = yb + by;
         const REAL wy_s = wy[by] * inv_sqrt_wy[gj];
-        const int roff = gj * Nx + xb;
+        const size_t roff = (size_t)gj * (size_t)Nx + (size_t)xb;
         #pragma unroll
         for (int bx = 0; bx < P1; ++bx) {
             const REAL w = wy_s * wx[bx] * inv_sqrt_wx[xb + bx];
-            const int idx = roff + bx;
+            const size_t idx = roff + (size_t)bx;
             REAL s1 = c_curr * F1_curr[idx];
             REAL s2 = c_curr * F2_curr[idx];
             if (F1_prev != 0 && c_prev != (REAL)0.0) {
@@ -392,7 +392,7 @@ __global__ void sample_velocity_blend_kernel(
             v2 += w * s2;
         }
     }
-    const size_t out_off = (size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k);
+    const size_t out_off = row * ((size_t)2 * (size_t)n_sensors) + (size_t)2 * (size_t)k;
     ring[out_off + 0] = v1;
     ring[out_off + 1] = v2;
 }

@@ -417,11 +417,11 @@ SOLID_TWO_PASS_BODY = r"""
     for (int ly = ty; ly < load_ny; ly += TILE_NY) {
         const int gy = y_min + ly;
         const REAL inv_y = inv_sqrt_wy_s[gy];
-        const int roff = gy * Nx + x_min;
+        const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
         for (int lx = tx; lx < load_nx; lx += TILE_NX) {
             const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
-            sh_f1[ly][lx] = U1_in[roff + lx] * inv_s;
-            sh_f2[ly][lx] = U2_in[roff + lx] * inv_s;
+            sh_f1[ly][lx] = U1_in[roff + (size_t)lx] * inv_s;
+            sh_f2[ly][lx] = U2_in[roff + (size_t)lx] * inv_s;
         }
     }
     for (int oy = ty; oy < BY; oy += TILE_NY) {
@@ -451,7 +451,7 @@ SOLID_TWO_PASS_BODY = r"""
                     loc_r2[ay][ax] = (REAL)0.0;
                 }
             }
-            const int doff = ey * 6;
+            const size_t doff = (size_t)ey * 6;
             cell_solid_ref_add(
                 sh_f1, sh_f2, ybase - y_min, xbase - x_min,
                 hx, cell_hy[ey],
@@ -472,11 +472,11 @@ SOLID_TWO_PASS_BODY = r"""
         for (int ly = ty; ly < load_ny; ly += TILE_NY) {
             const int gy = y_min + ly;
             const REAL inv_y = inv_sqrt_wy_s[gy];
-            const int roff = gy * Nx + x_min;
+            const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
             for (int lx = tx; lx < load_nx; lx += TILE_NX) {
                 const REAL inv_s = inv_sqrt_wx[x_min + lx] * inv_y;
-                sh_f1[ly][lx] = V1_in[roff + lx] * inv_s;
-                sh_f2[ly][lx] = V2_in[roff + lx] * inv_s;
+                sh_f1[ly][lx] = V1_in[roff + (size_t)lx] * inv_s;
+                sh_f2[ly][lx] = V2_in[roff + (size_t)lx] * inv_s;
             }
         }
         __syncthreads();
@@ -512,7 +512,7 @@ SOLID_TWO_PASS_BODY = r"""
                     const int ly0 = ybase - y_min;
                     const int lx0 = xbase - x_min;
                     const REAL hy = cell_hy[ey];
-                    const int doff = ey * 6;
+                    const size_t doff = (size_t)ey * 6;
                     #pragma unroll
                     for (int ay = 0; ay < P1; ++ay) {
                         #pragma unroll
@@ -621,9 +621,9 @@ FLUID_TWO_PASS_BODY = r"""
     for (int ly = ty; ly < load_ny; ly += TILE_NY) {
         const int gy = y_min + ly;
         const REAL inv_y = inv_sqrt_wy_p[gy];
-        const int roff = gy * Nx + x_min;
+        const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
         for (int lx = tx; lx < load_nx; lx += TILE_NX) {
-            const int off = roff + lx;
+            const size_t off = roff + (size_t)lx;
 #if HAS_F_DIR
             sh_f[ly][lx] = free_mask[off]
                 ? (P_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y))
@@ -670,9 +670,9 @@ FLUID_TWO_PASS_BODY = r"""
         for (int ly = ty; ly < load_ny; ly += TILE_NY) {
             const int gy = y_min + ly;
             const REAL inv_y = inv_sqrt_wy_p[gy];
-            const int roff = gy * Nx + x_min;
+            const size_t roff = (size_t)gy * (size_t)Nx + (size_t)x_min;
             for (int lx = tx; lx < load_nx; lx += TILE_NX) {
-                const int off = roff + lx;
+                const size_t off = roff + (size_t)lx;
 #if HAS_F_DIR
                 sh_f[ly][lx] = free_mask[off]
                     ? (W_in[off] * (inv_sqrt_wx[x_min + lx] * inv_y))
