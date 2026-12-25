@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from tests.parity._matrix import (
     STRUCTURED_2D_CASES,
@@ -25,9 +27,10 @@ from wavesimfem.solvers import (
     solve_implicit,
 )
 
-# Documented looser tolerance for implicit Newmark-beta vs explicit RK4 at small dt on GLL grids
-# (2nd-order Newmark temporal error O((w*dt_imp)^2) with dt_imp <= dt_explicit / 2).
+# Documented looser tolerance for 2nd-order schemes (implicit Newmark-beta / central_diff)
+# cross-checked against 4th-order RK4 at fine dt.
 IMPLICIT_CROSSCHECK_RTOL = 0.06
+CENTRAL_DIFF_VS_RK4_RTOL = 0.06
 
 
 def _prepare_2d(case: StructuredParityCase):
@@ -51,12 +54,44 @@ def test_parity_2d_cpu(case: StructuredParityCase) -> None:
 
     ref = solve_matrix_free(model, device="cpu", quiet=True)
     if case.integrator == "central_diff":
-        # central_diff is a layered matrix-free integrator (CSR rejects it); verify non-trivial CPU
-        # response here and exact CPU == CUDA parity in test_parity_2d_gpu.
-        from tests.parity._runner import compute_history_rel_error
-
-        rel_self, _ = compute_history_rel_error(ref, ref)
-        assert rel_self == 0.0
+        # central_diff is a layered matrix-free integrator (CSR rejects it); cross-check
+        # central_diff against RK4 on the same model at fine dt_fine = dt / 8 (O(dt^2) tol),
+        # plus FP32 vs FP64 parity when precision == "single".
+        if case.precision == "single":
+            cfg_f64 = build_structured_config(
+                replace(case, precision="double"), dt=dt, duration=dur, sample_rate=1.0 / dt
+            )
+            ref_f64 = solve_matrix_free(build_problem(cfg_f64), device="cpu", quiet=True)
+            assert_result_parity(
+                ref_f64, ref, rtol=rtol, label=f"{case.case_id} central_diff fp64 vs fp32"
+            )
+        dt_fine = (dt / 8.0) * (1.0 + 1e-12)
+        cd_case = replace(case, precision="double")
+        rk4_case = replace(case, precision="double", integrator="rk4")
+        res_cd = solve_matrix_free(
+            build_problem(
+                build_structured_config(
+                    cd_case, dt=dt_fine, duration=dur, sample_rate=1.0 / dt_fine
+                )
+            ),
+            device="cpu",
+            quiet=True,
+        )
+        res_rk4 = solve_matrix_free(
+            build_problem(
+                build_structured_config(
+                    rk4_case, dt=dt_fine, duration=dur, sample_rate=1.0 / dt_fine
+                )
+            ),
+            device="cpu",
+            quiet=True,
+        )
+        assert_implicit_crosscheck(
+            res_rk4,
+            res_cd,
+            rtol=CENTRAL_DIFF_VS_RK4_RTOL,
+            label=f"{case.case_id} central_diff vs rk4",
+        )
         return
 
     csr = solve_explicit_csr(model, device="cpu", quiet=True)

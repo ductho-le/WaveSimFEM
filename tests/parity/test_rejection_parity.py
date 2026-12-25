@@ -88,6 +88,7 @@ def _base_2d_coupled() -> dict[str, Any]:
         "mesh": {"nx": 4, "ny_per_region": [1, 1], "degree": 2, "quadrature": "gll"},
         "sensors": {
             "n_sensors": 3,
+            "sensor_y": 0.75e-3,
             "sensor_offset": -0.5e-3,
             "sensor_pitch": 0.5e-3,
             "observable": "displacement",
@@ -887,6 +888,35 @@ def _run_engine_expect_error(fn: Callable[[], Any]) -> type[BaseException] | Non
     return None
 
 
+@pytest.mark.ci
+def test_base_rejection_templates_are_valid() -> None:
+    """Every base template in test_rejection_parity resolves and solves cleanly unmutated."""
+    from tests.parity._runner import compute_history_rel_error
+
+    # 2D base template
+    c2 = parse_and_resolve_config(custom_cfg=_base_2d_coupled())
+    m2 = build_matrix_free_model(c2)
+    r2 = solve_matrix_free(m2, device="cpu", quiet=True)
+    _, pk2 = compute_history_rel_error(r2, r2)
+    assert pk2 > 0.0
+
+    # 3D base template
+    c3 = parse_and_resolve_config(custom_cfg=_base_3d_coupled())
+    m3 = build_matrix_free_model_3d(c3)
+    r3 = solve_matrix_free(m3, device="cpu", quiet=True)
+    _, pk3 = compute_history_rel_error(r3, r3)
+    assert pk3 > 0.0
+
+    # Hex3D base template
+    ch = parse_and_resolve_config(custom_cfg=_base_hex3d_coupled())
+    sh = structure_from_config(ch)
+    sph = parse_irregular_spec(ch, list(sh["all_regions"]))
+    mh = build_unstructured_hex_model_3d(ch, sh, sph, _HEX_REJECT_MESH)
+    rh = solve_unstructured_hex_3d(mh, device="cpu", quiet=True)
+    _, pkh = compute_history_rel_error(rh, rh)
+    assert pkh > 0.0
+
+
 @pytest.mark.parametrize(
     "case",
     [make_pytest_param(c, scope="reject") for c in REJECTION_CASES],
@@ -894,6 +924,10 @@ def _run_engine_expect_error(fn: Callable[[], Any]) -> type[BaseException] | Non
 def test_cross_engine_rejection_parity(case: RejectionCase) -> None:
     """Every engine sharing a feature rejects the same invalid config with the same error class."""
     raw = case.build_raw()
+    if case.stage == "explicit_only":
+        # Solver-stage rejection cases (e.g. dt > stability limit) MUST pass config resolution
+        # first so we truly test solver rejection parity rather than a broken config template.
+        parse_and_resolve_config(custom_cfg=copy.deepcopy(raw))
     results: dict[str, type[BaseException] | None] = {}
 
     if case.family == "2d":
