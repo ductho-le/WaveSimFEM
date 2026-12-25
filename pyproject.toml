@@ -37,6 +37,7 @@ classifiers = [
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Physics",
     "Typing :: Typed",
 ]
@@ -53,6 +54,8 @@ dev = [
     "pytest-cov>=5",
     "hypothesis>=6.100",
     "ruff==0.16.9",  # keep in sync with .pre-commit-config.yaml and CI
+    "mypy==2.5.0",  # keep in sync with .pre-commit-config.yaml and CI
+    "types-PyYAML>=6",
     "build>=1.2",
     "twine>=6",
     "packaging>=24",
@@ -115,3 +118,48 @@ ignore = [
 
 [tool.ruff.lint.isort]
 known-first-party = ["wavesimfem"]
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = "src"
+warn_unused_configs = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+no_implicit_optional = true
+check_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = [
+    "wavesimfem",
+    "wavesimfem.errors",
+    "wavesimfem.storage",
+    "wavesimfem.spec",
+    "wavesimfem.config_schema",
+    "wavesimfem.device",
+    "wavesimfem.units",
+    "wavesimfem.sources",
+]
+strict = true
+
+[[tool.mypy.overrides]]
+module = [
+    "cupy",
+    "cupy.*",
+    "cupyx",
+    "cupyx.*",
+    "gmsh",
+    "gmsh.*",
+    "mpi4py",
+    "mpi4py.*",
+    "pyamg",
+    "pyamg.*",
+    "scipy",
+    "scipy.*",
+    "matplotlib",
+    "matplotlib.*",
+    "torch",
+    "torch.*",
+    "psutil",
+    "psutil.*",
+]
+ignore_missing_imports = true

@@ -1,16 +1,26 @@
 #!/usr/bin/env python3
-"""Validate release tags and extract changelog notes without importing wavesimfem."""
+"""Validate release tags, offline release-evidence reports (Gate G15), and CI tool pins.
+
+Runs without importing ``wavesimfem`` so release gating works in a minimal environment.
+"""
 
 from __future__ import annotations
 
 import argparse
 import json
 import re
+import subprocess
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import yaml
 from packaging.version import InvalidVersion, Version
+
+_PINNED_TOOLS: tuple[tuple[str, str], ...] = (
+    ("ruff", "ruff-pre-commit"),
+    ("mypy", "mirrors-mypy"),
+)
 
 
 def release_metadata(version: str) -> dict[str, str | bool]:
@@ -61,19 +71,244 @@ def _check_citation_version(root: Path, expected_version: str) -> None:
         )
 
 
-def check_release(root: Path | str, tag: str) -> str:
+def _git_tree_hash(root: Path, ref: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", ref],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError as exc:
+        raise ValueError(f"Unable to invoke git rev-parse {ref}: {exc}") from exc
+    if proc.returncode != 0 or not proc.stdout.strip():
+        raise ValueError(f"git rev-parse {ref} failed: {proc.stderr.strip()}")
+    return proc.stdout.strip()
+
+
+def _extract_report_tree_hashes(data: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Read ``(src_tree, tests_tree)`` from either flat or nested ``git_trees`` schemas."""
+    nested = data.get("git_trees")
+    src_hash = data.get("git_src_tree")
+    tests_hash = data.get("git_tests_tree")
+    if isinstance(nested, dict):
+        src_hash = src_hash or nested.get("src")
+        tests_hash = tests_hash or nested.get("tests")
+    return (
+        str(src_hash).strip() if isinstance(src_hash, str) and src_hash.strip() else None,
+        str(tests_hash).strip() if isinstance(tests_hash, str) and tests_hash.strip() else None,
+    )
+
+
+def _validate_report_file(
+    path: Path,
+    *,
+    label: str,
+    expected_src_tree: str,
+    expected_tests_tree: str,
+    is_hpc: bool = False,
+) -> None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{label} report {path} is unreadable or invalid JSON: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{label} report {path} must contain a JSON object")
+    if data.get("passed") is not True:
+        raise ValueError(f"{label} report {path} has passed={data.get('passed')!r} (expected True)")
+    if not is_hpc and data.get("quick_selftest") is True:
+        raise ValueError(f"{label} report {path} was produced with --quick-selftest")
+    if is_hpc:
+        cfg = data.get("config")
+        if isinstance(cfg, dict) and cfg.get("local_test") is True:
+            raise ValueError(f"{label} report {path} was produced with --local-test, not real HPC")
+    src_hash, tests_hash = _extract_report_tree_hashes(data)
+    if src_hash != expected_src_tree:
+        raise ValueError(
+            f"{label} report {path} git src tree mismatch: "
+            f"report={src_hash!r} != HEAD:src={expected_src_tree!r}"
+        )
+    if tests_hash != expected_tests_tree:
+        raise ValueError(
+            f"{label} report {path} git tests tree mismatch: "
+            f"report={tests_hash!r} != HEAD:tests={expected_tests_tree!r}"
+        )
+
+
+def check_release_reports(
+    root: Path | str,
+    reports_dir: Path | str = "reports",
+    *,
+    expected_src_tree: str | None = None,
+    expected_tests_tree: str | None = None,
+) -> dict[str, Path]:
+    """Verify Gate G15 offline release evidence reports against ``HEAD:src`` & ``HEAD:tests``.
+
+    Requires all four passing reports:
+    - ``<reports_dir>/full_suite/windows-*.json``
+    - ``<reports_dir>/full_suite/linux-*.json``
+    - ``<reports_dir>/full_suite/macos-*.json`` (or ``darwin-*.json``)
+    - ``<reports_dir>/hpc/hpc_report.json``
+    """
+    root_p = Path(root)
+    rep_p = Path(reports_dir)
+    if not rep_p.is_absolute():
+        rep_p = root_p / rep_p
+    exp_src = expected_src_tree or _git_tree_hash(root_p, "HEAD:src")
+    exp_tests = expected_tests_tree or _git_tree_hash(root_p, "HEAD:tests")
+
+    full_dir = rep_p / "full_suite"
+    hpc_path = rep_p / "hpc" / "hpc_report.json"
+
+    platform_specs: tuple[tuple[str, tuple[str, ...]], ...] = (
+        ("windows", ("windows-*.json",)),
+        ("linux", ("linux-*.json",)),
+        ("macos", ("macos-*.json", "darwin-*.json")),
+    )
+    verified: dict[str, Path] = {}
+    for label, patterns in platform_specs:
+        candidates: list[Path] = []
+        if full_dir.is_dir():
+            for pat in patterns:
+                candidates.extend(sorted(full_dir.glob(pat)))
+        if not candidates:
+            raise ValueError(
+                f"Missing Gate G15 {label} full-suite report under {full_dir} "
+                f"(expected {' or '.join(patterns)})"
+            )
+        last_err: ValueError | None = None
+        matched: Path | None = None
+        for cand in candidates:
+            try:
+                _validate_report_file(
+                    cand,
+                    label=f"{label} full_suite",
+                    expected_src_tree=exp_src,
+                    expected_tests_tree=exp_tests,
+                    is_hpc=False,
+                )
+                matched = cand
+                break
+            except ValueError as err:
+                last_err = err
+        if matched is None:
+            assert last_err is not None
+            raise last_err
+        verified[label] = matched
+
+    if not hpc_path.is_file():
+        raise ValueError(f"Missing Gate G15 HPC validation report: {hpc_path}")
+    _validate_report_file(
+        hpc_path,
+        label="hpc",
+        expected_src_tree=exp_src,
+        expected_tests_tree=exp_tests,
+        is_hpc=True,
+    )
+    verified["hpc"] = hpc_path
+    return verified
+
+
+def _extract_pin_from_dev_deps(dev_deps: list[str], tool: str) -> str:
+    rx = re.compile(rf"^{re.escape(tool)}==([0-9A-Za-z._+-]+)$")
+    for item in dev_deps:
+        m = rx.match(str(item).strip())
+        if m:
+            return m.group(1)
+    raise ValueError(
+        f"pyproject.toml [project.optional-dependencies].dev missing pin '{tool}==...'"
+    )
+
+
+def _extract_pin_from_precommit(precommit_data: dict[str, Any], repo_substr: str, tool: str) -> str:
+    repos = precommit_data.get("repos")
+    if not isinstance(repos, list):
+        raise ValueError(".pre-commit-config.yaml missing 'repos' list")
+    for entry in repos:
+        if not isinstance(entry, dict):
+            continue
+        repo_url = str(entry.get("repo", ""))
+        if repo_substr in repo_url:
+            rev = str(entry.get("rev", "")).strip()
+            if not rev:
+                raise ValueError(f".pre-commit-config.yaml entry for {tool} has empty rev")
+            return rev.lstrip("v")
+    raise ValueError(f".pre-commit-config.yaml missing pinned repo '{repo_substr}' for {tool}")
+
+
+def _extract_pin_from_workflow(workflow_text: str, tool: str) -> str:
+    rx = re.compile(rf"\b{re.escape(tool)}==([0-9A-Za-z._+-]+)\b")
+    matches = sorted(set(rx.findall(workflow_text)))
+    if not matches:
+        raise ValueError(f".github/workflows/tests.yml missing pin '{tool}==...'")
+    if len(matches) > 1:
+        raise ValueError(f".github/workflows/tests.yml has conflicting pins for {tool}: {matches}")
+    return matches[0]
+
+
+def check_tool_pins(root: Path | str) -> dict[str, str]:
+    """Verify CI tool version pins match across pyproject.toml, pre-commit, and tests.yml."""
+    root_p = Path(root)
+    pyproject_path = root_p / "pyproject.toml"
+    precommit_path = root_p / ".pre-commit-config.yaml"
+    workflow_path = root_p / ".github" / "workflows" / "tests.yml"
+
+    try:
+        pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ValueError(f"Unable to read {pyproject_path}: {exc}") from exc
+    dev_deps = pyproject_data.get("project", {}).get("optional-dependencies", {}).get("dev", [])
+    if not isinstance(dev_deps, list):
+        raise ValueError(f"Missing [project.optional-dependencies].dev list in {pyproject_path}")
+
+    try:
+        precommit_data = yaml.safe_load(precommit_path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise ValueError(f"Unable to read {precommit_path}: {exc}") from exc
+    if not isinstance(precommit_data, dict):
+        raise ValueError(f"{precommit_path} must be a YAML mapping")
+
+    try:
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read {workflow_path}: {exc}") from exc
+
+    pinned: dict[str, str] = {}
+    for tool, precommit_repo in _PINNED_TOOLS:
+        v_py = _extract_pin_from_dev_deps(dev_deps, tool)
+        v_pc = _extract_pin_from_precommit(precommit_data, precommit_repo, tool)
+        v_ci = _extract_pin_from_workflow(workflow_text, tool)
+        if not (v_py == v_pc == v_ci):
+            raise ValueError(
+                f"Tool version pin mismatch for {tool!r}: "
+                f"pyproject.toml={v_py!r}, .pre-commit-config.yaml={v_pc!r}, "
+                f".github/workflows/tests.yml={v_ci!r}"
+            )
+        pinned[tool] = v_py
+    return pinned
+
+
+def check_release(
+    root: Path | str,
+    tag: str,
+    *,
+    require_reports: bool = False,
+    reports_dir: Path | str = "reports",
+) -> str:
     """Validate ``tag`` against ``pyproject.toml``, ``CITATION.cff``, and ``CHANGELOG.md``.
 
-    Returns the extracted Markdown release notes for ``tag``.
+    When ``require_reports=True``, also enforces Gate G15 offline release evidence
+    reports under ``reports_dir``. Returns the extracted Markdown release notes.
     """
-    root = Path(root)
-    version = _read_pyproject_version(root)
+    root_p = Path(root)
+    version = _read_pyproject_version(root_p)
     release_metadata(version)
     if tag != f"v{version}":
         raise ValueError(f"Tag {tag} does not match package version {version}")
-    _check_citation_version(root, version)
+    _check_citation_version(root_p, version)
 
-    changelog_path = root / "CHANGELOG.md"
+    changelog_path = root_p / "CHANGELOG.md"
     try:
         changelog = changelog_path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -85,27 +320,61 @@ def check_release(root: Path | str, tag: str) -> str:
     )
     if match is None or not match.group(1).strip():
         raise ValueError(f"Version {version} has no release notes in CHANGELOG.md")
+    if require_reports:
+        check_release_reports(root_p, reports_dir)
     return match.group(1).strip() + "\n"
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", required=True, help="Git release tag (e.g. v0.4.0)")
+    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.6.0)")
+    parser.add_argument(
+        "--check-pins",
+        action="store_true",
+        help="Verify pinned CI tool versions match across pyproject, pre-commit, and workflows",
+    )
+    parser.add_argument(
+        "--require-reports",
+        action="store_true",
+        help="Enforce Gate G15 offline release evidence reports matching HEAD:src and HEAD:tests",
+    )
+    parser.add_argument(
+        "--reports-dir",
+        type=Path,
+        default=Path("reports"),
+        help="Directory containing full_suite/ and hpc/ reports (default: reports)",
+    )
     parser.add_argument("--notes-file", type=Path, default=None, help="Output path for notes")
     parser.add_argument(
         "--metadata-file", type=Path, default=None, help="Output path for JSON metadata"
     )
     args = parser.parse_args(argv)
+    if args.tag is None and not args.check_pins and not args.require_reports:
+        parser.error("Provide --tag, --check-pins, and/or --require-reports")
+
+    root = Path(__file__).resolve().parents[1]
     try:
-        notes = check_release(Path(__file__).resolve().parents[1], args.tag)
+        if args.check_pins:
+            pins = check_tool_pins(root)
+            print(f"OK: tool pins synchronized ({pins})")
+        if args.tag is not None:
+            notes = check_release(
+                root,
+                args.tag,
+                require_reports=bool(args.require_reports),
+                reports_dir=args.reports_dir,
+            )
+            if args.notes_file is not None:
+                args.notes_file.write_text(notes, encoding="utf-8")
+            if args.metadata_file is not None:
+                args.metadata_file.write_text(
+                    json.dumps(release_metadata(args.tag.removeprefix("v"))), encoding="utf-8"
+                )
+        elif args.require_reports:
+            verified = check_release_reports(root, args.reports_dir)
+            print(f"OK: Gate G15 reports verified ({sorted(verified)})")
     except ValueError as error:
         parser.error(str(error))
-    if args.notes_file is not None:
-        args.notes_file.write_text(notes, encoding="utf-8")
-    if args.metadata_file is not None:
-        args.metadata_file.write_text(
-            json.dumps(release_metadata(args.tag.removeprefix("v"))), encoding="utf-8"
-        )
 
 
 if __name__ == "__main__":

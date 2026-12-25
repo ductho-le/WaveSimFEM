@@ -50,11 +50,20 @@ repos:
       - id: check-case-conflict
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
-    rev: v0.16.9  # keep in sync with the ruff pin in .github/workflows/tests.yml
+    rev: v0.16.9  # keep in sync with pyproject.toml and .github/workflows/tests.yml
     hooks:
       - id: ruff-check
         args: ["--fix"]
       - id: ruff-format
+
+  - repo: https://github.com/pre-commit/mirrors-mypy
+    rev: v2.5.0  # keep in sync with pyproject.toml and .github/workflows/tests.yml
+    hooks:
+      - id: mypy
+        args: ["--config-file=pyproject.toml", "src/wavesimfem"]
+        pass_filenames: false
+        additional_dependencies: ["types-PyYAML>=6"]
+        stages: [manual]
 
   # Keep this block LAST so manual runs also remove caches created by earlier hooks.
   - repo: local
