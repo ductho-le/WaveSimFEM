@@ -228,6 +228,55 @@ class LocalMPIComm:
         gathered = self._fabric.collective_exchange(self._rank, value)
         return gathered if self._rank == root else None
 
+    def Gatherv(self, sendbuf: Any, recvbuf: Any, root: int = 0) -> None:
+        """Buffer-based variable-count gather matching ``mpi4py.MPI.Comm.Gatherv``."""
+        send_flat = np.ascontiguousarray(sendbuf).ravel()
+        gathered = self._fabric.collective_exchange(self._rank, send_flat)
+        if self._rank != int(root):
+            return
+        if recvbuf is None:
+            raise ValueError("LocalMPIComm.Gatherv requires a receive buffer on root rank")
+        if isinstance(recvbuf, np.ndarray):
+            recv_arr = recvbuf.ravel()
+            counts = [len(g) for g in gathered]
+            displs = [int(sum(counts[:i])) for i in range(len(counts))]
+        elif isinstance(recvbuf, (tuple, list)):
+            recv_arr = np.asarray(recvbuf[0]).ravel()
+            if len(recvbuf) == 2:
+                spec = recvbuf[1]
+                if (
+                    isinstance(spec, (tuple, list))
+                    and len(spec) == 2
+                    and isinstance(spec[0], (tuple, list, np.ndarray))
+                    and isinstance(spec[1], (tuple, list, np.ndarray))
+                ):
+                    counts = [int(c) for c in spec[0]]
+                    displs = [int(d) for d in spec[1]]
+                else:
+                    counts = [int(c) for c in spec]
+                    displs = [int(sum(counts[:i])) for i in range(len(counts))]
+            elif len(recvbuf) >= 3:
+                counts = [int(c) for c in recvbuf[1]]
+                displs = [int(d) for d in recvbuf[2]]
+            else:
+                raise ValueError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+        else:
+            raise ValueError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+        if len(counts) != self._size or len(displs) != self._size:
+            raise ValueError(
+                f"Gatherv counts/displs length mismatch: expected {self._size}, "
+                f"got ({len(counts)}, {len(displs)})"
+            )
+        for r, arr in enumerate(gathered):
+            cnt = counts[r]
+            if len(arr) != cnt:
+                raise ValueError(
+                    f"Gatherv rank {r} sendbuf size {len(arr)} does not match count {cnt}"
+                )
+            if cnt > 0:
+                d0 = displs[r]
+                np.copyto(recv_arr[d0 : d0 + cnt], arr)
+
     def bcast(self, value: Any, root: int = 0) -> Any:
         gathered = self._fabric.collective_exchange(self._rank, value if self._rank == root else 0)
         return gathered[root]
@@ -273,6 +322,10 @@ class _MPI4PyWrapper:
 
     def gather(self, value: Any, root: int = 0) -> list[Any] | None:
         return self._comm.gather(value, root=int(root))
+
+    def Gatherv(self, sendbuf: Any, recvbuf: Any, root: int = 0) -> None:
+        """Buffer-based variable-count gather delegating directly to ``mpi4py``."""
+        self._comm.Gatherv(sendbuf, recvbuf, root=int(root))
 
     def bcast(self, value: Any, root: int = 0) -> Any:
         return self._comm.bcast(value, root=int(root))

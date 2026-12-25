@@ -1002,3 +1002,75 @@ def test_config_cli_and_solver_routing_regressions(
     with caplog.at_level("WARNING", logger="wavesimfem"):
         parse_and_resolve_config(custom_cfg=c12)
     assert any("z-mirror symmetry" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.ci
+def test_3d_mpi_gatherv_and_disk_history_store(tmp_path: Path) -> None:
+    """Buffer-based Gatherv, rank-0-only history allocation, and disk-backed HistoryStore parity."""
+    import threading
+
+    from wavesimfem.matrix_free.mpi_3d import solve_matrix_free_mpi_3d
+    from wavesimfem.storage import HistoryStore
+
+    # 1. Direct LocalMPIComm.Gatherv test with unequal counts including an empty rank
+    comms = LocalMPIComm.create_group(3)
+    send_parts = [
+        np.array([1.0, 2.0, 3.0], dtype=np.float64),
+        np.empty(0, dtype=np.float64),
+        np.array([4.0, 5.0], dtype=np.float64),
+    ]
+    counts = np.array([3, 0, 2], dtype=np.int64)
+    displs = np.array([0, 3, 3], dtype=np.int64)
+    recv_root = np.zeros(5, dtype=np.float64)
+
+    def _run_gv(r: int) -> None:
+        comms[r].Gatherv(send_parts[r], (recv_root, (counts, displs)) if r == 0 else None, root=0)
+
+    threads = [threading.Thread(target=_run_gv, args=(r,)) for r in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert np.array_equal(recv_root, np.array([1.0, 2.0, 3.0, 4.0, 5.0]))
+
+    # 2. Disk-backed HistoryStore on rank 0 via run_local_mpi_3d matches single-rank < 1e-12
+    cfg = _coupled_3d_cfg(
+        nx=4, nz=4, degree=2, observable="displacement", visco=False, sponge=False, radiation=False
+    )
+    resolved = parse_and_resolve_config(custom_cfg=cfg)
+    ref = solve_matrix_free(build_matrix_free_model_3d(resolved), device="cpu", quiet=True)
+    from dataclasses import replace
+
+    with HistoryStore("disk", directory=tmp_path) as store:
+        mpi_res = run_local_mpi_3d(
+            resolved, mpi_grid=(2, 2), device="cpu", history_store=store, quiet=True
+        )
+        for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+            assert isinstance(mpi_res.histories[key], np.memmap)
+        # Copy out before exiting store so closed memmaps are never repr'd in tracebacks
+        mpi_snapshot = replace(
+            mpi_res,
+            histories={k: np.array(v, copy=True) for k, v in mpi_res.histories.items()},
+        )
+        del mpi_res
+    _assert_parity(ref, mpi_snapshot, tol=1e-12)
+
+    # 3. Non-root ranks do not allocate global sensor histories
+    comms2 = LocalMPIComm.create_group(2)
+    rank_res: list[Any] = [None, None]
+
+    def _run_solve(r: int) -> None:
+        rank_res[r] = solve_matrix_free_mpi_3d(
+            resolved, comm=comms2[r], mpi_grid=(2, 1), device="cpu", quiet=True
+        )
+
+    ts2 = [threading.Thread(target=_run_solve, args=(r,)) for r in range(2)]
+    for t in ts2:
+        t.start()
+    for t in ts2:
+        t.join()
+    assert (
+        rank_res[0].histories["sensor_data_y"].shape[1] == ref.histories["sensor_data_y"].shape[1]
+    )
+    assert rank_res[1].histories["sensor_data_y"].shape[1] == 0
+    _assert_parity(ref, rank_res[0], tol=1e-12)

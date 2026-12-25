@@ -25,6 +25,7 @@ from wavesimfem.matrix_free.model_3d import (
     _apply_solid_phys_op_3d,
 )
 from wavesimfem.numerics import rkl2_coefficients
+from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore
 
 if TYPE_CHECKING:
     from wavesimfem.matrix_free._mpi.decomp import LocalSubmodelBundle3D
@@ -593,6 +594,7 @@ class MPIMatrixFreeExecutor3D:
         *,
         integrator: str = "rk4",
         record_energy: bool = True,
+        history_store: HistoryStore | None = None,
         vtk_writer: ParallelStructuredVTKWriter | None = None,
         save_every: int = 1,
         s_solid: int = 0,
@@ -936,17 +938,52 @@ class MPIMatrixFreeExecutor3D:
             self.comm.Barrier()
             loop_seconds = pytime.perf_counter() - t_loop
 
-        # Gather rank-local sensor columns into exact global sensor ordering on all ranks
+        # Gather rank-local sensor columns onto rank 0 ONLY via zero-pickle buffer Gatherv
+        # in bounded time chunks (supporting disk-backed HistoryStore on rank 0 and O(1)
+        # history allocation on non-root ranks).
         n_glob_s = self.bundle.n_sensors_global
-        gathered = self.comm.gather((self.bundle.local_sensor_ids, loc_hist), root=0)
-        if self.decomp.rank == 0:
-            assert gathered is not None
-            global_hist = [np.zeros((n_samples, n_glob_s), dtype=dt_t) for _ in range(ncomp)]
-            for s_ids, h_list in gathered:
-                if len(s_ids) > 0:
-                    for ci in range(ncomp):
-                        global_hist[ci][:, s_ids] = h_list[ci]
+        is_root = self.decomp.rank == 0
+        loc_s_ids = np.ascontiguousarray(self.bundle.local_sensor_ids, dtype=np.int64)
+        n_loc_s = len(loc_s_ids)
+        counts_s_list = self.comm.gather(n_loc_s, root=0)
+        if is_root:
+            assert counts_s_list is not None
+            counts_s = np.asarray(counts_s_list, dtype=np.int64)
+            displs_s = np.zeros(len(counts_s), dtype=np.int64)
+            if len(counts_s) > 1:
+                np.cumsum(counts_s[:-1], out=displs_s[1:])
+            total_s = int(counts_s.sum())
+            all_s_ids = np.empty(total_s, dtype=np.int64)
+            recv_ids: Any = (all_s_ids, (counts_s, displs_s))
         else:
-            global_hist = None
-        global_hist = self.comm.bcast(global_hist, root=0)
+            counts_s = np.empty(0, dtype=np.int64)
+            displs_s = np.empty(0, dtype=np.int64)
+            total_s = 0
+            all_s_ids = np.empty(0, dtype=np.int64)
+            recv_ids = None
+        self.comm.Gatherv(loc_s_ids, recv_ids, root=0)
+
+        if is_root:
+            alloc = history_store.zeros if history_store is not None else np.zeros
+            global_hist = [alloc((n_samples, n_glob_s), dtype=dt_t) for _ in range(ncomp)]
+        else:
+            global_hist = [np.zeros((n_samples, 0), dtype=dt_t) for _ in range(ncomp)]
+
+        if n_glob_s > 0 and n_samples > 0:
+            row_bytes = max(1, n_glob_s * dt_t.itemsize)
+            chunk_rows = max(1, min(n_samples, HISTORY_CHUNK_BYTES // row_bytes))
+            for ci in range(ncomp):
+                for r0 in range(0, n_samples, chunk_rows):
+                    r1 = min(n_samples, r0 + chunk_rows)
+                    nr = r1 - r0
+                    send_blk = np.ascontiguousarray(loc_hist[ci][r0:r1].T, dtype=dt_t).ravel()
+                    if is_root:
+                        recv_blk = np.empty(total_s * nr, dtype=dt_t)
+                        recv_spec: Any = (recv_blk, (counts_s * nr, displs_s * nr))
+                    else:
+                        recv_blk = np.empty(0, dtype=dt_t)
+                        recv_spec = None
+                    self.comm.Gatherv(send_blk, recv_spec, root=0)
+                    if is_root and total_s > 0:
+                        global_hist[ci][r0:r1, all_s_ids] = recv_blk.reshape(total_s, nr).T
         return times, global_hist, fluid_energy, loop_seconds

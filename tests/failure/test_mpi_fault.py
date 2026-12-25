@@ -48,9 +48,16 @@ class _FaultySingleRankComm(LocalMPIComm):
             raise RuntimeError("injected subclass gather failure")
         return super().gather(value, root=root)
 
+    def Gatherv(self, sendbuf: Any, recvbuf: Any, root: int = 0) -> None:
+        if self._fail_method == "Gatherv":
+            raise RuntimeError("injected subclass Gatherv failure")
+        super().Gatherv(sendbuf, recvbuf, root=root)
+
 
 @pytest.mark.ci
-@pytest.mark.parametrize("method", ["Isend", "Irecv", "Waitall", "allreduce_max", "bcast"])
+@pytest.mark.parametrize(
+    "method", ["Isend", "Irecv", "Waitall", "allreduce_max", "Gatherv", "bcast"]
+)
 def test_local_mpi_symmetric_fault_propagates_and_recovers(
     monkeypatch: pytest.MonkeyPatch, method: str
 ) -> None:
@@ -72,7 +79,7 @@ def test_local_mpi_symmetric_fault_propagates_and_recovers(
 
 
 @pytest.mark.ci
-@pytest.mark.parametrize("method", ["allreduce_max", "gather", "bcast"])
+@pytest.mark.parametrize("method", ["allreduce_max", "gather", "Gatherv", "bcast"])
 def test_solve_matrix_free_mpi_3d_subclassed_comm_fault(method: str) -> None:
     """Directly passing a failing ``LocalMPIComm`` subclass to ``solve_matrix_free_mpi_3d`` raises cleanly."""
     cfg = tiny_3d_solid_cfg()
@@ -117,7 +124,9 @@ raise SystemExit(2)
 
 
 @pytest.mark.ci
-@pytest.mark.parametrize("method", ["Isend", "Irecv", "Waitall", "allreduce_max", "bcast"])
+@pytest.mark.parametrize(
+    "method", ["Isend", "Irecv", "Waitall", "allreduce_max", "Gatherv", "bcast"]
+)
 def test_local_mpi_single_rank_fault_does_not_deadlock(method: str) -> None:
     """Single-rank exception inside LocalMPIComm must abort peer ranks instead of deadlocking."""
     try:

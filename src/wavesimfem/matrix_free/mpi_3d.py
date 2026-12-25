@@ -156,7 +156,6 @@ def solve_matrix_free_mpi_3d(
     vtk_writer: ParallelStructuredVTKWriter | None = None,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Solve a structured 3D model across ``P = Px * Pz`` MPI ranks (CPU or multi-GPU)."""
-    _ = history_store  # Reserved for API parity with solve_matrix_free
     cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
     integrator = str(cfg_dict.get("integrator", "rk4")).lower().strip().replace("-", "_")
     if integrator not in ("rk4", "rkl2_split"):
@@ -300,13 +299,19 @@ def solve_matrix_free_mpi_3d(
             stride,
             integrator=integrator,
             record_energy=record_energy,
+            history_store=history_store if rank == 0 else None,
             vtk_writer=active_vtk,
             save_every=save_every,
             s_solid=s_solid,
             s_fluid=s_fluid,
         )
 
-    if not all(all_finite_history(h) for h in histories) or not np.isfinite(fluid_energy).all():
+    local_finite = (
+        1.0
+        if (all(all_finite_history(h) for h in histories) and np.isfinite(fluid_energy).all())
+        else 0.0
+    )
+    if not bool(wcomm.bcast(wcomm.allreduce_min(local_finite) >= 1.0, root=0)):
         raise FloatingPointError("Non-finite histories in 3D MPI matrix-free simulation")
 
     runtime: dict[str, Any] = {
@@ -375,6 +380,7 @@ def run_local_mpi_3d(
     *,
     mpi_grid: tuple[int, int] = (2, 1),
     device: DeviceInfo | str | None = None,
+    history_store: HistoryStore | None = None,
     quiet: bool = True,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Execute a genuine multi-rank 3D MPI solve in-process via :class:`LocalMPIComm` threads."""
@@ -391,6 +397,7 @@ def run_local_mpi_3d(
                 comm=comms[r],
                 mpi_grid=(px, pz),
                 device=device,
+                history_store=history_store if r == 0 else None,
                 quiet=quiet or (r != 0),
             )
         except BaseException as exc:  # pragma: no cover - surfaced on main thread

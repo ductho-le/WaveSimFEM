@@ -1414,3 +1414,64 @@ def test_uhex3d_cuda_translated_fp32_gpu_energy_and_phased_parity() -> None:
         assert rel < 1e-13, f"regions sponge CPU vs CUDA ({integ}) mismatch: {rel:.3e}"
         e_rel = float(np.max(np.abs(ec - eg))) / max(float(np.max(np.abs(ec))), 1e-30)
         assert e_rel < 1e-13, f"regions sponge energy parity ({integ}) mismatch: {e_rel:.3e}"
+
+
+@pytest.mark.ci
+def test_uhex3d_greedy_color_cells_fast_low_memory_and_fallback() -> None:
+    """WS6.2 #2: _greedy_color_cells is fast, low-RAM, deterministic, and conflict-free."""
+    import time as pytime
+    import tracemalloc
+
+    from wavesimfem.matrix_free.unstructured_hex3d import _greedy_color_cells
+
+    # 1. Structured 12x12x12 = 1,728 p=4 hex cells (125 nodes/cell) -> optimal 8 colors
+    nx = ny = nz = 12
+    p = 4
+    p1 = p + 1
+    Nx, Ny, Nz = nx * p + 1, ny * p + 1, nz * p + 1
+    n_nodes = Nx * Ny * Nz
+    ex = np.arange(nx, dtype=np.int32) * p
+    ey = np.arange(ny, dtype=np.int32) * p
+    ez = np.arange(nz, dtype=np.int32) * p
+    gx, gy, gz = np.meshgrid(ex, ey, ez, indexing="ij")
+    ox, oy, oz = gx.ravel()[:, None], gy.ravel()[:, None], gz.ravel()[:, None]
+    lx, ly, lz = np.meshgrid(
+        np.arange(p1, dtype=np.int32),
+        np.arange(p1, dtype=np.int32),
+        np.arange(p1, dtype=np.int32),
+        indexing="ij",
+    )
+    conn = ((oz + lz.ravel()[None, :]) * Ny + (oy + ly.ravel()[None, :])) * Nx + (
+        ox + lx.ravel()[None, :]
+    )
+
+    tracemalloc.start()
+    t0 = pytime.perf_counter()
+    groups = _greedy_color_cells(conn, n_nodes)
+    dt = pytime.perf_counter() - t0
+    _, peak_ram = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert len(groups) == 8
+    assert sum(len(g) for g in groups) == len(conn)
+    assert dt < 0.5, f"_greedy_color_cells too slow on 1,728 p=4 cells: {dt:.3f}s"
+    assert peak_ram < 25_000_000, f"peak RAM too high: {peak_ram / 1e6:.1f} MB"
+    for g in groups:
+        nds = conn[g].ravel()
+        assert len(nds) == len(np.unique(nds))
+    # Deterministic across repeated calls
+    groups2 = _greedy_color_cells(conn, n_nodes)
+    assert len(groups) == len(groups2) and all(
+        np.array_equal(a, b) for a, b in zip(groups, groups2, strict=True)
+    )
+
+    # 2. Synthetic non-conforming p=2 (k=27) cells sharing only a non-corner node -> safe fallback
+    c0 = np.arange(27, dtype=np.int32)
+    c1 = np.arange(27, 54, dtype=np.int32)
+    c1[13] = c0[13]  # share center node only, zero shared corners
+    conn_nc = np.vstack([c0, c1])
+    groups_nc = _greedy_color_cells(conn_nc, 54)
+    assert len(groups_nc) == 2
+    for g in groups_nc:
+        nds = conn_nc[g].ravel()
+        assert len(nds) == len(np.unique(nds))
