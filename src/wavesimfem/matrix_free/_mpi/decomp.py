@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from wavesimfem.config import normalize_mpi_grid, parse_and_resolve_config
+from wavesimfem.errors import ConfigError, MPIError
 from wavesimfem.materials import (
     compute_mesh_layout,
     resolve_quadrature,
@@ -21,6 +22,7 @@ from wavesimfem.matrix_free.model_3d import (
     _cell_gll_coords_1d,
     _HorizontalWindow3D,
 )
+from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.spec import resolve_structured_boundaries
 
 
@@ -36,13 +38,11 @@ def _choose_mpi_grid(
         assert isinstance(norm_grid, list)
         px, pz = norm_grid[0], norm_grid[1]
         if px * pz != size:
-            raise ValueError(
+            raise MPIError(
                 f"mpi_grid=({px}, {pz}) product {px * pz} does not match communicator size {size}"
             )
         if px > nx or pz > nz:
-            raise ValueError(
-                f"mpi_grid=({px}, {pz}) exceeds mesh element counts (nx={nx}, nz={nz})"
-            )
+            raise MPIError(f"mpi_grid=({px}, {pz}) exceeds mesh element counts (nx={nx}, nz={nz})")
         return px, pz
 
     best: tuple[int, int] | None = None
@@ -61,7 +61,7 @@ def _choose_mpi_grid(
             best_cost = cost
             best = (px, pz)
     if best is None:
-        raise ValueError(
+        raise MPIError(
             f"Cannot factor {size} MPI ranks onto 3D mesh (nx={nx}, nz={nz}); "
             "require at least 1 element per rank along both x and z."
         )
@@ -154,6 +154,19 @@ class CartesianDecomp3D:
         periodic_z: bool = False,
         mpi_grid: str | tuple[int, int] | list[int] = "auto",
     ) -> CartesianDecomp3D:
+        if size < 1:
+            raise MPIError(f"MPI communicator size must be >= 1, got {size}")
+        if rank < 0 or rank >= size:
+            raise MPIError(f"MPI rank {rank} out of range for communicator size {size}")
+        check_grid_index_bounds(
+            nx=nx_global,
+            ny=1,
+            nz=nz_global,
+            degree=degree,
+            dim=2,
+            n_dofs=max(degree * nx_global + 1, degree * nz_global + 1),
+            context="CartesianDecomp3D.build",
+        )
         px, pz = _choose_mpi_grid(size, nx_global, nz_global, mpi_grid)
         rz = rank // px
         rx = rank % px
@@ -221,18 +234,44 @@ def build_local_submodel_3d(
     summary: Mapping[str, Any] | None = None,
 ) -> LocalSubmodelBundle3D:
     """Build rank-local ``StructuredWaveModel3D`` with exact global seam masses & forcing."""
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    cfg_dict = (
+        dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
+    )
     if int(cfg_dict.get("dimension", 2)) != 3:
-        raise ValueError("build_local_submodel_3d requires geometry.dimension=3")
+        raise ConfigError("build_local_submodel_3d requires geometry.dimension=3")
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
-        raise ValueError("Multi-GPU MPI 3D engine supports structured layered 3D meshes only")
+        raise ConfigError("Multi-GPU MPI 3D engine supports structured layered 3D meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
     degree = int(cfg_dict["degree"])
     quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"), dim=3)
     if quadrature != "gll":
-        raise ValueError("Multi-GPU MPI 3D engine requires collocated GLL quadrature")
+        raise ConfigError("Multi-GPU MPI 3D engine requires collocated GLL quadrature")
 
     layout = compute_mesh_layout(cfg_dict, summary_dict)
+    if layout.h_z is None:
+        raise ConfigError("3D mesh layout requires finite transverse spacing h_z")
+    ny_tot = int(layout.ny)
+    ny_s_est = sum(
+        degree * int(ny_r) + 1
+        for reg, ny_r in zip(summary_dict["all_regions"], layout.ny_per_region, strict=True)
+        if reg.get("fluid_formulation") != "acoustic"
+    )
+    ny_f_est = sum(
+        degree * int(ny_r) + 1
+        for reg, ny_r in zip(summary_dict["all_regions"], layout.ny_per_region, strict=True)
+        if reg.get("fluid_formulation") == "acoustic"
+    )
+    n_dofs_loc_est = (3 * ny_s_est + ny_f_est) * decomp.Nz_loc * decomp.Nx_loc
+    check_grid_index_bounds(
+        nx=decomp.nx_loc,
+        ny=ny_tot,
+        nz=decomp.nz_loc,
+        degree=degree,
+        dim=3,
+        n_dofs=n_dofs_loc_est,
+        buffer_bytes=max(n_dofs_loc_est * 8, (decomp.Nx_global + decomp.Nz_global) * 8),
+        context="build_local_submodel_3d",
+    )
     boundary_spec = resolve_structured_boundaries(cfg_dict, summary_dict, layout)
     hx, hz = float(layout.h_x), float(layout.h_z)
     window = _HorizontalWindow3D(
@@ -306,7 +345,7 @@ def build_local_submodel_3d(
     n_fluid_dofs_global = round(float(glob_counts[1]))
     ndofs_global = n_solid_dofs_global + n_fluid_dofs_global
     if ndofs_global == 0:
-        raise ValueError("The configured 3D wave system has no active unknowns")
+        raise ConfigError("The configured 3D wave system has no active unknowns")
 
     return LocalSubmodelBundle3D(
         model=model,

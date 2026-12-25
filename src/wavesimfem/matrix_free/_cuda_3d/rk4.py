@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time as pytime
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import check_arrays_finite_gpu, validate_rkl2_stages
 from wavesimfem.matrix_free._cuda_3d.common import (
     _NODAL_THREADS,
@@ -41,26 +42,30 @@ def run_rk4(
     s_solid: int | None = None,
     s_fluid: int | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
-    """Unified CUDA-Graph / ring-buffer / VTK runner for 3D ``rk4``, ``central_diff``, and ``rkl2_split``."""
+    """Unified CUDA-Graph / ring-buffer / VTK runner for 3D rk4, central_diff, and rkl2_split."""
     import cupy as cp
 
     if integrator == "central_diff":
-        return executor._run_central_diff(
-            dt,
-            n_steps,
-            stride,
-            record_energy=record_energy,
-            history_store=history_store,
-            report_every=report_every,
-            log_func=log_func,
-            vtk_writer=vtk_writer,
-            save_every=save_every,
-            stream=stream,
-            initial_p=initial_p,
+        return cast(
+            tuple[np.ndarray, list[np.ndarray], np.ndarray, float],
+            executor._run_central_diff(
+                dt,
+                n_steps,
+                stride,
+                record_energy=record_energy,
+                history_store=history_store,
+                report_every=report_every,
+                log_func=log_func,
+                vtk_writer=vtk_writer,
+                save_every=save_every,
+                stream=stream,
+                initial_p=initial_p,
+            ),
         )
     if integrator not in ("rk4", "rkl2_split"):
         raise ValueError(
-            f"3D CUDA matrix-free supports 'rk4', 'central_diff', or 'rkl2_split', got {integrator!r}"
+            "3D CUDA matrix-free supports 'rk4', 'central_diff', or 'rkl2_split', "
+            f"got {integrator!r}"
         )
     m = executor.model
     dt_t = executor.dtype
@@ -687,6 +692,7 @@ def run_rk4(
         rep = report_every if report_every is not None else max(1, n_steps // 10)
         stride_graph = None
         executor.used_cuda_graphs = False
+        executor._last_fallbacks = []
         can_graph = (
             executor.cuda_graphs_requested
             and n_steps >= stride
@@ -807,7 +813,7 @@ def run_rk4(
                 while next_rep <= step:
                     next_rep += rep
                 if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w, p_int):
-                    raise FloatingPointError(f"Non-finite 3D CUDA state at step {step}/{n_steps}")
+                    raise NonFiniteStateError(f"Non-finite 3D CUDA state at step {step}/{n_steps}")
                 if log_func is not None:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_steps - step)

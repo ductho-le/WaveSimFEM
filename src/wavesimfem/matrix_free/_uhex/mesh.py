@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -13,6 +13,7 @@ from wavesimfem.constitutive_3d import (
     matrix_to_voigt21,
     parse_voigt_3d,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.materials import _gll_1d
 
 if TYPE_CHECKING:
@@ -283,7 +284,7 @@ QUAD_TENSOR_TO_GMSH: dict[int, tuple[int, ...]] = {
 
 
 def hex_vtk72_tensor_order(degree: int) -> tuple[int, ...]:
-    """Return tensor indices ``iz*(p+1)^2 + iy*(p+1) + ix`` in VTK 72 (``VTK_LAGRANGE_HEXAHEDRON``) order.
+    """Return tensor indices ``iz*(p+1)^2 + iy*(p+1) + ix`` in VTK 72 lagrange-hex order.
 
     Follows ``vtkHigherOrderHexahedron::PointIndexFromIJK`` exactly, including
     VTK's non-cyclic vertical edge order ``0-4, 1-5, 3-7, 2-6``.
@@ -395,14 +396,14 @@ def _gll_1d_m11(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _tensor_resample_3d(T: np.ndarray, vals: np.ndarray) -> np.ndarray:
-    """Apply ``(T (x) T (x) T)`` to ``vals`` of shape ``(..., P1, P1, P1, C)`` or ``(..., P1, P1, P1)``."""
+    """Apply ``(T (x) T (x) T)`` to ``(..., P1, P1, P1, C)`` or ``(..., P1, P1, P1)``."""
     has_c = vals.ndim == 5
     arr = vals if has_c else vals[..., None]
     # arr: (E, k, j, i, c); T: (p1_dst, p1_src)
     tmp = np.einsum("ai,ekjic->ekjac", T, arr)
     tmp = np.einsum("bj,ekjac->ekbac", T, tmp)
     out = np.einsum("dk,ekbac->edbac", T, tmp)
-    return out if has_c else out[..., 0]
+    return cast(np.ndarray, out if has_c else out[..., 0])
 
 
 def _greedy_color_bitmask(sub_conn: np.ndarray) -> list[np.ndarray]:
@@ -456,13 +457,13 @@ def _greedy_color_bitmask(sub_conn: np.ndarray) -> list[np.ndarray]:
 
     shared_id = np.full(len(uniq), -1, dtype=np.int32)
     shared_id[shared] = np.arange(n_shared, dtype=np.int32)
-    conn_s = shared_id[inv_1d].reshape(sub_conn.shape)
-    mask = conn_s >= 0
+    conn_s_gen = shared_id[inv_1d].reshape(sub_conn.shape)
+    mask = conn_s_gen >= 0
     counts = mask.sum(axis=1)
     offsets = np.empty(n_cells + 1, dtype=np.int64)
     offsets[0] = 0
     np.cumsum(counts, out=offsets[1:])
-    flat_nd = conn_s[mask].tolist()
+    flat_nd = conn_s_gen[mask].tolist()
     off_list = offsets.tolist()
 
     colors_arr = np.empty(n_cells, dtype=np.int32)
@@ -656,7 +657,7 @@ def _match_quad_face_orientation(
         for cand in (rot, np.fliplr(rot)):
             if np.array_equal(cand, grid_src):
                 return cand
-    raise ValueError(
+    raise MeshError(
         "Nonconforming 3D fluid-solid hex interface face: high-order face nodes do not match"
     )
 
@@ -710,7 +711,7 @@ def _eval_quad_surface_normal_area(
     dt = np.einsum("jb,bid->jid", D, xyz_face)
     n_vec = np.cross(ds, dt)
     w2 = w1[:, None] * w1[None, :]
-    return n_vec * w2[:, :, None]
+    return cast(np.ndarray, n_vec * w2[:, :, None])
 
 
 def _voigt21_from_region(reg: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, bool]:

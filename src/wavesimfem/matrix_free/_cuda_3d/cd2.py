@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 from wavesimfem.matrix_free._cuda_3d.common import (
     _NODAL_THREADS,
@@ -319,7 +320,7 @@ def run_central_diff(
                 while next_rep <= step:
                     next_rep += rep
                 if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w, p_int):
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite 3D CUDA central_diff state at step {step}/{n_steps}"
                     )
                 if log_func is not None:
@@ -381,6 +382,7 @@ def run_central_diff(
         # Capture steady-state `stride`-step CD2 CUDA Graph for all remaining steps (step >= 2)
         stride_graph = None
         executor.used_cuda_graphs = False
+        executor._last_fallbacks = []
         can_graph = (
             executor.cuda_graphs_requested
             and (n_steps - step) >= stride

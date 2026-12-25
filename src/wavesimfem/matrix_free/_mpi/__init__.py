@@ -24,6 +24,9 @@ from wavesimfem.matrix_free._mpi.comm import (
     _detect_local_rank as _detect_local_rank,
 )
 from wavesimfem.matrix_free._mpi.comm import (
+    _LocalMPIAbortedError as _LocalMPIAbortedError,
+)
+from wavesimfem.matrix_free._mpi.comm import (
     _LocalMPIFabric as _LocalMPIFabric,
 )
 from wavesimfem.matrix_free._mpi.comm import (

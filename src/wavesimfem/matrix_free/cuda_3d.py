@@ -192,7 +192,7 @@ class MatrixFreeCUDAExecutor3D:
         s_solid: int | None = None,
         s_fluid: int | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
-        """Unified CUDA-Graph / ring-buffer / VTK runner for 3D ``rk4``, ``central_diff``, and ``rkl2_split``."""
+        """Unified CUDA-Graph / ring-buffer / VTK runner for 3D rk4, central_diff, & rkl2_split."""
         return _run_rk4_impl(
             self,
             dt,

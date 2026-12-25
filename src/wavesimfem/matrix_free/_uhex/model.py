@@ -1,16 +1,21 @@
-"""Curved 3D hexahedral collocated GLL model dataclass, builder, sensor locator, and spectral bounds."""
+"""Curved 3D hexahedral collocated GLL model, builder, sensor locator, and spectral bounds."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from scipy.linalg import eigh as _scipy_eigh
 
+from wavesimfem._unstructured.elements_3d import (
+    _resolve_unstructured_source_3d,
+    _source_boundary_group_3d,
+)
 from wavesimfem.constitutive_3d import mandel_speed_bounds_3d, voigt21_to_matrix
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import IrregularGeometrySpec
 from wavesimfem.matrix_free._uhex.mesh import (
     HEX_TENSOR_TO_GMSH,
@@ -27,7 +32,11 @@ from wavesimfem.matrix_free._uhex.mesh import (
     _voigt21_from_region,
 )
 from wavesimfem.meshing import UnstructuredMesh
-from wavesimfem.numerics import RK4_STABILITY_RADIUS, coupled_spectral_radius
+from wavesimfem.numerics import (
+    RK4_STABILITY_RADIUS,
+    check_grid_index_bounds,
+    coupled_spectral_radius,
+)
 from wavesimfem.spec import (
     locate_points_in_mesh_cells,
     resolve_unstructured_boundaries,
@@ -37,11 +46,7 @@ from wavesimfem.spec import (
     resolve_unstructured_source_facets,
 )
 from wavesimfem.unstructured_ops import UnstructuredLayout
-from wavesimfem.unstructured_ops_3d import (
-    _build_sponge_evaluator_3d,
-    _resolve_unstructured_source_3d,
-    _source_boundary_group_3d,
-)
+from wavesimfem.unstructured_ops_3d import _build_sponge_evaluator_3d
 
 
 @dataclass
@@ -328,7 +333,7 @@ def _certified_fluid_elem_rq_bound(
     D_gll: np.ndarray,
     w3_ref: np.ndarray,
 ) -> float:
-    """Certified ``max_e lam_max(M_e^-1/2 K_e M_e^-1/2)`` via branch-and-bound for acoustic fluid."""
+    """Certified ``max_e lam_max(M_e^-1/2 K_e M_e^-1/2)`` via branch-and-bound for fluid."""
     if len(f_conn) == 0:
         return 0.0
     p1 = p + 1
@@ -383,7 +388,7 @@ def _locate_sensors_hex3d(
         empty_f = np.zeros((0, n_loc), dtype=np.float64)
         return empty_i, empty_f, None, None, None, np.zeros(0, dtype=np.int64)
     if len(conn) == 0:
-        raise ValueError("No matching 3D hex cells available for sensor placement")
+        raise MeshError("No matching 3D hex cells available for sensor placement")
 
     xi_gll, _, _ = _gll_1d_m11(p)
     centroids = np.mean(nodes_gll[conn], axis=1)  # (n_cells, 3)
@@ -503,19 +508,29 @@ def build_unstructured_hex_model_3d(
 ) -> UnstructuredHexModel3D:
     """Build a curved 3D hexahedral collocated GLL matrix-free model (``hex8/27/64/125``)."""
     if mesh.dim != 3 or not mesh.cell_type.startswith("hex"):
-        raise ValueError(
+        raise MeshError(
             f"UnstructuredHexModel3D requires a 3D hex mesh (hex8/27/64/125), "
             f"got dim={mesh.dim}, cell_type={mesh.cell_type!r}"
         )
     p = int(mesh.degree)
     if p not in HEX_TENSOR_TO_GMSH:
-        raise ValueError(f"Unsupported curved hex degree={p}; supported degrees are 1..4")
+        raise MeshError(f"Unsupported curved hex degree={p}; supported degrees are 1..4")
     if spec.lumping not in ("auto", "gll"):
         raise ValueError(
             f"UnstructuredHexModel3D requires collocated GLL mass lumping ('auto' or 'gll'), "
             f"got lumping={spec.lumping!r}"
         )
     p1 = p + 1
+    n_cells_in = int(mesh.n_cells)
+    n_nodes_in = len(mesh.nodes)
+    check_grid_index_bounds(
+        degree=p,
+        dim=3,
+        n_elements=n_cells_in,
+        n_dofs=3 * n_nodes_in,
+        buffer_bytes=n_cells_in * (p1**3) * 8 + n_nodes_in * 3 * 8,
+        context="build_unstructured_hex_model_3d",
+    )
     xi_gll, w_gll, D_gll = _gll_1d_m11(p)
     w3_ref = (w_gll[:, None, None] * w_gll[None, :, None] * w_gll[None, None, :]).ravel()
 
@@ -530,11 +545,11 @@ def build_unstructured_hex_model_3d(
         nodes_gll = np.zeros_like(mesh.nodes)
         counts = np.zeros(len(mesh.nodes), dtype=np.int32)
         for start in range(0, len(cells_tensor), 512):
-            c_blk = cells_tensor[start : start + 512]
-            xyz_eq = mesh.nodes[c_blk].reshape(len(c_blk), p1, p1, p1, 3)
+            c_cells = cells_tensor[start : start + 512]
+            xyz_eq = mesh.nodes[c_cells].reshape(len(c_cells), p1, p1, p1, 3)
             xyz_g = _tensor_resample_3d(T_eq_to_gll, xyz_eq).reshape(-1, 3)
-            np.add.at(nodes_gll, c_blk.ravel(), xyz_g)
-            np.add.at(counts, c_blk.ravel(), 1)
+            np.add.at(nodes_gll, c_cells.ravel(), xyz_g)
+            np.add.at(counts, c_cells.ravel(), 1)
         nodes_gll[counts > 0] /= counts[counts > 0, None]
         nodes_gll[counts == 0] = mesh.nodes[counts == 0]
     else:
@@ -667,8 +682,9 @@ def build_unstructured_hex_model_3d(
             xyz_b = s_nodes_gll[c_blk].reshape(end - start, p1, p1, p1, 3)
             _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
             if float(np.min(det)) <= 0.0 or not np.isfinite(det).all():
-                raise ValueError(
-                    f"Inverted or degenerate curved solid hex element (min detJ={float(np.min(det)):g})"
+                raise MeshError(
+                    "Inverted or degenerate curved solid hex element "
+                    f"(min detJ={float(np.min(det)):g})"
                 )
             rho_b = s_cell_rho[start:end]
             m_loc = det.reshape(end - start, -1) * w3_ref[None, :] * rho_b[:, None]
@@ -714,8 +730,9 @@ def build_unstructured_hex_model_3d(
             xyz_b = f_nodes_gll[c_blk].reshape(end - start, p1, p1, p1, 3)
             _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
             if float(np.min(det)) <= 0.0 or not np.isfinite(det).all():
-                raise ValueError(
-                    f"Inverted or degenerate curved fluid hex element (min detJ={float(np.min(det)):g})"
+                raise MeshError(
+                    "Inverted or degenerate curved fluid hex element "
+                    f"(min detJ={float(np.min(det)):g})"
                 )
             ik_b = f_cell_inv_K[start:end]
             ir_b = f_cell_inv_rho[start:end]
@@ -789,8 +806,8 @@ def build_unstructured_hex_model_3d(
 
     # Build facet -> adjacent fluid/solid cell lookups for BCs, radiation, interfaces, and sources
     hex_faces = _hex_local_faces(p)
-    fluid_face_map: dict[tuple[int, int, int, int], list[tuple[int, np.ndarray]]] = {}
-    all_face_global_cells: dict[tuple[int, int, int, int], list[int]] = {}
+    fluid_face_map: dict[tuple[int, ...], list[tuple[int, np.ndarray]]] = {}
+    all_face_global_cells: dict[tuple[int, ...], list[int]] = {}
     for fl_i, g_ci_np in enumerate(fluid_cells):
         g_ci = int(g_ci_np)
         c_g = cells_tensor[g_ci]
@@ -891,7 +908,7 @@ def build_unstructured_hex_model_3d(
         if len(np.unique(iface_s_nodes)) != len(iface_s_nodes) or len(
             np.unique(iface_f_nodes)
         ) != len(iface_f_nodes):
-            raise ValueError(
+            raise MeshError(
                 "Nonconforming 3D fluid-solid interface: duplicate interface node mapping"
             )
         raw_c = np.asarray([iface_accum[k] for k in pairs], dtype=np.float64)
@@ -922,7 +939,7 @@ def build_unstructured_hex_model_3d(
     )
     src_boundary_facets = src.facets
 
-    # Unit-amplitude source forcing assembly (time-domain scaling applied by _precompute_source_table)
+    # Unit-amplitude source forcing (time scaling applied by _precompute_source_table)
     cfg_resolved = _resolve_unstructured_source_3d(cfg, mesh, src_boundary_facets)
     src_kind = str(cfg_resolved["source_kind"]).strip().lower()
     raw_u = np.zeros((len(solid_node_ids), 3), dtype=np.float64)
@@ -941,7 +958,7 @@ def build_unstructured_hex_model_3d(
             if sigma <= 0.0:
                 return np.ones(len(pts), dtype=np.float64)
             d2 = (pts[:, 0] - x_s[0]) ** 2 + (pts[:, 1] - x_s[1]) ** 2
-            return np.exp(-0.5 * d2 / (sigma * sigma))
+            return cast(np.ndarray, np.exp(-0.5 * d2 / (sigma * sigma)))
         if profile == "piston":
             r = np.linalg.norm(pts - x_s[None, :], axis=1)
             if piston_r <= 0.0:
@@ -956,7 +973,7 @@ def build_unstructured_hex_model_3d(
         if sigma <= 0.0:
             return np.ones(len(pts), dtype=np.float64)
         r2 = np.sum((pts - x_s[None, :]) ** 2, axis=1)
-        return np.exp(-0.5 * r2 / (sigma * sigma))
+        return cast(np.ndarray, np.exp(-0.5 * r2 / (sigma * sigma)))
 
     if src_kind == "acoustic_volume":
         if len(fluid_cells) == 0:
@@ -1103,7 +1120,7 @@ def build_unstructured_hex_model_3d(
     load_dp: np.ndarray | None = None
     if len(fluid_node_ids) > 0:
         if pres_field is not None:
-            # Dirichlet lifting: -K_p p_D -> load_p0; +D_p p_D -> load_dp (src_table col 1 is -amp*g')
+            # Dirichlet lifting: -K_p p_D -> load_p0; +D_p p_D -> load_dp (col 1 is -amp*g')
             kp_pd = _apply_uhex_fluid_op_cpu_raw(
                 f_nodes_gll,
                 f_conn,

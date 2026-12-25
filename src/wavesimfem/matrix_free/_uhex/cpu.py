@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import time as pytime
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.matrix_free._uhex.mesh import (
     _apply_uhex_fluid_op_cpu_raw,
     _apply_uhex_solid_op_cpu,
@@ -35,6 +36,7 @@ class UnstructuredHexCPUExecutor3D:
         self.precision = prec
         self.engine_name = "matrix_free_uhex_cpu_3d"
         self.used_cuda_graphs = False
+        self._last_fallbacks: list[str] = []
         _, self._w1, self._D = _gll_1d_m11(model.degree)
 
     def _stage_rhs(
@@ -577,7 +579,7 @@ class UnstructuredHexCPUExecutor3D:
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, u3, v1, v2, v3, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite 3D uhex state at step {step}/{n_steps}"
                         )
                 if log_func is not None and step % rep == 0:
@@ -768,7 +770,7 @@ class UnstructuredHexCPUExecutor3D:
                 lp -= d_diag.astype(dt_t) * xp
             if m.has_f_dir:
                 lp *= m.free_p.astype(dt_t)
-            return lp
+            return cast(np.ndarray, lp)
 
         def _rkl2_half_solid(
             x1: np.ndarray | None, x2: np.ndarray | None, x3: np.ndarray | None
@@ -814,7 +816,7 @@ class UnstructuredHexCPUExecutor3D:
                     + dt_t.type(gamma_t[j] * dt_h) * l0
                 )
                 ym2, ym1 = ym1, yn
-            return ym1
+            return cast("np.ndarray | None", ym1)
 
         def _wave_rhs(
             u1_i: np.ndarray | None,
@@ -1014,7 +1016,7 @@ class UnstructuredHexCPUExecutor3D:
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, u3, v1, v2, v3, p, z):
                     if arr is not None and not np.isfinite(arr).all():
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite 3D uhex RKL2 state at step {step}/{n_steps}"
                         )
 

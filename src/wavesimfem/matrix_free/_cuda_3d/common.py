@@ -27,6 +27,7 @@ from wavesimfem.matrix_free.model_3d import (
     MAX_CONST_REGIONS_3D,
     StructuredWaveModel3D,
 )
+from wavesimfem.numerics import check_grid_index_bounds
 
 _NODAL_THREADS = 256
 _MAX_GRAPH_NODES = DEFAULT_MAX_GRAPH_NODES
@@ -84,7 +85,29 @@ def init_executor(
     executor.engine_name = "matrix_free_cuda_3d"
     executor.cuda_graphs_requested = bool(cuda_graphs)
     executor.used_cuda_graphs = False
+    executor._last_fallbacks = []
     executor._scalar = np.float32 if executor.dtype == np.dtype(np.float32) else np.float64
+
+    ny_cells = int(model.ny_s_cells) + int(model.ny_f_cells)
+    n_elem_3d = int(model.nx) * int(model.nz) * ny_cells
+    s_nodes = int(model.Ny_s) * int(model.Nz) * int(model.Nx)
+    f_nodes = int(model.Ny_f) * int(model.Nz) * int(model.Nx)
+    est_bytes = (18 * (3 * s_nodes + f_nodes) + 6 * n_elem_3d) * int(executor.dtype.itemsize)
+    check_grid_index_bounds(
+        nx=int(model.nx),
+        ny=ny_cells,
+        nz=int(model.nz),
+        degree=int(model.degree),
+        dim=3,
+        n_elements=n_elem_3d,
+        n_dofs=int(model.n_solid_dofs) + int(model.n_fluid_dofs),
+        buffer_bytes=est_bytes,
+        grid_dims=(
+            (s_nodes + _NODAL_THREADS - 1) // _NODAL_THREADS if s_nodes > 0 else 0,
+            (f_nodes + _NODAL_THREADS - 1) // _NODAL_THREADS if f_nodes > 0 else 0,
+        ),
+        context="MatrixFreeCUDAExecutor3D",
+    )
 
     executor._kc, executor._op_blk = sem_gll_3d_block_size(model.degree)
     # Keep module-global __constant__ disabled so concurrent streams never clobber C_REG/CV_REG
@@ -143,12 +166,17 @@ def init_executor(
 def capture_graph(executor: Any, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:
     """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
     _ = cp
+    fallbacks = getattr(executor, "_last_fallbacks", None)
+    if fallbacks is None:
+        fallbacks = []
+        executor._last_fallbacks = fallbacks
     graph = capture_cuda_graph(
         emit_fn,
         max_nodes=_max_graph_nodes_3d(),
         warn_prefix="3D CUDA Graph capture",
         est_nodes=est_nodes,
         warn_on_node_cap=True,
+        fallbacks=fallbacks,
     )
     executor.used_cuda_graphs = graph is not None
     return graph

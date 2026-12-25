@@ -226,7 +226,8 @@ def test_cartesian_decomp_3d_and_cli_config() -> None:
     assert decomps[0].nbr_xm == -1 and decomps[0].nbr_xp == 1 and decomps[0].nbr_zp == 2
     assert decomps[3].nbr_xm == 2 and decomps[3].nbr_xp == -1 and decomps[3].nbr_zm == 1
 
-    # Periodic 2x2 ring -> opposite neighbors wrap onto the same peer (distinct MPI tags prevent collision)
+    # Periodic 2x2 ring -> opposite neighbors wrap onto the same peer
+    # (distinct MPI tags prevent collision)
     d_per = CartesianDecomp3D.build(
         0, 4, 4, 4, 2, periodic_x=True, periodic_z=True, mpi_grid="auto"
     )
@@ -467,7 +468,10 @@ def test_fresh_process_imports_have_no_circular_import() -> None:
         "import wavesimfem.unstructured_ops",
         "import wavesimfem.unstructured_ops_3d",
         "import wavesimfem.vtk_export",
-        "from wavesimfem import SparseWaveOperators, StructuredVTKWriter, node_coordinates, read_vtr_file",
+        (
+            "from wavesimfem import SparseWaveOperators, StructuredVTKWriter, "
+            "node_coordinates, read_vtr_file"
+        ),
     ):
         proc = subprocess.run(
             [sys.executable, "-c", stmt],
@@ -480,7 +484,7 @@ def test_fresh_process_imports_have_no_circular_import() -> None:
 
 
 def test_3d_mpi_multilayer_sensors_auto_observable_and_out_of_region() -> None:
-    """[P0-24] Multi-layer solid & multi-fluid particle_velocity sensors + auto observable + rejection."""
+    """[P0-24] Multi-layer solid & fluid particle_velocity sensors + auto observable + rejection."""
     # 1. Two solid layers with sensors in both layers
     cfg_2s = _coupled_3d_cfg(
         nx=4, nz=4, degree=2, observable="displacement", visco=False, sponge=False, radiation=False
@@ -865,7 +869,8 @@ def test_config_cli_and_solver_routing_regressions(
     with pytest.raises(ValueError, match="UnstructuredHexModel3D"):
         solve_explicit(dummy_uhex, device="cpu", engine="csr", quiet=True)  # type: ignore[arg-type]
 
-    # [P0-06] Inactive-phase periodic rejected on pure solid & pure fluid; valid periodic is idempotent
+    # [P0-06] Inactive-phase periodic rejected on pure solid & pure fluid;
+    # valid periodic is idempotent
     raw_per = load_config(repo_root / "configs" / "11_plate_3d_aluminum_lamb_sh.yaml")
     raw_per["mesh"]["nx"] = 11
     raw_per["acoustic_boundaries"] = {"left": "periodic"}
@@ -1074,3 +1079,269 @@ def test_3d_mpi_gatherv_and_disk_history_store(tmp_path: Path) -> None:
     )
     assert rank_res[1].histories["sensor_data_y"].shape[1] == 0
     _assert_parity(ref, rank_res[0], tol=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# WS5B Part 2 Tests: Error Hierarchy, Finiteness Guard, Overflow & Fallbacks
+# ---------------------------------------------------------------------------
+@pytest.mark.ci
+def test_3d_mpi_stability_bound_error() -> None:
+    """Requesting dt > dt_limit in 3D MPI raises StabilityBoundError."""
+    from wavesimfem.errors import StabilityBoundError, WaveSimFEMError
+    from wavesimfem.matrix_free.mpi_3d import solve_matrix_free_mpi_3d
+
+    cfg = _coupled_3d_cfg(
+        nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    cfg["solver"]["dt"] = 1.0
+    comm0 = LocalMPIComm.create_group(1)[0]
+    with pytest.raises(StabilityBoundError, match="stability limit") as exc_info:
+        solve_matrix_free_mpi_3d(cfg, comm=comm0, mpi_grid=(1, 1), device="cpu", quiet=True)
+    assert isinstance(exc_info.value, WaveSimFEMError)
+    assert isinstance(exc_info.value, ValueError)
+
+
+@pytest.mark.ci
+def test_3d_mpi_midrun_finiteness_guard_stops_early_without_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mid-run and final-step MPI finiteness guards abort all ranks with NonFiniteStateError."""
+    import threading
+
+    from wavesimfem.errors import NonFiniteStateError, WaveSimFEMError
+    from wavesimfem.matrix_free._mpi.executor import MPIMatrixFreeExecutor3D
+    from wavesimfem.matrix_free.mpi_3d import build_local_submodel_3d, solve_matrix_free_mpi_3d
+
+    cfg = _coupled_3d_cfg(
+        nx=4, nz=2, degree=1, observable="displacement", visco=False, sponge=False, radiation=False
+    )
+    resolved = parse_and_resolve_config(custom_cfg=cfg)
+
+    orig_solid_op = MPIMatrixFreeExecutor3D._apply_solid_nondiag_halo
+    calls_per_rank = [0, 0]
+
+    def _inject_nan_rank1(
+        self: MPIMatrixFreeExecutor3D, *args: Any, **kwargs: Any
+    ) -> tuple[Any, Any, Any]:
+        r = self.decomp.rank
+        calls_per_rank[r] += 1
+        r1, r2, r3 = orig_solid_op(self, *args, **kwargs)
+        # Inject NaN ONLY on rank 1 during step 2 (RK4 call #5); rank 0 stays finite
+        if r == 1 and calls_per_rank[r] == 5:
+            r1 = r1.copy()
+            r1[0, 0, 0] = np.nan
+        return r1, r2, r3
+
+    monkeypatch.setattr(MPIMatrixFreeExecutor3D, "_apply_solid_nondiag_halo", _inject_nan_rank1)
+
+    comms = LocalMPIComm.create_group(2)
+    errs: list[BaseException | None] = [None, None]
+
+    def _run_rank(r: int) -> None:
+        try:
+            decomp = CartesianDecomp3D.build(r, 2, 4, 2, 1, mpi_grid=(2, 1))
+            bundle = build_local_submodel_3d(resolved, decomp, comms[r])
+            ex = MPIMatrixFreeExecutor3D(bundle, comms[r], precision="double")
+            ex.run(1e-9, n_steps=40, stride=4, integrator="rk4", report_every=5)
+        except NonFiniteStateError as exc:
+            errs[r] = exc
+        except BaseException as exc:
+            errs[r] = exc
+            comms[r]._abort(exc)
+
+    threads = [threading.Thread(target=_run_rank, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive(), "MPI finiteness guard deadlocked when rank 1 diverged"
+
+    for r in range(2):
+        assert isinstance(errs[r], NonFiniteStateError)
+        assert isinstance(errs[r], WaveSimFEMError)
+        assert isinstance(errs[r], FloatingPointError)
+        assert "step 5/40" in str(errs[r])
+    # Stopped at step 5 (5 steps * 4 RK4 stages = 20 calls), NOT all 40 steps (160 calls)
+    assert calls_per_rank == [20, 20]
+
+    # Final-step check when n_steps is not a multiple of report_every
+    monkeypatch.undo()
+    calls_final = [0]
+
+    def _inject_nan_final(
+        self: MPIMatrixFreeExecutor3D, *args: Any, **kwargs: Any
+    ) -> tuple[Any, Any, Any]:
+        calls_final[0] += 1
+        r1, r2, r3 = orig_solid_op(self, *args, **kwargs)
+        if calls_final[0] == 12:  # step 3 of 3
+            r1 = r1.copy()
+            r1[0, 0, 0] = np.inf
+        return r1, r2, r3
+
+    monkeypatch.setattr(MPIMatrixFreeExecutor3D, "_apply_solid_nondiag_halo", _inject_nan_final)
+    comm1 = LocalMPIComm.create_group(1)[0]
+    bundle1 = build_local_submodel_3d(resolved, CartesianDecomp3D.build(0, 1, 4, 2, 1), comm1)
+    ex1 = MPIMatrixFreeExecutor3D(bundle1, comm1, precision="double")
+    with pytest.raises(NonFiniteStateError, match="step 3/3"):
+        ex1.run(1e-9, n_steps=3, stride=1, integrator="rk4", report_every=10)
+
+    # Post-run finiteness guard in solve_matrix_free_mpi_3d also raises NonFiniteStateError
+    monkeypatch.undo()
+
+    def _nan_run(self: MPIMatrixFreeExecutor3D, *args: Any, **kwargs: Any) -> Any:
+        return (
+            np.array([0.0, 1e-9]),
+            [np.full((2, 6), np.nan)] * 3,
+            np.zeros((2, 2)),
+            0.0,
+        )
+
+    monkeypatch.setattr(MPIMatrixFreeExecutor3D, "run", _nan_run)
+    with pytest.raises(NonFiniteStateError, match="Non-finite histories"):
+        solve_matrix_free_mpi_3d(resolved, comm=comm1, mpi_grid=(1, 1), device="cpu", quiet=True)
+
+
+@pytest.mark.ci
+def test_3d_mpi_error_hierarchy_comm_decomp_and_missing_mpi4py(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """MPIError, _LocalMPIAbortedError, and _MissingDependencyError wiring."""
+    import sys
+
+    from wavesimfem.errors import BackendUnavailableError, MPIError, WaveSimFEMError
+    from wavesimfem.errors import _MissingDependencyError as MissingDepErr
+    from wavesimfem.matrix_free._mpi.comm import (
+        _LocalMPIAbortedError,
+        _MPI4PyWrapper,
+        _wrap_comm,
+    )
+
+    assert issubclass(_LocalMPIAbortedError, MPIError)
+    assert issubclass(_LocalMPIAbortedError, RuntimeError)
+    assert issubclass(_LocalMPIAbortedError, WaveSimFEMError)
+
+    comms = LocalMPIComm.create_group(2)
+    comms[0]._abort(RuntimeError("rank 0 fault"))
+    with pytest.raises(_LocalMPIAbortedError, match="aborted by peer rank") as abort_exc:
+        comms[1].Barrier()
+    assert isinstance(abort_exc.value, MPIError)
+
+    with pytest.raises(MPIError, match="size must be >= 1"):
+        LocalMPIComm.create_group(0)
+
+    comm1 = LocalMPIComm.create_group(1)[0]
+    with pytest.raises(MPIError, match="receive buffer"):
+        comm1.Gatherv(np.ones(2, dtype=np.float64), None, root=0)
+
+    with pytest.raises(MPIError, match="does not match communicator size"):
+        CartesianDecomp3D.build(0, 4, 4, 4, 2, mpi_grid=(2, 1))
+    with pytest.raises(MPIError, match="exceeds mesh element counts"):
+        CartesianDecomp3D.build(0, 4, 2, 2, 2, mpi_grid=(4, 1))
+    with pytest.raises(MPIError, match="Cannot factor"):
+        CartesianDecomp3D.build(0, 5, 4, 4, 2, mpi_grid="auto")
+    with pytest.raises(MPIError, match="out of range"):
+        CartesianDecomp3D.build(2, 2, 4, 4, 2)
+
+    monkeypatch.setitem(sys.modules, "mpi4py", None)
+    with pytest.raises(MissingDepErr, match=r"pip install 'wavesimfem\[mpi\]'") as dep_exc:
+        _wrap_comm(None)
+    assert isinstance(dep_exc.value, BackendUnavailableError)
+    assert isinstance(dep_exc.value, ImportError)
+    assert isinstance(dep_exc.value, WaveSimFEMError)
+
+    with pytest.raises(MissingDepErr, match=r"pip install 'wavesimfem\[mpi\]'"):
+        _MPI4PyWrapper(object())
+
+
+@pytest.mark.ci
+def test_3d_mpi_decomp_grid_index_overflow_guard() -> None:
+    """check_grid_index_bounds rejects overflowing domain/subdomain sizes before allocation."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.matrix_free.mpi_3d import build_local_submodel_3d
+
+    # Global horizontal grid overflow in CartesianDecomp3D.build
+    with pytest.raises(ConfigError, match="int32"):
+        CartesianDecomp3D.build(0, 1, 100_000, 100_000, 2)
+
+    # Local 3D subdomain overflow in build_local_submodel_3d before allocating arrays
+    cfg = _coupled_3d_cfg(
+        nx=2, nz=2, degree=2, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    resolved = parse_and_resolve_config(custom_cfg=cfg)
+    resolved["nx"] = 1_000
+    resolved["nz"] = 1_000
+    resolved["ny_per_region"] = [500, 500]
+    decomp_huge = CartesianDecomp3D.build(0, 1, 1_000, 1_000, 2)
+    comm0 = LocalMPIComm.create_group(1)[0]
+    with pytest.raises(ConfigError, match="int32"):
+        build_local_submodel_3d(resolved, decomp_huge, comm0)
+
+
+@pytest.mark.ci
+def test_3d_mpi_runtime_fallbacks_presence_and_cuda_aware_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """result.runtime['fallbacks'] is always present and records CUDA-aware staging fallback."""
+    import contextlib
+    import sys
+    import types
+
+    import wavesimfem.matrix_free.mpi_3d as mpi_mod
+    from wavesimfem.device import CPU_DEVICE, DeviceInfo
+    from wavesimfem.matrix_free._mpi.comm import _probe_cuda_aware_mpi
+    from wavesimfem.matrix_free._mpi.executor import MPIMatrixFreeExecutor3D
+    from wavesimfem.matrix_free.mpi_3d import solve_matrix_free_mpi_3d
+
+    # 1. Normal CPU solve always exposes runtime["fallbacks"] as an empty list
+    cfg = _coupled_3d_cfg(
+        nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    cfg["solver"]["duration"] = 0.4e-7
+    comm0 = LocalMPIComm.create_group(1)[0]
+    res_cpu = solve_matrix_free_mpi_3d(cfg, comm=comm0, mpi_grid=(1, 1), device="cpu", quiet=True)
+    assert "fallbacks" in res_cpu.runtime
+    assert res_cpu.runtime["fallbacks"] == []
+
+    # 2. Failed CUDA-aware probe records host-staging fallback reason in fallbacks & result.runtime
+    fake_cp = types.ModuleType("cupy")
+    fake_stream = types.SimpleNamespace(synchronize=lambda: None)
+    fake_cp.cuda = types.SimpleNamespace(  # type: ignore[attr-defined]
+        Device=lambda _dev_id: contextlib.nullcontext(),
+        get_current_stream=lambda: fake_stream,
+    )
+    fake_cp.ones = np.ones  # type: ignore[attr-defined]
+    fake_cp.zeros = np.zeros  # type: ignore[attr-defined]
+    fake_cp.asnumpy = np.asarray  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "cupy", fake_cp)
+
+    class _CudaProbeFailComm(LocalMPIComm):
+        cuda_aware = True
+
+        def Irecv(self, buf: Any, source: int, tag: int = 0) -> Any:
+            if tag == 999:
+                raise RuntimeError("UCX device pointer unsupported")
+            return super().Irecv(buf, source=source, tag=tag)
+
+    base0 = LocalMPIComm.create_group(1)[0]
+    fail_comm = _CudaProbeFailComm(0, 1, base0._fabric)
+    fb_direct: list[str] = []
+    assert _probe_cuda_aware_mpi(fail_comm, 0, fallbacks=fb_direct) is False
+    assert len(fb_direct) == 1
+    assert "UCX device pointer unsupported" in fb_direct[0]
+    assert "host-staged" in fb_direct[0]
+
+    # Route executor to CPU while simulating a GPU DeviceInfo so probe fallback runs end-to-end
+    class _CPUShimExecutor(MPIMatrixFreeExecutor3D):
+        def __init__(self, bundle: Any, comm: Any, **kwargs: Any) -> None:
+            kwargs["device"] = CPU_DEVICE
+            super().__init__(bundle, comm, **kwargs)
+
+    monkeypatch.setattr(mpi_mod, "MPIMatrixFreeExecutor3D", _CPUShimExecutor)
+    fake_gpu = DeviceInfo(backend="cupy", device="cuda:0", name="SimulatedGPU")
+    res_fb = solve_matrix_free_mpi_3d(
+        cfg, comm=fail_comm, mpi_grid=(1, 1), cuda_aware="auto", device=fake_gpu, quiet=True
+    )
+    assert res_fb.runtime["cuda_aware_mpi"] is False
+    assert isinstance(res_fb.runtime["fallbacks"], list)
+    assert len(res_fb.runtime["fallbacks"]) == 1
+    assert "host-staged" in res_fb.runtime["fallbacks"][0]

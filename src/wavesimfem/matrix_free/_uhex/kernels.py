@@ -191,7 +191,9 @@ __global__ LAUNCH_BOUNDS_OP void uhex_3d_solid_op(
     if (mode == 1 || mode == 2) {
         const int hv = valid ? (int)cell_visco[cid] : 0;
         const int hsp = valid ? (int)cell_sponge[cid] : 0;
-        const REAL bg = (valid && hsp != 0 && beta_sp != (REAL)0.0) ? (beta_sp * gamma_node[nid]) : (REAL)0.0;
+        const REAL bg = (valid && hsp != 0 && beta_sp != (REAL)0.0)
+            ? (beta_sp * gamma_node[nid])
+            : (REAL)0.0;
         __syncthreads();
         if (valid) {
             sh0[tid] = V1[nid] * inv_m * m0;
@@ -260,7 +262,7 @@ __global__ LAUNCH_BOUNDS_OP void uhex_3d_solid_op(
         }
     }
 
-    // Contract P[comp, ref] with D^T across 3 shared-memory passes (one component at a time -> 3 arrays!)
+    // Contract P[comp, ref] with D^T across 3 shared-memory passes (1 comp/pass -> 3 arrays)
     REAL out0 = (REAL)0.0, out1 = (REAL)0.0, out2 = (REAL)0.0;
     __syncthreads();
     sh0[tid] = p00; sh1[tid] = p01; sh2[tid] = p02;
@@ -497,7 +499,8 @@ __global__ void uhex_3d_solid_accel(
         a2 -= da * V2_in[i];
         a3 -= da * V3_in[i];
     }
-    const REAL sf = src_table[((size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx) * (size_t)src_stride];
+    const size_t s_row_idx = (size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx;
+    const REAL sf = src_table[s_row_idx * (size_t)src_stride];
     if (sf != (REAL)0.0) {
         if (load_u1 != 0) a1 += sf * load_u1[i];
         if (load_u2 != 0) a2 += sf * load_u2[i];
@@ -588,12 +591,14 @@ __global__ void uhex_3d_fluid_accel(
     if (!wave_mode) {
         const REAL dd = rad_diag[i] + alpha_sp * gamma_node[i];
         if (dd != (REAL)0.0) ap -= dd * W_in[i];
-        const size_t s_off = ((size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx) * (size_t)src_stride;
+        const size_t s_row = (size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx;
+        const size_t s_off = s_row * (size_t)src_stride;
         if (load_p0 != 0) ap += src_table[s_off] * load_p0[i];
         if (src_stride > 1 && load_dp != 0) ap += src_table[s_off + 1] * load_dp[i];
     } else {
         if (h0 != 0) ap += h0[i];
-        const size_t s_off = ((size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx) * (size_t)src_stride;
+        const size_t s_row = (size_t)(d_step[0] + step_offset) * 4 + (size_t)stage_idx;
+        const size_t s_off = s_row * (size_t)src_stride;
         if (src_stride >= 2 && load_p0 != 0) ap += src_table[s_off + 1] * load_p0[i];
         if (src_stride >= 3 && load_dp != 0) ap += src_table[s_off + 2] * load_dp[i];
     }

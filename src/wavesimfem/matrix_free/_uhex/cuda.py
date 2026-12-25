@@ -10,6 +10,7 @@ from typing import Any
 import numpy as np
 
 from wavesimfem.device import DeviceInfo, ensure_cuda_dll_directories
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu import graphs as _gpu_graphs
 from wavesimfem.gpu.graphs import (
     check_arrays_finite_gpu,
@@ -69,6 +70,7 @@ class UnstructuredHexCUDAExecutor3D:
         self.precision = prec
         self.cuda_graphs_requested = bool(cuda_graphs)
         self.used_cuda_graphs = False
+        self._last_fallbacks: list[str] = []
         self.engine_name = "matrix_free_uhex_cuda_3d"
         self._kc, self._op_blk = sem_gll_3d_block_size(model.degree)
         self._scalar = np.float32 if self.dtype == np.float32 else np.float64
@@ -96,7 +98,7 @@ class UnstructuredHexCUDAExecutor3D:
 
         with cp.cuda.Device(self.device_id):
             dt = self.dtype
-            # Center coordinates in float64 before casting so FP32 on-the-fly J = dx/dxi avoids cancellation
+            # Center coords in FP64 before casting so FP32 on-the-fly J = dx/dxi avoids loss
             self._d_s_coords = (
                 cp.asarray(model.s_nodes_gll - model.s_nodes_gll.mean(axis=0), dtype=dt)
                 if model.n_solid_nodes
@@ -210,9 +212,10 @@ class UnstructuredHexCUDAExecutor3D:
         """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
         cap = _max_graph_nodes()
         facade_warn = _resolve_uhex_warn()
-        prev_warn = _gpu_graphs.warn
+        graphs_mod: Any = _gpu_graphs
+        prev_warn = graphs_mod.warn
         if facade_warn is not prev_warn:
-            _gpu_graphs.warn = facade_warn
+            graphs_mod.warn = facade_warn
         try:
             if est_nodes > cap or cp is None:
                 graph = _gpu_graphs.capture_cuda_graph(
@@ -221,6 +224,7 @@ class UnstructuredHexCUDAExecutor3D:
                     warn_prefix="3D uhex CUDA Graph capture",
                     est_nodes=est_nodes,
                     warn_on_node_cap=True,
+                    fallbacks=self._last_fallbacks,
                 )
             else:
                 cp.cuda.get_current_stream().synchronize()
@@ -233,10 +237,11 @@ class UnstructuredHexCUDAExecutor3D:
                         stream=cap_stream,
                         est_nodes=est_nodes,
                         warn_on_node_cap=True,
+                        fallbacks=self._last_fallbacks,
                     )
         finally:
             if facade_warn is not prev_warn:
-                _gpu_graphs.warn = prev_warn
+                graphs_mod.warn = prev_warn
         self.used_cuda_graphs = graph is not None
         return graph
 
@@ -1038,6 +1043,7 @@ class UnstructuredHexCUDAExecutor3D:
             rep = report_every if report_every is not None else max(1, n_steps // 10)
             stride_graph = None
             self.used_cuda_graphs = False
+            self._last_fallbacks = []
             can_graph = (
                 self.cuda_graphs_requested
                 and n_steps >= stride
@@ -1126,7 +1132,7 @@ class UnstructuredHexCUDAExecutor3D:
                     while next_rep <= step:
                         next_rep += rep
                     if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w):
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
                         )
                     if log_func is not None:

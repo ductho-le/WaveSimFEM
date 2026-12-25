@@ -9,7 +9,8 @@ from typing import Any
 
 import numpy as np
 
-from wavesimfem.reporting import warn
+from wavesimfem.errors import MPIError, _MissingDependencyError
+from wavesimfem.reporting import logger, warn
 
 # Distinct MPI tags so Px==2 or Pz==2 periodic rings never collide!
 _TAG_XM = 10  # sending left face (ix=0) to nbr_xm -> received as right face (buf_xp)
@@ -24,7 +25,7 @@ _TAG_ZP = 21  # sending front face (iz=-1) to nbr_zp -> received as back face (b
 _MISSING = object()
 
 
-class _LocalMPIAbortedError(RuntimeError):
+class _LocalMPIAbortedError(MPIError):
     """Raised on peer ranks when another rank in ``LocalMPIComm`` aborts the fabric."""
 
 
@@ -151,9 +152,9 @@ class _LocalMPIFabric:
         self._raise_if_aborted()
         try:
             self._barrier.wait()
-        except threading.BrokenBarrierError:
+        except threading.BrokenBarrierError as exc:
             self._raise_if_aborted()
-            raise
+            raise MPIError("LocalMPIComm collective barrier broken unexpectedly") from exc
         self._raise_if_aborted()
         result = list(slots)
         if rank == 0:
@@ -175,7 +176,7 @@ class LocalMPIComm:
     def create_group(cls, size: int) -> list[LocalMPIComm]:
         """Create ``size`` peer :class:`LocalMPIComm` handles sharing one in-memory fabric."""
         if size < 1:
-            raise ValueError(f"MPI group size must be >= 1, got {size}")
+            raise MPIError(f"MPI group size must be >= 1, got {size}")
         fabric = _LocalMPIFabric(size)
         return [cls(r, size, fabric) for r in range(size)]
 
@@ -203,9 +204,9 @@ class LocalMPIComm:
         self._fabric._raise_if_aborted()
         try:
             self._fabric._barrier.wait()
-        except threading.BrokenBarrierError:
+        except threading.BrokenBarrierError as exc:
             self._fabric._raise_if_aborted()
-            raise
+            raise MPIError("LocalMPIComm barrier broken unexpectedly") from exc
 
     def allreduce_sum(self, value: Any) -> Any:
         gathered = self._fabric.collective_exchange(self._rank, value)
@@ -235,7 +236,7 @@ class LocalMPIComm:
         if self._rank != int(root):
             return
         if recvbuf is None:
-            raise ValueError("LocalMPIComm.Gatherv requires a receive buffer on root rank")
+            raise MPIError("LocalMPIComm.Gatherv requires a receive buffer on root rank")
         if isinstance(recvbuf, np.ndarray):
             recv_arr = recvbuf.ravel()
             counts = [len(g) for g in gathered]
@@ -259,18 +260,18 @@ class LocalMPIComm:
                 counts = [int(c) for c in recvbuf[1]]
                 displs = [int(d) for d in recvbuf[2]]
             else:
-                raise ValueError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+                raise MPIError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
         else:
-            raise ValueError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+            raise MPIError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
         if len(counts) != self._size or len(displs) != self._size:
-            raise ValueError(
+            raise MPIError(
                 f"Gatherv counts/displs length mismatch: expected {self._size}, "
                 f"got ({len(counts)}, {len(displs)})"
             )
         for r, arr in enumerate(gathered):
             cnt = counts[r]
             if len(arr) != cnt:
-                raise ValueError(
+                raise MPIError(
                     f"Gatherv rank {r} sendbuf size {len(arr)} does not match count {cnt}"
                 )
             if cnt > 0:
@@ -286,7 +287,13 @@ class _MPI4PyWrapper:
     """Thin adapter normalizing ``mpi4py.MPI.Comm`` to WaveSimFEM's communicator interface."""
 
     def __init__(self, mpi_comm: Any, *, cuda_aware: str | bool = "auto") -> None:
-        from mpi4py import MPI
+        try:
+            from mpi4py import MPI
+        except ImportError as exc:
+            raise _MissingDependencyError(
+                "Multi-GPU MPI execution requires 'mpi4py' (install with "
+                "`pip install 'wavesimfem[mpi]'`) or an explicit LocalMPIComm."
+            ) from exc
 
         self._MPI = MPI
         self._comm = mpi_comm
@@ -321,7 +328,8 @@ class _MPI4PyWrapper:
         return float(self._comm.allreduce(float(value), op=self._MPI.MAX))
 
     def gather(self, value: Any, root: int = 0) -> list[Any] | None:
-        return self._comm.gather(value, root=int(root))
+        res: list[Any] | None = self._comm.gather(value, root=int(root))
+        return res
 
     def Gatherv(self, sendbuf: Any, recvbuf: Any, root: int = 0) -> None:
         """Buffer-based variable-count gather delegating directly to ``mpi4py``."""
@@ -357,8 +365,8 @@ def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
     )
 
 
-def _probe_cuda_aware_mpi(comm: Any, dev_id: int) -> bool:
-    """Probe a 1-element CuPy device Isend/Irecv across all ranks with safe host-staging fallback."""
+def _probe_cuda_aware_mpi(comm: Any, dev_id: int, *, fallbacks: list[str] | None = None) -> bool:
+    """Probe 1-element CuPy device Isend/Irecv across ranks with host-staging fallback."""
     import cupy as cp
 
     rank = int(comm.Get_rank())
@@ -375,16 +383,20 @@ def _probe_cuda_aware_mpi(comm: Any, dev_id: int) -> bool:
             if float(cp.asnumpy(recv_buf)[0]) != 1.0:
                 local_ok = 0
                 err_msg = "device self-send/recv returned mismatched value"
-    except Exception as exc:
+    except Exception as exc:  # CUDA/MPI probe errors vary by driver and MPI stack
         local_ok = 0
         err_msg = str(exc)
     all_ok = int(comm.allreduce_min(float(local_ok))) == 1
-    if not all_ok and rank == 0:
-        warn(
+    if not all_ok:
+        reason = (
             "CUDA-aware MPI probe failed"
             + (f" ({err_msg})" if err_msg else "")
             + "; falling back to host-staged GPU halo exchanges."
         )
+        if fallbacks is not None:
+            fallbacks.append(reason)
+        if rank == 0:
+            warn(reason)
     return all_ok
 
 
@@ -398,20 +410,22 @@ def _detect_local_rank(wcomm: Any) -> int:
     ):
         val = os.environ.get(env_var)
         if val is not None:
-            try:
+            with contextlib.suppress(ValueError):
                 return int(val)
-            except ValueError:
-                pass
     if isinstance(wcomm, _MPI4PyWrapper):
         shared = None
         try:
             shared = wcomm._comm.Split_type(wcomm._MPI.COMM_TYPE_SHARED)
             return int(shared.Get_rank())
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError) as exc:
+            logger.debug(
+                "MPI COMM_TYPE_SHARED local-rank detection unavailable (%s); "
+                "falling back to global rank",
+                exc,
+            )
         finally:
             if shared is not None:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(AttributeError, RuntimeError):
                     shared.Free()
     return int(wcomm.Get_rank())
 
@@ -421,7 +435,7 @@ def _wrap_comm(comm: Any | None, *, cuda_aware: str | bool = "auto") -> Any:
         try:
             from mpi4py import MPI
         except ImportError as exc:
-            raise ImportError(
+            raise _MissingDependencyError(
                 "Multi-GPU MPI execution requires 'mpi4py' (install with "
                 "`pip install 'wavesimfem[mpi]'`) or an explicit LocalMPIComm."
             ) from exc

@@ -1691,3 +1691,186 @@ def test_uhex3d_local_rq_bound_certified_and_tight() -> None:
             assert b_sp["stiffness_fluid"] >= lam_sp_p
             assert b_sp["stiffness_solid"] / lam_sp_s < 3.5
             assert b_sp["stiffness_fluid"] / lam_sp_p < 1.5
+
+
+def test_uhex3d_ws5_errors_overflow_and_fallbacks() -> None:
+    """Verify WS5.1/5.2/5.5 error hierarchy, overflow guards, and runtime['fallbacks'] on uhex3d."""
+    from types import SimpleNamespace
+
+    from wavesimfem.errors import (
+        ConfigError,
+        MeshError,
+        NonFiniteStateError,
+        StabilityBoundError,
+        WaveSimFEMError,
+    )
+    from wavesimfem.matrix_free._uhex.mesh import _match_quad_face_orientation
+    from wavesimfem.matrix_free._uhex.model import build_unstructured_hex_model_3d
+    from wavesimfem.matrix_free._uhex.runner import solve_unstructured_hex_3d
+
+    raw = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    m = build_problem(cfg)
+    assert isinstance(m, UnstructuredHexModel3D)
+    bounds = unstructured_hex3d_bounds(m)
+
+    # 1. StabilityBoundError on dt > dt_limit
+    raw_bad_dt = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
+    raw_bad_dt["solver"]["dt"] = 2.0 * bounds["dt_limit"]
+    m_bad_dt = build_problem(parse_and_resolve_config(custom_cfg=raw_bad_dt))
+    assert isinstance(m_bad_dt, UnstructuredHexModel3D)
+    with pytest.raises(StabilityBoundError) as exc_dt:
+        solve_unstructured_hex_3d(m_bad_dt, device="cpu", quiet=True)
+    assert isinstance(exc_dt.value, WaveSimFEMError)
+
+    # 2. NonFiniteStateError on CPU (both RK4 and RKL2-split)
+    exe = UnstructuredHexCPUExecutor3D(m, precision="double")
+    bad_p = np.full(m.n_fluid_nodes, np.nan, dtype=np.float64)
+    dt_ok = 0.25 * bounds["dt_limit"]
+    for integ in ("rk4", "rkl2_split"):
+        with pytest.raises(NonFiniteStateError) as exc_nf:
+            exe.run(dt_ok, 2, 1, integrator=integ, initial_p=bad_p, record_energy=False)
+        assert isinstance(exc_nf.value, WaveSimFEMError)
+
+    # 3. MeshError on nonconforming face orientation and inverted/non-hex meshes
+    with pytest.raises(MeshError) as exc_face:
+        _match_quad_face_orientation(
+            np.zeros((4, 3)),
+            np.array([[0, 1], [2, 3]]),
+            np.zeros((4, 3)),
+            np.array([[0, 1], [2, 99]]),
+        )
+    assert isinstance(exc_face.value, (WaveSimFEMError, ValueError))
+
+    fake_tet = SimpleNamespace(dim=3, cell_type="tet4", degree=1, n_cells=1, nodes=np.zeros((4, 3)))
+    with pytest.raises(MeshError):
+        build_unstructured_hex_model_3d(cfg, m.summary, m.spec, fake_tet)  # type: ignore[arg-type]
+
+    # 4. WS5.5 check_grid_index_bounds overflow rejection before allocation
+    class _HugeNodes:
+        def __len__(self) -> int:
+            return 10**9
+
+    fake_huge = SimpleNamespace(
+        dim=3,
+        cell_type="hex8",
+        degree=1,
+        n_cells=10**9,
+        nodes=_HugeNodes(),
+    )
+    with pytest.raises(ConfigError) as exc_ov:
+        build_unstructured_hex_model_3d(cfg, m.summary, m.spec, fake_huge)  # type: ignore[arg-type]
+    assert isinstance(exc_ov.value, WaveSimFEMError)
+
+    # 5. runtime['fallbacks'] always exposed as list[str]
+    res = solve_unstructured_hex_3d(m, device="cpu", quiet=True)
+    assert res.runtime["fallbacks"] == []
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex3d_cuda_ws5_nonfinite_overflow_and_graph_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify WS5 NonFiniteStateError, overflow guard, and runtime['fallbacks'] on 3D CUDA."""
+    from types import SimpleNamespace
+
+    import wavesimfem.matrix_free.unstructured_hex3d as uhex_facade
+    from wavesimfem.errors import ConfigError, NonFiniteStateError, WaveSimFEMError
+    from wavesimfem.matrix_free._cuda_3d.common import init_executor
+    from wavesimfem.matrix_free._uhex.runner import solve_unstructured_hex_3d
+
+    dev = select_device("cuda")
+
+    # 1. WS5.5 host-side overflow guard in _cuda_3d/common.py before device allocation
+    huge_model = SimpleNamespace(
+        periodic_x=False,
+        periodic_z=False,
+        nx=2000,
+        nz=2000,
+        ny_s_cells=2000,
+        ny_f_cells=0,
+        Nx=2001,
+        Nz=2001,
+        Ny_s=2001,
+        Ny_f=0,
+        degree=1,
+        n_solid_dofs=3 * 2001**3,
+        n_fluid_dofs=0,
+    )
+    with pytest.raises(ConfigError) as exc_ov:
+        init_executor(SimpleNamespace(), huge_model, dev, precision="double")  # type: ignore[arg-type]
+    assert isinstance(exc_ov.value, WaveSimFEMError)
+
+    # 2. CUDA Graph fallback recorded into result.runtime['fallbacks']
+    raw = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
+    raw["solver"]["duration"] = 1.0e-4
+    m = build_problem(parse_and_resolve_config(custom_cfg=raw))
+    assert isinstance(m, UnstructuredHexModel3D)
+    monkeypatch.setattr(uhex_facade, "_MAX_GRAPH_NODES", 1)
+    res = solve_unstructured_hex_3d(m, device=dev, quiet=True)
+    assert res.runtime["cuda_graphs"] is False
+    assert len(res.runtime["fallbacks"]) >= 1
+    assert "falling back" in res.runtime["fallbacks"][0].lower()
+
+    # 3. NonFiniteStateError on CUDA uhex3d
+    exe = UnstructuredHexCUDAExecutor3D(m, dev, precision="double", cuda_graphs=False)
+    dt_ok = 0.25 * unstructured_hex3d_bounds(m)["dt_limit"]
+    bad_p = np.full(m.n_fluid_nodes, np.nan, dtype=np.float64)
+    with pytest.raises(NonFiniteStateError) as exc_nf:
+        exe.run(dt_ok, 2, 1, integrator="rk4", initial_p=bad_p, record_energy=False)
+    assert isinstance(exc_nf.value, WaveSimFEMError)
+
+    # 4. Structured 3D CUDA (_cuda_3d) NonFiniteStateError & runtime['fallbacks']
+    import wavesimfem.matrix_free.cuda_3d as cuda_3d_facade
+    from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
+    from wavesimfem.matrix_free.runner import solve_matrix_free
+
+    raw_s3 = {
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.04,
+            "absorb_length": 0.0,
+            "sensing_width": 0.04,
+            "absorb_width": 0.0,
+        },
+        "mesh": {"nx": 2, "nz": 2, "ny_per_region": [2], "degree": 1, "quadrature": "gll"},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "fluid",
+                "thickness": 0.02,
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c_fluid": 1500.0,
+            },
+        },
+        "excitation": {
+            "source_kind": "acoustic_normal_acceleration",
+            "source_type": "ricker",
+            "f_center": 1.0e5,
+            "source_amplitude": 1.0,
+            "source_x": 0.02,
+            "source_z": 0.02,
+            "excitation_width": 0.01,
+        },
+        "sensors": {"observable": "pressure", "region": "fluid", "points": [[0.02, 0.01, 0.02]]},
+        "solver": {
+            "type": "explicit",
+            "engine": "matrix_free",
+            "CFL": 0.5,
+            "duration": 2.0e-6,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m_s3 = build_problem(parse_and_resolve_config(custom_cfg=raw_s3))
+    monkeypatch.setattr(cuda_3d_facade, "_MAX_GRAPH_NODES", 1)
+    res_s3 = solve_matrix_free(m_s3, device=dev, quiet=True)
+    assert res_s3.runtime["cuda_graphs"] is False
+    assert len(res_s3.runtime["fallbacks"]) >= 1
+    exe_s3 = MatrixFreeCUDAExecutor3D(m_s3, dev, precision="double", cuda_graphs=False)
+    bad_p3 = np.full((m_s3.Ny_f, m_s3.Nz, m_s3.Nx), np.nan, dtype=np.float64)
+    for integ in ("rk4", "central_diff"):
+        with pytest.raises(NonFiniteStateError) as exc_s3:
+            exe_s3.run(res_s3.dt, 2, 1, integrator=integ, initial_p=bad_p3, record_energy=False)
+        assert isinstance(exc_s3.value, WaveSimFEMError)

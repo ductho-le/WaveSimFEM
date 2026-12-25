@@ -43,6 +43,12 @@ from wavesimfem.config import (
     parse_and_resolve_config,
 )
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, ensure_cuda_dll_directories, select_device
+from wavesimfem.errors import (
+    ConfigError,
+    MPIError,
+    NonFiniteStateError,
+    StabilityBoundError,
+)
 from wavesimfem.materials import (
     compute_mesh_layout,
     sampled_time_grid,
@@ -68,6 +74,9 @@ from wavesimfem.matrix_free._mpi.comm import (
 )
 from wavesimfem.matrix_free._mpi.comm import (
     _detect_local_rank as _detect_local_rank,
+)
+from wavesimfem.matrix_free._mpi.comm import (
+    _LocalMPIAbortedError as _LocalMPIAbortedError,
 )
 from wavesimfem.matrix_free._mpi.comm import (
     _LocalMPIFabric as _LocalMPIFabric,
@@ -126,7 +135,7 @@ from wavesimfem.numerics import (
     rkl2_stage_count,
     strang_split_dt_limit,
 )
-from wavesimfem.reporting import log
+from wavesimfem.reporting import log, logger
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
 
@@ -156,12 +165,14 @@ def solve_matrix_free_mpi_3d(
     vtk_writer: ParallelStructuredVTKWriter | None = None,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Solve a structured 3D model across ``P = Px * Pz`` MPI ranks (CPU or multi-GPU)."""
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    cfg_dict = (
+        dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
+    )
     integrator = str(cfg_dict.get("integrator", "rk4")).lower().strip().replace("-", "_")
     if integrator not in ("rk4", "rkl2_split"):
-        raise ValueError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
+        raise ConfigError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
     if normalize_subcycling(cfg_dict.get("subcycling", "off")) != "off":
-        raise ValueError(
+        raise ConfigError(
             "solver.subcycling is not supported with 3D MPI execution (--mpi); "
             "set solver.subcycling='off'."
         )
@@ -186,11 +197,11 @@ def solve_matrix_free_mpi_3d(
         has_acoustic and abcs.get("back") == "periodic"
     )
     if periodic_x and (int(layout.nx) < 2 or int(layout.nx) % 2 != 0):
-        raise ValueError(
+        raise ConfigError(
             f"Periodic x-axis requires an even element count mesh.nx >= 2 (got {int(layout.nx)})"
         )
     if periodic_z and (int(layout.nz) < 2 or int(layout.nz) % 2 != 0):
-        raise ValueError(
+        raise ConfigError(
             f"Periodic z-axis requires an even element count mesh.nz >= 2 (got {int(layout.nz)})"
         )
     decomp = CartesianDecomp3D.build(
@@ -218,7 +229,8 @@ def solve_matrix_free_mpi_3d(
                 import cupy as cp
 
                 n_gpus = int(cp.cuda.runtime.getDeviceCount())
-            except Exception:
+            except (ImportError, RuntimeError) as exc:
+                logger.debug("CUDA device count probe unavailable in MPI rank %d: %s", rank, exc)
                 n_gpus = 0
             if n_gpus > 0:
                 gid = local_rank % n_gpus
@@ -240,7 +252,7 @@ def solve_matrix_free_mpi_3d(
         if step_bound == "certified"
         else matrix_free_gershgorin_bounds_3d(m)
     )
-    # Take exact global maximum spectral bounds across all ranks so dt_limit & RKL2 stages match 1-rank bit-for-bit
+    # Exact global max spectral bounds across ranks so dt_limit & RKL2 match 1-rank bit-for-bit
     bk_glob = wcomm.allreduce_max(loc_bounds["stiffness"])
     bd_glob = wcomm.allreduce_max(loc_bounds["damping"])
     bds_glob = wcomm.allreduce_max(loc_bounds["damping_solid"])
@@ -254,7 +266,7 @@ def solve_matrix_free_mpi_3d(
 
     requested_dt = float(cfg_dict["dt"] or float(cfg_dict["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
-        raise ValueError(
+        raise StabilityBoundError(
             f"Requested dt={requested_dt:g} exceeds 3D MPI stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg_dict, layout, requested_dt)
@@ -269,11 +281,16 @@ def solve_matrix_free_mpi_3d(
         else 0
     )
 
+    fallbacks: list[str] = []
     ca_active = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
     ca_is_auto = ca_opt is None or (isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto")
     if ca_active and ca_is_auto:
         dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
-        ca_active = _probe_cuda_aware_mpi(wcomm, dev_id)
+        ca_active = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks)
+        if not ca_active and not fallbacks:
+            fallbacks.append(
+                "CUDA-aware MPI probe failed; falling back to host-staged GPU halo exchanges."
+            )
     executor = MPIMatrixFreeExecutor3D(
         bundle, wcomm, device=dev, precision=precision, cuda_aware=ca_active
     )
@@ -312,7 +329,7 @@ def solve_matrix_free_mpi_3d(
         else 0.0
     )
     if not bool(wcomm.bcast(wcomm.allreduce_min(local_finite) >= 1.0, root=0)):
-        raise FloatingPointError("Non-finite histories in 3D MPI matrix-free simulation")
+        raise NonFiniteStateError("Non-finite histories in 3D MPI matrix-free simulation")
 
     runtime: dict[str, Any] = {
         "integrator": "RKL2-split" if integrator == "rkl2_split" else "RK4",
@@ -324,6 +341,7 @@ def solve_matrix_free_mpi_3d(
         "mpi_ranks": size,
         "mpi_grid": [decomp.px, decomp.pz],
         "cuda_aware_mpi": ca_active,
+        "fallbacks": list(fallbacks),
         "stiffness_bound": bk_glob,
         "damping_bound": bd_glob,
         "dt_limit": dt_limit,
@@ -353,7 +371,8 @@ def solve_matrix_free_mpi_3d(
         coupling_bound=bc_glob if m.field_layout else None,
     )
     if rank == 0:
-        res._mpi_model_meta = SimpleNamespace(  # type: ignore[attr-defined]
+        res_any: Any = res
+        res_any._mpi_model_meta = SimpleNamespace(
             cfg=cfg_dict,
             summary=summary,
             layout=layout,
@@ -385,9 +404,11 @@ def run_local_mpi_3d(
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Execute a genuine multi-rank 3D MPI solve in-process via :class:`LocalMPIComm` threads."""
     px, pz = int(mpi_grid[0]), int(mpi_grid[1])
+    if px < 1 or pz < 1:
+        raise MPIError(f"mpi_grid dimensions must be >= 1, got ({px}, {pz})")
     size = px * pz
     comms = LocalMPIComm.create_group(size)
-    results: list[Any] = [None] * size
+    results: list[MatrixFreeSolveResult | MatrixFreeAcousticResult | None] = [None] * size
     errors: list[BaseException | None] = [None] * size
 
     def _worker(r: int) -> None:
@@ -400,7 +421,9 @@ def run_local_mpi_3d(
                 history_store=history_store if r == 0 else None,
                 quiet=quiet or (r != 0),
             )
-        except BaseException as exc:  # pragma: no cover - surfaced on main thread
+        except (
+            BaseException
+        ) as exc:  # pragma: no cover - capture worker fault, abort peers, rethrow
             errors[r] = exc
             comms[r]._abort(exc)
 
@@ -416,5 +439,6 @@ def run_local_mpi_3d(
     for err in errors:
         if err is not None:
             raise err
-    assert results[0] is not None
+    if results[0] is None:
+        raise MPIError("Local MPI rank 0 completed without producing a result")
     return results[0]

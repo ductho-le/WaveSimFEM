@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from wavesimfem.errors import ConfigError
 from wavesimfem.materials import _gll_1d
 from wavesimfem.reporting import warn
 
@@ -89,7 +90,10 @@ class ParallelStructuredVTKWriter:
         if self.decomp.local_periodic_x:
             xc = np.concatenate([xc, [float(self.model.layout.plate_length)]])
         if self.decomp.local_periodic_z:
-            zc = np.concatenate([zc, [float(self.model.layout.plate_width)]])
+            plate_width = self.model.layout.plate_width
+            if plate_width is None:
+                raise ConfigError("3D mesh layout requires plate_width for periodic z VTK export")
+            zc = np.concatenate([zc, [float(plate_width)]])
         return xc, zc
 
     def _write_pvtr_master(

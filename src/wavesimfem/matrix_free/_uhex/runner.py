@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import time as pytime
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -14,6 +14,7 @@ from wavesimfem._publishing import (
     package_solve_result,
 )
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free._uhex.cpu import UnstructuredHexCPUExecutor3D
 from wavesimfem.matrix_free._uhex.cuda import UnstructuredHexCUDAExecutor3D
@@ -61,10 +62,10 @@ def solve_unstructured_hex_3d(
     )
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
-        raise ValueError(
+        raise StabilityBoundError(
             f"Requested dt={requested_dt:g} exceeds curved-hex stability limit {dt_limit:g}"
         )
-    dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
+    dt_val, n_steps, stride = sampled_time_grid(cfg, cast(Any, model.layout), requested_dt)
     s_solid = (
         rkl2_stage_count(dt_val, bounds["damping_solid"])
         if (integrator == "rkl2_split" and model.solid_has_damping)
@@ -86,10 +87,13 @@ def solve_unstructured_hex_3d(
     setup_seconds = pytime.perf_counter() - t_setup
 
     if not quiet:
+        n_sc = len(model.s_color_cells)
+        n_fc = len(model.f_color_cells)
         log(
-            f"  Curved 3D Matrix-Free Hex (Q{model.degree}, {len(model.s_color_cells)}s/{len(model.f_color_cells)}f colors): "
+            f"  Curved 3D Matrix-Free Hex (Q{model.degree}, {n_sc}s/{n_fc}f colors): "
             f"{model.n_solid_dofs} solid + {model.n_fluid_dofs} fluid DOFs; "
-            f"dt={fmt_time(dt_val)} (limit={fmt_time(dt_limit)}), {n_steps} steps on {dev.summary()}"
+            f"dt={fmt_time(dt_val)} (limit={fmt_time(dt_limit)}), "
+            f"{n_steps} steps on {dev.summary()}"
         )
 
     save_every = max(1, n_steps // int(cfg["target_snapshots"]))
@@ -117,7 +121,7 @@ def solve_unstructured_hex_3d(
         )
 
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
-        raise FloatingPointError("Non-finite histories in curved 3D matrix-free hex simulation")
+        raise NonFiniteStateError("Non-finite histories in curved 3D matrix-free hex simulation")
 
     runtime: dict[str, Any] = {
         "integrator": "RKL2-split" if integrator == "rkl2_split" else "RK4",
@@ -127,6 +131,7 @@ def solve_unstructured_hex_3d(
         "quadrature": "gll",
         "cell_type": model.mesh.cell_type,
         "cuda_graphs": bool(executor.used_cuda_graphs),
+        "fallbacks": list(getattr(executor, "_last_fallbacks", ())),
         "n_solid_colors": len(model.s_color_cells),
         "n_fluid_colors": len(model.f_color_cells),
         "stiffness_bound": float(bounds["stiffness"]),

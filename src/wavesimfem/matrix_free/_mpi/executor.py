@@ -9,6 +9,8 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, ensure_cuda_dll_directories
+from wavesimfem.errors import ConfigError, NonFiniteStateError
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 from wavesimfem.matrix_free._mpi.halo import _halo_exchange_add_gpu, _halo_exchange_add_host
 from wavesimfem.matrix_free.cuda import _synced_stream
 from wavesimfem.matrix_free.kernels._sem_gll_3d import (
@@ -56,7 +58,7 @@ class MPIMatrixFreeExecutor3D:
         self.engine_name = "matrix_free_mpi_cuda_3d" if self.is_gpu else "matrix_free_mpi_cpu_3d"
 
         m = self.model
-        self._inv_ms = (
+        self._inv_ms: np.ndarray | None = (
             (
                 m.inv_sqrt_wy_s[:, None, None]
                 * m.inv_sqrt_wz[None, :, None]
@@ -65,7 +67,7 @@ class MPIMatrixFreeExecutor3D:
             if m.Ny_s > 0
             else None
         )
-        self._inv_mp = (
+        self._inv_mp: np.ndarray | None = (
             (
                 m.inv_sqrt_wy_p[:, None, None]
                 * m.inv_sqrt_wz[None, :, None]
@@ -74,6 +76,8 @@ class MPIMatrixFreeExecutor3D:
             if m.Ny_f > 0
             else None
         )
+        self._s_mask: np.ndarray | None
+        self._s_g_tot: np.ndarray | None
         if m.Ny_s > 0:
             self._s_mask = np.stack(
                 [
@@ -90,8 +94,11 @@ class MPIMatrixFreeExecutor3D:
                 m.s_gy_node[:, None, None] + m.gz_node[None, :, None] + m.gx_node[None, None, :]
             ).astype(self.dtype)
         else:
-            self._s_mask = self._s_g_tot = None
+            self._s_mask = None
+            self._s_g_tot = None
 
+        self._f_mask: np.ndarray | None
+        self._f_d_diag: np.ndarray | None
         if m.Ny_f > 0:
             self._f_mask = m.free_p_mask.astype(self.dtype)
             d_diag = np.zeros((m.Ny_f, m.Nz, m.Nx), dtype=np.float64)
@@ -112,7 +119,8 @@ class MPIMatrixFreeExecutor3D:
                     d_diag[:, -1, :] += m.rad_front_diag[:, None]
             self._f_d_diag = d_diag.astype(self.dtype) if np.any(d_diag != 0.0) else None
         else:
-            self._f_mask = self._f_d_diag = None
+            self._f_mask = None
+            self._f_d_diag = None
 
         if self.is_gpu:
             self._init_gpu()
@@ -215,6 +223,7 @@ class MPIMatrixFreeExecutor3D:
         dt = self.dtype
         xp = self._xp()
         if not self.is_gpu:
+            assert self._inv_ms is not None and self._s_mask is not None
             inv_s = self._inv_ms.astype(np.float64)
             m0 = self._s_mask[0].astype(np.float64) if m.has_s_dir else None
             m1 = self._s_mask[1].astype(np.float64) if m.has_s_dir else None
@@ -358,6 +367,7 @@ class MPIMatrixFreeExecutor3D:
         dt = self.dtype
         xp = self._xp()
         if not self.is_gpu:
+            assert self._inv_mp is not None and self._f_mask is not None
             inv_p = self._inv_mp.astype(np.float64)
             fm = self._f_mask.astype(np.float64) if m.has_f_dir else None
             rp = np.zeros((m.Ny_f, m.Nz, m.Nx), dtype=np.float64)
@@ -443,8 +453,20 @@ class MPIMatrixFreeExecutor3D:
         if self.is_gpu:
             import cupy as cp
 
-            return cp.asnumpy(arr)
+            return np.asarray(cp.asnumpy(arr))
         return np.asarray(arr)
+
+    def _check_state_finite(self, *arrays: Any) -> bool:
+        """Check local state finiteness (GPU or CPU) and reduce globally via ``allreduce_min``."""
+        if self.is_gpu:
+            local_ok = check_arrays_finite_gpu(*arrays)
+        else:
+            local_ok = all(
+                bool(np.isfinite(arr).all())
+                for arr in arrays
+                if arr is not None and getattr(arr, "size", 0) > 0
+            )
+        return float(self.comm.allreduce_min(1.0 if local_ok else 0.0)) >= 1.0
 
     def _sample_local_sensors(
         self,
@@ -470,8 +492,8 @@ class MPIMatrixFreeExecutor3D:
             f1 = self._to_host(u1 if m.observable == "displacement" else v1)
             f2 = self._to_host(u2 if m.observable == "displacement" else v2)
             f3 = self._to_host(u3 if m.observable == "displacement" else v3)
-            assert f1 is not None and f2 is not None and f3 is not None
             inv_s = self._inv_ms
+            assert f1 is not None and f2 is not None and f3 is not None and inv_s is not None
             o1, o2, o3 = np.empty(n_s, dtype=dt), np.empty(n_s, dtype=dt), np.empty(n_s, dtype=dt)
             for k in range(n_s):
                 yi = m.sens_ybase[k] + np.arange(p1)
@@ -486,8 +508,8 @@ class MPIMatrixFreeExecutor3D:
 
         if m.observable == "pressure":
             pf = self._to_host(p)
-            assert pf is not None
             inv_p = self._inv_mp
+            assert pf is not None and inv_p is not None
             out = np.empty(n_s, dtype=dt)
             for k in range(n_s):
                 yi = m.sens_ybase[k] + np.arange(p1)
@@ -501,9 +523,9 @@ class MPIMatrixFreeExecutor3D:
             return [out]
 
         pif = self._to_host(p_int)
-        assert pif is not None
-        assert m.sens_dwx is not None and m.sens_dwy is not None and m.sens_dwz is not None
         inv_p = self._inv_mp
+        assert pif is not None and inv_p is not None
+        assert m.sens_dwx is not None and m.sens_dwy is not None and m.sens_dwz is not None
         vx, vy, vz = np.empty(n_s, dtype=dt), np.empty(n_s, dtype=dt), np.empty(n_s, dtype=dt)
         for k in range(n_s):
             yi = m.sens_ybase[k] + np.arange(p1)
@@ -528,8 +550,11 @@ class MPIMatrixFreeExecutor3D:
         m = self.model
         if m.Ny_f == 0 or p is None or p_int is None:
             return np.zeros(2, dtype=np.float64)
-        p_h = self._to_host(p).astype(np.float64)
-        I_h = self._to_host(p_int).astype(np.float64)
+        p_host = self._to_host(p)
+        I_host = self._to_host(p_int)
+        assert p_host is not None and I_host is not None
+        p_h = p_host.astype(np.float64)
+        I_h = I_host.astype(np.float64)
         inv_p = (
             m.inv_sqrt_wy_p[:, None, None]
             * m.inv_sqrt_wz[None, :, None]
@@ -570,18 +595,23 @@ class MPIMatrixFreeExecutor3D:
         m = self.model
         inv_s = self._inv_ms
         inv_p = self._inv_mp
-        u1_p = (self._to_host(u1) * inv_s) if u1 is not None else None
-        u2_p = (self._to_host(u2) * inv_s) if u2 is not None else None
-        u3_p = (self._to_host(u3) * inv_s) if u3 is not None else None
-        v1_p = (self._to_host(v1) * inv_s) if v1 is not None else None
-        v2_p = (self._to_host(v2) * inv_s) if v2 is not None else None
-        v3_p = (self._to_host(v3) * inv_s) if v3 is not None else None
-        if p is not None:
-            p_p = self._to_host(p) * inv_p
-            if m.pres_field is not None and gk != 0.0:
-                p_p = p_p + gk * m.pres_field
-        else:
-            p_p = None
+
+        def _phys(arr: Any | None, scale: np.ndarray | None) -> np.ndarray | None:
+            if arr is None:
+                return None
+            host = self._to_host(arr)
+            assert host is not None and scale is not None
+            return np.asarray(host * scale)
+
+        u1_p = _phys(u1, inv_s)
+        u2_p = _phys(u2, inv_s)
+        u3_p = _phys(u3, inv_s)
+        v1_p = _phys(v1, inv_s)
+        v2_p = _phys(v2, inv_s)
+        v3_p = _phys(v3, inv_s)
+        p_p = _phys(p, inv_p)
+        if p_p is not None and m.pres_field is not None and gk != 0.0:
+            p_p = p_p + gk * m.pres_field
         vtk_writer.write_step(
             step, step * dt, u1=u1_p, u2=u2_p, u3=u3_p, v1=v1_p, v2=v2_p, v3=v3_p, p=p_p
         )
@@ -599,9 +629,10 @@ class MPIMatrixFreeExecutor3D:
         save_every: int = 1,
         s_solid: int = 0,
         s_fluid: int = 0,
+        report_every: int | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
         if integrator not in ("rk4", "rkl2_split"):
-            raise ValueError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
+            raise ConfigError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
         m = self.model
         xp = self._xp()
         dt_t = self.dtype
@@ -671,6 +702,7 @@ class MPIMatrixFreeExecutor3D:
             p_int = (xp.zeros_like(p) if not is_rkl2 else w) if p is not None else None
 
             def _damp_solid(x1: Any, x2: Any, x3: Any) -> tuple[Any, Any, Any]:
+                assert inv_ms is not None
                 r1, r2, r3 = self._apply_solid_nondiag_halo(
                     None, None, None, x1, x2, x3, include_k=False, include_d=True
                 )
@@ -678,22 +710,26 @@ class MPIMatrixFreeExecutor3D:
                 l2 = -r2 * inv_ms
                 l3 = -r3 * inv_ms
                 if m.alpha_sp > 0.0:
+                    assert s_gtot is not None
                     da = sc(m.alpha_sp) * s_gtot
                     l1 -= da * x1
                     l2 -= da * x2
                     l3 -= da * x3
                 if m.has_s_dir:
+                    assert s_mask is not None
                     l1 *= s_mask[0]
                     l2 *= s_mask[1]
                     l3 *= s_mask[2]
                 return l1, l2, l3
 
             def _damp_fluid(xp_in: Any) -> Any:
+                assert inv_mp is not None
                 rp = self._apply_fluid_nondiag_halo(None, xp_in, include_k=False, include_d=True)
                 lp = -rp * inv_mp
                 if f_ddiag is not None:
                     lp -= f_ddiag * xp_in
                 if m.has_f_dir:
+                    assert f_mask is not None
                     lp *= f_mask
                 return lp
 
@@ -753,6 +789,7 @@ class MPIMatrixFreeExecutor3D:
             ) -> tuple[Any | None, Any | None, Any | None, Any | None]:
                 a1 = a2 = a3 = ap = None
                 if m.Ny_s > 0:
+                    assert inv_ms is not None
                     r1, r2, r3 = self._apply_solid_nondiag_halo(
                         u1i, u2i, u3i, v1i, v2i, v3i, include_k=True, include_d=(not is_rkl2)
                     )
@@ -760,6 +797,12 @@ class MPIMatrixFreeExecutor3D:
                     a2 = -r2 * inv_ms
                     a3 = -r3 * inv_ms
                     if (not is_rkl2) and m.alpha_sp > 0.0:
+                        assert (
+                            s_gtot is not None
+                            and v1i is not None
+                            and v2i is not None
+                            and v3i is not None
+                        )
                         da = sc(m.alpha_sp) * s_gtot
                         a1 -= da * v1i
                         a2 -= da * v2i
@@ -776,11 +819,13 @@ class MPIMatrixFreeExecutor3D:
                         if lu3 is not None:
                             a3 += sf * lu3
                     if m.has_s_dir:
+                        assert s_mask is not None
                         a1 *= s_mask[0]
                         a2 *= s_mask[1]
                         a3 *= s_mask[2]
 
                 if m.Ny_f > 0:
+                    assert inv_mp is not None
                     rp = self._apply_fluid_nondiag_halo(
                         wi if is_rkl2 else pi,
                         None if is_rkl2 else wi,
@@ -789,6 +834,7 @@ class MPIMatrixFreeExecutor3D:
                     )
                     ap = -rp * inv_mp
                     if (not is_rkl2) and f_ddiag is not None:
+                        assert wi is not None
                         ap -= f_ddiag * wi
                     if m.n_ifaces > 0:
                         s_src = v2i if is_rkl2 else a2
@@ -809,6 +855,7 @@ class MPIMatrixFreeExecutor3D:
                         if len(s_row) >= 3 and ldp is not None and s_row[2] != 0.0:
                             ap += sc(s_row[2]) * ldp
                     if m.has_f_dir:
+                        assert f_mask is not None
                         ap *= f_mask
                 return a1, a2, a3, ap
 
@@ -827,6 +874,7 @@ class MPIMatrixFreeExecutor3D:
             dt6 = sc(dt / 6.0)
             two = sc(2.0)
             save_every_use = max(1, int(save_every))
+            rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
 
             self.comm.Barrier()
             t_loop = pytime.perf_counter()
@@ -839,6 +887,17 @@ class MPIMatrixFreeExecutor3D:
                 # 4-stage RK4 (standard or Proposition 2 wave-RK4)
                 a1_1, a2_1, a3_1, ap_1 = _stage_rhs(u1, u2, u3, v1, v2, v3, p, w, st[0])
                 if m.Ny_s > 0:
+                    assert (
+                        u1 is not None
+                        and u2 is not None
+                        and u3 is not None
+                        and v1 is not None
+                        and v2 is not None
+                        and v3 is not None
+                        and a1_1 is not None
+                        and a2_1 is not None
+                        and a3_1 is not None
+                    )
                     au1, au2, au3 = v1.copy(), v2.copy(), v3.copy()
                     av1, av2, av3 = a1_1.copy(), a2_1.copy(), a3_1.copy()
                     tu1, tu2, tu3 = u1 + half_dt * v1, u2 + half_dt * v2, u3 + half_dt * v3
@@ -846,6 +905,7 @@ class MPIMatrixFreeExecutor3D:
                 else:
                     tu1 = tu2 = tu3 = tv1 = tv2 = tv3 = None
                 if m.Ny_f > 0:
+                    assert p is not None and w is not None and ap_1 is not None
                     if not is_rkl2:
                         acc_p, acc_w, acc_I = w.copy(), ap_1.copy(), p.copy()
                         tp, tw = p + half_dt * w, w + half_dt * ap_1
@@ -857,6 +917,20 @@ class MPIMatrixFreeExecutor3D:
 
                 a1_2, a2_2, a3_2, ap_2 = _stage_rhs(tu1, tu2, tu3, tv1, tv2, tv3, tp, tw, st[1])
                 if m.Ny_s > 0:
+                    assert (
+                        u1 is not None
+                        and u2 is not None
+                        and u3 is not None
+                        and v1 is not None
+                        and v2 is not None
+                        and v3 is not None
+                        and tv1 is not None
+                        and tv2 is not None
+                        and tv3 is not None
+                        and a1_2 is not None
+                        and a2_2 is not None
+                        and a3_2 is not None
+                    )
                     au1 += two * tv1
                     au2 += two * tv2
                     au3 += two * tv3
@@ -866,6 +940,13 @@ class MPIMatrixFreeExecutor3D:
                     tu1, tu2, tu3 = u1 + half_dt * tv1, u2 + half_dt * tv2, u3 + half_dt * tv3
                     tv1, tv2, tv3 = v1 + half_dt * a1_2, v2 + half_dt * a2_2, v3 + half_dt * a3_2
                 if m.Ny_f > 0:
+                    assert (
+                        p is not None
+                        and w is not None
+                        and tp is not None
+                        and tw is not None
+                        and ap_2 is not None
+                    )
                     if not is_rkl2:
                         acc_p += two * tw
                         acc_w += two * ap_2
@@ -878,6 +959,20 @@ class MPIMatrixFreeExecutor3D:
 
                 a1_3, a2_3, a3_3, ap_3 = _stage_rhs(tu1, tu2, tu3, tv1, tv2, tv3, tp, tw, st[2])
                 if m.Ny_s > 0:
+                    assert (
+                        u1 is not None
+                        and u2 is not None
+                        and u3 is not None
+                        and v1 is not None
+                        and v2 is not None
+                        and v3 is not None
+                        and tv1 is not None
+                        and tv2 is not None
+                        and tv3 is not None
+                        and a1_3 is not None
+                        and a2_3 is not None
+                        and a3_3 is not None
+                    )
                     au1 += two * tv1
                     au2 += two * tv2
                     au3 += two * tv3
@@ -887,6 +982,13 @@ class MPIMatrixFreeExecutor3D:
                     tu1, tu2, tu3 = u1 + dt_s * tv1, u2 + dt_s * tv2, u3 + dt_s * tv3
                     tv1, tv2, tv3 = v1 + dt_s * a1_3, v2 + dt_s * a2_3, v3 + dt_s * a3_3
                 if m.Ny_f > 0:
+                    assert (
+                        p is not None
+                        and w is not None
+                        and tp is not None
+                        and tw is not None
+                        and ap_3 is not None
+                    )
                     if not is_rkl2:
                         acc_p += two * tw
                         acc_w += two * ap_3
@@ -899,6 +1001,20 @@ class MPIMatrixFreeExecutor3D:
 
                 a1_4, a2_4, a3_4, ap_4 = _stage_rhs(tu1, tu2, tu3, tv1, tv2, tv3, tp, tw, st[3])
                 if m.Ny_s > 0:
+                    assert (
+                        u1 is not None
+                        and u2 is not None
+                        and u3 is not None
+                        and v1 is not None
+                        and v2 is not None
+                        and v3 is not None
+                        and tv1 is not None
+                        and tv2 is not None
+                        and tv3 is not None
+                        and a1_4 is not None
+                        and a2_4 is not None
+                        and a3_4 is not None
+                    )
                     u1 += dt6 * (au1 + tv1)
                     u2 += dt6 * (au2 + tv2)
                     u3 += dt6 * (au3 + tv3)
@@ -906,7 +1022,15 @@ class MPIMatrixFreeExecutor3D:
                     v2 += dt6 * (av2 + a2_4)
                     v3 += dt6 * (av3 + a3_4)
                 if m.Ny_f > 0:
+                    assert (
+                        p is not None
+                        and w is not None
+                        and tp is not None
+                        and tw is not None
+                        and ap_4 is not None
+                    )
                     if not is_rkl2:
+                        assert p_int is not None
                         p += dt6 * (acc_p + tw)
                         w += dt6 * (acc_w + ap_4)
                         p_int += dt6 * (acc_I + tp)
@@ -930,6 +1054,16 @@ class MPIMatrixFreeExecutor3D:
                         fluid_energy[row] = self._global_fluid_energy(p, p_int, gk, Ik)
                 if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
                     self._emit_vtk(vtk_writer, step, dt, gk, u1, u2, u3, v1, v2, v3, p)
+                if step % rep == 0 or step == n_steps:
+                    state_arrays = (
+                        (u1, u2, u3, v1, v2, v3, p, w)
+                        if p_int is w
+                        else (u1, u2, u3, v1, v2, v3, p, w, p_int)
+                    )
+                    if not self._check_state_finite(*state_arrays):
+                        raise NonFiniteStateError(
+                            f"Non-finite 3D MPI state at step {step}/{n_steps}"
+                        )
 
             if self.is_gpu:
                 import cupy as cp
