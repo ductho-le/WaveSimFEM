@@ -806,6 +806,7 @@ def _run_scaling_and_memory_checks(
     from wavesimfem.matrix_free import build_matrix_free_model_3d, solve_matrix_free
     from wavesimfem.matrix_free.mpi_3d import (
         CartesianDecomp3D,
+        _detect_local_rank,
         _wrap_comm,
         build_local_submodel_3d,
         run_local_mpi_3d,
@@ -965,10 +966,17 @@ def _run_scaling_and_memory_checks(
     local_solid = int(bundle_weak.model.n_solid_dofs)
     local_fluid = int(bundle_weak.model.n_fluid_dofs)
 
+    gpu_count = int(_gpu_info(probe_cuda=device.startswith("cuda"))["count"])
+    rank_gpu_ord: int | None = (
+        (_detect_local_rank(wcomm) % gpu_count)
+        if (device.startswith("cuda") and gpu_count > 0)
+        else None
+    )
     local_mem = {
         "rank": rank,
+        "gpu_ordinal": rank_gpu_ord,
         "peak_ram_mb": round(_peak_ram_mb(), 2),
-        "peak_vram_mb": round(_vram_pool_mb(0), 2),
+        "peak_vram_mb": round(_vram_pool_mb(rank_gpu_ord), 2) if rank_gpu_ord is not None else 0.0,
         "local_solid_dofs": local_solid,
         "local_fluid_dofs": local_fluid,
         "local_dofs": local_solid + local_fluid,
@@ -1032,8 +1040,45 @@ def _run_scaling_and_memory_checks(
     return scaling, memory
 
 
+_INJECTED_ABORT_MARKER = "injected rank-1 abort failure"
+
+_MPI_ENV_PREFIXES = (
+    "PMIX_",
+    "PMI_",
+    "OMPI_",
+    "MV2_",
+    "HYDRA_",
+    "SLURM_STEP_",
+    "SLURM_MPI_",
+    "SLURM_SRUN_",
+)
+_MPI_ENV_EXACT = frozenset(
+    {
+        "SLURM_PROCID",
+        "SLURM_LOCALID",
+        "SLURM_NODEID",
+        "SLURM_GTIDS",
+        "SLURM_NTASKS",
+        "SLURM_NPROCS",
+        "SLURM_TASKS_PER_NODE",
+        "SLURM_TOPOLOGY_ADDR",
+    }
+)
+
+
+def _sanitized_mpi_subprocess_env() -> dict[str, str]:
+    """Strip parent MPI/Slurm step variables before launching a standalone abort probe."""
+    env: dict[str, str] = {}
+    for k, v in os.environ.items():
+        if k in _MPI_ENV_EXACT or any(k.startswith(p) for p in _MPI_ENV_PREFIXES):
+            continue
+        env[k] = v
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
 def _inject_abort_worker() -> int:
-    """Internal subprocess entry point that injects a failure during MPI execution."""
+    """Internal subprocess entry point that injects a failure on rank 1 during MPI execution."""
     try:
         from mpi4py import MPI
 
@@ -1042,7 +1087,7 @@ def _inject_abort_worker() -> int:
         class _AbortingMPIWrapper(_MPI4PyWrapper):
             def allreduce_max(self, value: float) -> float:
                 if self.Get_rank() == 1 or self.Get_size() == 1:
-                    raise RuntimeError("injected rank-1 abort failure")
+                    raise RuntimeError(_INJECTED_ABORT_MARKER)
                 return super().allreduce_max(value)
 
         comm = MPI.COMM_WORLD
@@ -1057,27 +1102,53 @@ def _inject_abort_worker() -> int:
     except ImportError:
         from wavesimfem.matrix_free.mpi_3d import LocalMPIComm, solve_matrix_free_mpi_3d
 
+        abort_ev = threading.Event()
+
         class _AbortingComm(LocalMPIComm):
             def allreduce_max(self, value: float) -> float:
-                raise RuntimeError("injected rank abort failure")
+                if self.Get_rank() == 1:
+                    abort_ev.set()
+                    raise RuntimeError(_INJECTED_ABORT_MARKER)
+                if abort_ev.wait(timeout=5.0):
+                    raise RuntimeError("peer rank-1 aborted")
+                return super().allreduce_max(value)
 
-        base = LocalMPIComm.create_group(1)[0]
+        bases = LocalMPIComm.create_group(2)
+        comms = [_AbortingComm(b.Get_rank(), b.Get_size(), b._fabric) for b in bases]
         cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
-        solve_matrix_free_mpi_3d(
-            cfg,
-            comm=_AbortingComm(base.Get_rank(), base.Get_size(), base._fabric),
-            mpi_grid=(1, 1),
-            device="cpu",
-            quiet=True,
-        )
+        errors: list[BaseException | None] = [None, None]
+
+        def _rank_worker(r: int) -> None:
+            try:
+                solve_matrix_free_mpi_3d(
+                    cfg,
+                    comm=comms[r],
+                    mpi_grid=(2, 1),
+                    device="cpu",
+                    quiet=True,
+                )
+            except BaseException as exc:
+                errors[r] = exc
+
+        threads = [threading.Thread(target=_rank_worker, args=(r,)) for r in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        if errors[1] is not None:
+            raise errors[1] from None
+        if errors[0] is not None:
+            raise errors[0] from None
     return 0
 
 
 def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, Any]:
-    """Check (f): bounded-timeout subprocess exits non-zero cleanly without hanging."""
+    """Check (f): bounded-timeout subprocess exits non-zero with the injected failure marker."""
     script = str(Path(__file__).resolve())
     if local_test:
         cmd = [sys.executable, script, "--_inject-abort"]
+        env = dict(os.environ)
+        env["PYTHONDONTWRITEBYTECODE"] = "1"
     else:
         launcher = shutil.which("mpiexec") or shutil.which("mpirun")
         if launcher is None:
@@ -1086,9 +1157,8 @@ def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, A
                 "error": "Neither mpiexec nor mpirun found in PATH for abort check",
             }
         cmd = [launcher, "-n", "2", sys.executable, script, "--_inject-abort"]
+        env = _sanitized_mpi_subprocess_env()
 
-    env = dict(os.environ)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
     t0 = time.perf_counter()
     try:
         proc = subprocess.run(
@@ -1100,20 +1170,30 @@ def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, A
             check=False,
         )
         elapsed = time.perf_counter() - t0
-        ok = proc.returncode != 0
-        return {
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        marker_found = _INJECTED_ABORT_MARKER in combined
+        ok = (proc.returncode != 0) and marker_found
+        res: dict[str, Any] = {
             "passed": ok,
             "local_emulated": local_test,
             "returncode": int(proc.returncode),
+            "marker_found": marker_found,
+            "expected_marker": _INJECTED_ABORT_MARKER,
             "elapsed_s": round(elapsed, 3),
             "timeout_s": timeout_s,
             "command": cmd,
         }
+        if not ok:
+            res["stderr_tail"] = proc.stderr[-1000:]
+            res["stdout_tail"] = proc.stdout[-1000:]
+        return res
     except subprocess.TimeoutExpired:
         return {
             "passed": False,
             "local_emulated": local_test,
             "returncode": None,
+            "marker_found": False,
+            "expected_marker": _INJECTED_ABORT_MARKER,
             "elapsed_s": timeout_s,
             "timeout_s": timeout_s,
             "error": f"Abort check hung beyond {timeout_s}s timeout",
@@ -1183,6 +1263,7 @@ def main(argv: list[str] | None = None) -> int:
         device=resolved_device,
     )
 
+    exit_code = 0
     if rank == 0:
         abort = (
             {"passed": True, "skipped": True}
@@ -1238,8 +1319,12 @@ def main(argv: list[str] | None = None) -> int:
                 }
             )
         )
-        return 0 if overall_passed else 1
-    return 0
+        exit_code = 0 if overall_passed else 1
+
+    if comm is not None:
+        comm.Barrier()
+        exit_code = int(comm.bcast(exit_code, root=0))
+    return exit_code
 
 
 if __name__ == "__main__":

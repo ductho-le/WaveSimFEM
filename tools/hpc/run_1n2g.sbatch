@@ -32,12 +32,13 @@ srun --mpi=pmix --ntasks=2 --gpus-per-node=2 python tools/hpc_validate.py \
     --out reports/hpc/hpc_1n2g.json
 
 # Real MPI CPU rank sweep (1, 2, 4, 6 ranks) required by Gate G11
+# (--skip-abort avoids nested 2-rank launch inside 1-rank steps; clean abort already ran above)
 for r in 1 2 4 6; do
     srun --mpi=pmix --ntasks="${r}" --gpus=0 python tools/hpc_validate.py \
         --gpu-grid auto \
         --modes off \
         --cpu-ranks "${r}" \
         --device cpu \
-        --abort-timeout 60 \
+        --skip-abort \
         --out "reports/hpc/hpc_cpu_${r}r.json"
 done

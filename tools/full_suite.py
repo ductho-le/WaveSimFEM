@@ -265,6 +265,7 @@ def compare_benchmarks(
     *,
     max_regression_pct: float = 5.0,
     setup_noise_floor_s: float = 0.01,
+    allow_missing: bool = False,
 ) -> dict[str, Any]:
     """Compare current benchmarks against ``benchmarks/baseline.json`` (Gate G8 & G9).
 
@@ -341,10 +342,12 @@ def compare_benchmarks(
                 }
             )
 
-    passed = (len(regressions) == 0) and (len(deltas) > 0 or len(base_by_key) == 0)
+    missing_ok = bool(allow_missing) or (len(missing_in_current) == 0)
+    passed = (len(regressions) == 0) and missing_ok and (len(deltas) > 0 or len(base_by_key) == 0)
     return {
         "passed": passed,
         "skipped": False,
+        "allow_missing": bool(allow_missing),
         "max_regression_pct": float(max_regression_pct),
         "compared_count": len(deltas),
         "regression_count": len(regressions),
@@ -524,7 +527,12 @@ def _run_benchmarks_stage(
         }
 
     current_data = json.loads(current_path.read_text(encoding="utf-8"))
-    res = compare_benchmarks(baseline_data, current_data, max_regression_pct=max_regression_pct)
+    res = compare_benchmarks(
+        baseline_data,
+        current_data,
+        max_regression_pct=max_regression_pct,
+        allow_missing=bool(bench_only),
+    )
     res["mode"] = "full"
     res["baseline_path"] = str(baseline_path)
     res["duration_s"] = round(elapsed, 3)

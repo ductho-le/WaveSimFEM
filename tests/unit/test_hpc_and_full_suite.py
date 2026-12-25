@@ -96,9 +96,16 @@ def test_slurm_templates_and_readme_contract() -> None:
     for fname, expected_grid in expected_grids.items():
         fpath = HPC_DIR / fname
         assert fpath.is_file(), f"Missing Slurm template: {fpath}"
-        raw_bytes = fpath.read_bytes()
-        assert b"\r\n" not in raw_bytes, f"{fname} must use LF line endings for Linux Slurm"
-        text = raw_bytes.decode("utf-8")
+        # Verify LF line endings on the git object (robust under Windows core.autocrlf=true)
+        blob_proc = subprocess.run(
+            ["git", "cat-file", "-p", f"HEAD:tools/hpc/{fname}"],
+            cwd=REPO,
+            capture_output=True,
+            check=False,
+        )
+        blob_bytes = blob_proc.stdout if blob_proc.returncode == 0 else fpath.read_bytes()
+        assert b"\r\n" not in blob_bytes, f"{fname} must be stored with LF endings for Linux Slurm"
+        text = fpath.read_bytes().decode("utf-8").replace("\r\n", "\n")
 
         assert text.startswith("#!/bin/bash\n")
         for placeholder in ("<ACCOUNT>", "<PARTITION>", "<ENV>"):
@@ -124,6 +131,25 @@ def test_slurm_templates_and_readme_contract() -> None:
             if parsed.gpu_grid == expected_grid:
                 found_expected_grid = True
         assert found_expected_grid, f"{fname} missing expected --gpu-grid {expected_grid}"
+        if fname == "run_1n2g.sbatch":
+            cpu_invocations = [a for a in invocations if "--device cpu" in a]
+            assert cpu_invocations, "run_1n2g.sbatch missing CPU rank sweep"
+            assert all("--skip-abort" in a for a in cpu_invocations)
+
+
+@pytest.mark.ci
+def test_hpc_abort_env_sanitization_and_marker_guard(monkeypatch: pytest.MonkeyPatch) -> None:
+    sanitize = _hpc_mod["_sanitized_mpi_subprocess_env"]
+    monkeypatch.setenv("PMIX_RANK", "0")
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
+    monkeypatch.setenv("SLURM_STEP_ID", "12")
+    monkeypatch.setenv("SLURM_LOCALID", "1")
+    monkeypatch.setenv("KEEP_CUSTOM_HPC_VAR", "yes")
+    cleaned = sanitize()
+    for stripped in ("PMIX_RANK", "OMPI_COMM_WORLD_SIZE", "SLURM_STEP_ID", "SLURM_LOCALID"):
+        assert stripped not in cleaned
+    assert cleaned["KEEP_CUSTOM_HPC_VAR"] == "yes"
+    assert cleaned["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 def test_hpc_validate_local_test_end_to_end(tmp_path: Path) -> None:
@@ -198,9 +224,11 @@ def test_hpc_validate_local_test_end_to_end(tmp_path: Path) -> None:
     assert mem["max_local_to_global_dof_ratio"] < 0.85
     assert mem["rank0_meta_publish_ok"] is True
 
-    # Bounded-timeout clean abort
+    # Bounded-timeout clean abort (2-rank injected marker verified in output)
     abort = checks["clean_abort"]
     assert abort["returncode"] != 0
+    assert abort["marker_found"] is True
+    assert abort["expected_marker"] == "injected rank-1 abort failure"
     assert abort["elapsed_s"] <= 60.0
 
 
@@ -291,6 +319,23 @@ def test_compare_benchmarks_g8_regression_gate() -> None:
     assert res_cpu["passed"] is True
     assert res_cpu["skipped_no_gpu"] == ["struct_3d_q4_gpu_fp64"]
     assert res_cpu["missing_in_current"] == []
+
+    # Silently dropping expected benchmarks must fail Gate G8 unless allow_missing=True
+    dropped_gpu_host = {
+        "environment": {"gpu": {"available": True}},
+        "benchmarks": [baseline["benchmarks"][0]],
+    }
+    res_missing = compare_benchmarks(baseline, dropped_gpu_host, max_regression_pct=5.0)
+    assert res_missing["passed"] is False
+    assert set(res_missing["missing_in_current"]) == {
+        "struct_3d_q4_gpu_fp64",
+        "setup_coloring_uhex_3d_q3",
+        "setup_tiny_fast",
+    }
+    res_allowed = compare_benchmarks(
+        baseline, dropped_gpu_host, max_regression_pct=5.0, allow_missing=True
+    )
+    assert res_allowed["passed"] is True
 
 
 @pytest.mark.ci
