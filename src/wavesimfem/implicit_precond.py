@@ -37,6 +37,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from wavesimfem.device import DeviceInfo
+from wavesimfem.errors import ConvergenceError, NonFiniteStateError
 
 __all__ = [
     "CPU_AUTO_NDOFS_THRESHOLD",
@@ -44,6 +45,7 @@ __all__ = [
     "GPU_AUTO_NDOFS_THRESHOLD",
     "AdaptiveImplicitLinearSolver",
     "build_nodal_block_jacobi_inv",
+    "build_rigid_body_near_nullspace",
     "preconditioned_cg",
     "preconditioned_minres",
 ]
@@ -153,6 +155,152 @@ def build_nodal_block_jacobi_inv(
     return M_inv
 
 
+def _is_nodal_block_aligned(
+    ns: int,
+    dim: int,
+    free_s_idx: np.ndarray | None,
+) -> bool:
+    """Return ``True`` iff active solid DOFs form complete contiguous ``dim``-tuples per node."""
+    if dim not in (2, 3) or ns <= 0 or ns % dim != 0:
+        return False
+    if free_s_idx is None:
+        return True
+    fs = np.asarray(free_s_idx, dtype=np.int64)
+    if fs.ndim != 1 or fs.size != ns:
+        return False
+    nodes = (fs // dim).reshape(-1, dim)
+    comps = (fs % dim).reshape(-1, dim)
+    expected_comps = np.arange(dim, dtype=np.int64)
+    return bool(np.all(nodes == nodes[:, :1]) and np.all(comps == expected_comps[None, :]))
+
+
+def build_rigid_body_near_nullspace(
+    coords: np.ndarray | None,
+    *,
+    dim: int = 3,
+    n_dofs: int | None = None,
+    free_s_idx: np.ndarray | None = None,
+    scale_s: np.ndarray | None = None,
+) -> np.ndarray | None:
+    """Build orthonormal rigid-body near-nullspace vectors ``B`` for 2D/3D elasticity AMG.
+
+    Constructs the exact 3 (2D) or 6 (3D) rigid-body modes (translations plus
+    centroid-centered linearized rotations) restricted to active DOFs
+    (``free_s_idx``) and transformed into equilibrated coordinates via
+    ``1 / scale_s`` when ``As = diag(scale_s) @ K_eff @ diag(scale_s)``.
+    When ``coords`` is omitted, falls back to the ``dim`` pure translation modes.
+    Returns an orthonormal full-column-rank matrix of shape ``(n_active, k)``,
+    or ``None`` if no non-trivial modes exist (e.g. ``dim < 2`` or ``n_active == 0``).
+    """
+    if dim not in (2, 3):
+        return None
+
+    if coords is not None:
+        pts = np.asarray(coords, dtype=np.float64)
+        if pts.ndim != 2 or pts.shape[1] != dim or pts.shape[0] == 0:
+            raise ValueError(f"solid_coords must have shape (n_nodes, {dim}), got {pts.shape}")
+        n_nodes = pts.shape[0]
+        r = pts - np.mean(pts, axis=0, keepdims=True)
+        char_len = float(np.max(np.linalg.norm(r, axis=1)))
+        inv_len = 1.0 / char_len if char_len > 0.0 else 0.0
+        n_rbm = 3 if dim == 2 else 6
+        B_full = np.zeros((n_nodes * dim, n_rbm), dtype=np.float64)
+        for c in range(dim):
+            B_full[c::dim, c] = 1.0
+        if dim == 2:
+            # In-plane rotation around centroid: (-ry, +rx)
+            B_full[0::2, 2] = -r[:, 1] * inv_len
+            B_full[1::2, 2] = r[:, 0] * inv_len
+        else:
+            # Linearized rotations around x, y, z axes through centroid
+            B_full[1::3, 3] = -r[:, 2] * inv_len
+            B_full[2::3, 3] = r[:, 1] * inv_len
+            B_full[0::3, 4] = r[:, 2] * inv_len
+            B_full[2::3, 4] = -r[:, 0] * inv_len
+            B_full[0::3, 5] = -r[:, 1] * inv_len
+            B_full[1::3, 5] = r[:, 0] * inv_len
+        if free_s_idx is not None:
+            fs = np.asarray(free_s_idx, dtype=np.int64)
+            B = B_full[fs]
+        else:
+            B = B_full
+        if n_dofs is not None and B.shape[0] != int(n_dofs):
+            raise ValueError(
+                f"Active DOF count from solid_coords/free_s_idx ({B.shape[0]}) does not "
+                f"match matrix size ({n_dofs})"
+            )
+    else:
+        if n_dofs is None or int(n_dofs) <= 0:
+            return None
+        ns = int(n_dofs)
+        B = np.zeros((ns, dim), dtype=np.float64)
+        if free_s_idx is not None:
+            fs = np.asarray(free_s_idx, dtype=np.int64)
+            if fs.size != ns:
+                return None
+            comps = fs % dim
+            for c in range(dim):
+                B[comps == c, c] = 1.0
+        elif ns % dim == 0:
+            for c in range(dim):
+                B[c::dim, c] = 1.0
+        else:
+            return None
+
+    if B.shape[0] == 0:
+        return None
+
+    if scale_s is not None:
+        sc = np.asarray(scale_s, dtype=np.float64)
+        if sc.shape != (B.shape[0],) or not np.all(np.isfinite(sc)) or np.any(sc <= 0.0):
+            raise ValueError("scale_s must be a positive finite 1D array matching active DOFs")
+        B = B / sc[:, None]
+
+    # Drop zero / linearly dependent columns and orthonormalize via reduced QR
+    col_norms = np.linalg.norm(B, axis=0)
+    max_norm = float(np.max(col_norms)) if col_norms.size else 0.0
+    if max_norm <= 0.0:
+        return None
+    keep = col_norms > 1e-14 * max_norm
+    B = B[:, keep]
+    Q, R = np.linalg.qr(B, mode="reduced")
+    r_diag = np.abs(np.diag(R))
+    r_max = float(np.max(r_diag)) if r_diag.size else 0.0
+    if r_max <= 0.0:
+        return None
+    rank_mask = r_diag > 1e-12 * r_max
+    B_orth = np.ascontiguousarray(Q[:, rank_mask], dtype=np.float64)
+    return B_orth if B_orth.shape[1] > 0 else None
+
+
+def _prepare_solid_amg_operator(
+    As: sp.csr_matrix,
+    *,
+    dim: int,
+    free_s_idx: np.ndarray | None = None,
+    solid_coords: np.ndarray | None = None,
+    scale_s: np.ndarray | None = None,
+) -> tuple[sp.spmatrix, np.ndarray | None, bool]:
+    """Convert ``As`` to ``(dim, dim)`` BSR when nodal-block-aligned and build near-nullspace ``B``."""
+    ns = int(As.shape[0])
+    use_bsr = _is_nodal_block_aligned(ns, dim, free_s_idx)
+    A_amg: sp.spmatrix = As
+    if use_bsr:
+        try:
+            A_amg = As.tobsr(blocksize=(dim, dim))
+        except ValueError:
+            use_bsr = False
+            A_amg = As
+    B = build_rigid_body_near_nullspace(
+        solid_coords,
+        dim=dim,
+        n_dofs=ns,
+        free_s_idx=free_s_idx,
+        scale_s=scale_s,
+    )
+    return A_amg, B, use_bsr
+
+
 def _coupled_block_tols(
     b_s_norm: float,
     b_p_norm: float,
@@ -200,7 +348,7 @@ def preconditioned_cg(
     """
     b_norm = float(xp.linalg.norm(b))
     if not math.isfinite(b_norm):
-        raise FloatingPointError("Implicit PCG received non-finite right-hand side")
+        raise NonFiniteStateError("Implicit PCG received non-finite right-hand side")
     if b_norm == 0.0:
         return xp.zeros_like(b), 0, 0.0, True
     tol_abs = float(rtol) * b_norm
@@ -292,7 +440,7 @@ def preconditioned_minres(
     """
     b_norm = float(xp.linalg.norm(b))
     if not math.isfinite(b_norm):
-        raise FloatingPointError("Implicit MINRES received non-finite right-hand side")
+        raise NonFiniteStateError("Implicit MINRES received non-finite right-hand side")
     if b_norm == 0.0:
         return xp.zeros_like(b), 0, 0.0, True
     tol_abs = float(rtol) * b_norm
@@ -472,6 +620,8 @@ class AdaptiveImplicitLinearSolver:
         tol: float = 1e-10,
         device: DeviceInfo | None = None,
         escalation_threshold: int = ESCALATION_ITER_THRESHOLD,
+        solid_coords: np.ndarray | None = None,
+        scale_s: np.ndarray | None = None,
     ) -> None:
         self.dim = int(dim)
         self.ns = int(As.shape[0]) if As is not None else 0
@@ -486,6 +636,8 @@ class AdaptiveImplicitLinearSolver:
         self._C = C_eq.tocsr() if C_eq is not None else None
         self._CT = self._C.T.tocsr() if self._C is not None else None
         self._free_s_idx = free_s_idx
+        self._solid_coords = solid_coords
+        self._scale_s = scale_s
 
         req_solver = str(solver_mode).strip().lower().replace("-", "_")
         req_precond = str(precond_mode).strip().lower().replace("-", "_")
@@ -928,8 +1080,13 @@ class AdaptiveImplicitLinearSolver:
     def _record_finish(
         self, b: np.ndarray, sol: np.ndarray, iters: int, rel: float, converged: bool
     ) -> np.ndarray:
-        if not converged or not math.isfinite(rel) or not np.isfinite(sol).all():
-            raise RuntimeError(
+        if not math.isfinite(rel) or not np.isfinite(sol).all():
+            raise NonFiniteStateError(
+                f"Non-finite implicit Krylov state ({self.description}, "
+                f"iters={iters}, rel_res={rel:.2e})"
+            )
+        if not converged:
+            raise ConvergenceError(
                 f"Implicit Krylov solver ({self.description}) failed to converge "
                 f"(iters={iters}, rel_res={rel:.2e})"
             )
@@ -1049,7 +1206,7 @@ class AdaptiveImplicitLinearSolver:
         def _solve_gmres(b: np.ndarray) -> np.ndarray:
             b_norm = float(np.linalg.norm(b))
             if not math.isfinite(b_norm):
-                raise FloatingPointError("Implicit GMRES received non-finite right-hand side")
+                raise NonFiniteStateError("Implicit GMRES received non-finite right-hand side")
             if b_norm == 0.0:
                 self._x_prev_host = np.zeros_like(b)
                 self._step_count += 1
@@ -1072,8 +1229,12 @@ class AdaptiveImplicitLinearSolver:
                 callback=_cb,
                 callback_type="pr_norm",
             )
-            if info != 0 or not np.isfinite(sol).all():
-                raise RuntimeError(
+            if not np.isfinite(sol).all():
+                raise NonFiniteStateError(
+                    f"Implicit GMRES+spilu produced non-finite state (info={info}, iters={iters})"
+                )
+            if info != 0:
+                raise ConvergenceError(
                     f"Implicit GMRES+spilu failed to converge (info={info}, iters={iters})"
                 )
             if self.is_coupled:
@@ -1111,8 +1272,13 @@ class AdaptiveImplicitLinearSolver:
                         callback=_cb,
                         callback_type="pr_norm",
                     )
-                    if info != 0 or not np.isfinite(sol).all():
-                        raise RuntimeError(
+                    if not np.isfinite(sol).all():
+                        raise NonFiniteStateError(
+                            "Implicit GMRES+spilu coupled refinement produced non-finite state "
+                            f"(info={info}, iters={iters})"
+                        )
+                    if info != 0:
+                        raise ConvergenceError(
                             f"Implicit GMRES+spilu coupled refinement failed to converge "
                             f"(info={info}, iters={iters})"
                         )
@@ -1133,7 +1299,15 @@ class AdaptiveImplicitLinearSolver:
             assert self._C is not None and self._CT is not None
             As, Ap, C, CT = self._As, self._Ap, self._C, self._CT
             S_hat = self._build_spd_schur()
-            ml_s = pyamg.smoothed_aggregation_solver(As)
+            A_s_amg, B_s, use_bsr = _prepare_solid_amg_operator(
+                As,
+                dim=self.dim,
+                free_s_idx=self._free_s_idx,
+                solid_coords=self._solid_coords,
+                scale_s=self._scale_s,
+            )
+            amg_kw = {"B": B_s} if B_s is not None else {}
+            ml_s = pyamg.smoothed_aggregation_solver(A_s_amg, **amg_kw)
             ml_sp = pyamg.ruge_stuben_solver(S_hat)
             M_s = ml_s.aspreconditioner(cycle="V")
             M_sp = ml_sp.aspreconditioner(cycle="V")
@@ -1152,8 +1326,10 @@ class AdaptiveImplicitLinearSolver:
                 return out
 
             self._mode = "amg"
+            bsr_tag = f" BSR-{self.dim}x{self.dim}" if use_bsr else ""
             self.description = (
-                f"MINRES + Block-Schur AMG (CPU coupled, {self.ndofs} DOFs, tol={self.tol:g})"
+                f"MINRES + Block-Schur{bsr_tag} AMG (CPU coupled, {self.ndofs} DOFs, "
+                f"tol={self.tol:g})"
             )
 
             def _solve(b: np.ndarray) -> np.ndarray:
@@ -1175,12 +1351,23 @@ class AdaptiveImplicitLinearSolver:
         elif self.ns > 0:
             assert self._As is not None
             As = self._As
-            ml = pyamg.smoothed_aggregation_solver(As)
+            A_s_amg, B_s, use_bsr = _prepare_solid_amg_operator(
+                As,
+                dim=self.dim,
+                free_s_idx=self._free_s_idx,
+                solid_coords=self._solid_coords,
+                scale_s=self._scale_s,
+            )
+            amg_kw = {"B": B_s} if B_s is not None else {}
+            ml = pyamg.smoothed_aggregation_solver(A_s_amg, **amg_kw)
             M_s = ml.aspreconditioner(cycle="V")
             krylov_fn = preconditioned_minres if self._force_minres else preconditioned_cg
             kname = "MINRES" if self._force_minres else "PCG"
             self._mode = "amg"
-            self.description = f"{kname} + AMG (CPU solid, {self.ndofs} DOFs, tol={self.tol:g})"
+            bsr_tag = f" BSR-{self.dim}x{self.dim}" if use_bsr else ""
+            self.description = (
+                f"{kname} +{bsr_tag} AMG (CPU solid, {self.ndofs} DOFs, tol={self.tol:g})"
+            )
 
             def _solve(b: np.ndarray) -> np.ndarray:
                 sol, iters, rel, converged = krylov_fn(

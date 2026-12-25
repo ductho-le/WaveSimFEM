@@ -1195,3 +1195,232 @@ def test_implicit_2d_option_validation_labels_and_property() -> None:
     assert "PCG + 2x2 Block-Jacobi" in st_esc.linear_solver_description
     st_esc.step(0.0)
     assert "spilu" in st_esc.linear_solver_description or "AMG" in st_esc.linear_solver_description
+
+
+# ---------------------------------------------------------------------------
+# WS5.1 / WS6.2 / WS7.4: Error Classes, Elasticity BSR+RBM AMG, and BJ RAM
+# ---------------------------------------------------------------------------
+def test_implicit_error_classes_convergence_and_nonfinite() -> None:
+    """Implicit solvers raise ConvergenceError and NonFiniteStateError with legacy base compat."""
+    from wavesimfem.errors import ConvergenceError, NonFiniteStateError, WaveSimFEMError
+
+    A = sp.diags([4.0] * 9, format="csr")
+    b_nan = np.ones(9, dtype=np.float64)
+    b_nan[2] = np.nan
+
+    for mode, pc in (("pcg", "block_jacobi"), ("minres", "block_jacobi"), ("gmres", "spilu")):
+        solver = AdaptiveImplicitLinearSolver(
+            As=A, Ap=None, C_eq=None, dim=3, solver_mode=mode, precond_mode=pc, tol=1e-10
+        )
+        with pytest.raises(NonFiniteStateError) as exc_info:
+            solver.solve(b_nan)
+        assert isinstance(exc_info.value, FloatingPointError)
+        assert isinstance(exc_info.value, WaveSimFEMError)
+
+    # Unconverged Krylov raises ConvergenceError (also a RuntimeError & WaveSimFEMError)
+    rng = np.random.default_rng(19)
+    n_hard = 800
+    A_hard = sp.diags(
+        [np.full(n_hard - 1, -1.0), np.full(n_hard, 2.0), np.full(n_hard - 1, -1.0)],
+        [-1, 0, 1],
+        format="csr",
+    )
+    solver_hard = AdaptiveImplicitLinearSolver(
+        As=A_hard,
+        Ap=None,
+        C_eq=None,
+        dim=1,
+        solver_mode="pcg",
+        precond_mode="block_jacobi",
+        tol=1e-12,
+    )
+    with pytest.raises(ConvergenceError, match="failed to converge") as conv_info:
+        solver_hard.solve(rng.standard_normal(n_hard))
+    assert isinstance(conv_info.value, RuntimeError)
+    assert isinstance(conv_info.value, WaveSimFEMError)
+
+
+def test_elasticity_amg_bsr_and_rigid_body_near_nullspace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BSR-(dim,dim) + 6-RBM/3-RBM near-nullspace satisfies K_s @ B ~ 0 and honors minres."""
+    import types
+
+    import wavesimfem.implicit_precond as imp_pc
+    from wavesimfem.implicit import _extract_solid_node_coords
+    from wavesimfem.implicit_precond import build_rigid_body_near_nullspace
+
+    # 1. Free-free 3D solid: exact 6-mode orthonormal RBM nullspace (unscaled & equilibrated)
+    cfg_free = _solid_3d_cfg(degree=1, nx=3, ny=2, nz=3, implicit_solver="minres", device="cpu")
+    cfg_free["solid_boundaries"] = {
+        k: "free" for k in ("left", "right", "bottom", "top", "back", "front")
+    }
+    ops_free = assemble_sparse_operators(build_problem(cfg_free))
+    coords_3d = _extract_solid_node_coords(ops_free, 3)
+    assert coords_3d is not None and coords_3d.shape == (ops_free.n_solid_dofs // 3, 3)
+
+    B_raw = build_rigid_body_near_nullspace(coords_3d, dim=3, n_dofs=ops_free.n_solid_dofs)
+    assert B_raw is not None and B_raw.shape == (ops_free.n_solid_dofs, 6)
+    np.testing.assert_allclose(B_raw.T @ B_raw, np.eye(6), rtol=0.0, atol=1e-13)
+    k_norm = float(sp.linalg.norm(ops_free.K_s, "fro"))
+    rel_res_raw = float(np.linalg.norm(ops_free.K_s @ B_raw) / (k_norm * np.linalg.norm(B_raw)))
+    assert rel_res_raw < 1e-12, f"Free-free 3D solid K_s @ B residual too large: {rel_res_raw:.3e}"
+
+    # Equilibrated stiffness D_s K_s D_s with scale_s = 1 / sqrt(diag(K_eff))
+    k_eff = (ops_free.K_s + 1e14 * ops_free.M_s).tocsr()
+    scale_s = 1.0 / np.sqrt(k_eff.diagonal())
+    ds = sp.diags(scale_s)
+    Ks_eq = (ds @ ops_free.K_s @ ds).tocsr()
+    B_eq = build_rigid_body_near_nullspace(
+        coords_3d, dim=3, n_dofs=ops_free.n_solid_dofs, scale_s=scale_s
+    )
+    assert B_eq is not None and B_eq.shape == (ops_free.n_solid_dofs, 6)
+    np.testing.assert_allclose(B_eq.T @ B_eq, np.eye(6), rtol=0.0, atol=1e-13)
+    rel_res_eq = float(
+        np.linalg.norm(Ks_eq @ B_eq) / (float(sp.linalg.norm(Ks_eq, "fro")) * np.linalg.norm(B_eq))
+    )
+    assert rel_res_eq < 1e-12, f"Equilibrated 3D K_s @ B_eq residual too large: {rel_res_eq:.3e}"
+
+    # 2. Monkeypatched pyamg verifies BSR-(3,3) + B are passed and solver_mode='minres' is honored
+    captured_sa: list[tuple[Any, Any]] = []
+    captured_rs: list[Any] = []
+    krylov_calls: list[str] = []
+
+    class _FakeML:
+        def __init__(self, mat: sp.spmatrix) -> None:
+            d = mat.tocsr().diagonal()
+            self._inv_d = np.where(np.abs(d) > 0.0, 1.0 / d, 1.0)
+            self._n = mat.shape[0]
+
+        def aspreconditioner(self, cycle: str = "V") -> sp.linalg.LinearOperator:
+            assert cycle == "V"
+            return sp.linalg.LinearOperator(
+                (self._n, self._n), matvec=lambda r: self._inv_d * r, dtype=np.float64
+            )
+
+    fake_pyamg = types.SimpleNamespace(
+        smoothed_aggregation_solver=lambda A, B=None: (captured_sa.append((A, B)), _FakeML(A))[1],
+        ruge_stuben_solver=lambda A: (captured_rs.append(A), _FakeML(A))[1],
+    )
+    monkeypatch.setattr(imp_pc, "_try_import_pyamg", lambda: fake_pyamg)
+
+    orig_minres = imp_pc.preconditioned_minres
+    orig_cg = imp_pc.preconditioned_cg
+
+    def _spy_minres(*a: Any, **kw: Any) -> Any:
+        krylov_calls.append("minres")
+        return orig_minres(*a, **kw)
+
+    def _spy_cg(*a: Any, **kw: Any) -> Any:
+        krylov_calls.append("pcg")
+        return orig_cg(*a, **kw)
+
+    monkeypatch.setattr(imp_pc, "preconditioned_minres", _spy_minres)
+    monkeypatch.setattr(imp_pc, "preconditioned_cg", _spy_cg)
+
+    stepper_minres = ImplicitNewmarkStepper(
+        ops_free,
+        dt=1.0e-7,
+        implicit_solver="minres",
+        implicit_precond="amg",
+        implicit_tol=1e-11,
+        device=CPU_DEVICE,
+    )
+    assert len(captured_sa) == 1
+    A_sa, B_sa = captured_sa[0]
+    assert isinstance(A_sa, sp.bsr_matrix)
+    assert A_sa.blocksize == (3, 3)
+    assert B_sa is not None and B_sa.shape == (ops_free.n_solid_dofs, 6)
+    np.testing.assert_allclose(B_sa.T @ B_sa, np.eye(6), rtol=0.0, atol=1e-13)
+    assert "MINRES" in stepper_minres.linear_solver_description
+    assert "BSR-3x3 AMG" in stepper_minres.linear_solver_description
+    stepper_minres.step(0.0)
+    assert krylov_calls == ["minres"]
+    assert stepper_minres.all_finite()
+
+    # 3. Partial roller BCs (non-block-aligned free_s_idx) gracefully fall back to scalar CSR
+    cfg_roller = _solid_3d_cfg(degree=1, nx=3, ny=2, nz=3, implicit_solver="pcg", device="cpu")
+    ops_roller = assemble_sparse_operators(build_problem(cfg_roller))
+    captured_sa.clear()
+    krylov_calls.clear()
+    stepper_roller = ImplicitNewmarkStepper(
+        ops_roller,
+        dt=1.0e-7,
+        implicit_solver="pcg",
+        implicit_precond="amg",
+        implicit_tol=1e-11,
+        device=CPU_DEVICE,
+    )
+    assert len(captured_sa) == 1
+    A_rol, B_rol = captured_sa[0]
+    assert isinstance(A_rol, sp.csr_matrix)
+    assert B_rol is not None and B_rol.shape[0] == ops_roller.n_solid_dofs
+    assert "PCG" in stepper_roller.linear_solver_description
+    stepper_roller.step(0.0)
+    assert krylov_calls == ["pcg"]
+    assert stepper_roller.all_finite()
+
+    # 4. Coupled 3D fluid-solid passes BSR-(3,3) + B for free solid and ruge_stuben for Schur
+    cfg_coup = _coupled_3d_cfg(nx=2, ny_s=1, ny_f=1, nz=2, lossless=True)
+    ops_coup = assemble_sparse_operators(build_problem(cfg_coup))
+    captured_sa.clear()
+    captured_rs.clear()
+    stepper_coup = ImplicitNewmarkStepper(
+        ops_coup,
+        dt=1.0e-7,
+        implicit_solver="minres",
+        implicit_precond="amg",
+        implicit_tol=1e-11,
+        device=CPU_DEVICE,
+    )
+    assert len(captured_sa) == 1 and len(captured_rs) == 1
+    A_cs, B_cs = captured_sa[0]
+    assert isinstance(A_cs, sp.bsr_matrix) and A_cs.blocksize == (3, 3)
+    assert B_cs is not None and B_cs.shape == (ops_coup.n_solid_dofs, 6)
+    stepper_coup.step(0.0)
+    assert stepper_coup.all_finite()
+
+
+def test_block_jacobi_inv_peak_ram_within_1_2x_matrix_size() -> None:
+    """build_nodal_block_jacobi_inv peak host RAM stays <= 1.2x As size (WS6.2 memory gate)."""
+    import tracemalloc
+
+    rng = np.random.default_rng(123)
+    n_nodes = 5000
+    dim = 3
+    ns = n_nodes * dim
+    offsets = np.arange(-40, 41)
+    diags = [rng.standard_normal(ns) * 0.01 for _ in offsets]
+    As = sp.diags(diags, offsets, shape=(ns, ns), format="csr")
+    As = (As + As.T) * 0.5 + sp.eye(ns, format="csr") * 10.0
+    As.sort_indices()
+    as_bytes = As.data.nbytes + As.indices.nbytes + As.indptr.nbytes
+
+    tracemalloc.start()
+    M_inv = build_nodal_block_jacobi_inv(As, dim=dim)
+    _, peak = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert peak <= 1.2 * as_bytes, (
+        f"build_nodal_block_jacobi_inv peak RAM {peak / 1e6:.2f} MB exceeded "
+        f"1.2x As ({1.2 * as_bytes / 1e6:.2f} MB)"
+    )
+    # Verify exact 3x3 block inverse on sampled nodes
+    for nid in (0, 123, n_nodes - 1):
+        sl = slice(3 * nid, 3 * nid + 3)
+        blk = As[sl, sl].toarray()
+        inv_blk = M_inv[sl, sl].toarray()
+        np.testing.assert_allclose(blk @ inv_blk, np.eye(3), rtol=0.0, atol=1e-12)
+
+    # Also verify partial Dirichlet elimination (roller BCs) stays well under 1.2x As
+    free_s_idx = np.delete(np.arange(ns, dtype=np.int64), np.arange(0, ns, 17))
+    As_sub = As[free_s_idx][:, free_s_idx].tocsr()
+    as_sub_bytes = As_sub.data.nbytes + As_sub.indices.nbytes + As_sub.indptr.nbytes
+
+    tracemalloc.start()
+    M_inv_sub = build_nodal_block_jacobi_inv(As_sub, dim=dim, free_s_idx=free_s_idx)
+    _, peak_sub = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+
+    assert peak_sub <= 1.2 * as_sub_bytes
+    assert M_inv_sub.shape == As_sub.shape

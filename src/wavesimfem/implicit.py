@@ -34,6 +34,7 @@ from wavesimfem._publishing import (
     MatrixFreeSolveResult,
     package_solve_result,
 )
+from wavesimfem.errors import ConvergenceError, NonFiniteStateError
 from wavesimfem.materials import implicit_time_step, sampled_time_grid
 from wavesimfem.matrix_free.model import StructuredWaveModel
 from wavesimfem.reporting import log
@@ -111,11 +112,41 @@ def _factor_or_iterative(
             sol, info = spla.gmres(
                 A_csc, b, M=precond, rtol=1e-13, atol=0.0, restart=100, maxiter=2000
             )
+            arr = np.asarray(sol, dtype=np.float64)
+            if not np.isfinite(arr).all():
+                raise NonFiniteStateError(
+                    f"Implicit Newmark GMRES produced non-finite state (info={info})"
+                )
             if info != 0:
-                raise RuntimeError(f"Implicit Newmark GMRES failed to converge (info={info})")
-            return np.asarray(sol, dtype=np.float64)
+                raise ConvergenceError(f"Implicit Newmark GMRES failed to converge (info={info})")
+            return arr
 
         return _iter_solve, desc
+
+
+def _extract_solid_node_coords(ops: SparseWaveOperators, dim: int) -> np.ndarray | None:
+    """Return physical ``(n_solid_nodes, dim)`` coordinates for elasticity AMG near-nullspace."""
+    m = ops.model
+    if getattr(m, "is_unstructured", False):
+        mesh = getattr(m, "mesh", None)
+        s_ids = getattr(m, "solid_node_ids", None)
+        if mesh is not None and s_ids is not None and len(s_ids) > 0:
+            return np.asarray(mesh.nodes[s_ids, :dim], dtype=np.float64)
+        return None
+    x_c = getattr(ops, "x_coords", None)
+    y_s = getattr(ops, "y_solid", None)
+    if x_c is None or y_s is None or len(x_c) == 0 or len(y_s) == 0:
+        return None
+    if dim == 3:
+        z_c = getattr(ops, "z_coords", None)
+        if z_c is None or len(z_c) == 0:
+            return None
+        yy, zz, xx = np.meshgrid(y_s, z_c, x_c, indexing="ij")
+        return np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    if dim == 2:
+        yy, xx = np.meshgrid(y_s, x_c, indexing="ij")
+        return np.column_stack([xx.ravel(), yy.ravel()])
+    return None
 
 
 class ImplicitNewmarkStepper:
@@ -352,6 +383,9 @@ class ImplicitNewmarkStepper:
             )
         )
         free_s_idx = getattr(ops.model, "free_s_idx", None)
+        solid_coords = (
+            _extract_solid_node_coords(ops, self._dim) if (use_adaptive and self._ns > 0) else None
+        )
 
         if self._ns > 0 and self._np > 0:
             assert k_eff_s is not None and k_eff_p is not None
@@ -389,6 +423,8 @@ class ImplicitNewmarkStepper:
                         if self._escalation_threshold is None
                         else self._escalation_threshold
                     ),
+                    solid_coords=solid_coords,
+                    scale_s=self._scale_s,
                 )
                 self._solve_fn = self._adaptive_solver.solve
             else:
@@ -422,6 +458,8 @@ class ImplicitNewmarkStepper:
                         if self._escalation_threshold is None
                         else self._escalation_threshold
                     ),
+                    solid_coords=solid_coords,
+                    scale_s=self._scale_s,
                 )
                 self._solve_fn = self._adaptive_solver.solve
             else:
@@ -824,7 +862,7 @@ def solve_implicit(
 
         if step % report_every == 0 or step == n_steps:
             if not stepper.all_finite():
-                raise FloatingPointError(
+                raise NonFiniteStateError(
                     f"Non-finite implicit Newmark state at step {step}/{n_steps}"
                 )
             if not quiet and step % report_every == 0:
@@ -837,7 +875,7 @@ def solve_implicit(
     loop_seconds = pytime.perf_counter() - t_loop
 
     if not all(all_finite_history(h) for h in histories) or not np.isfinite(fluid_energy).all():
-        raise FloatingPointError("Non-finite implicit Newmark sensor histories")
+        raise NonFiniteStateError("Non-finite implicit Newmark sensor histories")
 
     final_desc = stepper.linear_solver_description
     active_dev = (
