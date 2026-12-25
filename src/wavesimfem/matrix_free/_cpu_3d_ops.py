@@ -15,7 +15,7 @@ from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D
 
 
 def outer3(vy: np.ndarray, vz: np.ndarray, vx: np.ndarray) -> np.ndarray:
-    """Compute 3D separable outer product ``vy[:, None, None] * vz[None, :, None] * vx[None, None, :]``."""
+    """Compute 3D separable outer product ``vy * vz * vx`` on broadcast axes."""
     return np.asarray(vy[:, None, None] * vz[None, :, None] * vx[None, None, :])
 
 
@@ -67,7 +67,7 @@ def group_runs(
 def scatter_octants_3d(
     out_slab: np.ndarray, rc: np.ndarray, ny: int, nz: int, nx: int, deg: int
 ) -> None:
-    """Accumulate cell residuals ``(C, ny, nz, nx, p1, p1, p1)`` into ``out_slab`` via 8 disjoint octants."""
+    """Accumulate ``rc`` of shape ``(C, ny, nz, nx, p1, p1, p1)`` via 8 disjoint octants."""
     nc, nyd, nzd, nxd = out_slab.shape[0], ny * deg, nz * deg, nx * deg
     rt = rc.transpose(0, 1, 4, 2, 5, 3, 6)
     out_slab[:, :nyd, :nzd, :nxd] += rt[:, :, :deg, :, :deg, :, :deg].reshape(nc, nyd, nzd, nxd)

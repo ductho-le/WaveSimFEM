@@ -9,6 +9,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.matrix_free._cpu_3d_ops import FluidGroupPlan, OperatorCache3D, outer3
 from wavesimfem.matrix_free.bounds_3d import matrix_free_certified_bounds_3d
 from wavesimfem.matrix_free.model import _normalize_precision, _precompute_source_table
@@ -126,7 +127,7 @@ class _RunCtx:
 
 
 class MatrixFreeCPUExecutor3D:
-    """Vectorized NumPy 3D collocated GLL executor supporting ``rk4``, ``central_diff``, ``rkl2_split``, and LTS."""
+    """Vectorized NumPy 3D GLL executor (``rk4``, ``central_diff``, ``rkl2_split``, LTS)."""
 
     def __init__(self, model: StructuredWaveModel3D, precision: str = "double") -> None:
         self.model = model
@@ -581,7 +582,7 @@ class MatrixFreeCPUExecutor3D:
         if step % ctx.rep == 0 or step == ctx.n_steps:
             for arr in (u, v, p, w, p_int):
                 if arr is not None and not np.isfinite(arr).all():
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite {ctx.err_label} at step {step}/{ctx.n_steps}"
                     )
             if ctx.log_func is not None and step % ctx.rep == 0:
@@ -621,7 +622,7 @@ class MatrixFreeCPUExecutor3D:
         s_solid: int | None = None,
         s_fluid: int | None = None,
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
-        """Run 3D explicit time integration (``'rk4'``, ``'central_diff'``, or ``'rkl2_split'``) on CPU."""
+        """Run 3D explicit time integration on CPU (``rk4``, ``central_diff``, ``rkl2_split``)."""
         opts: dict[str, Any] = {
             "record_energy": record_energy,
             "history_store": history_store,
@@ -637,7 +638,8 @@ class MatrixFreeCPUExecutor3D:
             return self._run_rkl2_split(dt, n_steps, stride, opts, s_solid, s_fluid)
         if integrator != "rk4":
             raise ValueError(
-                f"3D structured matrix-free supports 'rk4', 'central_diff', or 'rkl2_split', got {integrator!r}"
+                "3D structured matrix-free supports 'rk4', 'central_diff', or 'rkl2_split', "
+                f"got {integrator!r}"
             )
 
         m, dt_t = self.model, self.dtype
