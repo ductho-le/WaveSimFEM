@@ -21,6 +21,24 @@ from wavesimfem.materials import (
     compute_rayleigh_speed,
     structure_from_config,
 )
+from wavesimfem.storage import (
+    _ARCHIVE_OBSERVABLE_SPEC as _ARCHIVE_OBSERVABLE_SPEC,
+)
+from wavesimfem.storage import (
+    _ARCHIVE_OBSERVABLE_Z_KEY as _ARCHIVE_OBSERVABLE_Z_KEY,
+)
+from wavesimfem.storage import (
+    _number as _number,
+)
+from wavesimfem.storage import (
+    _scalar as _scalar,
+)
+from wavesimfem.storage import (
+    resolve_archive_observable as resolve_archive_observable,
+)
+from wavesimfem.storage import (
+    resolve_archive_observable_components as resolve_archive_observable_components,
+)
 
 _SOURCES = {
     "lamb": {
@@ -42,25 +60,6 @@ _SOURCES = {
 }
 
 
-def _scalar(data: Mapping[str, Any], key: str, default: Any = None) -> Any:
-    if key not in data:
-        return default
-    value = np.asarray(data[key])
-    if value.size != 1:
-        return default
-    value = value.item()
-    return value.decode("utf-8") if isinstance(value, bytes) else value
-
-
-def _number(data: Mapping[str, Any], key: str, *, positive: bool = False) -> float | None:
-    value = _scalar(data, key)
-    try:
-        result = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return result if np.isfinite(result) and (not positive or result > 0) else None
-
-
 def axial_christoffel_speeds(
     c11: float, c16: float, c66: float, rho: float
 ) -> tuple[float, float] | None:
@@ -75,48 +74,6 @@ def axial_christoffel_speeds(
     p_idx = int(np.argmax(np.abs(vecs[0])))
     s_idx = 1 - p_idx
     return float(np.sqrt(vals[p_idx] / rho)), float(np.sqrt(vals[s_idx] / rho))
-
-
-_ARCHIVE_OBSERVABLE_SPEC: dict[str, tuple[str | None, str, str]] = {
-    "displacement": ("sensor_data_x", "sensor_data_y", "m"),
-    "pressure": (None, "sensor_data_pressure", "Pa"),
-    "velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
-    "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
-}
-
-_ARCHIVE_OBSERVABLE_Z_KEY: dict[str, str | None] = {
-    "displacement": "sensor_data_z",
-    "pressure": None,
-    "velocity": "sensor_data_vz",
-    "particle_velocity": "sensor_data_vz",
-}
-
-
-def resolve_archive_observable(data: Mapping[str, Any]) -> tuple[str, str | None, str, str]:
-    """Return ``(observable, key_x, key_y, si_unit)`` for a sensor archive mapping."""
-    raw_obs = _scalar(data, "sensor_observable", None)
-    if raw_obs is None:
-        observable = (
-            "pressure"
-            if "sensor_data_pressure" in data and "sensor_data_y" not in data
-            else "displacement"
-        )
-    else:
-        observable = str(raw_obs)
-    if observable not in _ARCHIVE_OBSERVABLE_SPEC:
-        raise ValueError(f"Unsupported sensor observable {observable!r}")
-    key_x, key_y, unit = _ARCHIVE_OBSERVABLE_SPEC[observable]
-    return observable, key_x, key_y, unit
-
-
-def resolve_archive_observable_components(
-    data: Mapping[str, Any],
-) -> tuple[str, tuple[str | None, str, str | None], str]:
-    """Return ``(observable, (key_x, key_y, key_z), si_unit)`` for a 2D or 3D archive."""
-    observable, key_x, key_y, unit = resolve_archive_observable(data)
-    cand_z = _ARCHIVE_OBSERVABLE_Z_KEY[observable]
-    key_z = cand_z if (cand_z is not None and cand_z in data) else None
-    return observable, (key_x, key_y, key_z), unit
 
 
 def _configuration(data: Mapping[str, Any]) -> dict[str, Any] | None:

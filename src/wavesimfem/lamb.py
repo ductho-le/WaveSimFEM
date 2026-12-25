@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import yaml
 from scipy.optimize import brentq
 from scipy.signal.windows import tukey
 
@@ -559,7 +558,8 @@ def write_lamb_report(
         save_figure as _save,
     )
     from wavesimfem.analysis import resolve_usetex
-    from wavesimfem.structure_analysis import _configuration, _scalar
+    from wavesimfem.storage import read_archive
+    from wavesimfem.structure_analysis import _configuration
     from wavesimfem.units import (
         displacement_unit,
         frequency_unit,
@@ -569,73 +569,69 @@ def write_lamb_report(
         wavenumber_unit,
     )
 
-    with np.load(archive_path, allow_pickle=False) as data:
-        struct_cfg = _configuration(data)
-        if struct_cfg is None:
-            raise ValueError("Lamb report requires archived simulation_config_yaml provenance")
-        cfg = yaml.safe_load(_scalar(data, "simulation_config_yaml"))
-        provenance = str(_scalar(data, "provenance", "Recorded simulation archive"))
-        summary = structure_from_config(struct_cfg)
-        regions = summary["all_regions"]
-        # Receiver count is enforced by separate_fundamentals on the actual array.
-        reason = lamb_eligibility_error(
-            {"solid_boundaries": struct_cfg.get("solid_boundaries")}, summary
-        )
-        if reason is not None:
-            raise ValueError(reason)
-        if "sensor_data_x" not in data or "sensor_data_y" not in data:
-            raise ValueError("Lamb report requires archived horizontal and vertical displacements")
-        excitation = cfg.get("excitation") if isinstance(cfg.get("excitation"), Mapping) else {}
-        mesh = cfg.get("mesh") if isinstance(cfg.get("mesh"), Mapping) else {}
-        raw_fc = (
-            cfg["f_center"]
-            if cfg.get("f_center") is not None
-            else excitation.get("f_center", _scalar(data, "f_center"))
-        )
-        raw_min = (
-            cfg["min_frequency"]
-            if cfg.get("min_frequency") is not None
-            else mesh.get("min_frequency")
-        )
-        raw_max = (
-            cfg["max_frequency"]
-            if cfg.get("max_frequency") is not None
-            else mesh.get("max_frequency")
-        )
-        f_center = parse_quantity(raw_fc, "frequency") if raw_fc is not None else None
-        min_f = parse_quantity(raw_min, "frequency") if raw_min is not None else None
-        max_f = parse_quantity(raw_max, "frequency") if raw_max is not None else None
-        if (not min_f or not max_f) and (f_center is None or f_center <= 0):
-            raise ValueError("Lamb report requires finite positive f_center or explicit band")
-        upper = max_f or 3 * f_center
-        band = [
-            min_f or min(f_center / 5, 0.5 * upper),
-            upper,
-        ]
-        t, x = data["times"], data["sensor_x"]
-        c_l = float(data["c_L"]) if "c_L" in data else float(regions[0]["c_L"])
-        c_t = float(data["c_T"]) if "c_T" in data else float(regions[0]["c_T"])
-        result = separate_fundamentals(
-            t,
-            x,
-            data["sensor_data_y"],
-            regions[0]["thickness"],
-            c_l,
-            c_t,
-            band,
-        )
-        ux = np.asarray(data["sensor_data_x"], dtype=float)
-        if ux.shape != result["tapered"].shape or not np.isfinite(ux).all():
-            raise ValueError("Invalid Lamb horizontal displacement history")
-        ux = (
-            (ux - np.mean(ux, axis=0, keepdims=True))
-            * tukey(len(t), 0.1)[:, None]
-            * tukey(len(x), 0.1)[None, :]
-        )
-        sx = np.fft.fft2(ux)
-        horizontal = {name: np.fft.ifft2(sx * mask).real for name, mask in result["masks"].items()}
-        horizontal.update(tapered=ux, residual=ux - horizontal["A0"] - horizontal["S0"])
-        offset = x - (float(data["source_x"]) if "source_x" in data else 0.0)
+    rec = read_archive(archive_path)
+    struct_cfg = _configuration(rec)
+    if struct_cfg is None or rec.config is None:
+        raise ValueError("Lamb report requires archived simulation_config_yaml provenance")
+    cfg = rec.config
+    provenance = str(rec.scalar("provenance", "Recorded simulation archive"))
+    summary = structure_from_config(struct_cfg)
+    regions = summary["all_regions"]
+    # Receiver count is enforced by separate_fundamentals on the actual array.
+    reason = lamb_eligibility_error(
+        {"solid_boundaries": struct_cfg.get("solid_boundaries")}, summary
+    )
+    if reason is not None:
+        raise ValueError(reason)
+    if "sensor_data_x" not in rec or "sensor_data_y" not in rec:
+        raise ValueError("Lamb report requires archived horizontal and vertical displacements")
+    excitation = cfg.get("excitation") if isinstance(cfg.get("excitation"), Mapping) else {}
+    mesh = cfg.get("mesh") if isinstance(cfg.get("mesh"), Mapping) else {}
+    raw_fc = (
+        cfg["f_center"]
+        if cfg.get("f_center") is not None
+        else excitation.get("f_center", rec.scalar("f_center"))
+    )
+    raw_min = (
+        cfg["min_frequency"] if cfg.get("min_frequency") is not None else mesh.get("min_frequency")
+    )
+    raw_max = (
+        cfg["max_frequency"] if cfg.get("max_frequency") is not None else mesh.get("max_frequency")
+    )
+    f_center = parse_quantity(raw_fc, "frequency") if raw_fc is not None else None
+    min_f = parse_quantity(raw_min, "frequency") if raw_min is not None else None
+    max_f = parse_quantity(raw_max, "frequency") if raw_max is not None else None
+    if (not min_f or not max_f) and (f_center is None or f_center <= 0):
+        raise ValueError("Lamb report requires finite positive f_center or explicit band")
+    upper = max_f or 3 * f_center
+    band = [
+        min_f or min(f_center / 5, 0.5 * upper),
+        upper,
+    ]
+    t, x = rec.times, rec.sensor_x
+    c_l = float(rec["c_L"]) if "c_L" in rec else float(regions[0]["c_L"])
+    c_t = float(rec["c_T"]) if "c_T" in rec else float(regions[0]["c_T"])
+    result = separate_fundamentals(
+        t,
+        x,
+        rec["sensor_data_y"],
+        regions[0]["thickness"],
+        c_l,
+        c_t,
+        band,
+    )
+    ux = np.asarray(rec["sensor_data_x"], dtype=float)
+    if ux.shape != result["tapered"].shape or not np.isfinite(ux).all():
+        raise ValueError("Invalid Lamb horizontal displacement history")
+    ux = (
+        (ux - np.mean(ux, axis=0, keepdims=True))
+        * tukey(len(t), 0.1)[:, None]
+        * tukey(len(x), 0.1)[None, :]
+    )
+    sx = np.fft.fft2(ux)
+    horizontal = {name: np.fft.ifft2(sx * mask).real for name, mask in result["masks"].items()}
+    horizontal.update(tapered=ux, residual=ux - horizontal["A0"] - horizontal["S0"])
+    offset = x - (float(rec["source_x"]) if "source_x" in rec else 0.0)
     destination = Path(output_dir or Path(archive_path).parent) / "lamb_modes"
     destination.mkdir(parents=True, exist_ok=True)
     diagnostics = _lamb_diagnostics(result, horizontal, band, archive_path)

@@ -44,11 +44,10 @@ from wavesimfem._plotting import (
 from wavesimfem.analysis import _LIMIT_KEYS, resolve_usetex
 from wavesimfem.numerics import validate_uniform_axis
 from wavesimfem.reporting import log
-from wavesimfem.storage import atomic_output
+from wavesimfem.storage import atomic_output, read_archive
 from wavesimfem.structure_analysis import (
     _scalar,
     reference_dispersion,
-    resolve_archive_observable_components,
     structure_profile,
 )
 from wavesimfem.units import (
@@ -78,36 +77,33 @@ def _finite(value: Any) -> float | None:
 def _read_record(
     path: str | Path,
 ) -> tuple[dict[str, Any], np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray | None]:
-    with np.load(path, allow_pickle=False) as archive:
-        data = dict(archive)
-    observable, (key_x, key_y, key_z), unit = resolve_archive_observable_components(data)
-    keys = (key_x, key_y)
-    data["sensor_observable"] = observable
-    data.setdefault("sensor_units", unit)
-    if str(_scalar(data, "sensor_units")) != unit:
-        raise ValueError(f"Archived {observable} history must use SI units '{unit}'")
-    missing = {"times", "sensor_x", key_y} - data.keys()
-    if missing:
-        raise ValueError(f"Wave report archive is missing {sorted(missing)}")
-    t, x = [np.asarray(data[key], dtype=float) for key in ("times", "sensor_x")]
-    if t.ndim != 1 or x.ndim != 1 or len(t) < 32 or len(x) < 3:
+    rec = read_archive(path)
+    data = dict(rec.data)
+    data["sensor_observable"] = rec.observable
+    data.setdefault("sensor_units", rec.units)
+    if str(_scalar(data, "sensor_units")) != rec.units:
+        raise ValueError(f"Archived {rec.observable} history must use SI units '{rec.units}'")
+    t, x = rec.times, rec.sensor_x
+    if len(t) < 32 or len(x) < 3:
         raise ValueError("Wave report requires >=32 stored times and >=3 receivers")
     for axis in (t, x):
         validate_uniform_axis(
             axis, message="Wave report requires finite, uniform increasing coordinates"
         )
-    arrays = []
+    primary = rec.pressure if rec.observable == "pressure" else rec.y_component
+    assert primary is not None
     # Two slots allow the existing spectral routine to process vector or scalar
     # observables. A scalar has one empty slot; it never becomes a motion field.
-    for key in keys:
-        values = np.asarray(data[key], dtype=float) if key in data else np.zeros((len(t), len(x)))
+    raw_x = rec.x_component if rec.x_component is not None else np.zeros((len(t), len(x)))
+    arrays = []
+    for values in (raw_x, primary):
         if values.shape != (len(t), len(x)) or not np.isfinite(values).all():
             raise ValueError("Invalid observable history shape or nonfinite values")
         values = values - values[:1]
         arrays.append(values - values.mean(axis=0))
     uz: np.ndarray | None = None
-    if key_z is not None and key_z in data:
-        z_vals = np.asarray(data[key_z], dtype=float)
+    if rec.z_component is not None:
+        z_vals = rec.z_component
         if z_vals.shape != (len(t), len(x)) or not np.isfinite(z_vals).all():
             raise ValueError("Invalid observable history shape or nonfinite values")
         z_vals = z_vals - z_vals[:1]

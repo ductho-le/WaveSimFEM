@@ -153,6 +153,9 @@ _EXPORTS: dict[str, str] = {
     "build_unstructured_model_3d": "unstructured_ops_3d",
     "inspect_mesh": "meshing",
     "load_msh": "meshing",
+    # storage
+    "ArchiveRecord": "storage",
+    "read_archive": "storage",
     # structure_analysis
     "reference_dispersion": "structure_analysis",
     "structure_profile": "structure_analysis",
@@ -176,6 +179,7 @@ __all__ = [
     "RK4_STABILITY_RADIUS",
     "SOURCE_TYPES",
     "AcousticSolveResult",
+    "ArchiveRecord",
     "CartesianDecomp3D",
     "DeviceInfo",
     "DeviceUnavailableError",
@@ -262,6 +266,7 @@ __all__ = [
     "polarization_spectrum",
     "polarization_spectrum_3d",
     "preflight_estimate",
+    "read_archive",
     "read_vtr_file",
     "read_vtu_file",
     "reference_dispersion",
@@ -447,6 +452,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         coupled_lanczos_bounds_from_sparse,
         node_coordinates,
     )
+    from wavesimfem.storage import ArchiveRecord, read_archive
     from wavesimfem.structure_analysis import reference_dispersion, structure_profile
     from wavesimfem.units import parse_quantity
     from wavesimfem.unstructured_ops import (

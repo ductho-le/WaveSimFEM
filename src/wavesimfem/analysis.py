@@ -352,30 +352,28 @@ def plot_full_analysis(
         output_dir = os.path.dirname(sensor_data_filepath) or "."
     os.makedirs(output_dir, exist_ok=True)
 
+    from wavesimfem.storage import read_archive
     from wavesimfem.structure_analysis import (
-        _scalar,
         axial_christoffel_speeds,
-        resolve_archive_observable_components,
         structure_profile,
     )
 
-    with np.load(sensor_data_filepath, allow_pickle=False) as archive:
-        data = {key: archive[key] for key in archive.files}
-
-    observable, (key_x, key_y, key_z), _ = resolve_archive_observable_components(data)
-    required = ("times", "sensor_x", key_y, "f_center", "c_L")
-    missing = set(required) - set(data)
+    rec = read_archive(sensor_data_filepath)
+    data = rec.data
+    observable = rec.observable
+    missing = {"f_center", "c_L"} - set(data)
     if missing:
         raise ValueError(f"Archive is missing required key(s): {sorted(missing)}")
-    times = np.asarray(data["times"], dtype=float)
-    sensor_x = np.asarray(data["sensor_x"], dtype=float)
-    sensor_data_y = np.asarray(data[key_y], dtype=float)
-    sensor_data_x = np.asarray(data[key_x], dtype=float) if key_x in data else None
-    sensor_data_z = np.asarray(data[key_z], dtype=float) if key_z in data else None
+    times = rec.times
+    sensor_x = rec.sensor_x
+    sensor_data_y = rec.pressure if observable == "pressure" else rec.y_component
+    assert sensor_data_y is not None
+    sensor_data_x = rec.x_component
+    sensor_data_z = rec.z_component
     f_center = float(data["f_center"])
     c_L = float(data["c_L"])
     c_T = float(data["c_T"]) if "c_T" in data else None
-    st_mode = str(_scalar(data, "structure_mode", ""))
+    st_mode = str(rec.scalar("structure_mode", ""))
     c_R = (
         float(data["c_R"])
         if "c_R" in data and np.isfinite(data["c_R"]) and float(data["c_R"]) > 0
@@ -401,7 +399,7 @@ def plot_full_analysis(
         and "nu" in data
     ):
         c_R = compute_rayleigh_speed(c_T, c_L=c_L)
-    source_type = str(_scalar(data, "source_type", "ricker"))
+    source_type = str(rec.scalar("source_type", "ricker"))
     n_cycles = (
         int(data["n_cycles"])
         if "n_cycles" in data and np.isfinite(data["n_cycles"]) and int(data["n_cycles"]) > 0
@@ -619,7 +617,7 @@ def plot_full_analysis(
         top_model = (
             top_region["material_model"]
             if top_region is not None
-            else str(_scalar(data, "material_model", ""))
+            else str(rec.scalar("material_model", ""))
         )
         is_aniso_top = top_model in ("anisotropic", "viscoelastic") or "C_ij" in data
         if is_fluid_top:
@@ -764,8 +762,8 @@ def plot_full_analysis(
         ax4.set_ylabel(_label("Frequency", f_u))
 
         paths = _save(fig, os.path.join(output_dir, "full_analysis"), formats, dpi)
-        units_text = str(_scalar(data, "sensor_units", "Pa" if observable == "pressure" else "m"))
-        provenance_text = str(_scalar(data, "provenance", "Recorded simulation archive"))
+        units_text = str(rec.scalar("sensor_units", "Pa" if observable == "pressure" else "m"))
+        provenance_text = str(rec.scalar("provenance", "Recorded simulation archive"))
         filter_note = (
             f"Time-domain panels use zero-phase{_band_text(filter_band)}; 2D FFT dispersion uses "
             "unfiltered baseline-removed signals."

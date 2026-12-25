@@ -471,59 +471,57 @@ def write_characterisation(
     )
     from wavesimfem.analysis import resolve_usetex
     from wavesimfem.characterisation_plots import render_characterisation
-    from wavesimfem.structure_analysis import (
-        _number,
-        _scalar,
-        resolve_archive_observable_components,
-    )
+    from wavesimfem.storage import read_archive
 
-    with np.load(archive_path, allow_pickle=False) as archive:
-        dim = int(_scalar(archive, "dimension", 2))
-        validated_options = validate_options({} if options is None else options, dim=dim)
-        assert validated_options is not None
-        observable, (key_x, key_y, key_z), _ = resolve_archive_observable_components(archive)
-        src_pos = _number(archive, "source_x")
-        required = (
-            ("times", "sensor_x", key_y) if key_x is None else ("times", "sensor_x", key_x, key_y)
+    rec = read_archive(archive_path)
+    validated_options = validate_options({} if options is None else options, dim=rec.dimension)
+    assert validated_options is not None
+    observable = rec.observable
+    src_pos = rec.number("source_x")
+    if observable == "pressure":
+        if validated_options["component"] in ("x", "y", "z"):
+            raise ValueError(
+                "Pressure archives do not contain horizontal/vertical/transverse motion components"
+            )
+        resolved_options = {**validated_options, "component": "pressure"}
+        assert rec.pressure is not None
+        report, record = measure_packets(
+            rec.times,
+            rec.sensor_x,
+            np.zeros_like(rec.pressure),
+            rec.pressure,
+            options=resolved_options,
+            source_position=src_pos,
+            as_record=True,
         )
-        missing = set(required) - set(archive.files)
-        if missing:
-            raise ValueError(f"Characterisation archive is missing {sorted(missing)}")
-        if observable == "pressure":
-            if validated_options["component"] in ("x", "y", "z"):
-                raise ValueError(
-                    "Pressure archives do not contain horizontal/vertical/transverse motion components"
-                )
-            resolved_options = {**validated_options, "component": "pressure"}
-            signal = archive["sensor_data_pressure"]
-            report, record = measure_packets(
-                archive["times"],
-                archive["sensor_x"],
-                np.zeros_like(signal),
-                signal,
-                options=resolved_options,
-                source_position=src_pos,
-                as_record=True,
-            )
-        else:
-            if validated_options["component"] == "pressure":
-                raise ValueError("The selected archive does not contain pressure sensors")
-            resolved_options = (
-                {**validated_options, "component": "y"}
-                if validated_options["component"] is None
-                else validated_options
-            )
-            uz_data = archive[key_z] if key_z is not None else None
-            report, record = measure_packets(
-                *(archive[k] for k in required),
-                options=resolved_options,
-                uz=uz_data,
-                source_position=src_pos,
-                as_record=True,
-            )
-        assert isinstance(record, PacketRecord)
-        raw_prov = _scalar(archive, "provenance", None)
-        provenance = str(raw_prov) if raw_prov is not None else None
+    else:
+        if validated_options["component"] == "pressure":
+            raise ValueError("The selected archive does not contain pressure sensors")
+        if rec.x_component is None or rec.y_component is None:
+            missing_keys = [
+                k
+                for k, arr in ((rec.key_x, rec.x_component), (rec.key_y, rec.y_component))
+                if k is not None and arr is None
+            ]
+            raise ValueError(f"Characterisation archive is missing {sorted(missing_keys)}")
+        resolved_options = (
+            {**validated_options, "component": "y"}
+            if validated_options["component"] is None
+            else validated_options
+        )
+        report, record = measure_packets(
+            rec.times,
+            rec.sensor_x,
+            rec.x_component,
+            rec.y_component,
+            options=resolved_options,
+            uz=rec.z_component,
+            source_position=src_pos,
+            as_record=True,
+        )
+    assert isinstance(record, PacketRecord)
+    raw_prov = rec.scalar("provenance", None)
+    provenance = str(raw_prov) if raw_prov is not None else None
     report.update(
         schema_version=2,
         provenance=provenance,
