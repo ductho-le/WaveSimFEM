@@ -19,7 +19,7 @@ Memory layout & conventions
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from typing import Any
@@ -29,21 +29,30 @@ from numpy.polynomial.legendre import leggauss
 
 from wavesimfem.config import parse_and_resolve_config
 from wavesimfem.constitutive_3d import lame_voigt_3d, matrix_to_voigt21
-from wavesimfem.geometry_spec import generate_sensor_coordinates
 from wavesimfem.materials import (
     MeshLayout,
     _gll_1d,
     compute_mesh_layout,
     mesh_vertical_tolerance,
     resolve_quadrature,
-    resolve_sensor_region,
     structure_from_config,
 )
 from wavesimfem.matrix_free.model import (
     RegionSlice,
     SlabSlice,
+    _build_slab_maps,
     _eval_lagrange_1d,
+    _partition_structured_regions,
     _uses_field_layout_mf,
+)
+from wavesimfem.spec import (
+    BoundarySpec,
+    eval_axis_sponge_1d,
+    eval_vertical_sponge_1d,
+    locate_axis_cells_1d,
+    resolve_structured_boundaries,
+    resolve_structured_sensors,
+    resolve_structured_source,
 )
 
 __all__ = [
@@ -222,18 +231,25 @@ def _voigt21(region: Mapping[str, Any]) -> np.ndarray:
 
 
 def _cell_gll_coords_1d(
-    degree: int, n_cells: int, h: float, *, start: float = 0.0, periodic: bool = False
+    degree: int,
+    n_cells: int,
+    h: float,
+    *,
+    start: float = 0.0,
+    periodic: bool = False,
+    e0: int = 0,
 ) -> np.ndarray:
-    """1D physical GLL node coordinates for uniform cells."""
+    """1D physical GLL node coordinates for uniform cells ``[e0, e0 + n_cells)``."""
     gll_x, _, _ = _gll_1d(degree)
     n_nodes = degree * n_cells if periodic else degree * n_cells + 1
     coords = np.empty(n_nodes, dtype=np.float64)
     for e in range(n_cells):
         base = e * degree
+        eg = e0 + e
         for a in range(degree):
-            coords[base + a] = start + (e + gll_x[a]) * h
+            coords[base + a] = start + (eg + gll_x[a]) * h
     if not periodic:
-        coords[-1] = start + n_cells * h
+        coords[-1] = start + (e0 + n_cells) * h
     return coords
 
 
@@ -278,8 +294,11 @@ def _build_1d_gaussian_load_periodic(
     periodic: bool = False,
     normalized: bool = False,
     nq: int | None = None,
+    e0: int = 0,
+    n_glob: int | None = None,
+    global_periodic: bool | None = None,
 ) -> np.ndarray:
-    """Integrate ``N_i(s) * exp(-(s - center)^2 / (2 sigma^2))`` on a uniform 1D mesh."""
+    """Integrate ``N_i(s) * exp(-(s - center)^2 / (2 sigma^2))`` on a uniform 1D mesh window."""
     n_quad = (4 + degree) if nq is None else int(nq)
     xi_q, w_q = leggauss(n_quad)
     tq = 0.5 * (1.0 + xi_q)
@@ -287,13 +306,14 @@ def _build_1d_gaussian_load_periodic(
     basis, _ = _eval_lagrange_1d(degree, tq)  # (nq, P1)
     n_nodes = degree * n_cells if periodic else degree * n_cells + 1
     out = np.zeros(n_nodes, dtype=np.float64)
-    length = n_cells * h
+    g_per = periodic if global_periodic is None else bool(global_periodic)
+    length = (n_cells if n_glob is None else int(n_glob)) * h
     pref = 1.0 / math.sqrt(2.0 * math.pi * sigma * sigma) if normalized else 1.0
     p1 = degree + 1
     for e in range(n_cells):
-        s_q = start + (e + tq) * h
+        s_q = start + (e0 + e + tq) * h
         diff = s_q - center
-        if periodic and length > 0.0:
+        if g_per and length > 0.0:
             diff = diff - length * np.round(diff / length)
         vals = pref * np.exp(-0.5 * (diff / sigma) ** 2)
         loc = h * (basis.T @ (wq * vals))
@@ -348,8 +368,14 @@ def _build_2d_piston_load(
     start_b: float = 0.0,
     periodic_a: bool = False,
     periodic_b: bool = False,
+    ea0: int = 0,
+    eb0: int = 0,
+    na_glob: int | None = None,
+    nb_glob: int | None = None,
+    global_periodic_a: bool | None = None,
+    global_periodic_b: bool | None = None,
 ) -> np.ndarray:
-    """Integrate circular piston indicator ``r <= radius`` on a 2D face ``(Nb, Na)``."""
+    """Integrate circular piston indicator ``r <= radius`` on a 2D face window ``(Nb, Na)``."""
     n_quad = max(8, 2 * degree + 2)
     xi_q, w_q = leggauss(n_quad)
     tq = 0.5 * (1.0 + xi_q)
@@ -357,23 +383,25 @@ def _build_2d_piston_load(
     basis, _ = _eval_lagrange_1d(degree, tq)  # (nq, P1)
     Na = degree * na if periodic_a else degree * na + 1
     Nb = degree * nb if periodic_b else degree * nb + 1
-    La = na * ha
-    Lb = nb * hb
+    g_per_a = periodic_a if global_periodic_a is None else bool(global_periodic_a)
+    g_per_b = periodic_b if global_periodic_b is None else bool(global_periodic_b)
+    La = (na if na_glob is None else int(na_glob)) * ha
+    Lb = (nb if nb_glob is None else int(nb_glob)) * hb
     out = np.zeros((Nb, Na), dtype=np.float64)
     p1 = degree + 1
     r2 = radius * radius
 
     for eb in range(nb):
-        b_q = start_b + (eb + tq) * hb
+        b_q = start_b + (eb0 + eb + tq) * hb
         db = b_q - center_b
-        if periodic_b and Lb > 0.0:
+        if g_per_b and Lb > 0.0:
             db = db - Lb * np.round(db / Lb)
         if float(np.min(db * db)) > r2:
             continue
         for ea in range(na):
-            a_q = start_a + (ea + tq) * ha
+            a_q = start_a + (ea0 + ea + tq) * ha
             da = a_q - center_a
-            if periodic_a and La > 0.0:
+            if g_per_a and La > 0.0:
                 da = da - La * np.round(da / La)
             dist2 = db[:, None] ** 2 + da[None, :] ** 2
             if not np.any(dist2 <= r2):
@@ -697,175 +725,77 @@ def _apply_fluid_phys_op_3d(
 
 
 # ---------------------------------------------------------------------------
-# Builder: Pure-NumPy Structured 3D Model Construction
 # ---------------------------------------------------------------------------
-def build_matrix_free_model_3d(
-    cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
-) -> StructuredWaveModel3D:
-    """Construct a :class:`StructuredWaveModel3D` directly from resolved config in pure NumPy."""
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
-    if int(cfg_dict.get("dimension", 2)) != 3:
-        raise ValueError("build_matrix_free_model_3d requires geometry.dimension=3")
-    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
-        raise ValueError("StructuredWaveModel3D supports structured layered meshes only")
-    summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
-    degree = int(cfg_dict["degree"])
-    if degree not in (1, 2, 3, 4, 5):
-        raise ValueError(f"StructuredWaveModel3D supports Q1-Q5 elements; got degree={degree}")
-    quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"), dim=3)
-    if quadrature != "gll":
-        raise ValueError(
-            "StructuredWaveModel3D requires collocated GLL quadrature ('gll' or 'auto')"
-        )
+# Builder: Pure-NumPy Structured 3D Model Construction (Single-Rank & MPI Window)
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _HorizontalWindow3D:
+    """Horizontal element window for full-domain (``model_3d``) or rank-local (``mpi_3d``) builds."""
 
-    layout = compute_mesh_layout(cfg_dict, summary_dict)
+    ex0: int
+    nx_loc: int
+    nx_glob: int
+    ez0: int
+    nz_loc: int
+    nz_glob: int
+    local_periodic_x: bool
+    local_periodic_z: bool
+    global_periodic_x: bool
+    global_periodic_z: bool
+    owns_left: bool
+    owns_right: bool
+    owns_back: bool
+    owns_front: bool
+    has_xm_nbr: bool = False
+    has_xp_nbr: bool = False
+    has_zm_nbr: bool = False
+    has_zp_nbr: bool = False
+    is_global_domain: bool = True
+
+
+def _build_structured_model_3d_window(
+    cfg_dict: dict[str, Any],
+    summary_dict: dict[str, Any],
+    layout: MeshLayout,
+    boundary_spec: BoundarySpec,
+    window: _HorizontalWindow3D,
+    *,
+    degree: int,
+    quadrature: str,
+    halo_add: Callable[[np.ndarray], None] | None = None,
+) -> tuple[StructuredWaveModel3D, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Assemble a ``StructuredWaveModel3D`` on a horizontal element window.
+
+    Used directly by both :func:`build_matrix_free_model_3d` (full-domain window)
+    and :func:`wavesimfem.matrix_free.mpi_3d.build_local_submodel_3d` (rank-local
+    window with additive seam halo exchange) so all BC, sponge, source, and sensor
+    rules come from one shared implementation.
+    """
     field_layout = _uses_field_layout_mf(cfg_dict, summary_dict)
     tol = mesh_vertical_tolerance(cfg_dict, summary_dict)
     regions_raw = summary_dict["all_regions"]
 
-    sbcs = cfg_dict.get("solid_boundaries") or {
-        s: "free" for s in ("top", "bottom", "left", "right", "back", "front")
-    }
-    abcs = cfg_dict.get("acoustic_boundaries") or {
-        s: "rigid" for s in ("top", "bottom", "left", "right", "back", "front")
-    }
-    has_solid = any(reg.get("fluid_formulation") != "acoustic" for reg in regions_raw)
-    has_fluid = any(reg.get("fluid_formulation") == "acoustic" for reg in regions_raw)
-    periodic_x = (
-        has_solid and (sbcs.get("left") == "periodic" or sbcs.get("right") == "periodic")
-    ) or (has_fluid and (abcs.get("left") == "periodic" or abcs.get("right") == "periodic"))
-    periodic_z = (
-        has_solid and (sbcs.get("back") == "periodic" or sbcs.get("front") == "periodic")
-    ) or (has_fluid and (abcs.get("back") == "periodic" or abcs.get("front") == "periodic"))
-
-    nx, nz = int(layout.nx), int(layout.nz)
-    if periodic_x and (nx < 2 or nx % 2 != 0):
-        raise ValueError(f"Periodic x-axis requires an even element count nx >= 2 (got nx={nx})")
-    if periodic_z and (nz < 2 or nz % 2 != 0):
-        raise ValueError(f"Periodic z-axis requires an even element count nz >= 2 (got nz={nz})")
-    Nx = degree * nx if periodic_x else degree * nx + 1
-    Nz = degree * nz if periodic_z else degree * nz + 1
+    sbcs = boundary_spec.solid_boundaries
+    abcs = boundary_spec.fluid_boundaries
+    nx = window.nx_loc
+    nz = window.nz_loc
+    loc_px = window.local_periodic_x
+    loc_pz = window.local_periodic_z
+    glob_px = window.global_periodic_x
+    glob_pz = window.global_periodic_z
+    Nx = degree * nx if loc_px else degree * nx + 1
+    Nz = degree * nz if loc_pz else degree * nz + 1
     hx = float(layout.h_x)
     hz = float(layout.h_z)
     p1 = degree + 1
     gll_x, gll_w, _ = _gll_1d(degree)
 
-    # 1. Partition regions into contiguous solid slabs and fluid slabs (identical to 2D)
-    regions: list[RegionSlice] = []
-    solid_slabs: list[SlabSlice] = []
-    fluid_slabs: list[SlabSlice] = []
-    s_cell_cursor = s_node_cursor = f_cell_cursor = f_node_cursor = 0
-    prev_is_fluid: bool | None = None
-    cur_slab_cell_start = cur_slab_node_start = 0
-
-    def _close_slab(is_fluid: bool) -> None:
-        if is_fluid:
-            fluid_slabs.append(
-                SlabSlice(
-                    slab_id=len(fluid_slabs),
-                    is_fluid=True,
-                    cell_row_start=cur_slab_cell_start,
-                    cell_row_end=f_cell_cursor,
-                    node_row_start=cur_slab_node_start,
-                    node_row_end=f_node_cursor - 1,
-                )
-            )
-        else:
-            solid_slabs.append(
-                SlabSlice(
-                    slab_id=len(solid_slabs),
-                    is_fluid=False,
-                    cell_row_start=cur_slab_cell_start,
-                    cell_row_end=s_cell_cursor,
-                    node_row_start=cur_slab_node_start,
-                    node_row_end=s_node_cursor - 1,
-                )
-            )
-
-    for idx, (reg, ny_r, hy_r) in enumerate(
-        zip(regions_raw, layout.ny_per_region, layout.h_y_per_region, strict=True)
-    ):
-        is_fl = bool(reg.get("fluid_formulation") == "acoustic")
-        if prev_is_fluid is not None and is_fl != prev_is_fluid:
-            _close_slab(prev_is_fluid)
-        starting_new_slab = prev_is_fluid is None or is_fl != prev_is_fluid
-        if is_fl:
-            if starting_new_slab:
-                cur_slab_cell_start = f_cell_cursor
-                cur_slab_node_start = f_node_cursor
-                node_start = f_node_cursor
-                f_node_cursor += degree * ny_r + 1
-            else:
-                node_start = f_node_cursor - 1
-                f_node_cursor += degree * ny_r
-            cell_start = f_cell_cursor
-            f_cell_cursor += ny_r
-            slab_id = len(fluid_slabs)
-            node_end, cell_end = f_node_cursor - 1, f_cell_cursor
-        else:
-            if starting_new_slab:
-                cur_slab_cell_start = s_cell_cursor
-                cur_slab_node_start = s_node_cursor
-                node_start = s_node_cursor
-                s_node_cursor += degree * ny_r + 1
-            else:
-                node_start = s_node_cursor - 1
-                s_node_cursor += degree * ny_r
-            cell_start = s_cell_cursor
-            s_cell_cursor += ny_r
-            slab_id = len(solid_slabs)
-            node_end, cell_end = s_node_cursor - 1, s_cell_cursor
-
-        regions.append(
-            RegionSlice(
-                index=idx,
-                name=str(reg["name"]),
-                is_fluid=is_fl,
-                y_bot=float(reg["y_bot"]),
-                y_top=float(reg["y_top"]),
-                ny=int(ny_r),
-                hy=float(hy_r),
-                slab_id=slab_id,
-                cell_row_start=cell_start,
-                cell_row_end=cell_end,
-                node_row_start=node_start,
-                node_row_end=node_end,
-                region=reg,
-            )
-        )
-        prev_is_fluid = is_fl
-
-    if prev_is_fluid is not None:
-        _close_slab(prev_is_fluid)
-
-    Ny_s, Ny_f = s_node_cursor, f_node_cursor
-    ny_s_cells, ny_f_cells = s_cell_cursor, f_cell_cursor
-
-    def _build_slab_maps(
-        slabs: list[SlabSlice], n_nodes: int, n_cells: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        cell_lo = np.zeros(n_nodes, dtype=np.int32)
-        cell_hi = np.zeros(n_nodes, dtype=np.int32)
-        cell_node_base = np.zeros(n_cells, dtype=np.int32)
-        for slab in slabs:
-            c0, c1 = slab.cell_row_start, slab.cell_row_end
-            r0 = slab.node_row_start
-            ny_slab = c1 - c0
-            for e_loc in range(ny_slab):
-                cell_node_base[c0 + e_loc] = r0 + e_loc * degree
-            for j_loc in range(degree * ny_slab + 1):
-                gj = r0 + j_loc
-                e_loc = j_loc // degree
-                if j_loc % degree == 0:
-                    cell_lo[gj] = c0 + max(0, e_loc - 1)
-                    cell_hi[gj] = c0 + min(ny_slab - 1, e_loc)
-                else:
-                    cell_lo[gj] = c0 + e_loc
-                    cell_hi[gj] = c0 + e_loc
-        return cell_lo, cell_hi, cell_node_base
-
-    s_cell_lo, s_cell_hi, s_cell_node_base = _build_slab_maps(solid_slabs, Ny_s, ny_s_cells)
-    f_cell_lo, f_cell_hi, f_cell_node_base = _build_slab_maps(fluid_slabs, Ny_f, ny_f_cells)
+    # 1. Partition vertical regions into contiguous solid slabs and fluid slabs
+    regions, solid_slabs, fluid_slabs, Ny_s, Ny_f, ny_s_cells, ny_f_cells = (
+        _partition_structured_regions(regions_raw, layout, degree)
+    )
+    s_cell_lo, s_cell_hi, s_cell_node_base = _build_slab_maps(solid_slabs, Ny_s, ny_s_cells, degree)
+    f_cell_lo, f_cell_hi, f_cell_node_base = _build_slab_maps(fluid_slabs, Ny_f, ny_f_cells, degree)
 
     s_cell_hy = np.zeros(ny_s_cells, dtype=np.float64)
     s_cell_y0 = np.zeros(ny_s_cells, dtype=np.float64)
@@ -915,19 +845,29 @@ def build_matrix_free_model_3d(
     s_reg_Dv = np.asarray(s_reg_Dv_list, dtype=np.float64) if s_reg_Dv_list else np.zeros((0, 21))
     s_reg_has_visco = np.asarray(s_reg_visco_list, dtype=np.int8)
 
-    # 2. Rank-1 lumped masses (exact collocated GLL, with doubled periodic seam mass)
-    wx = np.zeros(Nx, dtype=np.float64)
+    # 2. Rank-1 lumped masses (exact collocated GLL, with doubled periodic & MPI seam mass)
+    wx_own = np.zeros(Nx, dtype=np.float64)
     for e in range(nx):
         for a in range(p1):
-            gi = (e * degree + a) % Nx if periodic_x else e * degree + a
-            wx[gi] += hx * gll_w[a]
+            gi = (e * degree + a) % Nx if loc_px else e * degree + a
+            wx_own[gi] += hx * gll_w[a]
+    wx = wx_own.copy()
+    if window.has_xm_nbr:
+        wx[0] += hx * gll_w[-1]
+    if window.has_xp_nbr:
+        wx[-1] += hx * gll_w[0]
     inv_sqrt_wx = 1.0 / np.sqrt(wx)
 
-    wz = np.zeros(Nz, dtype=np.float64)
+    wz_own = np.zeros(Nz, dtype=np.float64)
     for e in range(nz):
         for a in range(p1):
-            gk = (e * degree + a) % Nz if periodic_z else e * degree + a
-            wz[gk] += hz * gll_w[a]
+            gk = (e * degree + a) % Nz if loc_pz else e * degree + a
+            wz_own[gk] += hz * gll_w[a]
+    wz = wz_own.copy()
+    if window.has_zm_nbr:
+        wz[0] += hz * gll_w[-1]
+    if window.has_zp_nbr:
+        wz[-1] += hz * gll_w[0]
     inv_sqrt_wz = 1.0 / np.sqrt(wz)
 
     wy_s = np.zeros(Ny_s, dtype=np.float64)
@@ -942,66 +882,41 @@ def build_matrix_free_model_3d(
         wy_p[base : base + p1] += f_cell_inv_K[ey] * f_cell_hy[ey] * gll_w
     inv_sqrt_wy_p = 1.0 / np.sqrt(wy_p) if Ny_f > 0 else np.empty(0, dtype=np.float64)
 
-    # 3. Pointwise quintic ALID sponge profiles
-    L_abs_x = float(cfg_dict["absorb_length"])
-    L_abs_z = float(cfg_dict["absorb_width"])
-    plate_len = layout.plate_length
-    plate_wid = float(layout.plate_width)
-    alpha_sp = float(cfg_dict["absorb_alpha"])
-    beta_sp = float(cfg_dict["absorb_beta"])
+    # 3. Pointwise quintic ALID sponge profiles evaluated at exact global coordinates
+    L_abs_x = boundary_spec.absorb_length
+    L_abs_z = boundary_spec.absorb_width
+    plate_len = boundary_spec.plate_length
+    plate_wid = boundary_spec.plate_width
+    alpha_sp = boundary_spec.alpha_sp
+    beta_sp = boundary_spec.beta_sp
+    bot_depth = boundary_spec.bot_absorb_depth
+    top_depth = boundary_spec.top_absorb_depth
 
-    def _sponge_1d(coords: np.ndarray, total_len: float, abs_w: float) -> np.ndarray:
-        out = np.zeros_like(coords)
-        if abs_w > 0.0:
-            left = coords < abs_w
-            right = coords > (total_len - abs_w)
-            if np.any(left):
-                out[left] += ((abs_w - coords[left]) / abs_w) ** 5
-            if np.any(right):
-                out[right] += ((coords[right] - (total_len - abs_w)) / abs_w) ** 5
-        return out
-
-    x_nodes = _cell_gll_coords_1d(degree, nx, hx, periodic=periodic_x)
-    z_nodes = _cell_gll_coords_1d(degree, nz, hz, periodic=periodic_z)
-    gx_node = _sponge_1d(x_nodes, plate_len, L_abs_x)
-    gz_node = _sponge_1d(z_nodes, plate_wid, L_abs_z)
-
-    has_bot_hs = bool(summary_dict["has_bottom_halfspace"])
-    has_top_hs = bool(summary_dict["has_top_halfspace"])
-    bot_depth = float(summary_dict["bottom_halfspace"]["absorb_depth"]) if has_bot_hs else 0.0
-    top_depth = float(summary_dict["top_halfspace"]["absorb_depth"]) if has_top_hs else 0.0
-    y_min, y_max = float(summary_dict["y_min"]), float(summary_dict["y_max"])
-
-    def _gy_fn(yq: np.ndarray) -> np.ndarray:
-        out = np.zeros_like(yq)
-        if has_bot_hs and bot_depth > 0.0:
-            edge = y_min + bot_depth
-            m = yq < edge
-            if np.any(m):
-                out[m] += ((edge - yq[m]) / bot_depth) ** 5
-        if has_top_hs and top_depth > 0.0:
-            edge = y_max - top_depth
-            m = yq > edge
-            if np.any(m):
-                out[m] += ((yq[m] - edge) / top_depth) ** 5
-        return out
+    x_nodes = _cell_gll_coords_1d(degree, nx, hx, periodic=loc_px, e0=window.ex0)
+    z_nodes = _cell_gll_coords_1d(degree, nz, hz, periodic=loc_pz, e0=window.ez0)
+    gx_node = eval_axis_sponge_1d(x_nodes, plate_len, L_abs_x, periodic=glob_px)
+    gz_node = eval_axis_sponge_1d(z_nodes, plate_wid, L_abs_z, periodic=glob_pz)
 
     s_gy_node = np.zeros(Ny_s, dtype=np.float64)
     for rs in regions:
         if not rs.is_fluid:
             for e in range(rs.ny):
                 b = rs.node_row_start + e * degree
-                s_gy_node[b : b + p1] = _gy_fn(rs.y_bot + (e + gll_x) * rs.hy)
+                s_gy_node[b : b + p1] = eval_vertical_sponge_1d(
+                    rs.y_bot + (e + gll_x) * rs.hy, boundary_spec
+                )
 
     f_gy_node = np.zeros(Ny_f, dtype=np.float64)
     for rs in regions:
         if rs.is_fluid:
             for e in range(rs.ny):
                 b = rs.node_row_start + e * degree
-                f_gy_node[b : b + p1] = _gy_fn(rs.y_bot + (e + gll_x) * rs.hy)
+                f_gy_node[b : b + p1] = eval_vertical_sponge_1d(
+                    rs.y_bot + (e + gll_x) * rs.hy, boundary_spec
+                )
 
-    idx_x_c = _gather_cell_axis_indices(nx, degree, Nx, periodic_x)
-    idx_z_c = _gather_cell_axis_indices(nz, degree, Nz, periodic_z)
+    idx_x_c = _gather_cell_axis_indices(nx, degree, Nx, loc_px)
+    idx_z_c = _gather_cell_axis_indices(nz, degree, Nz, loc_pz)
     col_has_gx = np.any(gx_node[idx_x_c] != 0.0, axis=1).astype(np.int8)
     col_has_gz = np.any(gz_node[idx_z_c] != 0.0, axis=1).astype(np.int8)
     s_cell_has_gy = np.array(
@@ -1011,7 +926,7 @@ def build_matrix_free_model_3d(
         [np.any(f_gy_node[b : b + p1] != 0.0) for b in f_cell_node_base], dtype=np.int8
     )
 
-    # 4. 6-face solid Dirichlet masks (factored per-axis: O(Nx + Ny_s + Nz))
+    # 4. 6-face solid Dirichlet masks (lateral faces only where window owns the exterior face)
     free_ux = np.ones((3, Nx), dtype=np.int8)
     free_uy = np.ones((3, Ny_s), dtype=np.int8)
     free_uz = np.ones((3, Nz), dtype=np.int8)
@@ -1027,16 +942,20 @@ def build_matrix_free_model_3d(
             elif kind == "roller_z":
                 arr[2, idx] = 0
 
-        if not periodic_x:
-            _constrain(free_ux, 0, sbcs.get("left", "free"))
-            _constrain(free_ux, Nx - 1, sbcs.get("right", "free"))
-        if not periodic_z:
-            _constrain(free_uz, 0, sbcs.get("back", "free"))
-            _constrain(free_uz, Nz - 1, sbcs.get("front", "free"))
+        if not glob_px:
+            if window.owns_left:
+                _constrain(free_ux, 0, sbcs["left"])
+            if window.owns_right:
+                _constrain(free_ux, Nx - 1, sbcs["right"])
+        if not glob_pz:
+            if window.owns_back:
+                _constrain(free_uz, 0, sbcs["back"])
+            if window.owns_front:
+                _constrain(free_uz, Nz - 1, sbcs["front"])
         if not regions[0].is_fluid:
-            _constrain(free_uy, 0, sbcs.get("bottom", "free"))
+            _constrain(free_uy, 0, sbcs["bottom"])
         if not regions[-1].is_fluid:
-            _constrain(free_uy, Ny_s - 1, sbcs.get("top", "free"))
+            _constrain(free_uy, Ny_s - 1, sbcs["top"])
 
     has_s_dir = bool(
         Ny_s > 0 and (np.any(free_ux == 0) or np.any(free_uy == 0) or np.any(free_uz == 0))
@@ -1085,14 +1004,14 @@ def build_matrix_free_model_3d(
 
     if Ny_f > 0:
         if regions[0].is_fluid:
-            bc_bot = abcs.get("bottom", "rigid")
+            bc_bot = abcs["bottom"]
             if bc_bot == "pressure_release":
                 free_p_mask[0, :, :] = 0
             elif bc_bot == "radiation":
                 imp = 1.0 / (float(regions[0].region["rho"]) * float(regions[0].region["c_fluid"]))
                 rad_y_diag[0] = imp / wy_p[0]
         if regions[-1].is_fluid:
-            bc_top = abcs.get("top", "rigid")
+            bc_top = abcs["top"]
             if bc_top == "pressure_release":
                 free_p_mask[Ny_f - 1, :, :] = 0
             elif bc_top == "radiation":
@@ -1101,37 +1020,36 @@ def build_matrix_free_model_3d(
                 )
                 rad_y_diag[Ny_f - 1] = imp / wy_p[Ny_f - 1]
 
-        bc_left, bc_right = abcs.get("left", "rigid"), abcs.get("right", "rigid")
-        bc_back, bc_front = abcs.get("back", "rigid"), abcs.get("front", "rigid")
-        # Accumulate y-line radiation mass per vertical face across fluid regions
+        bc_left, bc_right = abcs["left"], abcs["right"]
+        bc_back, bc_front = abcs["back"], abcs["front"]
         wy_imp = np.zeros(Ny_f, dtype=np.float64)
         for rs in regions:
             if not rs.is_fluid:
                 continue
             imp = 1.0 / (float(rs.region["rho"]) * float(rs.region["c_fluid"]))
-            if not periodic_x:
-                if bc_left == "pressure_release":
+            if not glob_px:
+                if window.owns_left and bc_left == "pressure_release":
                     free_p_mask[rs.node_row_start : rs.node_row_end + 1, :, 0] = 0
-                if bc_right == "pressure_release":
+                if window.owns_right and bc_right == "pressure_release":
                     free_p_mask[rs.node_row_start : rs.node_row_end + 1, :, Nx - 1] = 0
-            if not periodic_z:
-                if bc_back == "pressure_release":
+            if not glob_pz:
+                if window.owns_back and bc_back == "pressure_release":
                     free_p_mask[rs.node_row_start : rs.node_row_end + 1, 0, :] = 0
-                if bc_front == "pressure_release":
+                if window.owns_front and bc_front == "pressure_release":
                     free_p_mask[rs.node_row_start : rs.node_row_end + 1, Nz - 1, :] = 0
             for e in range(rs.ny):
                 b = rs.node_row_start + e * degree
                 wy_imp[b : b + p1] += imp * rs.hy * gll_w
 
-        if not periodic_x:
-            if bc_left == "radiation":
+        if not glob_px:
+            if window.owns_left and bc_left == "radiation":
                 rad_left_diag = wy_imp / (wy_p * wx[0])
-            if bc_right == "radiation":
+            if window.owns_right and bc_right == "radiation":
                 rad_right_diag = wy_imp / (wy_p * wx[-1])
-        if not periodic_z:
-            if bc_back == "radiation":
+        if not glob_pz:
+            if window.owns_back and bc_back == "radiation":
                 rad_back_diag = wy_imp / (wy_p * wz[0])
-            if bc_front == "radiation":
+            if window.owns_front and bc_front == "radiation":
                 rad_front_diag = wy_imp / (wy_p * wz[-1])
 
     has_f_rad = bool(
@@ -1144,20 +1062,43 @@ def build_matrix_free_model_3d(
             or np.any(rad_front_diag != 0.0)
         )
     )
-    solid_has_damping = bool(
-        np.any(s_cell_has_visco)
-        or (
-            (alpha_sp > 0.0 or beta_sp > 0.0)
-            and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(s_cell_has_gy))
+    if window.is_global_domain:
+        solid_has_damping = bool(
+            np.any(s_cell_has_visco)
+            or (
+                (alpha_sp > 0.0 or beta_sp > 0.0)
+                and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(s_cell_has_gy))
+            )
         )
-    )
-    fluid_has_damping = bool(
-        (
-            (alpha_sp > 0.0 or beta_sp > 0.0)
-            and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(f_cell_has_gy))
+        fluid_has_damping = bool(
+            (
+                (alpha_sp > 0.0 or beta_sp > 0.0)
+                and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(f_cell_has_gy))
+            )
+            or has_f_rad
         )
-        or has_f_rad
-    )
+    else:
+        has_any_sponge = (
+            (not glob_px and L_abs_x > 0.0)
+            or (not glob_pz and L_abs_z > 0.0)
+            or bot_depth > 0.0
+            or top_depth > 0.0
+        )
+        solid_has_damping = bool(
+            Ny_s > 0
+            and (np.any(s_cell_has_visco) or ((alpha_sp > 0.0 or beta_sp > 0.0) and has_any_sponge))
+        )
+        fluid_has_damping = bool(
+            Ny_f > 0
+            and (
+                ((alpha_sp > 0.0 or beta_sp > 0.0) and has_any_sponge)
+                or has_f_rad
+                or any(
+                    abcs[side] == "radiation"
+                    for side in ("top", "bottom", "left", "right", "back", "front")
+                )
+            )
+        )
 
     model = StructuredWaveModel3D(
         cfg=cfg_dict,
@@ -1173,8 +1114,8 @@ def build_matrix_free_model_3d(
         Nz=Nz,
         hx=hx,
         hz=hz,
-        periodic_x=periodic_x,
-        periodic_z=periodic_z,
+        periodic_x=loc_px,
+        periodic_z=loc_pz,
         Ny_s=Ny_s,
         Ny_f=Ny_f,
         ny_s_cells=ny_s_cells,
@@ -1271,44 +1212,17 @@ def build_matrix_free_model_3d(
     )
 
     # 7. Exact 3D spatial sources & acoustic_pressure Dirichlet lifting
-    source_kind = cfg_dict.get("source_kind", "traction")
-    source_face = cfg_dict.get("source_boundary", "auto")
-    if source_face == "auto":
-        source_face = "interface" if source_kind == "traction" and has_top_hs else "top"
-    source_y_cfg = cfg_dict.get("source_y")
-    if source_kind == "acoustic_volume":
-        load_y = float(source_y_cfg) if source_y_cfg is not None else 0.5 * (y_min + y_max)
-    elif source_face == "interface":
-        load_y = float(summary_dict["H_plate"] if source_y_cfg is None else source_y_cfg)
-    else:
-        face_y_map = {"bottom": y_min, "top": y_max}
-        load_y = (
-            float(face_y_map[source_face]) if source_face in face_y_map else 0.5 * (y_min + y_max)
-        )
-
-    source_region_name = cfg_dict.get("source_region")
-    target_regions = [
-        rs for rs in regions if source_region_name is None or rs.name == source_region_name
-    ]
-
-    def _touching(want_fluid: bool) -> list[RegionSlice]:
-        return [
-            rs
-            for rs in target_regions
-            if rs.is_fluid == want_fluid
-            and (
-                source_face in ("left", "right", "back", "front")
-                or (rs.y_bot - tol <= load_y <= rs.y_top + tol)
-            )
-        ]
-
-    sigma = float(cfg_dict["excitation_width"]) / 3.0
-    source_x = float(cfg_dict["source_x"])
-    source_z = float(cfg_dict["source_z"])
-    profile = str(cfg_dict.get("spatial_profile", "gaussian")).strip().lower()
-    piston_r = (
-        float(cfg_dict["piston_radius"]) if cfg_dict.get("piston_radius") is not None else 0.0
-    )
+    source_spec = resolve_structured_source(cfg_dict, summary_dict, boundary_spec, regions, tol)
+    source_kind = source_spec.kind
+    source_face = source_spec.face
+    load_y = source_spec.load_y
+    sigma = source_spec.sigma
+    source_x = source_spec.source_x
+    source_z = source_spec.source_z
+    profile = source_spec.profile
+    piston_r = source_spec.piston_radius
+    reg_by_name = {rs.name: rs for rs in regions}
+    eligible = [reg_by_name[name] for name in source_spec.eligible_region_names]
 
     raw_ls1 = np.zeros((Ny_s, Nz, Nx), dtype=np.float64)
     raw_ls2 = np.zeros((Ny_s, Nz, Nx), dtype=np.float64)
@@ -1324,163 +1238,139 @@ def build_matrix_free_model_3d(
             wy_reg[a : a + degree * rs.ny : degree] += rs.hy * gll_w[a]
         return wy_reg
 
-    def _xz_face_load() -> np.ndarray:
-        """Return ``(Nz, Nx)`` integrated face load for top/bottom/interface faces."""
-        if profile == "uniform":
-            return wz[:, None] * wx[None, :]
-        if profile == "line_z":
-            gx = _build_1d_gaussian_load_periodic(
-                degree, nx, hx, source_x, sigma, periodic=periodic_x
-            )
-            return wz[:, None] * gx[None, :]
-        if profile == "piston":
-            return _build_2d_piston_load(
-                degree,
-                nx,
-                hx,
-                nz,
-                hz,
-                source_x,
-                source_z,
-                piston_r,
-                periodic_a=periodic_x,
-                periodic_b=periodic_z,
-            )
-        # gaussian
-        gx = _build_1d_gaussian_load_periodic(degree, nx, hx, source_x, sigma, periodic=periodic_x)
-        gz = _build_1d_gaussian_load_periodic(degree, nz, hz, source_z, sigma, periodic=periodic_z)
-        return gz[:, None] * gx[None, :]
-
-    def _yz_face_load(rs: RegionSlice) -> np.ndarray:
-        """Return ``(Ny_rs, Nz)`` integrated face load for left/right faces."""
-        wy_reg = _region_y_unit_load(rs)
-        if profile in ("uniform", "line_z"):
-            return wy_reg[:, None] * wz[None, :]
-        if profile == "piston":
-            return _build_2d_piston_load(
-                degree,
-                nz,
-                hz,
-                rs.ny,
-                rs.hy,
-                source_z,
-                load_y,
-                piston_r,
-                start_b=rs.y_bot,
-                periodic_a=periodic_z,
-            )
-        gz = _build_1d_gaussian_load_periodic(degree, nz, hz, source_z, sigma, periodic=periodic_z)
-        return wy_reg[:, None] * gz[None, :]
-
-    def _yx_face_load(rs: RegionSlice) -> np.ndarray:
-        """Return ``(Ny_rs, Nx)`` integrated face load for back/front faces."""
-        wy_reg = _region_y_unit_load(rs)
-        if profile == "uniform":
-            return wy_reg[:, None] * wx[None, :]
-        if profile == "piston":
-            return _build_2d_piston_load(
-                degree,
-                nx,
-                hx,
-                rs.ny,
-                rs.hy,
-                source_x,
-                load_y,
-                piston_r,
-                start_b=rs.y_bot,
-                periodic_a=periodic_x,
-            )
-        gx = _build_1d_gaussian_load_periodic(degree, nx, hx, source_x, sigma, periodic=periodic_x)
-        return wy_reg[:, None] * gx[None, :]
-
-    def _lateral_load_y(elig: list[RegionSlice]) -> float:
-        y_lo = min(r.y_bot for r in elig)
-        y_hi = max(r.y_top for r in elig)
-        if source_y_cfg is not None:
-            yv = float(source_y_cfg)
-            if not (y_lo - tol <= yv <= y_hi + tol):
-                raise ValueError(
-                    f"source_y={yv:g} m lies outside eligible lateral region range "
-                    f"[{y_lo:g}, {y_hi:g}] m"
-                )
-            return yv
-        return 0.5 * (y_lo + y_hi)
-
     def _region_y_nodes(rs: RegionSlice) -> np.ndarray:
         y_rs = np.empty(rs.node_row_end - rs.node_row_start + 1, dtype=np.float64)
         for e in range(rs.ny):
             y_rs[e * degree : e * degree + p1] = rs.y_bot + (e + gll_x) * rs.hy
         return y_rs
 
-    if source_kind == "acoustic_volume":
+    def _gx_load(*, normalized: bool = False) -> np.ndarray:
+        return _build_1d_gaussian_load_periodic(
+            degree,
+            nx,
+            hx,
+            source_x,
+            sigma,
+            periodic=loc_px,
+            normalized=normalized,
+            e0=window.ex0,
+            n_glob=window.nx_glob,
+            global_periodic=glob_px,
+        )
+
+    def _gz_load(*, normalized: bool = False) -> np.ndarray:
+        return _build_1d_gaussian_load_periodic(
+            degree,
+            nz,
+            hz,
+            source_z,
+            sigma,
+            periodic=loc_pz,
+            normalized=normalized,
+            e0=window.ez0,
+            n_glob=window.nz_glob,
+            global_periodic=glob_pz,
+        )
+
+    def _xz_face_load() -> np.ndarray:
+        """Return element-owned ``(Nz, Nx)`` integrated face load for top/bottom/interface faces."""
+        if profile == "uniform":
+            return wz_own[:, None] * wx_own[None, :]
+        if profile == "line_z":
+            return wz_own[:, None] * _gx_load()[None, :]
         if profile == "piston":
-            raise ValueError(
-                "spatial_profile='piston' is a 2D face profile and does not apply to "
-                "source_kind='acoustic_volume'; use 'gaussian', 'line_z', or 'uniform'"
+            return _build_2d_piston_load(
+                degree,
+                nx,
+                hx,
+                nz,
+                hz,
+                source_x,
+                source_z,
+                piston_r,
+                periodic_a=loc_px,
+                periodic_b=loc_pz,
+                ea0=window.ex0,
+                eb0=window.ez0,
+                na_glob=window.nx_glob,
+                nb_glob=window.nz_glob,
+                global_periodic_a=glob_px,
+                global_periodic_b=glob_pz,
             )
-        if not target_regions or not target_regions[0].is_fluid:
-            raise ValueError("acoustic_volume requires source_region naming an acoustic fluid")
-        rs = target_regions[0]
-        load_y = float(source_y_cfg) if source_y_cfg is not None else 0.5 * (rs.y_bot + rs.y_top)
-        if not (rs.y_bot - tol <= load_y <= rs.y_top + tol):
-            raise ValueError(
-                f"acoustic_volume source_y={load_y:g} m lies outside source_region "
-                f"'{rs.name}' [{rs.y_bot:g}, {rs.y_top:g}] m"
+        return _gz_load()[:, None] * _gx_load()[None, :]
+
+    def _yz_face_load(rs: RegionSlice) -> np.ndarray:
+        """Return element-owned ``(Ny_rs, Nz)`` integrated face load for left/right faces."""
+        wy_reg = _region_y_unit_load(rs)
+        if profile in ("uniform", "line_z"):
+            return wy_reg[:, None] * wz_own[None, :]
+        if profile == "piston":
+            return _build_2d_piston_load(
+                degree,
+                nz,
+                hz,
+                rs.ny,
+                rs.hy,
+                source_z,
+                load_y,
+                piston_r,
+                start_b=rs.y_bot,
+                periodic_a=loc_pz,
+                ea0=window.ez0,
+                na_glob=window.nz_glob,
+                global_periodic_a=glob_pz,
             )
+        return wy_reg[:, None] * _gz_load()[None, :]
+
+    def _yx_face_load(rs: RegionSlice) -> np.ndarray:
+        """Return element-owned ``(Ny_rs, Nx)`` integrated face load for back/front faces."""
+        wy_reg = _region_y_unit_load(rs)
+        if profile == "uniform":
+            return wy_reg[:, None] * wx_own[None, :]
+        if profile == "piston":
+            return _build_2d_piston_load(
+                degree,
+                nx,
+                hx,
+                rs.ny,
+                rs.hy,
+                source_x,
+                load_y,
+                piston_r,
+                start_b=rs.y_bot,
+                periodic_a=loc_px,
+                ea0=window.ex0,
+                na_glob=window.nx_glob,
+                global_periodic_a=glob_px,
+            )
+        return wy_reg[:, None] * _gx_load()[None, :]
+
+    if source_kind == "acoustic_volume":
+        rs = eligible[0]
         sl = slice(rs.node_row_start, rs.node_row_end + 1)
         if profile == "uniform":
             wy_reg = _region_y_unit_load(rs)
             vol_reg = (rs.y_top - rs.y_bot) * plate_len * plate_wid
-            raw_lp[sl] += (wy_reg[:, None, None] * wz[None, :, None] * wx[None, None, :]) / vol_reg
+            raw_lp[sl] += (
+                wy_reg[:, None, None] * wz_own[None, :, None] * wx_own[None, None, :]
+            ) / vol_reg
         elif profile == "line_z":
             wy_reg = _region_y_unit_load(rs)
-            gx = _build_1d_gaussian_load_periodic(
-                degree, nx, hx, source_x, sigma, periodic=periodic_x
-            )
-            raw_lp[sl] += wy_reg[:, None, None] * wz[None, :, None] * gx[None, None, :]
+            raw_lp[sl] += wy_reg[:, None, None] * wz_own[None, :, None] * _gx_load()[None, None, :]
         else:
             # Exact 3D Gaussian monopole: (2*pi*sigma^2)^(-3/2) * exp(-|x - x_s|^2 / (2 sigma^2))
-            gx = _build_1d_gaussian_load_periodic(
-                degree, nx, hx, source_x, sigma, periodic=periodic_x, normalized=True
-            )
-            gz = _build_1d_gaussian_load_periodic(
-                degree, nz, hz, source_z, sigma, periodic=periodic_z, normalized=True
-            )
+            gx = _gx_load(normalized=True)
+            gz = _gz_load(normalized=True)
             y_starts = rs.y_bot + np.arange(rs.ny, dtype=np.float64) * rs.hy
             y_widths = np.full(rs.ny, rs.hy, dtype=np.float64)
             gy = _build_1d_gaussian_load_nonuniform(
                 degree, y_starts, y_widths, load_y, sigma, normalized=True
             )
             raw_lp[sl] += gy[:, None, None] * gz[None, :, None] * gx[None, None, :]
+        if halo_add is not None:
+            halo_add(raw_lp)
     elif source_kind == "traction":
-        eligible = _touching(want_fluid=False)
-        if not eligible:
-            raise ValueError(f"traction source on '{source_face}' touches no eligible solid region")
-        if source_face in ("left", "right", "back", "front"):
-            load_y = _lateral_load_y(eligible)
-        orient = str(cfg_dict.get("source_orientation", "global")).strip().lower()
-        if orient == "global":
-            fx, fy, fz = (
-                float(cfg_dict["source_fx"]),
-                float(cfg_dict["source_fy"]),
-                float(cfg_dict["source_fz"]),
-            )
-            nrm = math.sqrt(fx * fx + fy * fy + fz * fz)
-            dx_n, dy_n, dz_n = fx / nrm, fy / nrm, fz / nrm
-        else:
-            face_normals = {
-                "left": (-1.0, 0.0, 0.0),
-                "right": (1.0, 0.0, 0.0),
-                "bottom": (0.0, -1.0, 0.0),
-                "top": (0.0, 1.0, 0.0),
-                "interface": (0.0, 1.0, 0.0),
-                "back": (0.0, 0.0, -1.0),
-                "front": (0.0, 0.0, 1.0),
-            }
-            sgn = -1.0 if orient == "inward_normal" else 1.0
-            nx0, ny0, nz0 = face_normals[source_face]
-            dx_n, dy_n, dz_n = sgn * nx0, sgn * ny0, sgn * nz0
-
+        dx_n, dy_n, dz_n = source_spec.direction
         if source_face in ("top", "bottom", "interface"):
             rs = eligible[0]
             s_row = (
@@ -1493,49 +1383,54 @@ def build_matrix_free_model_3d(
             raw_ls2[s_row] += dy_n * fl
             raw_ls3[s_row] += dz_n * fl
         elif source_face in ("left", "right"):
-            col = 0 if source_face == "left" else Nx - 1
-            for rs in eligible:
-                sl = slice(rs.node_row_start, rs.node_row_end + 1)
-                fl = _yz_face_load(rs)
-                raw_ls1[sl, :, col] += dx_n * fl
-                raw_ls2[sl, :, col] += dy_n * fl
-                raw_ls3[sl, :, col] += dz_n * fl
+            if (source_face == "left" and window.owns_left) or (
+                source_face == "right" and window.owns_right
+            ):
+                col = 0 if source_face == "left" else Nx - 1
+                for rs in eligible:
+                    sl = slice(rs.node_row_start, rs.node_row_end + 1)
+                    fl = _yz_face_load(rs)
+                    raw_ls1[sl, :, col] += dx_n * fl
+                    raw_ls2[sl, :, col] += dy_n * fl
+                    raw_ls3[sl, :, col] += dz_n * fl
         else:
-            z_idx = 0 if source_face == "back" else Nz - 1
-            for rs in eligible:
-                sl = slice(rs.node_row_start, rs.node_row_end + 1)
-                fl = _yx_face_load(rs)
-                raw_ls1[sl, z_idx, :] += dx_n * fl
-                raw_ls2[sl, z_idx, :] += dy_n * fl
-                raw_ls3[sl, z_idx, :] += dz_n * fl
+            if (source_face == "back" and window.owns_back) or (
+                source_face == "front" and window.owns_front
+            ):
+                z_idx = 0 if source_face == "back" else Nz - 1
+                for rs in eligible:
+                    sl = slice(rs.node_row_start, rs.node_row_end + 1)
+                    fl = _yx_face_load(rs)
+                    raw_ls1[sl, z_idx, :] += dx_n * fl
+                    raw_ls2[sl, z_idx, :] += dy_n * fl
+                    raw_ls3[sl, z_idx, :] += dz_n * fl
+        if halo_add is not None:
+            halo_add(raw_ls1)
+            halo_add(raw_ls2)
+            halo_add(raw_ls3)
     elif source_kind == "acoustic_normal_acceleration":
-        eligible = _touching(want_fluid=True)
-        if not eligible:
-            raise ValueError(
-                f"acoustic_normal_acceleration on '{source_face}' touches no eligible fluid region"
-            )
-        if source_face in ("left", "right", "back", "front"):
-            load_y = _lateral_load_y(eligible)
         if source_face in ("top", "bottom"):
             rs = eligible[0]
             f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
             raw_lp[f_row] += _xz_face_load()
         elif source_face in ("left", "right"):
-            col = 0 if source_face == "left" else Nx - 1
-            for rs in eligible:
-                raw_lp[rs.node_row_start : rs.node_row_end + 1, :, col] += _yz_face_load(rs)
+            if (source_face == "left" and window.owns_left) or (
+                source_face == "right" and window.owns_right
+            ):
+                col = 0 if source_face == "left" else Nx - 1
+                for rs in eligible:
+                    raw_lp[rs.node_row_start : rs.node_row_end + 1, :, col] += _yz_face_load(rs)
         else:
-            z_idx = 0 if source_face == "back" else Nz - 1
-            for rs in eligible:
-                raw_lp[rs.node_row_start : rs.node_row_end + 1, z_idx, :] += _yx_face_load(rs)
-    elif source_kind == "acoustic_pressure":
-        eligible = _touching(want_fluid=True)
-        if not eligible:
-            raise ValueError(
-                f"acoustic_pressure on '{source_face}' touches no eligible fluid region"
-            )
-        if source_face in ("left", "right", "back", "front"):
-            load_y = _lateral_load_y(eligible)
+            if (source_face == "back" and window.owns_back) or (
+                source_face == "front" and window.owns_front
+            ):
+                z_idx = 0 if source_face == "back" else Nz - 1
+                for rs in eligible:
+                    raw_lp[rs.node_row_start : rs.node_row_end + 1, z_idx, :] += _yx_face_load(rs)
+        if halo_add is not None:
+            halo_add(raw_lp)
+    else:
+        # acoustic_pressure: Dirichlet boundary lifting
         pres_field = np.zeros((Ny_f, Nz, Nx), dtype=np.float64)
         drive = np.zeros((Ny_f, Nz, Nx), dtype=bool)
         if source_face in ("top", "bottom"):
@@ -1546,15 +1441,15 @@ def build_matrix_free_model_3d(
                 pres_field[f_row] = 1.0
             elif profile == "line_z":
                 dx = x_nodes - source_x
-                if periodic_x:
+                if glob_px and plate_len > 0.0:
                     dx = dx - plate_len * np.round(dx / plate_len)
                 pres_field[f_row] = np.exp(-0.5 * (dx / sigma) ** 2)[None, :]
             elif profile == "piston":
                 dx = x_nodes - source_x
                 dz = z_nodes - source_z
-                if periodic_x:
+                if glob_px and plate_len > 0.0:
                     dx = dx - plate_len * np.round(dx / plate_len)
-                if periodic_z:
+                if glob_pz and plate_wid > 0.0:
                     dz = dz - plate_wid * np.round(dz / plate_wid)
                 pres_field[f_row] = ((dz[:, None] ** 2 + dx[None, :] ** 2) <= piston_r**2).astype(
                     np.float64
@@ -1562,47 +1457,53 @@ def build_matrix_free_model_3d(
             else:
                 dx = x_nodes - source_x
                 dz = z_nodes - source_z
-                if periodic_x:
+                if glob_px and plate_len > 0.0:
                     dx = dx - plate_len * np.round(dx / plate_len)
-                if periodic_z:
+                if glob_pz and plate_wid > 0.0:
                     dz = dz - plate_wid * np.round(dz / plate_wid)
                 pres_field[f_row] = np.exp(
                     -0.5 * ((dz[:, None] ** 2 + dx[None, :] ** 2) / (sigma * sigma))
                 )
         elif source_face in ("left", "right"):
-            col = 0 if source_face == "left" else Nx - 1
-            dz = z_nodes - source_z
-            if periodic_z:
-                dz = dz - plate_wid * np.round(dz / plate_wid)
-            for rs in eligible:
-                sl = slice(rs.node_row_start, rs.node_row_end + 1)
-                drive[sl, :, col] = True
-                if profile in ("uniform", "line_z"):
-                    pres_field[sl, :, col] = 1.0
-                elif profile == "piston":
-                    dy = _region_y_nodes(rs) - load_y
-                    pres_field[sl, :, col] = (
-                        (dy[:, None] ** 2 + dz[None, :] ** 2) <= piston_r**2
-                    ).astype(np.float64)
-                else:
-                    pres_field[sl, :, col] = np.exp(-0.5 * (dz / sigma) ** 2)[None, :]
+            if (source_face == "left" and window.owns_left) or (
+                source_face == "right" and window.owns_right
+            ):
+                col = 0 if source_face == "left" else Nx - 1
+                dz = z_nodes - source_z
+                if glob_pz and plate_wid > 0.0:
+                    dz = dz - plate_wid * np.round(dz / plate_wid)
+                for rs in eligible:
+                    sl = slice(rs.node_row_start, rs.node_row_end + 1)
+                    drive[sl, :, col] = True
+                    if profile in ("uniform", "line_z"):
+                        pres_field[sl, :, col] = 1.0
+                    elif profile == "piston":
+                        dy = _region_y_nodes(rs) - load_y
+                        pres_field[sl, :, col] = (
+                            (dy[:, None] ** 2 + dz[None, :] ** 2) <= piston_r**2
+                        ).astype(np.float64)
+                    else:
+                        pres_field[sl, :, col] = np.exp(-0.5 * (dz / sigma) ** 2)[None, :]
         else:
-            z_idx = 0 if source_face == "back" else Nz - 1
-            dx = x_nodes - source_x
-            if periodic_x:
-                dx = dx - plate_len * np.round(dx / plate_len)
-            for rs in eligible:
-                sl = slice(rs.node_row_start, rs.node_row_end + 1)
-                drive[sl, z_idx, :] = True
-                if profile == "uniform":
-                    pres_field[sl, z_idx, :] = 1.0
-                elif profile == "piston":
-                    dy = _region_y_nodes(rs) - load_y
-                    pres_field[sl, z_idx, :] = (
-                        (dy[:, None] ** 2 + dx[None, :] ** 2) <= piston_r**2
-                    ).astype(np.float64)
-                else:
-                    pres_field[sl, z_idx, :] = np.exp(-0.5 * (dx / sigma) ** 2)[None, :]
+            if (source_face == "back" and window.owns_back) or (
+                source_face == "front" and window.owns_front
+            ):
+                z_idx = 0 if source_face == "back" else Nz - 1
+                dx = x_nodes - source_x
+                if glob_px and plate_len > 0.0:
+                    dx = dx - plate_len * np.round(dx / plate_len)
+                for rs in eligible:
+                    sl = slice(rs.node_row_start, rs.node_row_end + 1)
+                    drive[sl, z_idx, :] = True
+                    if profile == "uniform":
+                        pres_field[sl, z_idx, :] = 1.0
+                    elif profile == "piston":
+                        dy = _region_y_nodes(rs) - load_y
+                        pres_field[sl, z_idx, :] = (
+                            (dy[:, None] ** 2 + dx[None, :] ** 2) <= piston_r**2
+                        ).astype(np.float64)
+                    else:
+                        pres_field[sl, z_idx, :] = np.exp(-0.5 * (dx / sigma) ** 2)[None, :]
 
         if np.any(drive & (free_p_mask == 0)):
             raise ValueError(
@@ -1615,14 +1516,54 @@ def build_matrix_free_model_3d(
         for _, s_row, f_row, sign, _ in interfaces:
             if np.any(pres_field[f_row] != 0.0):
                 raw_ls2[s_row] -= sign * m_xz * pres_field[f_row]
-        raw_lp -= _apply_fluid_phys_op_3d(model, pres_field, include_k=True, include_d=False)
+        lift_kp = _apply_fluid_phys_op_3d(model, pres_field, include_k=True, include_d=False)
+        if halo_add is not None:
+            halo_add(lift_kp)
+        raw_lp -= lift_kp
         if fluid_has_damping:
-            raw_lp_dp = _apply_fluid_phys_op_3d(model, pres_field, include_k=False, include_d=True)
+            if halo_add is None:
+                raw_lp_dp = _apply_fluid_phys_op_3d(
+                    model, pres_field, include_k=False, include_d=True
+                )
+            else:
+                # Diagonal damping is already exact globally; only beta-sponge needs seam exchange.
+                lift_dp_all = _apply_fluid_phys_op_3d(
+                    model, pres_field, include_k=False, include_d=True
+                )
+                m_diag = wy_p[:, None, None] * wz[None, :, None] * wx[None, None, :]
+                diag_part = np.zeros_like(pres_field)
+                if alpha_sp != 0.0:
+                    g_tot = (
+                        f_gy_node[:, None, None] + gz_node[None, :, None] + gx_node[None, None, :]
+                    )
+                    diag_part += (alpha_sp * g_tot * m_diag) * pres_field
+                if has_f_rad:
+                    if np.any(rad_y_diag != 0.0):
+                        diag_part += (rad_y_diag[:, None, None] * m_diag) * pres_field
+                    if np.any(rad_left_diag != 0.0):
+                        diag_part[:, :, 0] += (
+                            rad_left_diag[:, None] * m_diag[:, :, 0]
+                        ) * pres_field[:, :, 0]
+                    if np.any(rad_right_diag != 0.0):
+                        diag_part[:, :, -1] += (
+                            rad_right_diag[:, None] * m_diag[:, :, -1]
+                        ) * pres_field[:, :, -1]
+                    if np.any(rad_back_diag != 0.0):
+                        diag_part[:, 0, :] += (
+                            rad_back_diag[:, None] * m_diag[:, 0, :]
+                        ) * pres_field[:, 0, :]
+                    if np.any(rad_front_diag != 0.0):
+                        diag_part[:, -1, :] += (
+                            rad_front_diag[:, None] * m_diag[:, -1, :]
+                        ) * pres_field[:, -1, :]
+                beta_part = lift_dp_all - diag_part
+                halo_add(beta_part)
+                raw_lp_dp = diag_part + beta_part
 
     model.load_y = float(load_y)
     model.has_f_dir = bool(Ny_f > 0 and np.any(free_p_mask == 0))
     model.n_fluid_dofs = int(np.count_nonzero(free_p_mask))
-    if model.ndofs_global == 0:
+    if window.is_global_domain and model.ndofs_global == 0:
         raise ValueError("The configured 3D wave system has no active unknowns")
     model.pres_field = pres_field
 
@@ -1651,122 +1592,85 @@ def build_matrix_free_model_3d(
         model.load_dp = ldp if np.any(ldp != 0.0) else None
 
     # 8. Exact 3D sensor interpolation weights (all 4 observables, 1D line or arbitrary 3D layout)
-    custom_3d_sensors = (
-        cfg_dict.get("sensor_points") is not None or cfg_dict.get("sensor_layout") is not None
+    sensor_spec = resolve_structured_sensors(
+        cfg_dict,
+        summary_dict,
+        regions,
+        tol,
+        dim=3,
+        field_layout=field_layout,
+        load_y=load_y,
+        plate_width=plate_wid,
     )
-    if custom_3d_sensors:
-        s_spec = generate_sensor_coordinates(cfg_dict)
-        sensor_coords = s_spec.coords
-        n_sensors = len(sensor_coords)
-        sensor_x = sensor_coords[:, 0].copy()
-        sensor_y_arr = sensor_coords[:, 1].copy()
-        sensor_z_arr = sensor_coords[:, 2].copy()
-        model.sensor_grid_shape = s_spec.grid_shape
-        ref_y = float(sensor_y_arr[0]) if n_sensors > 0 else float(load_y)
-        if field_layout:
-            _, observable, selected_reg = resolve_sensor_region(
-                {**cfg_dict, "sensor_y": ref_y}, summary_dict
-            )
-        else:
-            observable = "displacement"
-            _, _, selected_reg = resolve_sensor_region(
-                {**cfg_dict, "sensor_y": ref_y, "sensor_observable": "displacement"}, summary_dict
-            )
-        model.sensor_x = sensor_x
-        model.sensor_y = float(ref_y) if np.allclose(sensor_y_arr, ref_y) else sensor_y_arr
-        model.sensor_z = (
-            float(sensor_z_arr[0])
-            if n_sensors > 0 and np.allclose(sensor_z_arr, sensor_z_arr[0])
-            else sensor_z_arr
-        )
-        model.sensor_coords = sensor_coords
-    else:
-        n_sensors = int(cfg_dict["n_sensors"])
-        sensor_x = (
-            float(cfg_dict["source_x"])
-            + float(cfg_dict["sensor_offset"])
-            + np.arange(n_sensors, dtype=np.float64) * float(cfg_dict["sensor_pitch"])
-        )
-        if field_layout:
-            sensor_y_scalar, observable, selected_reg = resolve_sensor_region(
-                cfg_dict, summary_dict
-            )
-        else:
-            sensor_y_scalar = float(
-                cfg_dict["sensor_y"]
-                if cfg_dict.get("sensor_y") is not None
-                else (summary_dict["H_plate"] if has_top_hs else y_max)
-            )
-            observable = "displacement"
-            _, _, selected_reg = resolve_sensor_region(
-                {**cfg_dict, "sensor_y": sensor_y_scalar, "sensor_observable": "displacement"},
-                summary_dict,
-            )
-        sensor_z_scalar = float(cfg_dict["sensor_z"])
-        sensor_y_arr = np.full(n_sensors, sensor_y_scalar, dtype=np.float64)
-        sensor_z_arr = np.full(n_sensors, sensor_z_scalar, dtype=np.float64)
-        model.sensor_x = sensor_x
-        model.sensor_y = float(sensor_y_scalar)
-        model.sensor_z = float(sensor_z_scalar)
-        model.sensor_coords = np.column_stack([sensor_x, sensor_y_arr, sensor_z_arr])
-
-    model.sensor_region = dict(selected_reg)
+    pts_all = sensor_spec.coords
+    n_sensors_global = len(pts_all)
+    observable = sensor_spec.observable
+    model.sensor_grid_shape = sensor_spec.grid_shape
+    model.sensor_region = dict(sensor_spec.primary_region)
     model.observable = observable
+    model.sensor_y = sensor_spec.sensor_y
+    assert sensor_spec.sensor_z is not None
+    model.sensor_z = sensor_spec.sensor_z
 
-    if n_sensors > 0:
-        want_fluid = observable in ("pressure", "particle_velocity")
-        u_x = sensor_x / hx
-        ex_s = np.floor(u_x).astype(np.int64)
-        on_x = (ex_s >= 1) & np.isclose(u_x, ex_s, rtol=0.0, atol=1e-12)
-        ex_s = np.clip(np.where(on_x, ex_s - 1, ex_s), 0, nx - 1)
-        xi_s = np.clip((sensor_x - ex_s * hx) / hx, 0.0, 1.0)
+    if n_sensors_global > 0:
+        sx_all = pts_all[:, 0]
+        sz_all = pts_all[:, 2]
+        ex_all, xi_all = locate_axis_cells_1d(sx_all, hx, window.nx_glob)
+        ez_all, zeta_all = locate_axis_cells_1d(sz_all, hz, window.nz_glob)
 
-        u_z = sensor_z_arr / hz
-        ez_s = np.floor(u_z).astype(np.int64)
-        on_z = (ez_s >= 1) & np.isclose(u_z, ez_s, rtol=0.0, atol=1e-12)
-        ez_s = np.clip(np.where(on_z, ez_s - 1, ez_s), 0, nz - 1)
-        zeta_s = np.clip((sensor_z_arr - ez_s * hz) / hz, 0.0, 1.0)
+        if window.is_global_domain:
+            local_sensor_ids = np.arange(n_sensors_global, dtype=np.int64)
+        else:
+            owned_mask = (
+                (ex_all >= window.ex0)
+                & (ex_all < window.ex0 + nx)
+                & (ez_all >= window.ez0)
+                & (ez_all < window.ez0 + nz)
+            )
+            local_sensor_ids = np.flatnonzero(owned_mask).astype(np.int64)
+    else:
+        ex_all = ez_all = np.empty(0, dtype=np.int64)
+        xi_all = zeta_all = np.empty(0, dtype=np.float64)
+        local_sensor_ids = np.empty(0, dtype=np.int64)
 
-        sens_xbase = (ex_s * degree).astype(np.int32)
-        sens_zbase = (ez_s * degree).astype(np.int32)
-        sens_ybase = np.empty(n_sensors, dtype=np.int32)
-        eta_s = np.empty(n_sensors, dtype=np.float64)
-        hy_s = np.empty(n_sensors, dtype=np.float64)
-        rho_s = np.empty(n_sensors, dtype=np.float64)
+    n_loc_s = len(local_sensor_ids)
+    model.sensor_coords = (
+        pts_all
+        if window.is_global_domain
+        else (pts_all[local_sensor_ids] if n_loc_s > 0 else np.empty((0, 3)))
+    )
+    model.sensor_x = (
+        sensor_spec.sensor_x
+        if window.is_global_domain
+        else (model.sensor_coords[:, 0].copy() if n_loc_s > 0 else np.empty(0))
+    )
 
-        sensor_region_names: list[str] = []
-        pref_reg_name = cfg_dict.get("sensor_region")
-        for k in range(n_sensors):
-            yk = float(sensor_y_arr[k])
-            cands = [
-                rs
-                for rs in regions
-                if rs.is_fluid == want_fluid
-                and rs.y_bot - tol <= yk <= rs.y_top + tol
-                and (pref_reg_name is None or rs.name == pref_reg_name)
-            ]
-            if not cands:
-                raise ValueError(
-                    f"3D sensor[{k}] at y={yk:g} m does not lie inside any compatible "
-                    f"{'acoustic' if want_fluid else 'solid'} region"
-                )
-            rs_k = cands[0]
-            sensor_region_names.append(rs_k.name)
-            u_y = (yk - rs_k.y_bot) / rs_k.hy
-            ey_loc = math.floor(u_y)
-            if ey_loc >= 1 and math.isclose(u_y, ey_loc, rel_tol=0.0, abs_tol=1e-12):
-                ey_loc -= 1
-            ey_loc = int(np.clip(ey_loc, 0, rs_k.ny - 1))
-            sens_ybase[k] = rs_k.node_row_start + ey_loc * degree
-            eta_s[k] = float(np.clip((yk - (rs_k.y_bot + ey_loc * rs_k.hy)) / rs_k.hy, 0.0, 1.0))
-            hy_s[k] = rs_k.hy
-            rho_s[k] = float(rs_k.region["rho"])
+    if n_loc_s > 0:
+        ex_l = ex_all[local_sensor_ids]
+        ez_l = ez_all[local_sensor_ids]
+        xi_s = xi_all[local_sensor_ids]
+        zeta_s = zeta_all[local_sensor_ids]
+        eta_s = sensor_spec.eta[local_sensor_ids]
+        hy_s = sensor_spec.hy[local_sensor_ids]
+        rho_s = sensor_spec.densities[local_sensor_ids]
+        reg_idx_l = sensor_spec.region_indices[local_sensor_ids]
+        y_elem_l = sensor_spec.y_element_local[local_sensor_ids]
+
+        sens_xbase = ((ex_l - window.ex0) * degree).astype(np.int32)
+        sens_zbase = ((ez_l - window.ez0) * degree).astype(np.int32)
+        sens_ybase = np.array(
+            [
+                regions[int(ri)].node_row_start + int(ey) * degree
+                for ri, ey in zip(reg_idx_l, y_elem_l, strict=True)
+            ],
+            dtype=np.int32,
+        )
 
         wx_s, dwx_ref = _eval_lagrange_1d(degree, xi_s)
         wy_s_arr, dwy_ref = _eval_lagrange_1d(degree, eta_s)
         wz_s, dwz_ref = _eval_lagrange_1d(degree, zeta_s)
 
-        model.sensor_regions = tuple(sensor_region_names)
+        model.sensor_regions = tuple(sensor_spec.region_names[int(i)] for i in local_sensor_ids)
         model.sens_xbase = sens_xbase
         model.sens_ybase = sens_ybase
         model.sens_zbase = sens_zbase
@@ -1783,18 +1687,18 @@ def build_matrix_free_model_3d(
             model.sens_dwy = dwy_s
             model.sens_dwz = dwz_s
             if pres_field is not None:
-                pgx = np.zeros(n_sensors, dtype=np.float64)
-                pgy = np.zeros(n_sensors, dtype=np.float64)
-                pgz = np.zeros(n_sensors, dtype=np.float64)
-                for k in range(n_sensors):
+                pgx = np.zeros(n_loc_s, dtype=np.float64)
+                pgy = np.zeros(n_loc_s, dtype=np.float64)
+                pgz = np.zeros(n_loc_s, dtype=np.float64)
+                for k in range(n_loc_s):
                     xi_idx = (
                         (sens_xbase[k] + np.arange(p1)) % Nx
-                        if periodic_x
+                        if loc_px
                         else sens_xbase[k] + np.arange(p1)
                     )
                     zi_idx = (
                         (sens_zbase[k] + np.arange(p1)) % Nz
-                        if periodic_z
+                        if loc_pz
                         else sens_zbase[k] + np.arange(p1)
                     )
                     yi_idx = sens_ybase[k] + np.arange(p1)
@@ -1807,16 +1711,16 @@ def build_matrix_free_model_3d(
                     model.sens_pres_grad_y = pgy
                     model.sens_pres_grad_z = pgz
         elif observable == "pressure" and pres_field is not None:
-            pval = np.zeros(n_sensors, dtype=np.float64)
-            for k in range(n_sensors):
+            pval = np.zeros(n_loc_s, dtype=np.float64)
+            for k in range(n_loc_s):
                 xi_idx = (
                     (sens_xbase[k] + np.arange(p1)) % Nx
-                    if periodic_x
+                    if loc_px
                     else sens_xbase[k] + np.arange(p1)
                 )
                 zi_idx = (
                     (sens_zbase[k] + np.arange(p1)) % Nz
-                    if periodic_z
+                    if loc_pz
                     else sens_zbase[k] + np.arange(p1)
                 )
                 yi_idx = sens_ybase[k] + np.arange(p1)
@@ -1825,4 +1729,56 @@ def build_matrix_free_model_3d(
             if np.any(pval != 0.0):
                 model.sens_pres_val = pval
 
+    return model, local_sensor_ids, pts_all, x_nodes, z_nodes
+
+
+def build_matrix_free_model_3d(
+    cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
+) -> StructuredWaveModel3D:
+    """Construct a :class:`StructuredWaveModel3D` directly from resolved config in pure NumPy."""
+    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    if int(cfg_dict.get("dimension", 2)) != 3:
+        raise ValueError("build_matrix_free_model_3d requires geometry.dimension=3")
+    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
+        raise ValueError("StructuredWaveModel3D supports structured layered meshes only")
+    summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
+    degree = int(cfg_dict["degree"])
+    if degree not in (1, 2, 3, 4, 5):
+        raise ValueError(f"StructuredWaveModel3D supports Q1-Q5 elements; got degree={degree}")
+    quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"), dim=3)
+    if quadrature != "gll":
+        raise ValueError(
+            "StructuredWaveModel3D requires collocated GLL quadrature ('gll' or 'auto')"
+        )
+
+    layout = compute_mesh_layout(cfg_dict, summary_dict)
+    boundary_spec = resolve_structured_boundaries(cfg_dict, summary_dict, layout)
+    nx, nz = int(layout.nx), int(layout.nz)
+    window = _HorizontalWindow3D(
+        ex0=0,
+        nx_loc=nx,
+        nx_glob=nx,
+        ez0=0,
+        nz_loc=nz,
+        nz_glob=nz,
+        local_periodic_x=boundary_spec.periodic_x,
+        local_periodic_z=boundary_spec.periodic_z,
+        global_periodic_x=boundary_spec.periodic_x,
+        global_periodic_z=boundary_spec.periodic_z,
+        owns_left=True,
+        owns_right=True,
+        owns_back=True,
+        owns_front=True,
+        is_global_domain=True,
+    )
+    model, _, _, _, _ = _build_structured_model_3d_window(
+        cfg_dict,
+        summary_dict,
+        layout,
+        boundary_spec,
+        window,
+        degree=degree,
+        quadrature=quadrature,
+        halo_add=None,
+    )
     return model

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -20,11 +19,18 @@ from wavesimfem.materials import (
     compute_mesh_layout,
     mesh_vertical_tolerance,
     resolve_quadrature,
-    resolve_sensor_region,
     structure_from_config,
 )
 from wavesimfem.sources import acoustic_waveform_vec as _acoustic_waveform_vec
 from wavesimfem.sources import source_signal
+from wavesimfem.spec import (
+    eval_axis_sponge_1d,
+    eval_vertical_sponge_1d,
+    locate_axis_cells_1d,
+    resolve_structured_boundaries,
+    resolve_structured_sensors,
+    resolve_structured_source,
+)
 
 __all__ = [
     "RegionSlice",
@@ -914,39 +920,12 @@ def _apply_solid_phys_op(
     return r1_out, r2_out
 
 
-# ---------------------------------------------------------------------------
-# Builder: Pure-NumPy Structured Model Construction
-# ---------------------------------------------------------------------------
-def build_matrix_free_model(
-    cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
-) -> StructuredWaveModel:
-    """Construct a :class:`StructuredWaveModel` directly from resolved config in pure NumPy."""
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
-    if int(cfg_dict.get("dimension", 2)) != 2:
-        raise ValueError(
-            "build_matrix_free_model supports 2D models only; use build_matrix_free_model_3d"
-        )
-    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
-        raise ValueError("engine='matrix_free' supports structured layered meshes only")
-    summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
-    degree = int(cfg_dict["degree"])
-    if degree not in (1, 2, 3, 4, 5):
-        raise ValueError(
-            f"engine='matrix_free' supports Q1-Q5 elements (degree 1..5); got degree={degree}"
-        )
-    quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"))
-
-    layout = compute_mesh_layout(cfg_dict, summary_dict)
-    field_layout = _uses_field_layout_mf(cfg_dict, summary_dict)
-    tol = mesh_vertical_tolerance(cfg_dict, summary_dict)
-    regions_raw = summary_dict["all_regions"]
-    nx = layout.nx
-    Nx = degree * nx + 1
-    hx = layout.h_x
-    p1 = degree + 1
-    _, gll_w, _, _, _ = _ref_1d_basis(degree, quadrature)
-
-    # 1. Partition regions into contiguous solid slabs and fluid slabs
+def _partition_structured_regions(
+    regions_raw: list[dict[str, Any]],
+    layout: MeshLayout,
+    degree: int,
+) -> tuple[list[RegionSlice], list[SlabSlice], list[SlabSlice], int, int, int, int]:
+    """Partition vertical layered regions into contiguous solid slabs and fluid slabs."""
     regions: list[RegionSlice] = []
     solid_slabs: list[SlabSlice] = []
     fluid_slabs: list[SlabSlice] = []
@@ -999,7 +978,7 @@ def build_matrix_free_model(
                 node_start = f_node_cursor
                 f_node_cursor += degree * ny_r + 1
             else:
-                node_start = f_node_cursor - 1  # shared row with previous fluid region
+                node_start = f_node_cursor - 1
                 f_node_cursor += degree * ny_r
             cell_start = f_cell_cursor
             f_cell_cursor += ny_r
@@ -1013,7 +992,7 @@ def build_matrix_free_model(
                 node_start = s_node_cursor
                 s_node_cursor += degree * ny_r + 1
             else:
-                node_start = s_node_cursor - 1  # shared row with previous solid region
+                node_start = s_node_cursor - 1
                 s_node_cursor += degree * ny_r
             cell_start = s_cell_cursor
             s_cell_cursor += ny_r
@@ -1043,38 +1022,83 @@ def build_matrix_free_model(
     if prev_is_fluid is not None:
         _close_slab(prev_is_fluid)
 
-    Ny_s = s_node_cursor
-    Ny_f = f_node_cursor
-    ny_s_cells = s_cell_cursor
-    ny_f_cells = f_cell_cursor
+    return (
+        regions,
+        solid_slabs,
+        fluid_slabs,
+        s_node_cursor,
+        f_node_cursor,
+        s_cell_cursor,
+        f_cell_cursor,
+    )
+
+
+def _build_slab_maps(
+    slabs: list[SlabSlice], n_nodes: int, n_cells: int, degree: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Build node-to-adjacent-cell-row and cell-to-base-node-row index maps."""
+    cell_lo = np.zeros(n_nodes, dtype=np.int32)
+    cell_hi = np.zeros(n_nodes, dtype=np.int32)
+    cell_node_base = np.zeros(n_cells, dtype=np.int32)
+    for slab in slabs:
+        c0, c1 = slab.cell_row_start, slab.cell_row_end
+        r0 = slab.node_row_start
+        ny_slab = c1 - c0
+        for e_loc in range(ny_slab):
+            cell_node_base[c0 + e_loc] = r0 + e_loc * degree
+        for j_loc in range(degree * ny_slab + 1):
+            gj = r0 + j_loc
+            e_loc = j_loc // degree
+            if j_loc % degree == 0:
+                cell_lo[gj] = c0 + max(0, e_loc - 1)
+                cell_hi[gj] = c0 + min(ny_slab - 1, e_loc)
+            else:
+                cell_lo[gj] = c0 + e_loc
+                cell_hi[gj] = c0 + e_loc
+    return cell_lo, cell_hi, cell_node_base
+
+
+# ---------------------------------------------------------------------------
+# Builder: Pure-NumPy Structured Model Construction
+# ---------------------------------------------------------------------------
+def build_matrix_free_model(
+    cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
+) -> StructuredWaveModel:
+    """Construct a :class:`StructuredWaveModel` directly from resolved config in pure NumPy."""
+    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    if int(cfg_dict.get("dimension", 2)) != 2:
+        raise ValueError(
+            "build_matrix_free_model supports 2D models only; use build_matrix_free_model_3d"
+        )
+    if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
+        raise ValueError("engine='matrix_free' supports structured layered meshes only")
+    summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
+    degree = int(cfg_dict["degree"])
+    if degree not in (1, 2, 3, 4, 5):
+        raise ValueError(
+            f"engine='matrix_free' supports Q1-Q5 elements (degree 1..5); got degree={degree}"
+        )
+    quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"))
+
+    layout = compute_mesh_layout(cfg_dict, summary_dict)
+    boundary_spec = resolve_structured_boundaries(cfg_dict, summary_dict, layout)
+    field_layout = _uses_field_layout_mf(cfg_dict, summary_dict)
+    tol = mesh_vertical_tolerance(cfg_dict, summary_dict)
+    regions_raw = summary_dict["all_regions"]
+    nx = layout.nx
+    Nx = degree * nx + 1
+    hx = layout.h_x
+    p1 = degree + 1
+    _, gll_w, _, _, _ = _ref_1d_basis(degree, quadrature)
+
+    # 1. Partition regions into contiguous solid slabs and fluid slabs
+    regions, solid_slabs, fluid_slabs, Ny_s, Ny_f, ny_s_cells, ny_f_cells = (
+        _partition_structured_regions(regions_raw, layout, degree)
+    )
 
     # 2. Build cell-row / node-row mappings & material arrays
-    def _build_slab_maps(
-        slabs: list[SlabSlice], n_nodes: int, n_cells: int
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        cell_lo = np.zeros(n_nodes, dtype=np.int32)
-        cell_hi = np.zeros(n_nodes, dtype=np.int32)
-        cell_node_base = np.zeros(n_cells, dtype=np.int32)
-        for slab in slabs:
-            c0, c1 = slab.cell_row_start, slab.cell_row_end
-            r0 = slab.node_row_start
-            ny_slab = c1 - c0
-            for e_loc in range(ny_slab):
-                cell_node_base[c0 + e_loc] = r0 + e_loc * degree
-            for j_loc in range(degree * ny_slab + 1):
-                gj = r0 + j_loc
-                if j_loc % degree == 0:
-                    e_loc = j_loc // degree
-                    cell_lo[gj] = c0 + max(0, e_loc - 1)
-                    cell_hi[gj] = c0 + min(ny_slab - 1, e_loc)
-                else:
-                    e_loc = j_loc // degree
-                    cell_lo[gj] = c0 + e_loc
-                    cell_hi[gj] = c0 + e_loc
-        return cell_lo, cell_hi, cell_node_base
-
-    s_cell_lo, s_cell_hi, s_cell_node_base = _build_slab_maps(solid_slabs, Ny_s, ny_s_cells)
-    f_cell_lo, f_cell_hi, f_cell_node_base = _build_slab_maps(fluid_slabs, Ny_f, ny_f_cells)
+    s_cell_lo, s_cell_hi, s_cell_node_base = _build_slab_maps(solid_slabs, Ny_s, ny_s_cells, degree)
+    f_cell_lo, f_cell_hi, f_cell_node_base = _build_slab_maps(fluid_slabs, Ny_f, ny_f_cells, degree)
 
     s_cell_hy = np.zeros(ny_s_cells, dtype=np.float64)
     s_cell_y0 = np.zeros(ny_s_cells, dtype=np.float64)
@@ -1124,43 +1148,16 @@ def build_matrix_free_model(
     inv_sqrt_wy_p = 1.0 / np.sqrt(wy_p) if Ny_f > 0 else np.empty(0, dtype=np.float64)
 
     # 4. Exact additive quintic ALID sponge tables (nq = 4 + degree)
-    L_abs = float(cfg_dict["absorb_length"])
-    plate_len = layout.plate_length
-    alpha_sp = float(cfg_dict["absorb_alpha"])
-    beta_sp = float(cfg_dict["absorb_beta"])
+    L_abs = boundary_spec.absorb_length
+    plate_len = boundary_spec.plate_length
+    alpha_sp = boundary_spec.alpha_sp
+    beta_sp = boundary_spec.beta_sp
 
     def _gx_fn(xq: np.ndarray) -> np.ndarray:
-        out = np.zeros_like(xq)
-        if L_abs > 0.0:
-            x_right = plate_len - L_abs
-            left = xq < L_abs
-            right = xq > x_right
-            if np.any(left):
-                out[left] += ((L_abs - xq[left]) / L_abs) ** 5
-            if np.any(right):
-                out[right] += ((xq[right] - x_right) / L_abs) ** 5
-        return out
-
-    has_bot_hs = bool(summary_dict["has_bottom_halfspace"])
-    has_top_hs = bool(summary_dict["has_top_halfspace"])
-    bot_depth = float(summary_dict["bottom_halfspace"]["absorb_depth"]) if has_bot_hs else 0.0
-    top_depth = float(summary_dict["top_halfspace"]["absorb_depth"]) if has_top_hs else 0.0
-    y_min = float(summary_dict["y_min"])
-    y_max = float(summary_dict["y_max"])
+        return eval_axis_sponge_1d(xq, plate_len, L_abs, periodic=False)
 
     def _gy_fn(yq: np.ndarray) -> np.ndarray:
-        out = np.zeros_like(yq)
-        if has_bot_hs and bot_depth > 0.0:
-            edge = y_min + bot_depth
-            mask = yq < edge
-            if np.any(mask):
-                out[mask] += ((edge - yq[mask]) / bot_depth) ** 5
-        if has_top_hs and top_depth > 0.0:
-            edge = y_max - top_depth
-            mask = yq > edge
-            if np.any(mask):
-                out[mask] += ((yq[mask] - edge) / top_depth) ** 5
-        return out
+        return eval_vertical_sponge_1d(yq, boundary_spec)
 
     x_cell_starts = np.arange(nx, dtype=np.float64) * hx
     x_cell_widths = np.full(nx, hx, dtype=np.float64)
@@ -1214,7 +1211,7 @@ def build_matrix_free_model(
     rad_left = np.zeros(ny_f_cells, dtype=np.float64)
     rad_right = np.zeros(ny_f_cells, dtype=np.float64)
 
-    abcs = cfg_dict.get("acoustic_boundaries", {})
+    abcs = boundary_spec.fluid_boundaries
     if Ny_f > 0:
         if regions[0].is_fluid:
             bc_bot = abcs.get("bottom", "rigid")
@@ -1351,53 +1348,14 @@ def build_matrix_free_model(
     )
 
     # 7. Exact spatial loads + Dirichlet prescribed-pressure lifting
-    source_kind = cfg_dict.get("source_kind", "traction")
-    source_face = cfg_dict.get("source_boundary", "auto")
-    if source_face == "auto":
-        source_face = "interface" if source_kind == "traction" and has_top_hs else "top"
-    source_y_cfg = cfg_dict.get("source_y")
-    if source_face == "interface":
-        load_y = float(summary_dict["H_plate"] if source_y_cfg is None else source_y_cfg)
-        if not any(np.isclose(load_y, r.y_top, atol=tol, rtol=0) for r in regions[:-1]):
-            raise ValueError("source_y must identify an internal material interface")
-        if source_kind != "traction":
-            raise ValueError(
-                "Internal coupled interfaces accept solid traction sources; "
-                "acoustic boundary drives must be exterior"
-            )
-    elif source_face in ("bottom", "top", "left", "right"):
-        face_y_map = {"bottom": y_min, "top": y_max}
-        if source_y_cfg is not None and (
-            source_face in ("left", "right")
-            or not np.isclose(float(source_y_cfg), face_y_map[source_face], atol=tol, rtol=0)
-        ):
-            raise ValueError(
-                f"source_y={float(source_y_cfg):g} m does not apply to source_boundary {source_face!r}; "
-                "use source_boundary: interface for an internal load or remove source_y"
-            )
-        load_y = (
-            float(face_y_map[source_face]) if source_face in face_y_map else 0.5 * (y_min + y_max)
-        )
-    else:
-        raise ValueError(f"Unknown source_boundary {source_face!r}")
-
-    source_region_name = cfg_dict.get("source_region")
-    target_regions = [
-        rs for rs in regions if source_region_name is None or rs.name == source_region_name
-    ]
-    if not target_regions:
-        raise ValueError(f"Unknown source_region {source_region_name!r}")
-
-    def _touching(want_fluid: bool) -> list[RegionSlice]:
-        return [
-            rs
-            for rs in target_regions
-            if rs.is_fluid == want_fluid
-            and (source_face in ("left", "right") or (rs.y_bot - tol <= load_y <= rs.y_top + tol))
-        ]
-
-    sigma = float(cfg_dict["excitation_width"]) / 3.0
-    source_x = float(cfg_dict["source_x"])
+    source_spec = resolve_structured_source(cfg_dict, summary_dict, boundary_spec, regions, tol)
+    source_kind = source_spec.kind
+    source_face = source_spec.face
+    load_y = source_spec.load_y
+    sigma = source_spec.sigma
+    source_x = source_spec.source_x
+    reg_by_name = {rs.name: rs for rs in regions}
+    eligible = [reg_by_name[name] for name in source_spec.eligible_region_names]
     g_x_load = _build_1d_gaussian_load(degree, nx, hx, source_x, sigma)
 
     raw_ls1 = np.zeros((Ny_s, Nx), dtype=np.float64)
@@ -1414,25 +1372,12 @@ def build_matrix_free_model(
         return wy_reg
 
     if source_kind == "acoustic_volume":
-        if source_region_name is None or len(target_regions) != 1 or not target_regions[0].is_fluid:
-            raise ValueError("acoustic_volume requires an acoustic source_region")
-        rs = target_regions[0]
-        load_y = 0.5 * (rs.y_bot + rs.y_top)
+        rs = eligible[0]
         wy_reg = _region_y_unit_load(rs)
         g_x_vol = _build_1d_gaussian_load(degree, nx, hx, source_x, sigma, nq=3 + degree)
         raw_lp[rs.node_row_start : rs.node_row_end + 1, :] += wy_reg[:, None] * g_x_vol[None, :]
     elif source_kind == "traction":
-        eligible = _touching(want_fluid=False)
-        if not eligible:
-            raise ValueError(
-                "A traction source must act on a solid or explicitly regularized_elastic region; "
-                "choose an acoustic source_kind for fluid"
-            )
-        fx, fy = float(cfg_dict["source_fx"]), float(cfg_dict["source_fy"])
-        norm = float(math.hypot(fx, fy))
-        if not math.isfinite(norm) or norm <= 0.0:
-            raise ValueError("source_fx and source_fy must not both be zero")
-        dx_n, dy_n = fx / norm, fy / norm
+        dx_n, dy_n, _ = source_spec.direction
         if source_face in ("top", "bottom", "interface"):
             rs = eligible[0]
             s_row = (
@@ -1449,59 +1394,47 @@ def build_matrix_free_model(
                 sl = slice(rs.node_row_start, rs.node_row_end + 1)
                 raw_ls1[sl, col] += dx_n * wy_reg
                 raw_ls2[sl, col] += dy_n * wy_reg
-    elif source_kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
-        eligible = _touching(want_fluid=True)
-        if not eligible:
-            raise ValueError("Acoustic boundary source does not touch an acoustic fluid")
-        if abcs.get(source_face, "rigid") != "rigid":
-            raise ValueError(
-                "A driven pressure face must not also specify pressure_release or radiation"
-                if source_kind == "acoustic_pressure"
-                else "A prescribed normal-acceleration face cannot also specify pressure release or radiation"
-            )
-        if source_kind == "acoustic_normal_acceleration":
-            if source_face in ("top", "bottom"):
-                rs = eligible[0]
-                f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
-                raw_lp[f_row, :] += g_x_load
-            else:
-                col = 0 if source_face == "left" else Nx - 1
-                for rs in eligible:
-                    wy_reg = _region_y_unit_load(rs)
-                    raw_lp[rs.node_row_start : rs.node_row_end + 1, col] += wy_reg
+    elif source_kind == "acoustic_normal_acceleration":
+        if source_face in ("top", "bottom"):
+            rs = eligible[0]
+            f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
+            raw_lp[f_row, :] += g_x_load
         else:
-            # acoustic_pressure: Dirichlet boundary lifting
-            pres_field = np.zeros((Ny_f, Nx), dtype=np.float64)
-            drive = np.zeros((Ny_f, Nx), dtype=bool)
-            x_nodes = x_nodes_phys
-            if source_face in ("top", "bottom"):
-                rs = eligible[0]
-                f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
-                drive[f_row, :] = True
-                pres_field[f_row, :] = np.exp(-((x_nodes - source_x) ** 2) / (2.0 * sigma * sigma))
-            else:
-                col = 0 if source_face == "left" else Nx - 1
-                for rs in eligible:
-                    drive[rs.node_row_start : rs.node_row_end + 1, col] = True
-                pres_field[drive] = 1.0
-            if np.any(drive & (free_p_mask == 0)):
-                raise ValueError(
-                    "Driven pressure intersects a pressure-release boundary; "
-                    "prescribe compatible boundary data on shared nodes"
-                )
-            free_p_mask[drive] = 0
-            # Lift C * p_D into solid u2, Kp * p_D into fluid p0, Dp * p_D into fluid dp.
-            for _, s_row, f_row, sign in interfaces:
-                if np.any(pres_field[f_row, :] != 0.0):
-                    raw_ls2[s_row, :] -= sign * _apply_1d_mass_x(
-                        pres_field[f_row, :], degree, nx, hx, quadrature=quadrature
-                    )
-            lift_kp = _apply_fluid_phys_op(model, pres_field, include_k=True, include_d=False)
-            raw_lp -= lift_kp
-            if fluid_has_damping:
-                raw_lp_dp = _apply_fluid_phys_op(model, pres_field, include_k=False, include_d=True)
+            col = 0 if source_face == "left" else Nx - 1
+            for rs in eligible:
+                wy_reg = _region_y_unit_load(rs)
+                raw_lp[rs.node_row_start : rs.node_row_end + 1, col] += wy_reg
     else:
-        raise ValueError(f"Unknown source_kind {source_kind!r}")
+        # acoustic_pressure: Dirichlet boundary lifting
+        pres_field = np.zeros((Ny_f, Nx), dtype=np.float64)
+        drive = np.zeros((Ny_f, Nx), dtype=bool)
+        x_nodes = x_nodes_phys
+        if source_face in ("top", "bottom"):
+            rs = eligible[0]
+            f_row = rs.node_row_end if source_face == "top" else rs.node_row_start
+            drive[f_row, :] = True
+            pres_field[f_row, :] = np.exp(-((x_nodes - source_x) ** 2) / (2.0 * sigma * sigma))
+        else:
+            col = 0 if source_face == "left" else Nx - 1
+            for rs in eligible:
+                drive[rs.node_row_start : rs.node_row_end + 1, col] = True
+            pres_field[drive] = 1.0
+        if np.any(drive & (free_p_mask == 0)):
+            raise ValueError(
+                "Driven pressure intersects a pressure-release boundary; "
+                "prescribe compatible boundary data on shared nodes"
+            )
+        free_p_mask[drive] = 0
+        # Lift C * p_D into solid u2, Kp * p_D into fluid p0, Dp * p_D into fluid dp.
+        for _, s_row, f_row, sign in interfaces:
+            if np.any(pres_field[f_row, :] != 0.0):
+                raw_ls2[s_row, :] -= sign * _apply_1d_mass_x(
+                    pres_field[f_row, :], degree, nx, hx, quadrature=quadrature
+                )
+        lift_kp = _apply_fluid_phys_op(model, pres_field, include_k=True, include_d=False)
+        raw_lp -= lift_kp
+        if fluid_has_damping:
+            raw_lp_dp = _apply_fluid_phys_op(model, pres_field, include_k=False, include_d=True)
 
     model.load_y = float(load_y)
     model.n_fluid_dofs = int(np.count_nonzero(free_p_mask))
@@ -1524,48 +1457,29 @@ def build_matrix_free_model(
         model.load_dp = ldp if np.any(ldp != 0.0) else None
 
     # 8. Exact sensor interpolation weights (all 4 observables)
-    n_sensors = int(cfg_dict["n_sensors"])
-    sensor_x = (
-        float(cfg_dict["source_x"])
-        + float(cfg_dict["sensor_offset"])
-        + np.arange(n_sensors, dtype=np.float64) * float(cfg_dict["sensor_pitch"])
+    sensor_spec = resolve_structured_sensors(
+        cfg_dict,
+        summary_dict,
+        regions,
+        tol,
+        dim=2,
+        field_layout=field_layout,
+        load_y=load_y,
     )
-    if field_layout:
-        sensor_y, observable, selected_reg = resolve_sensor_region(cfg_dict, summary_dict)
-    else:
-        sensor_y = float(
-            cfg_dict["sensor_y"]
-            if cfg_dict.get("sensor_y") is not None
-            else (summary_dict["H_plate"] if has_top_hs else y_max)
-        )
-        observable = "displacement"
-        _, _, selected_reg = resolve_sensor_region(
-            {**cfg_dict, "sensor_y": sensor_y, "sensor_observable": "displacement"}, summary_dict
-        )
-
-    sel_rs = next(rs for rs in regions if rs.region is selected_reg)
+    sensor_x = sensor_spec.sensor_x
+    observable = sensor_spec.observable
+    selected_reg = sensor_spec.primary_region
+    n_sensors = len(sensor_x)
     model.sensor_x = sensor_x
-    model.sensor_y = float(sensor_y)
+    model.sensor_y = float(sensor_spec.sensor_y)
     model.sensor_region = dict(selected_reg)
     model.observable = observable
 
     if n_sensors > 0:
-        # Locate cell along x and y inside selected_reg using lower-index
-        # cell tie-breaking whenever a sensor falls on an exact internal cell face.
-        u_x = sensor_x / hx
-        ex_s = np.floor(u_x).astype(np.int64)
-        on_x_face = (ex_s >= 1) & np.isclose(u_x, ex_s, rtol=0.0, atol=1e-12)
-        ex_s = np.clip(np.where(on_x_face, ex_s - 1, ex_s), 0, nx - 1)
-        xi_s = np.clip((sensor_x - ex_s * hx) / hx, 0.0, 1.0)
-
-        u_y = (sensor_y - sel_rs.y_bot) / sel_rs.hy
-        ey_loc = math.floor(u_y)
-        if ey_loc >= 1 and math.isclose(u_y, ey_loc, rel_tol=0.0, abs_tol=1e-12):
-            ey_loc -= 1
-        ey_loc = int(np.clip(ey_loc, 0, sel_rs.ny - 1))
-        eta_val = float(
-            np.clip((sensor_y - (sel_rs.y_bot + ey_loc * sel_rs.hy)) / sel_rs.hy, 0.0, 1.0)
-        )
+        sel_rs = regions[int(sensor_spec.region_indices[0])]
+        ex_s, xi_s = locate_axis_cells_1d(sensor_x, hx, nx)
+        ey_loc = int(sensor_spec.y_element_local[0])
+        eta_val = float(sensor_spec.eta[0])
 
         sens_xbase = (ex_s * degree).astype(np.int32)
         sens_ybase = np.full(n_sensors, sel_rs.node_row_start + ey_loc * degree, dtype=np.int32)
