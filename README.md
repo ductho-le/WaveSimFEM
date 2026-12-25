@@ -14,7 +14,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=plastic)](https://github.com/ductho-le/WaveSimFEM/blob/main/LICENSE)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24423592-008080.svg?style=plastic)](https://doi.org/10.5281/zenodo.24423592)
 
-[Install](#installation) · [First simulation](#your-first-simulation) · [Examples](#example-configurations) · [Irregular domains](#irregular-domains-cad-and-cracks) · [Results](#reading-and-visualizing-results) · [Troubleshooting](#troubleshooting)
+[Install](#installation) · [First simulation](#your-first-simulation) · [Examples](#example-configurations) · [Irregular domains](#irregular-domains-cad-and-cracks) · [Results](#reading-and-visualizing-results) · [Maturity & support](#feature-maturity-and-platform-support) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -72,10 +72,11 @@ python -m venv .venv
 
 ### Check the installation
 
-Confirm that the command-line entry point works before running a simulation. If your shell cannot find the `wavesim` command, activate the Python environment where you installed the package or invoke `python -m wavesimfem` directly. Both commands accept identical options and produce the same outputs.
+Confirm that the command-line entry point works before running a simulation. If your shell cannot find the `wavesim` command, activate the Python environment where you installed the package or invoke `python -m wavesimfem` directly. Both commands accept identical options and produce the same outputs. Pass `--version --verbose` to inspect the feature maturity matrix and detected optional backends without importing heavy dependencies.
 
 ```sh
 wavesim --version
+wavesim --version --verbose
 wavesim --help
 ```
 
@@ -441,6 +442,27 @@ pred = solver(stiffness_scale=scale)
 pred.pow(2).mean().backward()
 ```
 
+## Feature maturity and platform support
+
+WaveSimFEM targets Python 3.11+ across **Linux**, **Windows**, and **macOS** on CPU, and **Linux** and **Windows** with NVIDIA CUDA 12.x GPUs (`wavesimfem[cuda]`). On macOS, execution is CPU-only because Apple Metal and AMD GPUs are not supported. Multi-GPU / CUDA-aware MPI execution targets Linux HPC clusters with `mpi4py` and is validated on target hardware with `tools/hpc_validate.py` (see [`tools/hpc/README.md`](tools/hpc/README.md)). Run `wavesim --version --verbose` at any time to display the table below together with the optional backends detected in your environment.
+
+| Capability | Maturity |
+| :-- | :-- |
+| 2D/3D structured layered explicit (`Q1`–`Q5` matrix-free & CSR, CPU/CUDA) | **Stable** |
+| 2D/3D unstructured irregular/CAD (Gmsh, CSR & curved-hex `Q1`–`Q4` matrix-free) | **Stable** |
+| Implicit Newmark / Generalized-α (SuperLU, PCG/MINRES, SPILU, optional AMG) | **Stable** |
+| Differentiable inverse / adjoint wave solvers (2D CSR & 3D matrix-free) | **Stable** |
+| `LTS-RK4` subcycling & Strang `RKL2`-split damped explicit | **Stable** |
+| Multi-GPU 3D domain-decomposed MPI (`--mpi` / CUDA-aware MPI) | **Experimental (HPC)** |
+
+### Verified quality and performance highlights
+
+Metrics below are generated directly from the committed offline full-suite report ([`reports/full_suite/windows-desktop-dru3dd7.json`](reports/full_suite/windows-desktop-dru3dd7.json), Windows 10 x86_64, Python 3.11.15, NVIDIA GeForce RTX 3060 Ti 8 GB, via `python tools/gen_release_metrics.py`) and the 3D CUDA roofline study ([`reports/baseline/roofline_3d.md`](reports/baseline/roofline_3d.md)):
+
+- **Automated verification & coverage:** **3,308 / 3,312 tests passed** (4 expected platform/TeX skips, 0 failures, 0 xfails), **93.39% line coverage** (`32,101 / 34,374`) and **84.94% branch coverage** (`10,652 / 12,540`) across all 132 `src/wavesimfem/` modules, with **0 `mypy` errors** (`py.typed` PEP 561 package), 55 bit-identical CPU FP64 golden regression archives, and runnable documentation/notebook verification.
+- **Benchmark suite vs unmodified `v1.5.0` ([`benchmarks/baseline.json`](benchmarks/baseline.json)):** **34 / 34 benchmarks passed** (0 regressions, max delta `+4.90% <= 5.0%`), including **13.1× faster** 3D `Q4` CPU FP64 (`16.527 -> 1.264 ms/step`, `-92.35%`), **4.3× faster** 3D `Q2` CPU FP64 (`7.269 -> 1.689 ms/step`, `-76.77%`), **3.8× faster** curved 3D hex coloring (`0.0210 -> 0.0055 s`, `-73.64%`), **24.92% faster** 3D `Q3` CPU adjoint (`20.955 -> 15.733 ms/step`), and **19.12% faster** 2×2 MPI 3D GPU `Q3` (`73.562 -> 59.497 ms/step`).
+- **3D `Q1`–`Q5` CUDA roofline ([`reports/baseline/roofline_3d.md`](reports/baseline/roofline_3d.md)):** **0 B local register spills** across all 20 solid and fluid FP64/FP32 kernels, sustaining **51.7%–65.9%** of RTX 3060 Ti FP64 compute roof on Solid `Q1`–`Q5` (`130.9–166.7 GFLOP/s`) and **98%–100%** occupancy on FP32 (`366.6–1,156.4 GFLOP/s`).
+
 ## Troubleshooting
 
 Use the table below to diagnose the most frequent setup, meshing, and plotting issues. If a problem persists, open a [GitHub Discussion](https://github.com/ductho-le/WaveSimFEM/discussions) or [issue](https://github.com/ductho-le/WaveSimFEM/issues) and include your operating system, WaveSimFEM version, minimal configuration file, exact command, and full error message.
@@ -458,7 +480,12 @@ Use the table below to diagnose the most frequent setup, meshing, and plotting i
 
 ## Documentation and support
 
-Additional reference material lives inside the repository. Read the [configuration guide](configs/README.md) and the [annotated YAML reference](configs/template.yaml) for full parameter rules, try the [interactive quickstart notebook](notebooks/quickstart.ipynb) to walk through a live plate simulation, and check the [Changelog](CHANGELOG.md) for release history. Contributors and maintainers can review the [contributing guide](.github/CONTRIBUTING.md) and the [security policy](.github/SECURITY.md), or reach out through [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions) and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
+Additional technical references and validation kits live inside the repository:
+
+- **User guides & configuration:** [configuration guide](configs/README.md), [machine-generated configuration reference](docs/config_reference.md), [annotated YAML template](configs/template.yaml), and the [interactive quickstart notebook](notebooks/quickstart.ipynb).
+- **Physics, guarantees & API contract:** [mathematical and sign conventions](docs/conventions.md), [test-backed numerical guarantees](docs/numerical_guarantees.md), and the [frozen public API surface](docs/api_surface.txt).
+- **Performance & HPC validation:** [3D `Q1`–`Q5` CUDA roofline report](reports/baseline/roofline_3d.md) and the [multi-GPU / MPI HPC validation kit](tools/hpc/README.md).
+- **Releases & community:** [Changelog](CHANGELOG.md), [contributing guide](.github/CONTRIBUTING.md), [security policy](.github/SECURITY.md), [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions), and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
 
 ## Citation and license
 

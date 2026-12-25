@@ -5,6 +5,64 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
+## [1.6.0] — unreleased
+
+### Added
+
+- **Domain exception hierarchy (`wavesimfem.errors` & top-level API):** Added and exported `WaveSimFEMError`, `ConfigError`, `MeshError`, `StabilityBoundError`, `ConvergenceError`, `NonFiniteStateError`, `BackendUnavailableError`, and `MPIError` (138 frozen top-level exports in `docs/api_surface.txt`). Every domain exception inherits from the matching Python built-in (`ValueError`, `RuntimeError`, `FloatingPointError`, or `ImportError`) for backward compatibility, and missing optional backends report explicit `pip install "wavesimfem[...]"` instructions.
+- **Single machine-readable configuration schema (`config_schema.py`, `docs/config_reference.md`, `tools/gen_config_docs.py`):** Consolidated every configuration section, default, unit rule, and legacy alias into `CONFIG_SCHEMA`, auto-generating `configs/template.yaml` and `docs/config_reference.md` with CI drift enforcement.
+- **Typed archive reader (`storage.py`):** Added `ArchiveRecord` and `read_archive` for validated loading of Archive Schema v1 and v2 `sensor_data.npz` files across 2D and 3D runs.
+- **3D elasticity BSR+RBM algebraic multigrid (`implicit_precond.py`):** Added 3×3 block-sparse smoothed-aggregation AMG with 6 rigid-body-motion near-nullspace vectors when `wavesimfem[amg]` (`pyamg`) is installed, together with upfront block-Jacobi memory guards.
+- **Runtime fallback reporting, mid-run finiteness checks & host overflow guards:** Added `result.runtime["fallbacks"]` across explicit CSR, matrix-free 2D/3D, batched, curved hex, MPI, and implicit solvers; added report-interval and final-step finiteness guards (`NonFiniteStateError`) inside 3D MPI (`allreduce_min` collective abort without deadlock) and 3D matrix-free adjoint forward/backward loops; added host-side `check_grid_index_bounds` overflow checks before large buffer allocations and widened 2D exact-GL CUDA kernel linear offsets to `size_t`.
+- **CLI maturity & backend matrix (`wavesim --version --verbose`):** Prints the feature maturity matrix (`Stable` vs `Experimental (HPC)`) and detected optional backends without importing heavy dependencies.
+- **PEP 561 static typing, docs & release-verification kits:** Shipped `wavesimfem/py.typed` with **0 `mypy` errors across all 132 `src/wavesimfem/` modules** (enforced in pre-commit and CI); added `docs/conventions.md`, `docs/numerical_guarantees.md`, `docs/api_surface.txt`, `reports/baseline/roofline_3d.md`, `tools/full_suite.py`, `tools/hpc_validate.py` + Slurm cluster templates (`tools/hpc/`), `tools/gen_release_metrics.py`, `tools/roofline_3d.py`, `tools/make_goldens.py`, and `tools/run_benchmarks.py`.
+- **Production verification & regression suites:** Expanded automated testing from 1,453 to **3,308 passing tests** (0 failures, 0 xfails), adding 55 bit-identical CPU FP64 golden regression archives (`tests/test_golden.py`), a 597-case cross-engine parity matrix (`tests/parity/`), 3-resolution convergence-order analytical physics oracles (`tests/oracles/`), full-matrix FD gradient and deterministic CUDA `gradcheck` suites (`tests/gradients/`), Hypothesis property and config-fuzzing suites (`tests/property/`, `tests/fuzz/`), fault-injection and 100-run resource-leak tests (`tests/failure/`), FP32 translation-invariance and cross-engine bit-determinism tests (`tests/unit/test_fp32_precision.py`, `tests/unit/test_determinism.py`), v1.4.0/v1.5.0 compatibility and API-surface locks (`tests/test_compat.py`, `tests/test_api_surface.py`), and runnable doc/notebook tests (`tests/test_docs_snippets.py`).
+
+### Changed / Breaking
+
+- **No intentional breaking API changes from `v1.5.0`:** All 131 `v1.5.0` public exports, CLI flags, YAML schema semantics, and v1.4.0/v1.5.0 archives remain backward-compatible (`tests/test_compat.py`, `tests/test_api_surface.py`).
+- **Typed domain exceptions:** Invalid configs, meshes/Jacobians, CFL stability violations, non-finite divergence, Krylov non-convergence, missing optional dependencies, and MPI faults now raise specific `WaveSimFEMError` subclasses while preserving built-in exception inheritance (`ValueError`, `RuntimeError`, `FloatingPointError`, `ImportError`).
+- **Deterministic GPU CSR SpMV (`gpu/backends.py`):** Replaced nondeterministic CuPy `spmv` with a deterministic sub-warp CSR kernel so GPU CSR explicit and differentiable runs are bit-identical (`nondet_tol=0.0`).
+- **Clean multi-rank `LocalMPIComm` abort (`matrix_free/_mpi/comm.py`):** Single-rank faults wake and abort all waiting peer ranks cleanly with root-cause exception surfacing and zero leaked threads.
+- **Modular internal architecture & lint/typing enforcement:** Split oversized internal modules into subpackages (`_materials/`, `_meshing/`, `_sparse/`, `_unstructured/`, `_autograd/`, `gpu/`, `matrix_free/{_cuda,_cuda_3d,_uhex,_mpi,_batched,_adjoint}/`) so every `src/wavesimfem/` file stays `<= 1,500` lines (max `1,481` lines in `config.py`) without changing public import paths; enabled `ruff` `BLE001`/`S110` and `mypy` (`2.5.0`) across CI and pre-commit; closed all 22 config-fuzz validation findings (`WS4-01..22`).
+
+### Deprecated
+
+Tracked by the AST-complete deprecation registry in `tests/unit/test_deprecations.py` (every deprecated path remains supported for backward compatibility, warns or resolves identically to its canonical replacement, and canonical replacements emit zero deprecation warnings):
+
+- `output.write_vtx` (YAML) and `--write-vtx` (CLI) — emit `DeprecationWarning`; use `output.write_vtk` / `--write-vtk`.
+- `measure_packets(..., uz=..., as_record=False)` variable-length 6-tuple return — emits `DeprecationWarning`; use `measure_packets(..., as_record=True)` (`PacketRecord`).
+- Legacy dispersion plot-limit keys `postprocess.f_min_disp_MHz`, `postprocess.f_max_disp_MHz`, `postprocess.k_min_disp`, and `postprocess.k_max_disp` — use canonical unit-aware `postprocess.f_min`, `postprocess.f_max`, `postprocess.k_min`, and `postprocess.k_max`.
+- Legacy aliases `solver.step_bound: lanczos` (`--step-bound lanczos`) → `certified`, and `resolve_and_apply_config` → `parse_and_resolve_config`.
+
+### Performance
+
+All timings were measured against unmodified `v1.5.0` (`benchmarks/baseline.json`, commit `e77e7bf` measured under the stabilized `ad6e14e` harness) in `reports/full_suite/windows-desktop-dru3dd7.json` (Windows 10 x86_64, Python 3.11.15, NVIDIA GeForce RTX 3060 Ti 8 GB, 5 repeats; **34/34 benchmarks passed on first pass**, 0 regressions, `retried=[]`, max delta `+4.90% <= 5.0%`):
+
+- **BLAS-vectorized 3D structured GLL CPU executor (`matrix_free/_cpu_3d_ops.py`):**
+  - `struct_3d_q4_cpu_fp64`: `16.527 -> 1.264 ms/step` (**`-92.35%`**, **13.1× faster**)
+  - `struct_3d_q4_cpu_fp32`: `16.676 -> 1.283 ms/step` (**`-92.31%`**, **13.0× faster**)
+  - `struct_3d_q2_cpu_fp64`: `7.269 -> 1.689 ms/step` (**`-76.77%`**, **4.3× faster**)
+  - `struct_3d_q2_cpu_fp32`: `7.486 -> 1.814 ms/step` (**`-75.77%`**, **4.1× faster**)
+- **Fast low-RAM curved 3D hex coloring (`matrix_free/_uhex/mesh.py`):** `setup_coloring_uhex_3d_q3` `0.0210 -> 0.0055 s` (**`-73.64%`**, **3.8× faster**) via compact 8-corner bitmask greedy coloring and chunked verification.
+- **Certified local Rayleigh-quotient bounds for curved 3D hexes (`matrix_free/_uhex/model.py`):** 2-level branch-and-bound local element RQ certification cuts over-conservative curved-hex spectral bounds while preserving `curved_hex_q3_gpu_fp64` throughput (`2.153 -> 2.107 ms/step`, `-2.11%`) and enabling substantially larger provably stable auto-`dt` on curved sphere meshes.
+- **Additional benchmark improvements vs unmodified `v1.5.0`:** `adjoint_3d_q3_cpu_fp64` `20.955 -> 15.733 ms/step` (`-24.92%`), `mpi_2x2_3d_q3_gpu_fp64` `73.562 -> 59.497 ms/step` (`-19.12%`, buffer `Gatherv` onto rank 0 + disk `history_store`), `mpi_2x2_3d_q2_cpu_fp64` `96.129 -> 80.956 ms/step` (`-15.78%`), `csr_coupled_2d_cpu_fp64` `0.803 -> 0.722 ms/step` (`-10.09%`), `setup_assembly_3d_csr_coupled_q2` `0.0393 -> 0.0355 s` (`-9.68%`), and `struct_3d_q4_gpu_fp32` `0.535 -> 0.511 ms/step` (`-4.39%`).
+- **3D `Q1`–`Q5` CUDA roofline (`reports/baseline/roofline_3d.md`):** Audited all 20 solid/fluid FP64/FP32 kernels on RTX 3060 Ti (**0 B local register spills** across all 20 kernels; **51.7%–65.9%** of FP64 compute roof on Solid `Q1`–`Q5`, **40.7%–48.7%** on Fluid `Q1`–`Q5`; **98%–100%** occupancy on FP32).
+
+### Verification
+
+Numbers below are derived directly from committed reports via `python tools/gen_release_metrics.py --format markdown` (`reports/full_suite/windows-desktop-dru3dd7.json`, `benchmarks/baseline.json`, `reports/baseline/coverage_summary.json`):
+
+| Verification Gate | Verified Result |
+| :-- | :-- |
+| Offline Windows RTX 3060 Ti full suite (`cbbed03a2f0a`, `HEAD:src` `5690ee8d33f4`, `HEAD:tests` `91345e73fbd2`) | **PASS** (`2,628.5 s` / 43m 48.5s; Python 3.11.15, NumPy 2.4.4, SciPy 1.17.1, CuPy 14.2.0 / CUDA 12.9, PyTorch 2.11.0+cu128, Gmsh 4.15.2) |
+| Full pytest suite (`reports/full_suite/windows-desktop-dru3dd7.json`) | **3,308 passed**, 4 expected skips, **0 failed**, **0 errors**, **0 xfails** (`3,312` total, `2,405.3 s`; vs `v1.5.0` baseline `1,453` passed) |
+| Line & branch coverage (Gate G6) | **93.39% line** (`32,101 / 34,374`, up from `90.49%`), **84.94% branch** (`10,652 / 12,540`, up from `79.45%`), **91.13% combined** across 132 modules |
+| Benchmarks vs unmodified `v1.5.0` (Gate G8, 5 repeats) | **34 / 34 passed** on first pass (`0` regressions, `retried=[]`, max positive delta `+4.90% <= 5.0%`) |
+| Docs & notebook execution (Gate G14) | **PASS** (`notebooks/quickstart.ipynb` 4/4 cells + README YAML/Python snippet execution, `8.44 s`) |
+| Static, typing, API & packaging gates | `ruff check` (`BLE001`/`S110`) & `ruff format --check` clean; `mypy src/wavesimfem` **0 errors across 132 modules**; all 132 `src/` files `<= 1,500` lines (max `1,481` lines); `gen_api_surface.py --check`, `gen_config_docs.py --check`, `check_release.py --check-pins` (`ruff==0.16.9`, `mypy==2.5.0`) exit 0; sdist + wheel `twine check --strict` clean |
+| Pending before tagging `v1.6.0` (Gate G15) | Offline Linux HPC full-suite + multi-GPU MPI reports (`reports/full_suite/linux-*.json`, `reports/hpc/hpc_report.json` via `tools/hpc_validate.py`) and macOS CPU full-suite report (`reports/full_suite/darwin-*.json` or `macos-*.json`) matching release `HEAD:src` & `HEAD:tests` |
+
 ## [1.5.1] — unreleased
 
 ### Changed in 1.5.0 (not previously documented)
