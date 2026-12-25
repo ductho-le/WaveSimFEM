@@ -77,20 +77,62 @@ def test_2d_csr_multiregion_all_observables_fd(device: str, observable: str, deg
     )
     assert solver.engine == "csr"
     wf = make_waveform(solver.n_steps, amplitude=1.0e5, two_d=(degree == 1), seed=21 + degree)
+    params = {
+        "stiffness_scale": np.array([1.05, 0.96]),
+        "density_scale": np.array([0.94, 1.06]),
+        "damping_scale": np.array([1.14, 0.86]),
+        "fluid_bulk_scale": np.array([1.07, 0.93]),
+        "fluid_density_scale": np.array([0.92, 1.08]),
+        "source_waveform": wf,
+    }
+    # For 2D Q2 pressure on CUDA, the distant bottom-fluid entry fluid_density_scale[0]
+    # has |dL/dp| ~ 1.2e-6 against O(1) loss, so 4-point FP64 central FD hits an
+    # unavoidable cancellation noise floor of ~1.4e-7 (even though AD_cuda matches
+    # AD_cpu to ~1.7e-16, i.e. 1 ULP). Keep Gate G3 <= 5e-7 on that weak entry and
+    # assert direct CPU-vs-CUDA AD parity <= 1e-12 across every parameter entry.
+    weak_fd_floor = device == "cuda" and observable == "pressure" and degree == 2
     assert_central_fd_gradients(
         solver,
-        {
-            "stiffness_scale": np.array([1.05, 0.96]),
-            "density_scale": np.array([0.94, 1.06]),
-            "damping_scale": np.array([1.14, 0.86]),
-            "fluid_bulk_scale": np.array([1.07, 0.93]),
-            "fluid_density_scale": np.array([0.92, 1.08]),
-            "source_waveform": wf,
-        },
+        params,
         check_per_entry=True,
-        rtol=1e-7,
+        rtol=5e-7 if weak_fd_floor else 1e-7,
         label=f"2d_csr_q{degree}_{observable}_{device}",
     )
+    if weak_fd_floor:
+        import torch
+
+        solver_cpu = DifferentiableWaveSolver(
+            model,
+            device="cpu",
+            precision="double",
+            n_steps=n_steps,
+            sample_every=2,
+            checkpoint_every=2,
+        )
+        grads_by_dev: dict[str, dict[str, np.ndarray]] = {}
+        for tag, slv, t_dev in (
+            ("cpu", solver_cpu, torch.device("cpu")),
+            ("cuda", solver, torch.device(f"cuda:{solver.device_id}")),
+        ):
+            t_vars = {
+                k: torch.tensor(v, dtype=torch.float64, device=t_dev, requires_grad=True)
+                for k, v in params.items()
+            }
+            y_out = slv(**t_vars)
+            loss_val = 0.5 * torch.sum(y_out * y_out)
+            loss_val.backward()
+            dev_grads: dict[str, np.ndarray] = {}
+            for k in params:
+                grad_t = t_vars[k].grad
+                assert grad_t is not None
+                dev_grads[k] = grad_t.detach().cpu().numpy().copy()
+            grads_by_dev[tag] = dev_grads
+        for k in params:
+            g_c = grads_by_dev["cpu"][k]
+            g_g = grads_by_dev["cuda"][k]
+            denom = np.maximum(np.abs(g_c), 1e-30)
+            max_rel = float(np.max(np.abs(g_g - g_c) / denom))
+            assert max_rel <= 1e-12, f"[2d_csr_q2_pressure cpu-vs-cuda:{k}] max_rel={max_rel:.3e}"
 
 
 @pytest.mark.parametrize("device", DEVICE_PARAMS)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -600,9 +600,7 @@ def forward_cell_field(
                             )
                     ctx.ckpts = ckpts
                     if solver.is_cuda:
-                        from torch.utils.dlpack import from_dlpack
-
-                        return from_dlpack(xp.ascontiguousarray(out_dev))
+                        return cast(Any, torch).from_dlpack(xp.ascontiguousarray(out_dev))
                     return torch.from_numpy(np.ascontiguousarray(out_dev)).clone()
 
         @staticmethod
