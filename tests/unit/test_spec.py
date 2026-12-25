@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -11,21 +11,29 @@ import numpy as np
 import pytest
 
 from wavesimfem.config import parse_and_resolve_config
+from wavesimfem.geometry_spec import parse_irregular_spec
 from wavesimfem.materials import compute_mesh_layout, mesh_vertical_tolerance, structure_from_config
 from wavesimfem.matrix_free.model import build_matrix_free_model
 from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
 from wavesimfem.matrix_free.mpi_3d import CartesianDecomp3D, LocalMPIComm, build_local_submodel_3d
+from wavesimfem.matrix_free.unstructured_hex3d import build_unstructured_hex_model_3d
+from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
 from wavesimfem.spec import (
     BoundarySpec,
     SensorSpec,
     SourceSpec,
+    UnstructuredRegionBinding,
     eval_axis_sponge_1d,
     eval_vertical_sponge_1d,
     locate_axis_cells_1d,
+    locate_points_in_mesh_cells,
     resolve_structured_boundaries,
     resolve_structured_sensors,
     resolve_structured_source,
+    resolve_unstructured_regions,
+    resolve_unstructured_sensors,
 )
+from wavesimfem.unstructured_ops_3d import build_unstructured_model_3d
 
 
 def _base_2d_coupled_cfg(**overrides: Any) -> dict[str, Any]:
@@ -439,3 +447,234 @@ def test_structured_2d_3d_and_mpi_agree_via_spec_layer() -> None:
         assert len(b.model.sensor_regions) == len(b.local_sensor_ids)
         for loc_i, glob_i in enumerate(b.local_sensor_ids):
             assert b.model.sensor_regions[loc_i] == m3.sensor_regions[int(glob_i)]
+
+
+def _make_coupled_hex8_mesh() -> UnstructuredMesh:
+    """Two stacked unit-mm Hex8 cells: bottom solid (tag=1, y in [0,1]mm) + top fluid (tag=2, y in [1,2]mm)."""
+    h = 1.0e-3
+    # Nodes indexed: (iy in 0..2, iz in 0..1, ix in 0..1) -> 12 nodes
+    nodes = np.array(
+        [
+            [0.0, 0.0, 0.0],  # 0
+            [h, 0.0, 0.0],  # 1
+            [h, h, 0.0],  # 2
+            [0.0, h, 0.0],  # 3
+            [0.0, 0.0, h],  # 4
+            [h, 0.0, h],  # 5
+            [h, h, h],  # 6
+            [0.0, h, h],  # 7
+            [h, 2 * h, 0.0],  # 8
+            [0.0, 2 * h, 0.0],  # 9
+            [h, 2 * h, h],  # 10
+            [0.0, 2 * h, h],  # 11
+        ],
+        dtype=np.float64,
+    )
+    # Gmsh Hex8 vertex order: (-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)
+    cells = np.array(
+        [
+            [0, 1, 2, 3, 4, 5, 6, 7],  # solid cell (y in [0, h])
+            [3, 2, 8, 9, 7, 6, 10, 11],  # fluid cell (y in [h, 2h])
+        ],
+        dtype=np.int64,
+    )
+    cell_tags = np.array([1, 2], dtype=np.int32)
+    facets = np.array(
+        [
+            [0, 1, 5, 4],  # bottom (solid only, tag 10)
+            [9, 8, 10, 11],  # top (fluid only, tag 11)
+            [0, 3, 7, 4],  # left solid (tag 12)
+            [3, 9, 11, 7],  # left fluid (tag 12)
+        ],
+        dtype=np.int64,
+    )
+    facet_tags = np.array([10, 11, 12, 12], dtype=np.int32)
+    pgs = {
+        "solid": (3, 1),
+        "fluid": (3, 2),
+        "bottom": (2, 10),
+        "top": (2, 11),
+        "left": (2, 12),
+    }
+    pgs_by_dim = {(d, n): t for n, (d, t) in pgs.items()}
+    quality = MeshQualityReport(
+        cell_type="hex8",
+        degree=1,
+        n_nodes=len(nodes),
+        n_cells=len(cells),
+        n_facets=len(facets),
+        h_min=h,
+        h_max=h,
+        min_jacobian=(0.5 * h) ** 3,
+        bbox=(0.0, h, 0.0, 2.0 * h, 0.0, h),
+        physical_groups=pgs,
+        dim=3,
+    )
+    return UnstructuredMesh(
+        nodes=nodes,
+        cell_type="hex8",
+        degree=1,
+        cells=cells,
+        cell_tags=cell_tags,
+        facets=facets,
+        facet_tags=facet_tags,
+        physical_groups=pgs,
+        quality=quality,
+        physical_groups_by_dim=pgs_by_dim,
+        dim=3,
+        facet_type="quad4",
+    )
+
+
+def _coupled_hex8_cfg(
+    *,
+    solid_boundaries: dict[str, str] | None = None,
+    acoustic_boundaries: dict[str, str] | None = None,
+    excitation_extra: dict[str, Any] | None = None,
+    sensors_extra: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], Any]:
+    exc: dict[str, Any] = {
+        "source_type": "ricker",
+        "f_center": 1.0e6,
+        "source_kind": "traction",
+        "source_boundary": "bottom",
+        "spatial_profile": "uniform",
+        "traction_max": 1.0e5,
+        "source_center": [0.5e-3, 0.0, 0.5e-3],
+    }
+    if excitation_extra:
+        exc.update(excitation_extra)
+    sens: dict[str, Any] = {
+        "points": [[0.5e-3, 0.5e-3, 0.5e-3]],
+        "observable": "displacement",
+    }
+    if sensors_extra:
+        sens.update(sensors_extra)
+    raw: dict[str, Any] = {
+        "geometry": {"dimension": 3},
+        "mesh": {
+            "source": "msh",
+            "file": "synthetic.msh",
+            "element_type": "hex",
+            "degree": 1,
+            "lumping": "gll",
+        },
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [
+                {
+                    "name": "solid",
+                    "physical_tag": 1,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                },
+                {
+                    "name": "fluid",
+                    "physical_tag": 2,
+                    "material_model": "fluid",
+                    "rho": 1000.0,
+                    "c_fluid": 1480.0,
+                },
+            ],
+        },
+        "solid_boundaries": solid_boundaries or {},
+        "acoustic_boundaries": acoustic_boundaries or {},
+        "absorbing_boundaries": {"type": "none"},
+        "excitation": exc,
+        "sensors": sens,
+        "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.45, "duration": 2.0e-7},
+        "postprocess": {"run_postprocess": False},
+        "output": {"quick_plot": False},
+    }
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, summary["all_regions"])
+    return cfg, summary, spec
+
+
+def test_unstructured_regions_and_sensors_spec() -> None:
+    mesh = _make_coupled_hex8_mesh()
+    _, _, spec = _coupled_hex8_cfg()
+    binding = resolve_unstructured_regions(spec, mesh)
+    assert isinstance(binding, UnstructuredRegionBinding)
+    assert list(binding.solid_cells) == [0]
+    assert list(binding.fluid_cells) == [1]
+
+    sens = resolve_unstructured_sensors(spec, mesh, binding)
+    assert sens.observable == "displacement"
+    assert not sens.on_fluid
+    assert list(sens.candidate_cells) == [0]
+
+    # Phase-mismatched sensors.region rejected directly by resolve_unstructured_sensors
+    bad_spec = replace(spec, sensors=replace(spec.sensors, observable="pressure", region="solid"))
+    with pytest.raises(ValueError, match="no matching fluid cells"):
+        resolve_unstructured_sensors(bad_spec, mesh, binding)
+
+    # locate_points_in_mesh_cells: KDTree hit, lazy bbox fallback hit, and outside rejection
+    centroids = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [10.0, 0.0, 0.0]], dtype=np.float64)
+    fallback_called = False
+
+    def _try_fn(idx: int, pt: np.ndarray) -> str | None:
+        if idx == 2 and np.allclose(pt, [0.1, 0.0, 0.0]):
+            return "hit_via_fallback"
+        if idx == 0 and np.allclose(pt, [0.0, 0.0, 0.0]):
+            return "hit_via_tree"
+        return None
+
+    def _bbox_fn(_pt: np.ndarray) -> np.ndarray:
+        nonlocal fallback_called
+        fallback_called = True
+        return np.array([2], dtype=np.int64)
+
+    hits = locate_points_in_mesh_cells(
+        centroids,
+        np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]], dtype=np.float64),
+        _try_fn,
+        _bbox_fn,
+        k_try=1,
+        dim=3,
+        phase_label="solid",
+    )
+    assert hits == [(0, "hit_via_tree"), (2, "hit_via_fallback")]
+    assert fallback_called is True
+
+    with pytest.raises(ValueError, match="3D sensor 0 at"):
+        locate_points_in_mesh_cells(
+            centroids,
+            np.array([[5.0, 5.0, 5.0]], dtype=np.float64),
+            _try_fn,
+            _bbox_fn,
+            k_try=1,
+            dim=3,
+            phase_label="solid",
+        )
+
+
+@pytest.mark.parametrize(
+    ("solid_bcs", "fluid_bcs", "match"),
+    [
+        # PARITY-01a: fluid BC on solid-only face
+        ({}, {"bottom": "radiation"}, "adjacent to fluid cells"),
+        # PARITY-01b: solid BC on fluid-only face
+        ({"top": "fixed"}, {}, "adjacent to solid cells"),
+        # PARITY-01c: unknown Physical Group name on 'free' or 'rigid' BC
+        ({"nonexistent_bc": "free"}, {}, "Unknown Physical Group"),
+        ({}, {"nonexistent_fluid_bc": "rigid"}, "Unknown Physical Group"),
+    ],
+)
+def test_parity_01_ucsr_and_uhex3d_reject_invalid_boundaries_identically(
+    solid_bcs: dict[str, str],
+    fluid_bcs: dict[str, str],
+    match: str,
+) -> None:
+    mesh = _make_coupled_hex8_mesh()
+    cfg, summary, spec = _coupled_hex8_cfg(
+        solid_boundaries=solid_bcs,
+        acoustic_boundaries=fluid_bcs,
+    )
+    with pytest.raises(ValueError, match=match):
+        build_unstructured_model_3d(cfg, summary, spec, mesh)
+    with pytest.raises(ValueError, match=match):
+        build_unstructured_hex_model_3d(cfg, summary, spec, mesh)

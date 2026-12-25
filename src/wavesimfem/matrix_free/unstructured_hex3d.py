@@ -28,7 +28,6 @@ from functools import lru_cache
 from typing import Any
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from wavesimfem._publishing import (
     MatrixFreeAcousticResult,
@@ -58,6 +57,14 @@ from wavesimfem.numerics import (
     strang_split_dt_limit,
 )
 from wavesimfem.reporting import log, warn
+from wavesimfem.spec import (
+    locate_points_in_mesh_cells,
+    resolve_unstructured_boundaries,
+    resolve_unstructured_layout_params,
+    resolve_unstructured_regions,
+    resolve_unstructured_sensors,
+    resolve_unstructured_source_facets,
+)
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
 from wavesimfem.unstructured_ops import UnstructuredLayout
@@ -808,9 +815,7 @@ def _locate_sensors_hex3d(
 
     xi_gll, _, _ = _gll_1d_m11(p)
     centroids = np.mean(nodes_gll[conn], axis=1)  # (n_cells, 3)
-    tree = cKDTree(centroids)
-    k_cand = min(32, len(conn))
-    cand_bboxes: tuple[np.ndarray, ...] | None = None
+    cand_bboxes: tuple[np.ndarray, np.ndarray] | None = None
 
     sens_nodes = np.zeros((n_s, n_loc), dtype=np.int32)
     sens_w = np.zeros((n_s, n_loc), dtype=np.float64)
@@ -862,45 +867,29 @@ def _locate_sensors_hex3d(
             return np.clip(xi, -1.0, 1.0)
         return None
 
-    for si in range(n_s):
-        pt = sensor_coords[si]
-        _, cands = tree.query(pt, k=k_cand)
-        cand_list = [int(cands)] if np.ndim(cands) == 0 else [int(c) for c in cands]
-        best_cell = -1
-        best_xi: np.ndarray | None = None
-        for cid in cand_list:
-            xi_hit = _try_cell(cid, pt)
-            if xi_hit is not None:
-                best_cell = cid
-                best_xi = xi_hit
-                break
-        if best_xi is None:
-            # Full-mesh cell-bbox fallback for graded/high-aspect-ratio meshes
-            if cand_bboxes is None:
-                pts_c = nodes_gll[conn]
-                c_min = pts_c.min(axis=1)
-                c_max = pts_c.max(axis=1)
-                c_h = np.maximum(np.linalg.norm(c_max - c_min, axis=1), 1e-15)
-                c_pad = 0.25 * (c_max - c_min) + 1e-5 * c_h[:, None]
-                cand_bboxes = (c_min - c_pad, c_max + c_pad)
-            b_lo, b_hi = cand_bboxes
-            box_hits = np.flatnonzero(np.all((pt >= b_lo) & (pt <= b_hi), axis=1))
-            tried_set = set(cand_list)
-            for cid_np in box_hits:
-                cid = int(cid_np)
-                if cid in tried_set:
-                    continue
-                xi_hit = _try_cell(cid, pt)
-                if xi_hit is not None:
-                    best_cell = cid
-                    best_xi = xi_hit
-                    break
-        if best_xi is None or best_cell < 0:
-            raise ValueError(
-                f"3D sensor {si} at ({pt[0]:g}, {pt[1]:g}, {pt[2]:g}) m does not lie inside "
-                "any matching hex cell"
-            )
+    def _bbox_hits(pt: np.ndarray) -> np.ndarray:
+        nonlocal cand_bboxes
+        if cand_bboxes is None:
+            pts_c = nodes_gll[conn]
+            c_min = pts_c.min(axis=1)
+            c_max = pts_c.max(axis=1)
+            c_h = np.maximum(np.linalg.norm(c_max - c_min, axis=1), 1e-15)
+            c_pad = 0.25 * (c_max - c_min) + 1e-5 * c_h[:, None]
+            cand_bboxes = (c_min - c_pad, c_max + c_pad)
+        b_lo, b_hi = cand_bboxes
+        return np.flatnonzero(np.all((pt >= b_lo) & (pt <= b_hi), axis=1))
 
+    located = locate_points_in_mesh_cells(
+        centroids,
+        sensor_coords,
+        _try_cell,
+        _bbox_hits,
+        k_try=32,
+        dim=3,
+        phase_label="hex",
+    )
+
+    for si, (best_cell, best_xi) in enumerate(located):
         matched_cells[si] = best_cell
         sens_nodes[si] = conn[best_cell]
         Lx, dLx = _lagrange_1d_eval(xi_gll, np.array([best_xi[0]]))
@@ -979,17 +968,17 @@ def build_unstructured_hex_model_3d(
     else:
         nodes_gll = mesh.nodes.copy()
 
-    # Map Physical Volume tags -> region dicts
-    regions = list(summary["all_regions"])
-    tag_to_reg: dict[int, tuple[int, dict[str, Any]]] = {}
-    for idx_r, reg in enumerate(regions):
-        ptag = reg.get("physical_tag")
-        if ptag is None:
-            ptag = mesh.physical_tag(reg["name"], dim=3)
-        tag_to_reg[int(ptag)] = (idx_r, reg)
+    # Map Physical Volume tags -> region dicts & partition solid/fluid cells via shared spec layer
+    binding = resolve_unstructured_regions(spec, mesh)
+    solid_cells = binding.solid_cells
+    fluid_cells = binding.fluid_cells
+    solid_node_ids = binding.solid_node_ids
+    fluid_node_ids = binding.fluid_node_ids
+    global_to_solid = binding.global_to_solid
+    global_to_fluid = binding.global_to_fluid
+    cell_tag_to_region = binding.cell_tag_to_region
+    region_name_to_tag = binding.region_tags
 
-    solid_cell_list: list[int] = []
-    fluid_cell_list: list[int] = []
     s_reg_ids: list[int] = []
     s_reg_map: dict[int, int] = {}
     s_reg_D_list: list[np.ndarray] = []
@@ -997,58 +986,38 @@ def build_unstructured_hex_model_3d(
     s_reg_has_visco: list[bool] = []
     s_cell_rho_list: list[float] = []
     s_cell_visco_list: list[int] = []
-    f_inv_K_list: list[float] = []
-    f_inv_rho_list: list[float] = []
-    cell_reg_name = [""] * len(cells_tensor)
+    for ci in solid_cells:
+        ptag = int(mesh.cell_tags[int(ci)])
+        reg = cell_tag_to_region[ptag]
+        if ptag not in s_reg_map:
+            D21, Dv21, hv = _voigt21_from_region(reg)
+            s_reg_map[ptag] = len(s_reg_D_list)
+            s_reg_D_list.append(D21)
+            s_reg_Dv_list.append(Dv21)
+            s_reg_has_visco.append(hv)
+        loc_r = s_reg_map[ptag]
+        s_reg_ids.append(loc_r)
+        s_cell_rho_list.append(float(reg["rho"]))
+        s_cell_visco_list.append(1 if s_reg_has_visco[loc_r] else 0)
 
-    for ci in range(len(cells_tensor)):
-        ptag = int(mesh.cell_tags[ci])
-        if ptag not in tag_to_reg:
-            raise ValueError(f"3D hex cell {ci} references unknown Physical Group tag {ptag}")
-        r_idx, reg = tag_to_reg[ptag]
-        cell_reg_name[ci] = str(reg["name"])
-        if reg.get("is_acoustic", False):
-            fluid_cell_list.append(ci)
-            rho_f = float(reg["rho"])
-            K_f = float(reg["K"])
-            f_inv_rho_list.append(1.0 / rho_f)
-            f_inv_K_list.append(1.0 / K_f)
-        else:
-            solid_cell_list.append(ci)
-            if r_idx not in s_reg_map:
-                D21, Dv21, hv = _voigt21_from_region(reg)
-                s_reg_map[r_idx] = len(s_reg_D_list)
-                s_reg_D_list.append(D21)
-                s_reg_Dv_list.append(Dv21)
-                s_reg_has_visco.append(hv)
-            loc_r = s_reg_map[r_idx]
-            s_reg_ids.append(loc_r)
-            s_cell_rho_list.append(float(reg["rho"]))
-            s_cell_visco_list.append(1 if s_reg_has_visco[loc_r] else 0)
+    f_inv_K_list = [
+        1.0 / float(cell_tag_to_region[int(mesh.cell_tags[int(ci)])]["K"]) for ci in fluid_cells
+    ]
+    f_inv_rho_list = [
+        1.0 / float(cell_tag_to_region[int(mesh.cell_tags[int(ci)])]["rho"]) for ci in fluid_cells
+    ]
 
-    solid_cells = np.asarray(solid_cell_list, dtype=np.int64)
-    fluid_cells = np.asarray(fluid_cell_list, dtype=np.int64)
-    n_nodes = len(nodes_gll)
-
-    global_to_solid = np.full(n_nodes, -1, dtype=np.int64)
     if len(solid_cells) > 0:
-        solid_node_ids = np.unique(cells_tensor[solid_cells].ravel()).astype(np.int64)
-        global_to_solid[solid_node_ids] = np.arange(len(solid_node_ids), dtype=np.int64)
         s_conn = np.ascontiguousarray(global_to_solid[cells_tensor[solid_cells]], dtype=np.int32)
         s_nodes_gll = np.ascontiguousarray(nodes_gll[solid_node_ids], dtype=np.float64)
     else:
-        solid_node_ids = np.empty(0, dtype=np.int64)
         s_conn = np.empty((0, p1**3), dtype=np.int32)
         s_nodes_gll = np.empty((0, 3), dtype=np.float64)
 
-    global_to_fluid = np.full(n_nodes, -1, dtype=np.int64)
     if len(fluid_cells) > 0:
-        fluid_node_ids = np.unique(cells_tensor[fluid_cells].ravel()).astype(np.int64)
-        global_to_fluid[fluid_node_ids] = np.arange(len(fluid_node_ids), dtype=np.int64)
         f_conn = np.ascontiguousarray(global_to_fluid[cells_tensor[fluid_cells]], dtype=np.int32)
         f_nodes_gll = np.ascontiguousarray(nodes_gll[fluid_node_ids], dtype=np.float64)
     else:
-        fluid_node_ids = np.empty(0, dtype=np.int64)
         f_conn = np.empty((0, p1**3), dtype=np.int32)
         f_nodes_gll = np.empty((0, 3), dtype=np.float64)
 
@@ -1069,7 +1038,6 @@ def build_unstructured_hex_model_3d(
     f_cell_inv_rho = np.asarray(f_inv_rho_list, dtype=np.float64)
 
     # Resolve sponge configuration and per-cell sponge flags before mass assembly
-    region_name_to_tag = {str(reg["name"]): ptag for ptag, (_, reg) in tag_to_reg.items()}
     alpha_sp = float(cfg.get("absorb_alpha", 0.0) or 0.0)
     beta_sp = float(cfg.get("absorb_beta", 0.0) or 0.0)
     sponge_eval: Any | None = None
@@ -1214,9 +1182,7 @@ def build_unstructured_hex_model_3d(
             f_gamma = np.empty(0, dtype=np.float64)
             f_gamma_alpha = f_gamma
 
-    # Boundary conditions on tagged 2D quad facets
-    solid_bc_map = {bc.physical_group: bc.kind for bc in spec.solid_boundaries}
-    fluid_bc_map = {bc.physical_group: bc.kind for bc in spec.fluid_boundaries}
+    # Boundary conditions on tagged 2D quad facets (validated identically to UCSR via spec.py)
     q_t2g = np.asarray(QUAD_TENSOR_TO_GMSH[p], dtype=np.int64)
     facets_tensor = (
         np.ascontiguousarray(mesh.facets[:, q_t2g], dtype=np.int64)
@@ -1224,86 +1190,67 @@ def build_unstructured_hex_model_3d(
         else np.empty((0, p1 * p1), dtype=np.int64)
     )
 
-    free_u = np.ones((len(solid_node_ids), 3), dtype=np.int8)
-    for bname, bkind in solid_bc_map.items():
-        if bkind == "periodic":
-            raise ValueError(
-                "Periodic boundaries are not supported on unstructured 3D meshes; "
-                "use mesh.source='layered' for periodic 3D domains."
-            )
-        if bkind == "free":
-            continue
-        f_ids = mesh.facet_indices(bname)
-        if len(f_ids) == 0:
-            continue
-        g_nodes = np.unique(facets_tensor[f_ids].ravel())
-        s_loc = global_to_solid[g_nodes]
-        s_loc = s_loc[s_loc >= 0]
-        if len(s_loc) == 0:
-            continue
-        if bkind == "fixed":
-            free_u[s_loc, :] = 0
-        elif bkind == "roller_x":
-            free_u[s_loc, 0] = 0
-        elif bkind == "roller_y":
-            free_u[s_loc, 1] = 0
-        elif bkind == "roller_z":
-            free_u[s_loc, 2] = 0
-    has_s_dir = bool(len(free_u) > 0 and not np.all(free_u == 1))
-
-    # Build facet -> adjacent fluid/solid cell lookups for radiation, interfaces, and source_region
+    # Build facet -> adjacent fluid/solid cell lookups for BCs, radiation, interfaces, and sources
     hex_faces = _hex_local_faces(p)
     fluid_face_map: dict[tuple[int, int, int, int], list[tuple[int, np.ndarray]]] = {}
-    for fl_i in range(len(fluid_cells)):
-        c_g = cells_tensor[fluid_cells[fl_i]]
+    all_face_global_cells: dict[tuple[int, int, int, int], list[int]] = {}
+    for fl_i, g_ci_np in enumerate(fluid_cells):
+        g_ci = int(g_ci_np)
+        c_g = cells_tensor[g_ci]
         for c4, fg in hex_faces:
             key = tuple(sorted(int(c_g[k]) for k in c4))
             fluid_face_map.setdefault(key, []).append((fl_i, c_g[fg]))
+            all_face_global_cells.setdefault(key, []).append(g_ci)
 
-    solid_face_cells: dict[tuple[int, int, int, int], list[int]] = {}
-    for sl_i in range(len(solid_cells)):
-        c_g = cells_tensor[solid_cells[sl_i]]
+    for g_ci_np in solid_cells:
+        g_ci = int(g_ci_np)
+        c_g = cells_tensor[g_ci]
         for c4, _ in hex_faces:
             key = tuple(sorted(int(c_g[k]) for k in c4))
-            solid_face_cells.setdefault(key, []).append(sl_i)
+            all_face_global_cells.setdefault(key, []).append(g_ci)
 
-    free_p = np.ones(len(fluid_node_ids), dtype=np.int8)
-    f_rad_raw = np.zeros(len(fluid_node_ids), dtype=np.float64)
-    nonrigid_fluid_tags: dict[int, str] = {}
-    for bname, bkind in fluid_bc_map.items():
-        if bkind == "periodic":
-            raise ValueError(
-                "Periodic boundaries are not supported on unstructured 3D meshes; "
-                "use mesh.source='layered' for periodic 3D domains."
-            )
-        if bkind == "rigid":
-            continue
-        btag = mesh.physical_tag(bname, dim=2)
-        nonrigid_fluid_tags[btag] = bkind
-        f_ids = mesh.facet_indices(bname)
+    global_cell_to_solid_local = np.full(mesh.n_cells, -1, dtype=np.int64)
+    global_cell_to_solid_local[solid_cells] = np.arange(len(solid_cells), dtype=np.int64)
+    global_cell_to_fluid_local = np.full(mesh.n_cells, -1, dtype=np.int64)
+    global_cell_to_fluid_local[fluid_cells] = np.arange(len(fluid_cells), dtype=np.int64)
+
+    def _hex_facet_adjacent(f_ids: np.ndarray, allowed_cells: np.ndarray) -> np.ndarray:
         if len(f_ids) == 0:
-            continue
-        if bkind == "pressure_release":
-            g_nodes = np.unique(facets_tensor[f_ids].ravel())
-            f_loc = global_to_fluid[g_nodes]
-            f_loc = f_loc[f_loc >= 0]
-            free_p[f_loc] = 0
-        elif bkind == "radiation":
-            for fid in f_ids:
-                fg = facets_tensor[fid].reshape(p1, p1)
-                key = tuple(sorted((int(fg[0, 0]), int(fg[0, p]), int(fg[p, p]), int(fg[p, 0]))))
-                adj_list = fluid_face_map.get(key)
-                if not adj_list:
-                    continue
-                fl_i, _ = adj_list[0]
-                inv_rho = float(f_cell_inv_rho[fl_i])
-                inv_K = float(f_cell_inv_K[fl_i])
-                c_f = math.sqrt(inv_rho / inv_K)
-                # Radiation damping term in pressure PDE: (1/(rho_f c_f)) int p_t N_i dA
-                n_area = _eval_quad_surface_normal_area(nodes_gll[fg], D_gll, w_gll)
-                dA = np.linalg.norm(n_area, axis=-1)
-                f_loc = global_to_fluid[fg.ravel()]
-                np.add.at(f_rad_raw, f_loc, (inv_rho / c_f) * dA.ravel())
+            return np.empty(0, dtype=np.int64)
+        if len(allowed_cells) == 0:
+            return np.full(len(f_ids), -1, dtype=np.int64)
+        allowed_mask = np.zeros(mesh.n_cells, dtype=bool)
+        allowed_mask[allowed_cells] = True
+        out = np.full(len(f_ids), -1, dtype=np.int64)
+        for i, fid in enumerate(f_ids):
+            fg = facets_tensor[int(fid)].reshape(p1, p1)
+            key = tuple(sorted((int(fg[0, 0]), int(fg[0, p]), int(fg[p, p]), int(fg[p, 0]))))
+            for g_ci in all_face_global_cells.get(key, ()):
+                if allowed_mask[g_ci]:
+                    out[i] = g_ci
+                    break
+        return out
+
+    bnd = resolve_unstructured_boundaries(
+        spec, mesh, binding, facet_adjacent_fn=_hex_facet_adjacent
+    )
+    free_u = np.ascontiguousarray((~bnd.solid_fixed_mask).astype(np.int8))
+    has_s_dir = bool(len(free_u) > 0 and not np.all(free_u == 1))
+
+    free_p = np.ascontiguousarray((~bnd.fluid_fixed_mask).astype(np.int8))
+    f_rad_raw = np.zeros(len(fluid_node_ids), dtype=np.float64)
+    for _, rad_fids, rad_gcells in bnd.radiation_groups:
+        for fid, g_ci in zip(rad_fids, rad_gcells, strict=True):
+            fg = facets_tensor[int(fid)].reshape(p1, p1)
+            fl_i = int(global_cell_to_fluid_local[int(g_ci)])
+            inv_rho = float(f_cell_inv_rho[fl_i])
+            inv_K = float(f_cell_inv_K[fl_i])
+            c_f = math.sqrt(inv_rho / inv_K)
+            # Radiation damping term in pressure PDE: (1/(rho_f c_f)) int p_t N_i dA
+            n_area = _eval_quad_surface_normal_area(nodes_gll[fg], D_gll, w_gll)
+            dA = np.linalg.norm(n_area, axis=-1)
+            f_loc = global_to_fluid[fg.ravel()]
+            np.add.at(f_rad_raw, f_loc, (inv_rho / c_f) * dA.ravel())
 
     f_rad_diag = np.where(free_p > 0, f_rad_raw / np.maximum(mass_p, 1e-300), 0.0)
     has_f_dir = bool(len(free_p) > 0 and not np.all(free_p == 1))
@@ -1361,63 +1308,22 @@ def build_unstructured_hex_model_3d(
         iface_f_nodes = np.empty(0, dtype=np.int32)
         iface_c = np.empty((0, 3), dtype=np.float64)
 
-    # Filter boundary source facets against phase & excitation.source_region before resolving center
-    src_kind_raw = str(cfg.get("source_kind", "traction")).strip().lower()
-    src_f_ids: np.ndarray | None = None
-    src_adj_cells: list[int] | None = None
-    src_boundary_facets: np.ndarray | None = None
-    if src_kind_raw in ("traction", "acoustic_pressure", "acoustic_normal_acceleration"):
-        src_pg = _source_boundary_group_3d(cfg)
-        if src_kind_raw in ("acoustic_pressure", "acoustic_normal_acceleration"):
-            src_tag = mesh.physical_tag(src_pg, dim=2)
-            conflict = nonrigid_fluid_tags.get(src_tag)
-            if conflict is not None:
-                raise ValueError(
-                    f"A driven '{src_kind_raw}' 3D boundary ('{src_pg}') cannot also specify '{conflict}'"
-                )
-        raw_f_ids = mesh.facet_indices(src_pg)
-        if len(raw_f_ids) == 0:
-            raise ValueError(f"Source Physical Group '{src_pg}' has no 2D facets")
-        target_reg = cfg.get("source_region")
-        target_tag = None
-        if target_reg is not None:
-            if str(target_reg) not in region_name_to_tag:
-                raise ValueError(f"Unknown excitation.source_region {target_reg!r}")
-            target_tag = region_name_to_tag[str(target_reg)]
-        is_solid_src = src_kind_raw == "traction"
-        phase_cells = solid_cells if is_solid_src else fluid_cells
-        kept_fids: list[int] = []
-        kept_adj: list[int] = []
-        for fid in raw_f_ids:
-            fg = facets_tensor[int(fid)].reshape(p1, p1)
-            key = tuple(sorted((int(fg[0, 0]), int(fg[0, p]), int(fg[p, p]), int(fg[p, 0]))))
-            if is_solid_src:
-                cand_loc = solid_face_cells.get(key)
-            else:
-                adj_f = fluid_face_map.get(key)
-                cand_loc = [item[0] for item in adj_f] if adj_f else None
-            if not cand_loc:
-                continue
-            matched_loc = -1
-            for loc_ci in cand_loc:
-                if (
-                    target_tag is None
-                    or int(mesh.cell_tags[int(phase_cells[loc_ci])]) == target_tag
-                ):
-                    matched_loc = loc_ci
-                    break
-            if matched_loc >= 0:
-                kept_fids.append(int(fid))
-                kept_adj.append(matched_loc)
-        if not kept_fids:
-            phase = "solid" if is_solid_src else "fluid"
-            raise ValueError(
-                f"3D Source Physical Group '{src_pg}' has no 2D facets adjacent to {phase} cells "
-                "in the selected region"
-            )
-        src_f_ids = np.asarray(kept_fids, dtype=np.int64)
-        src_adj_cells = kept_adj
-        src_boundary_facets = mesh.facets[src_f_ids]
+    # Filter boundary source facets against phase, source_region & fluid BC conflicts via spec.py
+    src = resolve_unstructured_source_facets(
+        cfg,
+        mesh,
+        binding,
+        bnd,
+        facet_adjacent_fn=_hex_facet_adjacent,
+        source_group_fn=_source_boundary_group_3d,
+    )
+    src_f_ids = src.facet_indices
+    src_adj_cells = (
+        [int(global_cell_to_solid_local[int(g)]) for g in src.cells]
+        if (src.cells is not None and src.kind == "traction")
+        else None
+    )
+    src_boundary_facets = src.facets
 
     # Unit-amplitude source forcing assembly (time-domain scaling applied by _precompute_source_table)
     cfg_resolved = _resolve_unstructured_source_3d(cfg, mesh, src_boundary_facets)
@@ -1563,17 +1469,10 @@ def build_unstructured_hex_model_3d(
             if np.any(valid):
                 np.add.at(raw_p, f_loc[valid], g_val[valid] * dA[valid])
     elif src_kind == "acoustic_pressure":
-        pg = str(cfg_resolved["source_physical_group"])
-        assert src_f_ids is not None
-        g_nodes = np.unique(facets_tensor[src_f_ids].ravel())
-        f_loc = global_to_fluid[g_nodes]
-        f_loc = f_loc[f_loc >= 0]
+        assert src.driven_fluid_nodes is not None
+        f_loc = src.driven_fluid_nodes
         pres_field = np.zeros(len(fluid_node_ids), dtype=np.float64)
         pres_field[f_loc] = _spatial_env(f_nodes_gll[f_loc])
-        if np.any(free_p[f_loc] == 0):
-            raise ValueError(
-                f"Driven acoustic_pressure boundary '{pg}' shares nodes with a pressure_release boundary"
-            )
         free_p[f_loc] = 0
         has_f_dir = True
         f_rad_diag = np.where(free_p > 0, f_rad_diag, 0.0)
@@ -1647,35 +1546,13 @@ def build_unstructured_hex_model_3d(
             if np.any(lp != 0.0):
                 load_p0 = np.ascontiguousarray(lp, dtype=np.float64)
 
-    # Sensors & layout (filter candidate cells by sensors.region and record per-sensor true region)
-    observable = str(spec.sensors.observable)
-    if observable == "auto":
-        on_fluid = len(solid_cells) == 0
-        if spec.sensors.region is not None:
-            if str(spec.sensors.region) not in region_name_to_tag:
-                raise ValueError(f"Unknown sensors.region {spec.sensors.region!r}")
-            sel_tag = region_name_to_tag[str(spec.sensors.region)]
-            on_fluid = bool(tag_to_reg[sel_tag][1].get("is_acoustic", False))
-        observable = "pressure" if on_fluid else "displacement"
-    sensor_coords = np.asarray(spec.sensors.coords, dtype=np.float64).reshape(-1, 3)
-
-    is_fluid_obs = observable in ("pressure", "particle_velocity")
+    # Sensors & layout resolved via shared spec layer
+    sens = resolve_unstructured_sensors(spec, mesh, binding)
+    observable = sens.observable
+    is_fluid_obs = sens.on_fluid
+    sensor_coords = sens.coords
     if is_fluid_obs:
-        if len(fluid_cells) == 0 and len(sensor_coords) > 0:
-            raise ValueError(
-                f"sensor_observable='{observable}' requires at least one acoustic fluid region"
-            )
-        cand_idx = np.arange(len(fluid_cells), dtype=np.int64)
-        if spec.sensors.region is not None:
-            if str(spec.sensors.region) not in region_name_to_tag:
-                raise ValueError(f"Unknown sensors.region {spec.sensors.region!r}")
-            sel_tag = region_name_to_tag[str(spec.sensors.region)]
-            cand_idx = cand_idx[mesh.cell_tags[fluid_cells] == sel_tag]
-            if len(cand_idx) == 0 and len(sensor_coords) > 0:
-                raise ValueError(
-                    f"sensors.region='{spec.sensors.region}' has no matching fluid cells for "
-                    f"observable='{observable}'"
-                )
+        cand_idx = global_cell_to_fluid_local[sens.candidate_cells]
         sens_nodes, sens_w, sens_dwx, sens_dwy, sens_dwz, matched_sub = _locate_sensors_hex3d(
             f_nodes_gll,
             f_conn[cand_idx],
@@ -1685,19 +1562,7 @@ def build_unstructured_hex_model_3d(
         )
         matched_global = fluid_cells[cand_idx[matched_sub]]
     else:
-        if len(solid_cells) == 0 and len(sensor_coords) > 0:
-            raise ValueError(f"sensor_observable='{observable}' requires at least one solid region")
-        cand_idx = np.arange(len(solid_cells), dtype=np.int64)
-        if spec.sensors.region is not None:
-            if str(spec.sensors.region) not in region_name_to_tag:
-                raise ValueError(f"Unknown sensors.region {spec.sensors.region!r}")
-            sel_tag = region_name_to_tag[str(spec.sensors.region)]
-            cand_idx = cand_idx[mesh.cell_tags[solid_cells] == sel_tag]
-            if len(cand_idx) == 0 and len(sensor_coords) > 0:
-                raise ValueError(
-                    f"sensors.region='{spec.sensors.region}' has no matching solid cells for "
-                    f"observable='{observable}'"
-                )
+        cand_idx = global_cell_to_solid_local[sens.candidate_cells]
         sens_nodes, sens_w, sens_dwx, sens_dwy, sens_dwz, matched_sub = _locate_sensors_hex3d(
             s_nodes_gll, s_conn[cand_idx], p, sensor_coords, cell_inv_rho=None
         )
@@ -1705,36 +1570,24 @@ def build_unstructured_hex_model_3d(
 
     if len(matched_global) > 0:
         sensor_tags = mesh.cell_tags[matched_global]
-        sensor_regions = [str(tag_to_reg[int(t)][1]["name"]) for t in sensor_tags]
+        sensor_regions = [str(cell_tag_to_region[int(t)]["name"]) for t in sensor_tags]
         if np.all(sensor_tags == sensor_tags[0]):
-            sens_reg_dict = tag_to_reg[int(sensor_tags[0])][1]
+            sens_reg_dict = cell_tag_to_region[int(sensor_tags[0])]
         else:
             sens_reg_dict = {"name": "multiple"}
     else:
         sensor_regions = []
-        if spec.sensors.region is not None:
-            sens_reg_dict = tag_to_reg[region_name_to_tag[str(spec.sensors.region)]][1]
-        else:
-            sens_reg_dict = next(
-                (r for r in regions if bool(r.get("is_acoustic", False)) == is_fluid_obs),
-                regions[0],
-            )
+        sens_reg_dict = sens.primary_region
 
-    f0 = float(cfg_resolved["f_center"])
-    mesh_freq = float(cfg_resolved.get("max_frequency") or 3.0 * f0)
-    bbox = mesh.quality.bbox
-    plate_len = max(bbox[1] - bbox[0], bbox[3] - bbox[2], bbox[5] - bbox[4])
-    duration = (
-        float(cfg_resolved["duration"])
-        if cfg_resolved.get("duration") is not None
-        else float(10.0 / f0)
+    duration, mesh_freq, plate_len, h_min, h_max = resolve_unstructured_layout_params(
+        cfg_resolved, mesh
     )
     layout = UnstructuredLayout(
         duration=duration,
         mesh_frequency=mesh_freq,
         plate_length=plate_len,
-        h_min=mesh.quality.h_min,
-        h_max=mesh.quality.h_max,
+        h_min=h_min,
+        h_max=h_max,
     )
     load_y = float(cfg_resolved["source_center"][1])
 

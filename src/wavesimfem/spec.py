@@ -9,26 +9,38 @@ MPI 3D wave engines (and shared mesh-resolution helpers for unstructured engines
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
 import numpy as np
+from scipy.spatial import cKDTree
 
-from wavesimfem.geometry_spec import generate_sensor_coordinates
+from wavesimfem.geometry_spec import IrregularGeometrySpec, generate_sensor_coordinates
 from wavesimfem.materials import MeshLayout, resolve_sensor_region
+from wavesimfem.meshing import UnstructuredMesh
 
 __all__ = [
     "BoundarySpec",
     "SensorSpec",
     "SourceSpec",
+    "UnstructuredBoundarySpec",
+    "UnstructuredRegionBinding",
+    "UnstructuredSensorSpec",
+    "UnstructuredSourceFacets",
     "eval_axis_sponge_1d",
     "eval_vertical_sponge_1d",
     "locate_axis_cells_1d",
+    "locate_points_in_mesh_cells",
     "resolve_structured_boundaries",
     "resolve_structured_sensors",
     "resolve_structured_source",
+    "resolve_unstructured_boundaries",
+    "resolve_unstructured_layout_params",
+    "resolve_unstructured_regions",
+    "resolve_unstructured_sensors",
+    "resolve_unstructured_source_facets",
 ]
 
 _SIDES_2D: tuple[str, ...] = ("top", "bottom", "left", "right")
@@ -688,4 +700,424 @@ def resolve_structured_sensors(
         eta=eta_arr,
         hy=hy_arr,
         densities=rho_arr,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Shared Unstructured 2D/3D & Curved Hex3D Resolution Layer
+# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class UnstructuredRegionBinding:
+    """Validated material-region to mesh-tag binding and solid/fluid phase partition."""
+
+    dim: int
+    region_tags: Mapping[str, int]
+    cell_tag_to_region: Mapping[int, dict[str, Any]]
+    solid_cells: np.ndarray
+    fluid_cells: np.ndarray
+    solid_node_ids: np.ndarray
+    fluid_node_ids: np.ndarray
+    global_to_solid: np.ndarray
+    global_to_fluid: np.ndarray
+
+
+@dataclass(frozen=True)
+class UnstructuredBoundarySpec:
+    """Validated solid/fluid boundary masks, non-rigid fluid tags, and radiation groups."""
+
+    dim: int
+    solid_fixed_mask: np.ndarray  # (n_solid_nodes, dim) bool
+    fluid_fixed_mask: np.ndarray  # (n_fluid_nodes,) bool
+    nonrigid_fluid_tags: Mapping[int, str]
+    radiation_groups: tuple[tuple[str, np.ndarray, np.ndarray], ...]
+
+
+@dataclass(frozen=True)
+class UnstructuredSourceFacets:
+    """Validated unstructured boundary source facets, adjacent cells, and driven fluid nodes."""
+
+    kind: str
+    group: str
+    facet_indices: np.ndarray | None
+    facets: np.ndarray | None
+    cells: np.ndarray | None
+    driven_fluid_nodes: np.ndarray | None
+
+
+@dataclass(frozen=True)
+class UnstructuredSensorSpec:
+    """Resolved unstructured observable, coordinates, primary region, and candidate cells."""
+
+    dim: int
+    observable: str
+    on_fluid: bool
+    coords: np.ndarray
+    primary_region: dict[str, Any]
+    candidate_cells: np.ndarray
+
+
+def resolve_unstructured_regions(
+    spec: IrregularGeometrySpec,
+    mesh: UnstructuredMesh,
+) -> UnstructuredRegionBinding:
+    """Bind ``spec.regions`` onto ``mesh`` and partition solid/fluid cells and nodes."""
+    dim = int(mesh.dim)
+    if dim not in (2, 3):
+        raise ValueError(f"Unstructured region binding requires 2D or 3D mesh, got dim={dim}")
+    dim_lbl = "3D" if dim == 3 else "2D"
+    cell_lbl = "volume" if dim == 3 else "2D cell"
+
+    region_tags: dict[str, int] = {}
+    cell_tag_to_region: dict[int, dict[str, Any]] = {}
+    for rspec in spec.regions:
+        tag = (
+            rspec.physical_tag
+            if rspec.physical_tag is not None
+            else mesh.physical_tag(rspec.name, dim=dim)
+        )
+        if rspec.name in region_tags:
+            raise ValueError(f"Duplicate {dim_lbl} material region name {rspec.name!r}")
+        if tag in cell_tag_to_region:
+            raise ValueError(
+                f"Multiple material regions resolve to {dim_lbl} Physical Group tag {tag}"
+            )
+        region_tags[rspec.name] = int(tag)
+        cell_tag_to_region[int(tag)] = {**rspec.material, "name": rspec.name, "tag": int(tag)}
+
+    mesh_tags = set(map(int, np.unique(mesh.cell_tags)))
+    missing_tags = sorted(mesh_tags - set(cell_tag_to_region))
+    if missing_tags:
+        raise ValueError(
+            f"{dim_lbl} mesh contains {cell_lbl} Physical Group tag(s) {missing_tags} with no "
+            "assigned material in structure.regions"
+        )
+    unused_tags = sorted(set(cell_tag_to_region) - mesh_tags)
+    if unused_tags:
+        raise ValueError(
+            f"Configured {dim_lbl} Physical Group tag(s) {unused_tags} have no mesh cells"
+        )
+
+    fluid_tags = [tag for tag, reg in cell_tag_to_region.items() if reg.get("is_acoustic")]
+    is_fluid_cell = np.isin(mesh.cell_tags, fluid_tags)
+    solid_cells = np.flatnonzero(~is_fluid_cell).astype(np.int64)
+    fluid_cells = np.flatnonzero(is_fluid_cell).astype(np.int64)
+
+    solid_node_ids = (
+        np.unique(mesh.cells[solid_cells].ravel()).astype(np.int64)
+        if len(solid_cells) > 0
+        else np.zeros(0, dtype=np.int64)
+    )
+    fluid_node_ids = (
+        np.unique(mesh.cells[fluid_cells].ravel()).astype(np.int64)
+        if len(fluid_cells) > 0
+        else np.zeros(0, dtype=np.int64)
+    )
+
+    global_to_solid = np.full(mesh.n_nodes, -1, dtype=np.int64)
+    global_to_solid[solid_node_ids] = np.arange(len(solid_node_ids), dtype=np.int64)
+    global_to_fluid = np.full(mesh.n_nodes, -1, dtype=np.int64)
+    global_to_fluid[fluid_node_ids] = np.arange(len(fluid_node_ids), dtype=np.int64)
+
+    return UnstructuredRegionBinding(
+        dim=dim,
+        region_tags=MappingProxyType(region_tags),
+        cell_tag_to_region=MappingProxyType(cell_tag_to_region),
+        solid_cells=solid_cells,
+        fluid_cells=fluid_cells,
+        solid_node_ids=solid_node_ids,
+        fluid_node_ids=fluid_node_ids,
+        global_to_solid=global_to_solid,
+        global_to_fluid=global_to_fluid,
+    )
+
+
+def resolve_unstructured_boundaries(
+    spec: IrregularGeometrySpec,
+    mesh: UnstructuredMesh,
+    binding: UnstructuredRegionBinding,
+    *,
+    facet_adjacent_fn: Callable[[np.ndarray, np.ndarray], np.ndarray],
+) -> UnstructuredBoundarySpec:
+    """Validate every solid/fluid boundary Physical Group against phase-adjacent facets.
+
+    All boundary kinds (including ``free`` and ``rigid``) are validated uniformly across
+    unstructured 2D CSR, 3D CSR, and 3D curved-hex engines so unknown Physical Groups
+    or phase-mismatched boundary assignments are always rejected consistently.
+    """
+    dim = binding.dim
+    facet_lbl = "2D facets" if dim == 3 else "facets"
+
+    solid_fixed_mask = np.zeros((len(binding.solid_node_ids), dim), dtype=bool)
+    for bc in spec.solid_boundaries:
+        if dim == 3 and bc.kind == "periodic":
+            raise ValueError(
+                "Periodic boundaries are not supported on unstructured 3D meshes; "
+                "use mesh.source='layered' for periodic 3D domains."
+            )
+        f_idx = mesh.facet_indices(bc.physical_group)
+        adj = facet_adjacent_fn(f_idx, binding.solid_cells)
+        valid = adj >= 0
+        if not np.any(valid):
+            raise ValueError(
+                f"Boundary Physical Group '{bc.physical_group}' has no {facet_lbl} "
+                "adjacent to solid cells"
+            )
+        if bc.kind == "free":
+            continue
+        s_nodes = np.unique(binding.global_to_solid[mesh.facets[f_idx[valid]]].ravel())
+        if bc.kind in ("fixed", "roller_x"):
+            solid_fixed_mask[s_nodes, 0] = True
+        if bc.kind in ("fixed", "roller_y"):
+            solid_fixed_mask[s_nodes, 1] = True
+        if dim == 3 and bc.kind in ("fixed", "roller_z"):
+            solid_fixed_mask[s_nodes, 2] = True
+
+    fluid_fixed_mask = np.zeros(len(binding.fluid_node_ids), dtype=bool)
+    nonrigid_fluid_tags: dict[int, str] = {}
+    radiation_groups: list[tuple[str, np.ndarray, np.ndarray]] = []
+    for bc in spec.fluid_boundaries:
+        if dim == 3 and bc.kind == "periodic":
+            raise ValueError(
+                "Periodic boundaries are not supported on unstructured 3D meshes; "
+                "use mesh.source='layered' for periodic 3D domains."
+            )
+        f_idx = mesh.facet_indices(bc.physical_group)
+        adj = facet_adjacent_fn(f_idx, binding.fluid_cells)
+        valid = adj >= 0
+        if not np.any(valid):
+            raise ValueError(
+                f"Boundary Physical Group '{bc.physical_group}' has no {facet_lbl} "
+                "adjacent to fluid cells"
+            )
+        btag = mesh.physical_tag(bc.physical_group, dim=dim - 1)
+        if bc.kind != "rigid":
+            nonrigid_fluid_tags[btag] = bc.kind
+        if bc.kind == "pressure_release":
+            f_nodes = np.unique(binding.global_to_fluid[mesh.facets[f_idx[valid]]].ravel())
+            fluid_fixed_mask[f_nodes] = True
+        elif bc.kind == "radiation":
+            radiation_groups.append((bc.physical_group, f_idx[valid], adj[valid]))
+
+    return UnstructuredBoundarySpec(
+        dim=dim,
+        solid_fixed_mask=solid_fixed_mask,
+        fluid_fixed_mask=fluid_fixed_mask,
+        nonrigid_fluid_tags=MappingProxyType(nonrigid_fluid_tags),
+        radiation_groups=tuple(radiation_groups),
+    )
+
+
+def resolve_unstructured_source_facets(
+    cfg: Mapping[str, Any],
+    mesh: UnstructuredMesh,
+    binding: UnstructuredRegionBinding,
+    boundary_spec: UnstructuredBoundarySpec,
+    *,
+    facet_adjacent_fn: Callable[[np.ndarray, np.ndarray], np.ndarray],
+    source_group_fn: Callable[[Mapping[str, Any]], str],
+) -> UnstructuredSourceFacets:
+    """Filter unstructured boundary source facets by phase/region and check fluid BC conflicts."""
+    dim = binding.dim
+    src_kind = str(cfg.get("source_kind", "traction")).strip().lower()
+    if src_kind not in ("traction", "acoustic_pressure", "acoustic_normal_acceleration"):
+        return UnstructuredSourceFacets(
+            kind=src_kind,
+            group="",
+            facet_indices=None,
+            facets=None,
+            cells=None,
+            driven_fluid_nodes=None,
+        )
+
+    pg = source_group_fn(cfg)
+    raw_f_idx = mesh.facet_indices(pg)
+    if len(raw_f_idx) == 0:
+        raise ValueError(f"Source Physical Group '{pg}' has no {'2D ' if dim == 3 else ''}facets")
+
+    allowed = binding.solid_cells if src_kind == "traction" else binding.fluid_cells
+    target_reg = cfg.get("source_region")
+    if target_reg is not None:
+        reg_name = str(target_reg)
+        if reg_name not in binding.region_tags:
+            raise ValueError(f"Unknown excitation.source_region {target_reg!r}")
+        tag = binding.region_tags[reg_name]
+        allowed = allowed[mesh.cell_tags[allowed] == tag]
+
+    adj = facet_adjacent_fn(raw_f_idx, allowed)
+    valid = adj >= 0
+    if not np.any(valid):
+        phase = "solid" if src_kind == "traction" else "fluid"
+        prefix = "3D " if dim == 3 else ""
+        facet_lbl = "2D facets" if dim == 3 else "facets"
+        raise ValueError(
+            f"{prefix}Source Physical Group '{pg}' has no {facet_lbl} adjacent to {phase} cells "
+            "in the selected region"
+        )
+
+    kept_f_idx = raw_f_idx[valid]
+    kept_facets = mesh.facets[kept_f_idx]
+    kept_cells = adj[valid]
+
+    driven_fluid_nodes: np.ndarray | None = None
+    if src_kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
+        src_tag = mesh.physical_tag(pg, dim=dim - 1)
+        conflict = boundary_spec.nonrigid_fluid_tags.get(src_tag)
+        if conflict is not None:
+            dim_tag = "3D " if dim == 3 else ""
+            raise ValueError(
+                f"A driven '{src_kind}' {dim_tag}boundary ('{pg}') cannot also specify '{conflict}'"
+            )
+        if src_kind == "acoustic_pressure":
+            f_nodes = np.unique(binding.global_to_fluid[kept_facets].ravel())
+            f_nodes = f_nodes[f_nodes >= 0]
+            if np.any(boundary_spec.fluid_fixed_mask[f_nodes]):
+                raise ValueError(
+                    f"Driven acoustic_pressure boundary '{pg}' shares nodes with a "
+                    "pressure_release boundary; keep Dirichlet pressure boundaries disjoint"
+                )
+            driven_fluid_nodes = f_nodes
+
+    return UnstructuredSourceFacets(
+        kind=src_kind,
+        group=pg,
+        facet_indices=kept_f_idx,
+        facets=kept_facets,
+        cells=kept_cells,
+        driven_fluid_nodes=driven_fluid_nodes,
+    )
+
+
+def resolve_unstructured_sensors(
+    spec: IrregularGeometrySpec,
+    mesh: UnstructuredMesh,
+    binding: UnstructuredRegionBinding,
+) -> UnstructuredSensorSpec:
+    """Resolve observable, primary sensor region, and candidate phase/region cells."""
+    dim = binding.dim
+    obs = str(spec.sensors.observable)
+    sel_reg_name = spec.sensors.region
+
+    if sel_reg_name is not None and str(sel_reg_name) not in binding.region_tags:
+        raise ValueError(f"Unknown sensors.region {sel_reg_name!r}")
+
+    if obs == "auto":
+        on_fluid = len(binding.solid_cells) == 0
+        if sel_reg_name is not None:
+            rtag = binding.region_tags[str(sel_reg_name)]
+            on_fluid = bool(binding.cell_tag_to_region[rtag].get("is_acoustic", False))
+        obs = "pressure" if on_fluid else "displacement"
+
+    on_fluid = obs in ("pressure", "particle_velocity")
+    if on_fluid and len(binding.fluid_cells) == 0:
+        raise ValueError(f"sensor_observable='{obs}' requires at least one acoustic fluid region")
+    if (not on_fluid) and len(binding.solid_cells) == 0:
+        raise ValueError(f"sensor_observable='{obs}' requires at least one solid region")
+
+    coords = np.asarray(spec.sensors.coords, dtype=np.float64).reshape(-1, dim)
+    cand_cells = binding.fluid_cells if on_fluid else binding.solid_cells
+
+    if sel_reg_name is not None:
+        rtag = binding.region_tags[str(sel_reg_name)]
+        sensor_reg = binding.cell_tag_to_region[rtag]
+        cand_cells = cand_cells[mesh.cell_tags[cand_cells] == rtag]
+        if len(cand_cells) == 0 and len(coords) > 0:
+            phase = "fluid" if on_fluid else "solid"
+            raise ValueError(
+                f"sensors.region='{sel_reg_name}' has no matching {phase} cells for "
+                f"observable='{obs}'"
+            )
+    else:
+        sensor_reg = next(
+            r
+            for r in binding.cell_tag_to_region.values()
+            if bool(r.get("is_acoustic", False)) == on_fluid
+        )
+
+    return UnstructuredSensorSpec(
+        dim=dim,
+        observable=obs,
+        on_fluid=on_fluid,
+        coords=coords,
+        primary_region=sensor_reg,
+        candidate_cells=cand_cells,
+    )
+
+
+def locate_points_in_mesh_cells(
+    centroids: np.ndarray,
+    coords: np.ndarray,
+    try_cell_fn: Callable[[int, np.ndarray], Any],
+    bbox_hits_fn: Callable[[np.ndarray], np.ndarray],
+    *,
+    k_try: int,
+    dim: int,
+    phase_label: str,
+) -> list[tuple[int, Any]]:
+    """Locate each point in ``coords`` via KDTree top-k search plus lazy bbox fallback."""
+    if len(coords) == 0:
+        return []
+    if len(centroids) == 0:
+        raise ValueError(f"No matching {phase_label} cells available for sensor placement")
+
+    tree = cKDTree(centroids)
+    k = min(int(k_try), len(centroids))
+    results: list[tuple[int, Any]] = []
+
+    for si, pt in enumerate(coords):
+        _, idxs = tree.query(pt, k=k)
+        tried = np.atleast_1d(idxs)
+        hit_idx = -1
+        hit_val: Any = None
+        for idx_np in tried:
+            idx = int(idx_np)
+            res = try_cell_fn(idx, pt)
+            if res is not None:
+                hit_idx = idx
+                hit_val = res
+                break
+        if hit_val is None:
+            tried_set = {int(i) for i in tried}
+            for idx_np in bbox_hits_fn(pt):
+                idx = int(idx_np)
+                if idx in tried_set:
+                    continue
+                res = try_cell_fn(idx, pt)
+                if res is not None:
+                    hit_idx = idx
+                    hit_val = res
+                    break
+        if hit_val is None:
+            if dim == 3:
+                raise ValueError(
+                    f"3D sensor {si} at ({pt[0]:g}, {pt[1]:g}, {pt[2]:g}) m does not lie inside "
+                    f"any matching {phase_label} cell"
+                )
+            raise ValueError(
+                f"Sensor {si} at ({pt[0]:g}, {pt[1]:g}) m does not lie inside any "
+                f"matching {phase_label} cell"
+            )
+        results.append((hit_idx, hit_val))
+
+    return results
+
+
+def resolve_unstructured_layout_params(
+    cfg: Mapping[str, Any],
+    mesh: UnstructuredMesh,
+) -> tuple[float, float, float, float, float]:
+    """Return ``(duration, mesh_frequency, plate_length, h_min, h_max)`` for an unstructured mesh."""
+    f0 = float(cfg["f_center"])
+    mesh_freq = float(cfg.get("max_frequency") or 3.0 * f0)
+    bbox = mesh.quality.bbox
+    if int(mesh.dim) == 3:
+        plate_len = max(bbox[1] - bbox[0], bbox[3] - bbox[2], bbox[5] - bbox[4])
+    else:
+        plate_len = max(bbox[1] - bbox[0], bbox[3] - bbox[2])
+    duration = float(cfg["duration"]) if cfg.get("duration") is not None else float(10.0 / f0)
+    return (
+        duration,
+        mesh_freq,
+        float(plate_len),
+        float(mesh.quality.h_min),
+        float(mesh.quality.h_max),
     )

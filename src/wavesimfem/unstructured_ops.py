@@ -34,6 +34,14 @@ from scipy.spatial import cKDTree
 from wavesimfem.geometry_spec import IrregularGeometrySpec, SpongeSpec
 from wavesimfem.meshing import UnstructuredMesh
 from wavesimfem.numerics import operator_bound
+from wavesimfem.spec import (
+    locate_points_in_mesh_cells,
+    resolve_unstructured_boundaries,
+    resolve_unstructured_layout_params,
+    resolve_unstructured_regions,
+    resolve_unstructured_sensors,
+    resolve_unstructured_source_facets,
+)
 
 if TYPE_CHECKING:
     from wavesimfem.sparse_ops import SparseWaveOperators
@@ -1074,20 +1082,6 @@ def _source_boundary_group(cfg: Mapping[str, Any]) -> str:
     return "top" if not group or str(group).strip().lower() == "auto" else str(group)
 
 
-def _boundary_phase_nodes(
-    mesh: UnstructuredMesh, group: str, node_map: np.ndarray, cells: np.ndarray, phase: str
-) -> np.ndarray:
-    """Validate requested BCs against actual cell edges, not just touching nodes."""
-    indices = mesh.facet_indices(group)
-    facets = mesh.facets[indices]
-    valid = _facet_adjacent_cells(mesh, facets, cells) >= 0
-    if not np.any(valid):
-        raise ValueError(
-            f"Boundary Physical Group '{group}' has no facets adjacent to {phase} cells"
-        )
-    return np.unique(node_map[facets[valid]].ravel())
-
-
 def _nearest_boundary_point(edges: np.ndarray, target: np.ndarray) -> np.ndarray:
     """Project onto straight edges and test all stationary points of curved edges."""
     left, right = edges[:, 0], edges[:, 1]
@@ -1426,25 +1420,20 @@ def _assemble_unstructured_sensors(
 
     n_corners = 3 if mesh.cell_type.startswith("tri") else 4
     centroids = np.mean(mesh.nodes[mesh.cells[cand_cells, :n_corners]], axis=1)
-    tree = cKDTree(centroids)
-    k_try = min(32, len(cand_cells))
     cand_bboxes: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+    bbox_tol = 1e-6 * max(mesh.quality.h_max, 1e-12)
 
-    def _locate_cell(
-        pt: np.ndarray,
+    def _try_cell(
+        idx: int, pt: np.ndarray
     ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray] | None:
+        ci = int(cand_cells[idx])
+        ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
+            mesh.cell_type, mesh.nodes[mesh.cells[ci]], pt
+        )
+        return (ci, N, dN_dx, dN_dy) if ok else None
+
+    def _bbox_hits(pt: np.ndarray) -> np.ndarray:
         nonlocal cand_bboxes
-        _, idxs = tree.query(pt, k=k_try)
-        tried = np.atleast_1d(idxs)
-        for idx in tried:
-            ci = int(cand_cells[int(idx)])
-            ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
-                mesh.cell_type, mesh.nodes[mesh.cells[ci]], pt
-            )
-            if ok:
-                return ci, N, dN_dx, dN_dy
-        # Graded meshes can place >32 fine defect cells closer by centroid than the
-        # containing coarse cell; fall back lazily to cell bounding boxes.
         if cand_bboxes is None:
             pts_c = mesh.nodes[mesh.cells[cand_cells]]
             cand_bboxes = (
@@ -1454,24 +1443,22 @@ def _assemble_unstructured_sensors(
                 pts_c[:, :, 1].max(axis=1),
             )
         xmin, xmax, ymin, ymax = cand_bboxes
-        tol = 1e-6 * max(mesh.quality.h_max, 1e-12)
-        box_hits = np.flatnonzero(
-            (pt[0] >= xmin - tol)
-            & (pt[0] <= xmax + tol)
-            & (pt[1] >= ymin - tol)
-            & (pt[1] <= ymax + tol)
+        return np.flatnonzero(
+            (pt[0] >= xmin - bbox_tol)
+            & (pt[0] <= xmax + bbox_tol)
+            & (pt[1] >= ymin - bbox_tol)
+            & (pt[1] <= ymax + bbox_tol)
         )
-        tried_set = {int(i) for i in tried}
-        for idx in box_hits:
-            if int(idx) in tried_set:
-                continue
-            ci = int(cand_cells[int(idx)])
-            ok, _, _, N, dN_dx, dN_dy = _invert_point_in_cell(
-                mesh.cell_type, mesh.nodes[mesh.cells[ci]], pt
-            )
-            if ok:
-                return ci, N, dN_dx, dN_dy
-        return None
+
+    located = locate_points_in_mesh_cells(
+        centroids,
+        coords,
+        _try_cell,
+        _bbox_hits,
+        k_try=32,
+        dim=2,
+        phase_label="fluid" if on_fluid else "solid",
+    )
 
     # Record the actual cell used for each projection. In the absence of an
     # explicit region selector a line of sensors can span multiple materials.
@@ -1492,13 +1479,7 @@ def _assemble_unstructured_sensors(
         cols: list[int] = []
         vals: list[float] = []
 
-        for si, pt in enumerate(coords):
-            hit = _locate_cell(pt)
-            if hit is None:
-                raise ValueError(
-                    f"Sensor {si} at ({pt[0]:g}, {pt[1]:g}) m does not lie inside any "
-                    f"matching solid cell"
-                )
+        for si, (_, hit) in enumerate(located):
             ci, N, _, _ = hit
             sensor_tags[si] = mesh.cell_tags[ci]
             s_nodes = model.global_to_solid[mesh.cells[ci]]
@@ -1539,13 +1520,7 @@ def _assemble_unstructured_sensors(
     sens_gx_off = np.zeros(n_sens, dtype=np.float64) if pres_vec is not None else None
     sens_gy_off = np.zeros(n_sens, dtype=np.float64) if pres_vec is not None else None
 
-    for si, pt in enumerate(coords):
-        hit = _locate_cell(pt)
-        if hit is None:
-            raise ValueError(
-                f"Sensor {si} at ({pt[0]:g}, {pt[1]:g}) m does not lie inside any "
-                "matching fluid cell"
-            )
+    for si, (_, hit) in enumerate(located):
         ci, N, dN_dx, dN_dy = hit
         sensor_tags[si] = mesh.cell_tags[ci]
         inv_rho = 1.0 / float(model.cell_tag_to_region[int(mesh.cell_tags[ci])]["rho"])
@@ -1614,144 +1589,35 @@ def build_unstructured_model(
     """Bind material regions, BCs, and sensors onto ``mesh`` into an :class:`UnstructuredWaveModel`."""
     if mesh.cell_type == "tri6" and spec.lumping == "cjt":
         mesh = _enrich_tri6_to_tri7(mesh)
-    region_tags: dict[str, int] = {}
-    cell_tag_to_region: dict[int, dict[str, Any]] = {}
-    for rspec in spec.regions:
-        tag = (
-            rspec.physical_tag
-            if rspec.physical_tag is not None
-            else mesh.physical_tag(rspec.name, dim=2)
-        )
-        if rspec.name in region_tags:
-            raise ValueError(f"Duplicate material region name {rspec.name!r}")
-        if tag in cell_tag_to_region:
-            raise ValueError(f"Multiple material regions resolve to 2D Physical Group tag {tag}")
-        region_tags[rspec.name] = int(tag)
-        cell_tag_to_region[int(tag)] = {**rspec.material, "name": rspec.name, "tag": int(tag)}
 
-    mesh_tags = set(map(int, np.unique(mesh.cell_tags)))
-    missing_tags = sorted(mesh_tags - set(cell_tag_to_region))
-    if missing_tags:
-        raise ValueError(
-            f"Mesh contains 2D cell Physical Group tag(s) {missing_tags} with no assigned "
-            "material in structure.regions"
-        )
+    binding = resolve_unstructured_regions(spec, mesh)
 
-    unused_tags = sorted(set(cell_tag_to_region) - mesh_tags)
-    if unused_tags:
-        raise ValueError(f"Configured 2D Physical Group tag(s) {unused_tags} have no mesh cells")
-    fluid_tags = [tag for tag, reg in cell_tag_to_region.items() if reg.get("is_acoustic")]
-    is_fluid_cell = np.isin(mesh.cell_tags, fluid_tags)
-    solid_cells = np.flatnonzero(~is_fluid_cell)
-    fluid_cells = np.flatnonzero(is_fluid_cell)
+    def _adj_fn(f_idx: np.ndarray, allowed: np.ndarray) -> np.ndarray:
+        return _facet_adjacent_cells(mesh, mesh.facets[f_idx], allowed)
 
-    solid_node_ids = (
-        np.unique(mesh.cells[solid_cells].ravel())
-        if len(solid_cells) > 0
-        else np.zeros(0, dtype=np.int64)
+    bnd = resolve_unstructured_boundaries(spec, mesh, binding, facet_adjacent_fn=_adj_fn)
+    src = resolve_unstructured_source_facets(
+        cfg,
+        mesh,
+        binding,
+        bnd,
+        facet_adjacent_fn=_adj_fn,
+        source_group_fn=_source_boundary_group,
     )
-    fluid_node_ids = (
-        np.unique(mesh.cells[fluid_cells].ravel())
-        if len(fluid_cells) > 0
-        else np.zeros(0, dtype=np.int64)
-    )
+    cfg = _resolve_unstructured_source(cfg, mesh, src.facets)
 
-    global_to_solid = np.full(mesh.n_nodes, -1, dtype=np.int64)
-    global_to_solid[solid_node_ids] = np.arange(len(solid_node_ids), dtype=np.int64)
-    global_to_fluid = np.full(mesh.n_nodes, -1, dtype=np.int64)
-    global_to_fluid[fluid_node_ids] = np.arange(len(fluid_node_ids), dtype=np.int64)
-
-    # Solid Dirichlet elimination
-    ns_all = 2 * len(solid_node_ids)
-    solid_fixed_mask = np.zeros(ns_all, dtype=bool)
-    for bc in spec.solid_boundaries:
-        s_nodes = _boundary_phase_nodes(
-            mesh, bc.physical_group, global_to_solid, solid_cells, "solid"
-        )
-        if bc.kind == "free":
-            continue
-        if bc.kind in ("fixed", "roller_x"):
-            solid_fixed_mask[2 * s_nodes] = True
-        if bc.kind in ("fixed", "roller_y"):
-            solid_fixed_mask[2 * s_nodes + 1] = True
-    free_s_idx = np.flatnonzero(~solid_fixed_mask).astype(np.int64)
-
-    # Fluid Dirichlet elimination (pressure_release + acoustic_pressure) & BC/source conflicts
-    nf_all = len(fluid_node_ids)
-    fluid_fixed_mask = np.zeros(nf_all, dtype=bool)
-    nonrigid_fluid_tags: dict[int, str] = {}
-    for bc in spec.fluid_boundaries:
-        f_nodes = _boundary_phase_nodes(
-            mesh, bc.physical_group, global_to_fluid, fluid_cells, "fluid"
-        )
-        btag = mesh.physical_tag(bc.physical_group, dim=1)
-        if bc.kind != "rigid":
-            nonrigid_fluid_tags[btag] = bc.kind
-        if bc.kind == "pressure_release":
-            fluid_fixed_mask[f_nodes] = True
-
-    src_kind = str(cfg.get("source_kind", "traction")).strip().lower()
-    source_facets = source_cells = None
-    if src_kind in ("traction", "acoustic_pressure", "acoustic_normal_acceleration"):
-        pg = _source_boundary_group(cfg)
-        source_facets = mesh.facets[mesh.facet_indices(pg)]
-        allowed = solid_cells if src_kind == "traction" else fluid_cells
-        if cfg.get("source_region") is not None:
-            tag = region_tags[str(cfg["source_region"])]
-            allowed = allowed[mesh.cell_tags[allowed] == tag]
-        adjacent = _facet_adjacent_cells(mesh, source_facets, allowed)
-        valid = adjacent >= 0
-        if not np.any(valid):
-            phase = "solid" if src_kind == "traction" else "fluid"
-            raise ValueError(
-                f"Source Physical Group '{pg}' has no facets adjacent to {phase} cells in the selected region"
-            )
-        source_facets, source_cells = source_facets[valid], adjacent[valid]
-    cfg = _resolve_unstructured_source(cfg, mesh, source_facets)
-    if src_kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
-        assert source_facets is not None
-        f_nodes = np.unique(global_to_fluid[source_facets])
-        src_tag = mesh.physical_tag(pg, dim=1)
-        conflict = nonrigid_fluid_tags.get(src_tag)
-        if conflict is not None:
-            raise ValueError(
-                f"A driven '{src_kind}' boundary ('{pg}') cannot also specify '{conflict}'"
-            )
-        if src_kind == "acoustic_pressure":
-            if np.any(fluid_fixed_mask[f_nodes]):
-                raise ValueError(
-                    f"Driven acoustic_pressure boundary '{pg}' shares nodes with a "
-                    "pressure_release boundary; keep Dirichlet pressure boundaries disjoint"
-                )
-            fluid_fixed_mask[f_nodes] = True
-
-    free_p_idx = np.flatnonzero(~fluid_fixed_mask).astype(np.int64)
+    ns_all = 2 * len(binding.solid_node_ids)
+    nf_all = len(binding.fluid_node_ids)
+    free_s_idx = np.flatnonzero(~bnd.solid_fixed_mask.ravel()).astype(np.int64)
+    fluid_fixed = bnd.fluid_fixed_mask.copy()
+    if src.driven_fluid_nodes is not None:
+        fluid_fixed[src.driven_fluid_nodes] = True
+    free_p_idx = np.flatnonzero(~fluid_fixed).astype(np.int64)
     if not (free_s_idx.size or free_p_idx.size):
         raise ValueError("Boundary conditions constrain all degrees of freedom")
 
-    # Observable and sensor region resolution
-    obs = spec.sensors.observable
-    if obs == "auto":
-        on_fluid = not len(solid_cells)
-        if spec.sensors.region is not None:
-            on_fluid = bool(cell_tag_to_region[region_tags[spec.sensors.region]].get("is_acoustic"))
-        obs = "pressure" if on_fluid else "displacement"
-    if obs in ("pressure", "particle_velocity") and len(fluid_cells) == 0:
-        raise ValueError(f"sensor_observable='{obs}' requires at least one acoustic fluid region")
-    if obs in ("displacement", "velocity") and len(solid_cells) == 0:
-        raise ValueError(f"sensor_observable='{obs}' requires at least one solid region")
-
-    sensor_reg: dict[str, Any]
-    if spec.sensors.region is not None:
-        rtag = region_tags[spec.sensors.region]
-        sensor_reg = cell_tag_to_region[rtag]
-    else:
-        want_fl = obs in ("pressure", "particle_velocity")
-        sensor_reg = next(
-            r for r in cell_tag_to_region.values() if bool(r.get("is_acoustic", False)) == want_fl
-        )
-
-    sensor_coords = spec.sensors.coords
+    sens = resolve_unstructured_sensors(spec, mesh, binding)
+    sensor_coords = sens.coords
     sensor_x = (
         sensor_coords[:, 0].copy() if len(sensor_coords) > 0 else np.zeros(0, dtype=np.float64)
     )
@@ -1760,18 +1626,13 @@ def build_unstructured_model(
     src_c_raw = cfg.get("source_center")
     load_y = float(src_c_raw[1]) if src_c_raw is not None else float(cfg.get("source_y") or 0.0)
 
-    # Build layout shim for sampled_time_grid / implicit / reporting
-    f0 = float(cfg["f_center"])
-    mesh_freq = float(cfg.get("max_frequency") or 3.0 * f0)
-    bbox = mesh.quality.bbox
-    plate_len = max(bbox[1] - bbox[0], bbox[3] - bbox[2])
-    duration = float(cfg["duration"]) if cfg.get("duration") is not None else float(10.0 / f0)
+    duration, mesh_freq, plate_len, h_min, h_max = resolve_unstructured_layout_params(cfg, mesh)
     layout = UnstructuredLayout(
         duration=duration,
         mesh_frequency=mesh_freq,
         plate_length=plate_len,
-        h_min=mesh.quality.h_min,
-        h_max=mesh.quality.h_max,
+        h_min=h_min,
+        h_max=h_max,
     )
 
     return UnstructuredWaveModel(
@@ -1780,27 +1641,27 @@ def build_unstructured_model(
         spec=spec,
         mesh=mesh,
         layout=layout,
-        solid_node_ids=solid_node_ids,
-        fluid_node_ids=fluid_node_ids,
-        global_to_solid=global_to_solid,
-        global_to_fluid=global_to_fluid,
+        solid_node_ids=binding.solid_node_ids,
+        fluid_node_ids=binding.fluid_node_ids,
+        global_to_solid=binding.global_to_solid,
+        global_to_fluid=binding.global_to_fluid,
         free_s_idx=free_s_idx,
         free_p_idx=free_p_idx,
         n_solid_all_dofs=ns_all,
         n_solid_dofs=len(free_s_idx),
         n_fluid_all_dofs=nf_all,
         n_fluid_dofs=len(free_p_idx),
-        solid_cells=solid_cells,
-        fluid_cells=fluid_cells,
-        cell_tag_to_region=cell_tag_to_region,
-        observable=obs,
+        solid_cells=binding.solid_cells,
+        fluid_cells=binding.fluid_cells,
+        cell_tag_to_region=dict(binding.cell_tag_to_region),
+        observable=sens.observable,
         sensor_coords=sensor_coords,
         sensor_x=sensor_x,
         sensor_y=sensor_y,
-        sensor_region=sensor_reg,
+        sensor_region=sens.primary_region,
         load_y=load_y,
-        source_facets=source_facets,
-        source_cells=source_cells,
+        source_facets=src.facets,
+        source_cells=src.cells,
     )
 
 
