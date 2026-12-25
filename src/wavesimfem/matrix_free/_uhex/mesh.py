@@ -1,0 +1,730 @@
+"""Gmsh/VTK tensor permutations, GLL/Lagrange tables, coloring, and curved hex geometry helpers."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+
+from wavesimfem.constitutive_3d import (
+    isotropic_voigt_3d,
+    lame_voigt_3d,
+    matrix_to_voigt21,
+    parse_voigt_3d,
+)
+from wavesimfem.materials import _gll_1d
+
+if TYPE_CHECKING:
+    from wavesimfem.matrix_free._uhex.model import UnstructuredHexModel3D
+
+# ---------------------------------------------------------------------------
+# Machine-verified Gmsh 4.15.2 <-> 3D/2D Tensor-Product Node Permutations
+# Tensor index: t = iz * (p+1)^2 + iy * (p+1) + ix  (x fastest, z slowest)
+# ---------------------------------------------------------------------------
+HEX_TENSOR_TO_GMSH: dict[int, tuple[int, ...]] = {
+    1: (0, 1, 3, 2, 4, 5, 7, 6),
+    2: (
+        0,
+        8,
+        1,
+        9,
+        20,
+        11,
+        3,
+        13,
+        2,
+        10,
+        21,
+        12,
+        22,
+        26,
+        23,
+        15,
+        24,
+        14,
+        4,
+        16,
+        5,
+        17,
+        25,
+        18,
+        7,
+        19,
+        6,
+    ),
+    3: (
+        0,
+        8,
+        9,
+        1,
+        10,
+        32,
+        35,
+        14,
+        11,
+        33,
+        34,
+        15,
+        3,
+        19,
+        18,
+        2,
+        12,
+        36,
+        37,
+        16,
+        40,
+        56,
+        57,
+        44,
+        43,
+        59,
+        58,
+        45,
+        22,
+        49,
+        48,
+        20,
+        13,
+        39,
+        38,
+        17,
+        41,
+        60,
+        61,
+        47,
+        42,
+        63,
+        62,
+        46,
+        23,
+        50,
+        51,
+        21,
+        4,
+        24,
+        25,
+        5,
+        26,
+        52,
+        53,
+        28,
+        27,
+        55,
+        54,
+        29,
+        7,
+        31,
+        30,
+        6,
+    ),
+    4: (
+        0,
+        8,
+        9,
+        10,
+        1,
+        11,
+        44,
+        51,
+        47,
+        17,
+        12,
+        48,
+        52,
+        50,
+        18,
+        13,
+        45,
+        49,
+        46,
+        19,
+        3,
+        25,
+        24,
+        23,
+        2,
+        14,
+        53,
+        57,
+        54,
+        20,
+        62,
+        98,
+        106,
+        99,
+        71,
+        69,
+        107,
+        118,
+        109,
+        75,
+        65,
+        101,
+        111,
+        100,
+        72,
+        29,
+        81,
+        84,
+        80,
+        26,
+        15,
+        60,
+        61,
+        58,
+        21,
+        66,
+        108,
+        119,
+        110,
+        78,
+        70,
+        120,
+        124,
+        121,
+        79,
+        68,
+        113,
+        122,
+        112,
+        76,
+        30,
+        85,
+        88,
+        87,
+        27,
+        16,
+        56,
+        59,
+        55,
+        22,
+        63,
+        102,
+        114,
+        103,
+        74,
+        67,
+        115,
+        123,
+        116,
+        77,
+        64,
+        105,
+        117,
+        104,
+        73,
+        31,
+        82,
+        86,
+        83,
+        28,
+        4,
+        32,
+        33,
+        34,
+        5,
+        35,
+        89,
+        93,
+        90,
+        38,
+        36,
+        96,
+        97,
+        94,
+        39,
+        37,
+        92,
+        95,
+        91,
+        40,
+        7,
+        43,
+        42,
+        41,
+        6,
+    ),
+}
+
+QUAD_TENSOR_TO_GMSH: dict[int, tuple[int, ...]] = {
+    1: (0, 1, 3, 2),
+    2: (0, 4, 1, 7, 8, 5, 3, 6, 2),
+    3: (0, 4, 5, 1, 11, 12, 13, 6, 10, 15, 14, 7, 3, 9, 8, 2),
+    4: (
+        0,
+        4,
+        5,
+        6,
+        1,
+        15,
+        16,
+        20,
+        17,
+        7,
+        14,
+        23,
+        24,
+        21,
+        8,
+        13,
+        19,
+        22,
+        18,
+        9,
+        3,
+        12,
+        11,
+        10,
+        2,
+    ),
+}
+
+
+def hex_vtk72_tensor_order(degree: int) -> tuple[int, ...]:
+    """Return tensor indices ``iz*(p+1)^2 + iy*(p+1) + ix`` in VTK 72 (``VTK_LAGRANGE_HEXAHEDRON``) order.
+
+    Follows ``vtkHigherOrderHexahedron::PointIndexFromIJK`` exactly, including
+    VTK's non-cyclic vertical edge order ``0-4, 1-5, 3-7, 2-6``.
+    """
+    p = int(degree)
+    p1 = p + 1
+
+    def _t(i: int, j: int, k: int) -> int:
+        return k * p1 * p1 + j * p1 + i
+
+    out: list[int] = [
+        _t(0, 0, 0),
+        _t(p, 0, 0),
+        _t(p, p, 0),
+        _t(0, p, 0),
+        _t(0, 0, p),
+        _t(p, 0, p),
+        _t(p, p, p),
+        _t(0, p, p),
+    ]
+    # 12 edges (increasing coordinate along each edge; vertical order 0-4, 1-5, 3-7, 2-6)
+    for i in range(1, p):
+        out.append(_t(i, 0, 0))
+    for j in range(1, p):
+        out.append(_t(p, j, 0))
+    for i in range(1, p):
+        out.append(_t(i, p, 0))
+    for j in range(1, p):
+        out.append(_t(0, j, 0))
+    for i in range(1, p):
+        out.append(_t(i, 0, p))
+    for j in range(1, p):
+        out.append(_t(p, j, p))
+    for i in range(1, p):
+        out.append(_t(i, p, p))
+    for j in range(1, p):
+        out.append(_t(0, j, p))
+    for k in range(1, p):
+        out.append(_t(0, 0, k))
+    for k in range(1, p):
+        out.append(_t(p, 0, k))
+    for k in range(1, p):
+        out.append(_t(0, p, k))
+    for k in range(1, p):
+        out.append(_t(p, p, k))
+    # 6 faces: -x, +x, -y, +y, -z, +z
+    for k in range(1, p):
+        for j in range(1, p):
+            out.append(_t(0, j, k))
+    for k in range(1, p):
+        for j in range(1, p):
+            out.append(_t(p, j, k))
+    for k in range(1, p):
+        for i in range(1, p):
+            out.append(_t(i, 0, k))
+    for k in range(1, p):
+        for i in range(1, p):
+            out.append(_t(i, p, k))
+    for j in range(1, p):
+        for i in range(1, p):
+            out.append(_t(i, j, 0))
+    for j in range(1, p):
+        for i in range(1, p):
+            out.append(_t(i, j, p))
+    # Interior (i fastest, k slowest)
+    for k in range(1, p):
+        for j in range(1, p):
+            for i in range(1, p):
+                out.append(_t(i, j, k))
+    return tuple(out)
+
+
+def hex_gmsh_to_vtk72_perm(degree: int) -> tuple[int, ...]:
+    """Return Gmsh local node indices ordered for VTK 72 (``VTK_LAGRANGE_HEXAHEDRON``)."""
+    t2g = HEX_TENSOR_TO_GMSH[int(degree)]
+    return tuple(t2g[t] for t in hex_vtk72_tensor_order(int(degree)))
+
+
+def _lagrange_1d_eval(nodes: np.ndarray, pts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate 1D Lagrange basis ``L[q, a]`` and derivatives ``dL[q, a]`` at ``pts``."""
+    x = np.asarray(nodes, dtype=np.float64)
+    q = np.asarray(pts, dtype=np.float64)
+    n = len(x)
+    L = np.ones((len(q), n), dtype=np.float64)
+    dL = np.zeros((len(q), n), dtype=np.float64)
+    for a in range(n):
+        denom = 1.0
+        for b in range(n):
+            if b != a:
+                denom *= x[a] - x[b]
+        for b in range(n):
+            if b != a:
+                L[:, a] *= (q - x[b]) / (x[a] - x[b])
+        for c in range(n):
+            if c == a:
+                continue
+            prod = np.ones(len(q), dtype=np.float64)
+            for b in range(n):
+                if b != a and b != c:
+                    prod *= q - x[b]
+            dL[:, a] += prod / denom
+    return L, dL
+
+
+def _gll_1d_m11(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return GLL ``(xi, w, D)`` on ``[-1, 1]`` where ``D[i, j] = dL_j/dxi(xi_i)``."""
+    x01, w01, d01 = _gll_1d(int(degree))
+    return 2.0 * x01 - 1.0, 2.0 * w01, 0.5 * d01
+
+
+def _tensor_resample_3d(T: np.ndarray, vals: np.ndarray) -> np.ndarray:
+    """Apply ``(T (x) T (x) T)`` to ``vals`` of shape ``(..., P1, P1, P1, C)`` or ``(..., P1, P1, P1)``."""
+    has_c = vals.ndim == 5
+    arr = vals if has_c else vals[..., None]
+    # arr: (E, k, j, i, c); T: (p1_dst, p1_src)
+    tmp = np.einsum("ai,ekjic->ekjac", T, arr)
+    tmp = np.einsum("bj,ekjac->ekbac", T, tmp)
+    out = np.einsum("dk,ekbac->edbac", T, tmp)
+    return out if has_c else out[..., 0]
+
+
+def _greedy_color_cells(conn: np.ndarray, n_nodes: int) -> list[np.ndarray]:
+    """Deterministic greedy vertex-conflict coloring of elements (zero GPU atomics)."""
+    n_cells = len(conn)
+    if n_cells == 0:
+        return []
+    # Nodes with cell incidence <= 1 (cell-interior and unshared boundary nodes) never conflict
+    deg = np.bincount(conn.ravel(), minlength=n_nodes)
+    shared = deg > 1
+    if not np.any(shared):
+        return [np.arange(n_cells, dtype=np.int32)]
+    shared_id = np.full(n_nodes, -1, dtype=np.int32)
+    n_shared = int(np.sum(shared))
+    shared_id[shared] = np.arange(n_shared, dtype=np.int32)
+    conn_s = shared_id[conn]
+    mask = conn_s >= 0
+    counts = mask.sum(axis=1)
+    offsets = np.empty(n_cells + 1, dtype=np.int64)
+    offsets[0] = 0
+    np.cumsum(counts, out=offsets[1:])
+    flat_nd = conn_s[mask].tolist()
+    off_list = offsets.tolist()
+
+    colors = np.full(n_cells, -1, dtype=np.int32)
+    # Python int bitmask per shared node gives exact greedy coloring at ~50x lower RAM than sets
+    node_used = [0] * n_shared
+    max_color = -1
+    for e in range(n_cells):
+        s_nodes = flat_nd[off_list[e] : off_list[e + 1]]
+        forbidden = 0
+        for nd in s_nodes:
+            forbidden |= node_used[nd]
+        nxt = forbidden + 1
+        c = (nxt & -nxt).bit_length() - 1
+        colors[e] = c
+        if c > max_color:
+            max_color = c
+        bit = 1 << c
+        for nd in s_nodes:
+            node_used[nd] |= bit
+    return [np.flatnonzero(colors == c).astype(np.int32) for c in range(max_color + 1)]
+
+
+# Local tensor-index faces of a reference hex (k, j, i in 0..p), oriented consistently
+def _hex_local_faces(degree: int) -> tuple[tuple[tuple[int, int, int, int], np.ndarray], ...]:
+    """Return 6 faces as ``(corner_tensor_ids_4, face_tensor_grid (P1, P1))``."""
+    p = int(degree)
+    p1 = p + 1
+    idx = np.arange(p1 * p1 * p1, dtype=np.int32).reshape(p1, p1, p1)  # (k, j, i)
+    faces = [
+        idx[0, :, :],  # -z (k=0): (j, i)
+        idx[p, :, :],  # +z (k=p): (j, i)
+        idx[:, 0, :],  # -y (j=0): (k, i)
+        idx[:, p, :],  # +y (j=p): (k, i)
+        idx[:, :, 0],  # -x (i=0): (k, j)
+        idx[:, :, p],  # +x (i=p): (k, j)
+    ]
+    out = []
+    for fg in faces:
+        corners = (int(fg[0, 0]), int(fg[0, p]), int(fg[p, p]), int(fg[p, 0]))
+        out.append((corners, fg.copy()))
+    return tuple(out)
+
+
+def _match_quad_face_orientation(
+    nodes_src: np.ndarray, grid_src: np.ndarray, nodes_dst: np.ndarray, grid_dst: np.ndarray
+) -> np.ndarray:
+    """Reorient ``grid_dst (P1, P1)`` so its node IDs match ``grid_src`` pointwise."""
+    # Try all 8 dihedral symmetries of the square; reject nonconforming high-order faces
+    for k_rot in range(4):
+        rot = np.rot90(grid_dst, k_rot)
+        for cand in (rot, np.fliplr(rot)):
+            if np.array_equal(cand, grid_src):
+                return cand
+    raise ValueError(
+        "Nonconforming 3D fluid-solid hex interface face: high-order face nodes do not match"
+    )
+
+
+def _eval_hex_jacobian_batch(
+    xyz: np.ndarray, D: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute ``(J, detJ, invJ)`` at all ``(P1, P1, P1)`` GLL nodes for ``xyz (E, P1, P1, P1, 3)``.
+
+    ``J[..., d, a] = dx_d / dxi_a`` (``a = 0, 1, 2`` for ``xi, eta, zeta``).
+    """
+    # d/dxi acts on axis 3 (i), d/deta on axis 2 (j), d/dzeta on axis 1 (k)
+    dxi = np.einsum("ia,ekjad->ekjid", D, xyz)
+    deta = np.einsum("jb,ekbid->ekjid", D, xyz)
+    dzeta = np.einsum("kc,ecjid->ekjid", D, xyz)
+    J = np.stack([dxi, deta, dzeta], axis=-1)  # (E, k, j, i, 3_phys, 3_ref)
+    j00, j01, j02 = J[..., 0, 0], J[..., 0, 1], J[..., 0, 2]
+    j10, j11, j12 = J[..., 1, 0], J[..., 1, 1], J[..., 1, 2]
+    j20, j21, j22 = J[..., 2, 0], J[..., 2, 1], J[..., 2, 2]
+    c00 = j11 * j22 - j12 * j21
+    c01 = -(j10 * j22 - j12 * j20)
+    c02 = j10 * j21 - j11 * j20
+    c10 = -(j01 * j22 - j02 * j21)
+    c11 = j00 * j22 - j02 * j20
+    c12 = -(j00 * j21 - j01 * j20)
+    c20 = j01 * j12 - j02 * j11
+    c21 = -(j00 * j12 - j02 * j10)
+    c22 = j00 * j11 - j01 * j10
+    det = j00 * c00 + j01 * c01 + j02 * c02
+    inv_det = 1.0 / det
+    invJ = np.empty_like(J)
+    # invJ[a, d] = cof[d, a] / det
+    invJ[..., 0, 0] = c00 * inv_det
+    invJ[..., 0, 1] = c10 * inv_det
+    invJ[..., 0, 2] = c20 * inv_det
+    invJ[..., 1, 0] = c01 * inv_det
+    invJ[..., 1, 1] = c11 * inv_det
+    invJ[..., 1, 2] = c21 * inv_det
+    invJ[..., 2, 0] = c02 * inv_det
+    invJ[..., 2, 1] = c12 * inv_det
+    invJ[..., 2, 2] = c22 * inv_det
+    return J, det, invJ
+
+
+def _eval_quad_surface_normal_area(
+    xyz_face: np.ndarray, D: np.ndarray, w1: np.ndarray
+) -> np.ndarray:
+    """Compute nodal GLL area normal vectors ``(P1, P1, 3)`` = ``(dx/ds x dx/dt) * w_s * w_t``."""
+    # xyz_face: (P1_t, P1_s, 3) -> s is axis 1, t is axis 0
+    ds = np.einsum("ia,tad->tid", D, xyz_face)
+    dt = np.einsum("jb,bid->jid", D, xyz_face)
+    n_vec = np.cross(ds, dt)
+    w2 = w1[:, None] * w1[None, :]
+    return n_vec * w2[:, :, None]
+
+
+def _voigt21_from_region(reg: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, bool]:
+    """Return ``(D21, Dv21, has_visco)`` for a 3D solid region dict."""
+    if "C_mat" in reg:
+        C6 = np.asarray(reg["C_mat"], dtype=np.float64)
+    elif "C" in reg and reg["C"] is not None:
+        C6 = parse_voigt_3d(reg["C"], name=f"region '{reg.get('name', '?')}' C")
+    elif "lmbda" in reg and "mu" in reg:
+        C6 = lame_voigt_3d(float(reg["lmbda"]), float(reg["mu"]))
+    else:
+        C6 = isotropic_voigt_3d(float(reg["E"]), float(reg["nu"]))
+    D21 = matrix_to_voigt21(C6)
+
+    Dv21 = np.zeros(21, dtype=np.float64)
+    has_visco = False
+    if "Cv_mat" in reg and reg["Cv_mat"] is not None:
+        Cv6 = np.asarray(reg["Cv_mat"], dtype=np.float64)
+        Dv21 = matrix_to_voigt21(Cv6)
+        has_visco = bool(np.any(Dv21 != 0.0))
+    elif "Cv" in reg and reg["Cv"] is not None:
+        Cv6 = parse_voigt_3d(reg["Cv"], name=f"region '{reg.get('name', '?')}' Cv")
+        Dv21 = matrix_to_voigt21(Cv6)
+        has_visco = bool(np.any(Dv21 != 0.0))
+    return D21, Dv21, has_visco
+
+
+# ---------------------------------------------------------------------------
+# Vectorized NumPy CPU Physical Element Operators (Reference Oracle)
+# ---------------------------------------------------------------------------
+def _apply_voigt21_batch(D: np.ndarray, e: np.ndarray) -> np.ndarray:
+    """Apply symmetric 21-Voigt ``D (E, 21)`` to strain ``e (E, k, j, i, 6)``."""
+    e0, e1, e2, e3, e4, e5 = (e[..., m] for m in range(6))
+    d = [D[:, m][:, None, None, None] for m in range(21)]
+    s0 = d[0] * e0 + d[1] * e1 + d[2] * e2 + d[3] * e3 + d[4] * e4 + d[5] * e5
+    s1 = d[1] * e0 + d[6] * e1 + d[7] * e2 + d[8] * e3 + d[9] * e4 + d[10] * e5
+    s2 = d[2] * e0 + d[7] * e1 + d[11] * e2 + d[12] * e3 + d[13] * e4 + d[14] * e5
+    s3 = d[3] * e0 + d[8] * e1 + d[12] * e2 + d[15] * e3 + d[16] * e4 + d[17] * e5
+    s4 = d[4] * e0 + d[9] * e1 + d[13] * e2 + d[16] * e3 + d[18] * e4 + d[19] * e5
+    s5 = d[5] * e0 + d[10] * e1 + d[14] * e2 + d[17] * e3 + d[19] * e4 + d[20] * e5
+    return np.stack([s0, s1, s2, s3, s4, s5], axis=-1)
+
+
+def _apply_uhex_solid_op_cpu(
+    m: UnstructuredHexModel3D,
+    u1: np.ndarray,
+    u2: np.ndarray,
+    u3: np.ndarray,
+    *,
+    include_k: bool,
+    include_d: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate physical ``K_s u`` and/or ``D_s v`` (visco + beta sponge; alpha added nodally)."""
+    n_s = m.n_solid_nodes
+    r1 = np.zeros(n_s, dtype=np.float64)
+    r2 = np.zeros(n_s, dtype=np.float64)
+    r3 = np.zeros(n_s, dtype=np.float64)
+    if len(m.s_conn) == 0:
+        return r1, r2, r3
+    p1 = m.degree + 1
+    _, w1, D = _gll_1d_m11(m.degree)
+    w3 = w1[:, None, None] * w1[None, :, None] * w1[None, None, :]
+
+    for start in range(0, len(m.s_conn), 256):
+        end = min(len(m.s_conn), start + 256)
+        c_blk = m.s_conn[start:end]
+        e_len = end - start
+        xyz = m.s_nodes_gll[c_blk].reshape(e_len, p1, p1, p1, 3)
+        _, det, invJ = _eval_hex_jacobian_batch(xyz, D)
+        u_blk = np.stack([u1[c_blk], u2[c_blk], u3[c_blk]], axis=-1).reshape(e_len, p1, p1, p1, 3)
+
+        # Reference derivatives du/dxi, du/deta, du/dzeta
+        du_xi = np.einsum("ia,ekjad->ekjid", D, u_blk)
+        du_et = np.einsum("jb,ekbid->ekjid", D, u_blk)
+        du_ze = np.einsum("kc,ecjid->ekjid", D, u_blk)
+        du_ref = np.stack([du_xi, du_et, du_ze], axis=-1)  # (E, k, j, i, comp, ref)
+        # Physical gradient: grad[comp, phys] = sum_ref du_ref[comp, ref] * invJ[ref, phys]
+        g = np.einsum("ekjica,ekjiap->ekjicp", du_ref, invJ)
+        eps = np.stack(
+            [
+                g[..., 0, 0],
+                g[..., 1, 1],
+                g[..., 2, 2],
+                g[..., 1, 2] + g[..., 2, 1],
+                g[..., 0, 2] + g[..., 2, 0],
+                g[..., 0, 1] + g[..., 1, 0],
+            ],
+            axis=-1,
+        )
+
+        r_blk = m.s_cell_reg[start:end]
+        sig = np.zeros_like(eps)
+        if include_k:
+            sig += _apply_voigt21_batch(m.s_reg_D[r_blk], eps)
+        if include_d:
+            if np.any(m.s_cell_has_visco[start:end] != 0):
+                sig += _apply_voigt21_batch(m.s_reg_Dv[r_blk], eps)
+            if m.beta_sp > 0.0:
+                sp_blk = m.s_cell_sponge[start:end]
+                if np.any(sp_blk != 0):
+                    gam = m.s_gamma[c_blk].reshape(e_len, p1, p1, p1) * sp_blk[:, None, None, None]
+                    if np.any(gam > 0.0):
+                        sig += (m.beta_sp * gam[..., None]) * _apply_voigt21_batch(
+                            m.s_reg_D[r_blk], eps
+                        )
+
+        # Cauchy stress tensor S[comp, phys]
+        S = np.empty_like(g)
+        S[..., 0, 0] = sig[..., 0]
+        S[..., 1, 1] = sig[..., 1]
+        S[..., 2, 2] = sig[..., 2]
+        S[..., 1, 2] = S[..., 2, 1] = sig[..., 3]
+        S[..., 0, 2] = S[..., 2, 0] = sig[..., 4]
+        S[..., 0, 1] = S[..., 1, 0] = sig[..., 5]
+
+        # Pullback: P[comp, ref] = w3 * det * sum_phys S[comp, phys] * invJ[ref, phys]
+        wdet = (det * w3[None, :, :, :])[..., None, None]
+        P = wdet * np.einsum("ekjicp,ekjiap->ekjica", S, invJ)
+        # Divergence transpose via D^T along each reference axis
+        f_loc = (
+            np.einsum("ai,ekjac->ekjic", D, P[..., 0])
+            + np.einsum("bj,ekbic->ekjic", D, P[..., 1])
+            + np.einsum("dk,edjic->ekjic", D, P[..., 2])
+        )
+        flat_n = c_blk.ravel()
+        f_flat = f_loc.reshape(-1, 3)
+        np.add.at(r1, flat_n, f_flat[:, 0])
+        np.add.at(r2, flat_n, f_flat[:, 1])
+        np.add.at(r3, flat_n, f_flat[:, 2])
+    return r1, r2, r3
+
+
+def _apply_uhex_fluid_op_cpu_raw(
+    f_nodes_gll: np.ndarray,
+    f_conn: np.ndarray,
+    f_cell_inv_rho: np.ndarray,
+    f_gamma: np.ndarray,
+    degree: int,
+    D: np.ndarray,
+    w1: np.ndarray,
+    p_phys: np.ndarray,
+    *,
+    include_k: bool,
+    include_d: bool,
+    beta_sp: float,
+    f_cell_sponge: np.ndarray | None = None,
+) -> np.ndarray:
+    """Evaluate physical ``K_p p`` and/or beta-sponge ``D_p w`` on curved 3D GLL hexes."""
+    n_f = len(f_nodes_gll)
+    rp = np.zeros(n_f, dtype=np.float64)
+    if len(f_conn) == 0:
+        return rp
+    p1 = degree + 1
+    w3 = w1[:, None, None] * w1[None, :, None] * w1[None, None, :]
+
+    for start in range(0, len(f_conn), 256):
+        end = min(len(f_conn), start + 256)
+        c_blk = f_conn[start:end]
+        e_len = end - start
+        xyz = f_nodes_gll[c_blk].reshape(e_len, p1, p1, p1, 3)
+        _, det, invJ = _eval_hex_jacobian_batch(xyz, D)
+        p_b = p_phys[c_blk].reshape(e_len, p1, p1, p1)
+        dp_xi = np.einsum("ia,ekja->ekji", D, p_b)
+        dp_et = np.einsum("jb,ekbi->ekji", D, p_b)
+        dp_ze = np.einsum("kc,ecji->ekji", D, p_b)
+        dp_ref = np.stack([dp_xi, dp_et, dp_ze], axis=-1)
+        gp = np.einsum("ekjia,ekjiap->ekjip", dp_ref, invJ)
+
+        coeff = np.zeros((e_len, p1, p1, p1), dtype=np.float64)
+        ir = f_cell_inv_rho[start:end][:, None, None, None]
+        if include_k:
+            coeff += ir
+        if include_d and beta_sp > 0.0:
+            if f_cell_sponge is None:
+                coeff += (beta_sp * ir) * f_gamma[c_blk].reshape(e_len, p1, p1, p1)
+            else:
+                sp_blk = f_cell_sponge[start:end]
+                if np.any(sp_blk != 0):
+                    coeff += (
+                        (beta_sp * ir)
+                        * f_gamma[c_blk].reshape(e_len, p1, p1, p1)
+                        * sp_blk[:, None, None, None]
+                    )
+        if not np.any(coeff != 0.0):
+            continue
+        Q = (det * w3[None, :, :, :] * coeff)[..., None] * np.einsum(
+            "ekjip,ekjiap->ekjia", gp, invJ
+        )
+        f_loc = (
+            np.einsum("ai,ekja->ekji", D, Q[..., 0])
+            + np.einsum("bj,ekbi->ekji", D, Q[..., 1])
+            + np.einsum("ck,ecji->ekji", D, Q[..., 2])
+        )
+        np.add.at(rp, c_blk.ravel(), f_loc.ravel())
+    return rp
