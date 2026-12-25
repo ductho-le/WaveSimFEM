@@ -27,6 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from wavesimfem.errors import BackendUnavailableError
+
 logger = logging.getLogger(__name__)
 
 _CUDA_DLL_DIRS: tuple[str, ...] | None = None
@@ -112,7 +114,7 @@ DEVICE_CHOICES_HELP = "auto, cpu, cuda, cuda:N"
 _DEVICE_RE = re.compile(r"^(auto|cpu|cuda(:\d+)?)$")
 
 
-class DeviceUnavailableError(RuntimeError):
+class DeviceUnavailableError(BackendUnavailableError):
     """An explicitly requested compute device is not available."""
 
 
