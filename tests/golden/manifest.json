@@ -6,7 +6,7 @@
   "numpy": "2.4.4",
   "scipy": "1.17.1",
   "n_cases": 55,
-  "total_data_bytes": 504750,
+  "total_data_bytes": 504803,
   "cases": [
     {
       "id": "cfg_01_plate_aluminum_lamb",
@@ -4912,13 +4912,13 @@
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_hex27_mf_coupled.npz",
-      "npz_sha256": "4485cf474e9b174cc5288207d00f151ef01e2e5fd91fe29493d0a9b58bdf616d",
-      "npz_bytes": 6072,
+      "npz_sha256": "779854e769a4a5e8d61f199ef9946a70736ee1b05ba600b468e5789e1ff363fd",
+      "npz_bytes": 6027,
       "config_sha256": "fb805dcf1084dbc13392e3d974c14cc530b553f6dbf097d1cdd63f2526c6adfc",
-      "dt": 7.142857142857143e-09,
-      "n_steps": 420,
-      "n_samples_raw": 61,
-      "n_samples_stored": 61,
+      "dt": 2.5641025641025643e-08,
+      "n_steps": 117,
+      "n_samples_raw": 118,
+      "n_samples_stored": 60,
       "history_keys": [
         "sensor_data_pressure"
       ],
@@ -4926,10 +4926,8 @@
       "determinism": "bit_identical",
       "rtol": 0.0,
       "tolerance_reason": "Gmsh cross-process mesh jitter (initial max_rel=4.82e-07); froze .msh mesh file for bit-identical replay",
-      "markers": [
-        "slow"
-      ],
-      "baseline_wall_s": 3.745
+      "markers": [],
+      "baseline_wall_s": 1.74
     },
     {
       "id": "feat_3d_unstruct_hex64_mf_q3_rkl2",
@@ -5122,13 +5120,13 @@
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_hex64_mf_q3_rkl2.npz",
-      "npz_sha256": "bb2473f75e4450eacf76103942ca15f309555c8f1cfacb609dff15d717ac78a1",
-      "npz_bytes": 4206,
+      "npz_sha256": "e5a539bc763ad70ce36bb9cea464693f3409fcba946e424e34f6a4c950eeae2f",
+      "npz_bytes": 4304,
       "config_sha256": "d98c2d38c5c7c7fae17b5cb2c6fbf13476df17dc49a30ada4749b1b8a73c3131",
-      "dt": 2.67379679144385e-09,
-      "n_steps": 187,
-      "n_samples_raw": 12,
-      "n_samples_stored": 12,
+      "dt": 1.282051282051282e-08,
+      "n_steps": 39,
+      "n_samples_raw": 14,
+      "n_samples_stored": 14,
       "history_keys": [
         "sensor_data_pressure"
       ],
@@ -5139,7 +5137,7 @@
       "markers": [
         "slow"
       ],
-      "baseline_wall_s": 12.426
+      "baseline_wall_s": 3.406
     },
     {
       "id": "feat_3d_unstruct_hex125_mf_q4",

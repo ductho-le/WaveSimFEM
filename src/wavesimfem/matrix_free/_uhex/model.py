@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
+from scipy.linalg import eigh as _scipy_eigh
 
 from wavesimfem.constitutive_3d import mandel_speed_bounds_3d, voigt21_to_matrix
 from wavesimfem.geometry_spec import IrregularGeometrySpec
@@ -197,6 +198,165 @@ class UnstructuredHexModel3D:
         if arr.ndim == 2:
             return acc / cnt[:, None]
         return acc / cnt
+
+
+def _max_sym_eig_batch(mats: np.ndarray) -> float:
+    """Largest eigenvalue across a batch of symmetric ``(E, N, N)`` element matrices."""
+    if len(mats) == 0:
+        return 0.0
+    nd = int(mats.shape[-1])
+    if nd <= 81:
+        return float(np.max(np.linalg.eigvalsh(mats)[:, -1]))
+    top = 0.0
+    for mat in mats:
+        val = float(
+            _scipy_eigh(
+                mat,
+                subset_by_index=(nd - 1, nd - 1),
+                eigvals_only=True,
+                check_finite=False,
+            )[0]
+        )
+        if val > top:
+            top = val
+    return top
+
+
+def _hex_ref_grad_ops(p: int, D_gll: np.ndarray) -> np.ndarray:
+    """Build tensor-product reference gradient matrices ``(3, n_loc, n_loc)`` on ``(k, j, i)``."""
+    I1 = np.eye(p + 1, dtype=np.float64)
+    return np.stack(
+        [
+            np.kron(np.kron(I1, I1), D_gll),
+            np.kron(np.kron(I1, D_gll), I1),
+            np.kron(np.kron(D_gll, I1), I1),
+        ],
+        axis=0,
+    )
+
+
+def _certified_solid_elem_rq_bounds(
+    s_nodes_gll: np.ndarray,
+    s_conn: np.ndarray,
+    s_cell_reg: np.ndarray,
+    s_cell_rho: np.ndarray,
+    s_reg_D: np.ndarray,
+    s_reg_Dv: np.ndarray,
+    s_upper_k: np.ndarray,
+    s_upper_v: np.ndarray,
+    p: int,
+    D_gll: np.ndarray,
+    w3_ref: np.ndarray,
+) -> tuple[float, float]:
+    """Certified ``max_e lam_max(M_e^-1/2 A_e M_e^-1/2)`` via branch-and-bound for solid & visco."""
+    if len(s_conn) == 0:
+        return 0.0, 0.0
+    p1 = p + 1
+    n_loc = p1**3
+    G_ref = _hex_ref_grad_ops(p, D_gll)
+    C6_list: list[np.ndarray | None] = [
+        voigt21_to_matrix(s_reg_D[ri]) for ri in range(len(s_reg_D))
+    ]
+    Cv6_list: list[np.ndarray | None] = [
+        voigt21_to_matrix(s_reg_Dv[ri]) if np.any(s_reg_Dv[ri] != 0.0) else None
+        for ri in range(len(s_reg_Dv))
+    ]
+    bs = 64 if p <= 2 else (8 if p == 3 else 4)
+
+    def _eval_batch(cell_ids: np.ndarray, mat_list: list[np.ndarray | None]) -> float:
+        E = len(cell_ids)
+        xyz_b = s_nodes_gll[s_conn[cell_ids]].reshape(E, p1, p1, p1, 3)
+        _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
+        det_f = det.reshape(E, n_loc)
+        invJ_f = invJ.reshape(E, n_loc, 3, 3)
+        dN_phys = np.einsum("eqad,aql->eqdl", invJ_f, G_ref)
+        wdet = det_f * w3_ref[None, :]
+        inv_sqrt_me = 1.0 / np.sqrt(wdet * s_cell_rho[cell_ids, None])
+        dN_s = dN_phys * inv_sqrt_me[:, None, None, :]
+        B = np.zeros((E, n_loc, 6, 3 * n_loc), dtype=np.float64)
+        B[:, :, 0, 0::3] = dN_s[:, :, 0, :]
+        B[:, :, 1, 1::3] = dN_s[:, :, 1, :]
+        B[:, :, 2, 2::3] = dN_s[:, :, 2, :]
+        B[:, :, 3, 1::3] = dN_s[:, :, 2, :]
+        B[:, :, 3, 2::3] = dN_s[:, :, 1, :]
+        B[:, :, 4, 0::3] = dN_s[:, :, 2, :]
+        B[:, :, 4, 2::3] = dN_s[:, :, 0, :]
+        B[:, :, 5, 0::3] = dN_s[:, :, 1, :]
+        B[:, :, 5, 1::3] = dN_s[:, :, 0, :]
+        r_blk = s_cell_reg[cell_ids]
+        best_blk = 0.0
+        for ri in np.unique(r_blk):
+            mat6 = mat_list[int(ri)]
+            if mat6 is None:
+                continue
+            mask = r_blk == ri
+            Bm = B[mask]
+            DBm = np.einsum("ij,eqja->eqia", mat6, Bm)
+            Aem = np.einsum("eq,eqia,eqib->eab", wdet[mask], Bm, DBm)
+            Aem = 0.5 * (Aem + Aem.swapaxes(1, 2))
+            best_blk = max(best_blk, _max_sym_eig_batch(Aem))
+        return best_blk
+
+    def _branch_and_bound(upper: np.ndarray, mat_list: list[np.ndarray | None]) -> float:
+        cand = np.flatnonzero(upper > 0.0)
+        if len(cand) == 0:
+            return 0.0
+        order = cand[np.argsort(upper[cand])[::-1]]
+        best = 0.0
+        for start in range(0, len(order), bs):
+            if float(upper[order[start]]) <= best:
+                break
+            blk = order[start : start + bs]
+            blk = blk[upper[blk] > best]
+            if len(blk) == 0:
+                break
+            best = max(best, _eval_batch(blk, mat_list))
+        return best * (1.0 + 1e-12)
+
+    bk_s = _branch_and_bound(s_upper_k, C6_list)
+    bd_v = _branch_and_bound(s_upper_v, Cv6_list)
+    return bk_s, bd_v
+
+
+def _certified_fluid_elem_rq_bound(
+    f_nodes_gll: np.ndarray,
+    f_conn: np.ndarray,
+    f_cell_inv_K: np.ndarray,
+    f_cell_inv_rho: np.ndarray,
+    f_upper_k: np.ndarray,
+    p: int,
+    D_gll: np.ndarray,
+    w3_ref: np.ndarray,
+) -> float:
+    """Certified ``max_e lam_max(M_e^-1/2 K_e M_e^-1/2)`` via branch-and-bound for acoustic fluid."""
+    if len(f_conn) == 0:
+        return 0.0
+    p1 = p + 1
+    n_loc = p1**3
+    G_ref = _hex_ref_grad_ops(p, D_gll)
+    bs = 64 if p <= 2 else (16 if p == 3 else 8)
+    order = np.argsort(f_upper_k)[::-1]
+    best = 0.0
+    for start in range(0, len(order), bs):
+        if float(f_upper_k[order[start]]) <= best:
+            break
+        blk = order[start : start + bs]
+        blk = blk[f_upper_k[blk] > best]
+        if len(blk) == 0:
+            break
+        E = len(blk)
+        xyz_b = f_nodes_gll[f_conn[blk]].reshape(E, p1, p1, p1, 3)
+        _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
+        det_f = det.reshape(E, n_loc)
+        invJ_f = invJ.reshape(E, n_loc, 3, 3)
+        dN_phys = np.einsum("eqad,aql->eqdl", invJ_f, G_ref)
+        wdet = det_f * w3_ref[None, :]
+        inv_sqrt_me = 1.0 / np.sqrt(wdet * f_cell_inv_K[blk, None])
+        dN_s = dN_phys * inv_sqrt_me[:, None, None, :]
+        Kem = np.einsum("eq,eqda,eqdb->eab", wdet * f_cell_inv_rho[blk, None], dN_s, dN_s)
+        Kem = 0.5 * (Kem + Kem.swapaxes(1, 2))
+        best = max(best, _max_sym_eig_batch(Kem))
+    return best * (1.0 + 1e-12)
 
 
 def _locate_sensors_hex3d(
@@ -499,6 +659,8 @@ def build_unstructured_hex_model_3d(
                 cv_m = (m_sc[:, None] * Cv6) * m_sc[None, :]
                 reg_cv2[ri] = max(0.0, float(np.linalg.eigvalsh(0.5 * (cv_m + cv_m.T))[-1]))
 
+        s_upper_k = np.zeros(len(s_conn), dtype=np.float64)
+        s_upper_v = np.zeros(len(s_conn), dtype=np.float64)
         for start in range(0, len(s_conn), 256):
             end = min(len(s_conn), start + 256)
             c_blk = s_conn[start:end]
@@ -516,22 +678,36 @@ def build_unstructured_hex_model_3d(
                 if np.any(sp_b):
                     np.add.at(mass_s_sponge, c_blk[sp_b].ravel(), m_loc[sp_b].ravel())
 
-            # Certified metric upper bound: (det_max/det_min) * max_q ||invJ||_2^2 * (3 * lam1d) * c_max^2 / rho
-            # Actually compute exact 3x3 spectral norm of G = invJ @ invJ^T for tightness!
+            # Certified per-cell pointwise metric upper bound for exact branch-and-bound pruning
             G = np.einsum("ekjiad,ekjibd->ekjiab", invJ, invJ)
-            g_max = np.max(np.linalg.eigvalsh(G)[..., -1], axis=(1, 2, 3))
-            det_flat = det.reshape(end - start, -1)
-            det_ratio = np.max(det_flat, axis=1) / np.min(det_flat, axis=1)
-            fac = det_ratio * g_max * (3.0 * lam1d_gll) / rho_b
+            g_q = np.linalg.eigvalsh(G)[..., -1]
+            det_g_max = np.max(det * g_q, axis=(1, 2, 3))
+            det_min = np.min(det.reshape(end - start, -1), axis=1)
+            fac = (det_g_max / det_min) * (3.0 * lam1d_gll) / rho_b
             r_blk = s_cell_reg[start:end]
-            s_metric_bk = max(s_metric_bk, float(np.max(fac * reg_c2[r_blk])))
+            s_upper_k[start:end] = fac * reg_c2[r_blk]
             if np.any(reg_cv2[r_blk] > 0.0):
-                s_metric_bd_visco = max(s_metric_bd_visco, float(np.max(fac * reg_cv2[r_blk])))
+                s_upper_v[start:end] = fac * reg_cv2[r_blk]
+
+        s_metric_bk, s_metric_bd_visco = _certified_solid_elem_rq_bounds(
+            s_nodes_gll,
+            s_conn,
+            s_cell_reg,
+            s_cell_rho,
+            s_reg_D,
+            s_reg_Dv,
+            s_upper_k,
+            s_upper_v,
+            p,
+            D_gll,
+            w3_ref,
+        )
 
     mass_p = np.zeros(len(fluid_node_ids), dtype=np.float64)
     mass_p_sponge = np.zeros(len(fluid_node_ids), dtype=np.float64) if sponge_tags else None
     f_metric_bk = 0.0
     if len(fluid_cells) > 0:
+        f_upper_k = np.zeros(len(f_conn), dtype=np.float64)
         for start in range(0, len(f_conn), 256):
             end = min(len(f_conn), start + 256)
             c_blk = f_conn[start:end]
@@ -551,13 +727,22 @@ def build_unstructured_hex_model_3d(
                     np.add.at(mass_p_sponge, c_blk[sp_b].ravel(), m_loc[sp_b].ravel())
 
             G = np.einsum("ekjiad,ekjibd->ekjiab", invJ, invJ)
-            g_max = np.max(np.linalg.eigvalsh(G)[..., -1], axis=(1, 2, 3))
-            det_flat = det.reshape(end - start, -1)
-            det_ratio = np.max(det_flat, axis=1) / np.min(det_flat, axis=1)
+            g_q = np.linalg.eigvalsh(G)[..., -1]
+            det_g_max = np.max(det * g_q, axis=(1, 2, 3))
+            det_min = np.min(det.reshape(end - start, -1), axis=1)
             c2_f = ir_b / ik_b
-            f_metric_bk = max(
-                f_metric_bk, float(np.max(det_ratio * g_max * (3.0 * lam1d_gll) * c2_f))
-            )
+            f_upper_k[start:end] = (det_g_max / det_min) * (3.0 * lam1d_gll) * c2_f
+
+        f_metric_bk = _certified_fluid_elem_rq_bound(
+            f_nodes_gll,
+            f_conn,
+            f_cell_inv_K,
+            f_cell_inv_rho,
+            f_upper_k,
+            p,
+            D_gll,
+            w3_ref,
+        )
 
     inv_sqrt_ms = 1.0 / np.sqrt(mass_s) if len(mass_s) > 0 else np.empty(0, dtype=np.float64)
     inv_sqrt_mp = 1.0 / np.sqrt(mass_p) if len(mass_p) > 0 else np.empty(0, dtype=np.float64)

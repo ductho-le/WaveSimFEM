@@ -636,7 +636,9 @@ def test_uhex3d_curved_sphere_lossless_energy_conservation() -> None:
     model = build_problem(resolved)
     assert isinstance(model, UnstructuredHexModel3D)
     bounds = unstructured_hex3d_bounds(model)
-    dt = 0.3 * bounds["dt_limit"]
+    # Use 0.2 * dt_limit so RK4's intrinsic O((w*dt)^6) dissipation stays well
+    # below 1e-9 under the tighter certified local Rayleigh-quotient dt_limit.
+    dt = 0.2 * bounds["dt_limit"]
     # Smooth initial pressure pulse inside fluid
     r2 = np.sum((model.f_nodes_gll - np.array([3.5e-3, 0.0, 0.0])) ** 2, axis=1)
     p0 = np.exp(-r2 / (1.5e-3) ** 2)
@@ -1265,6 +1267,9 @@ def test_uhex3d_cpu_rkl2_initial_u_and_phased_fluid() -> None:
     dt = 0.25 * unstructured_hex3d_bounds(m)["dt_limit"]
 
     # 1. initial_u in rkl2_split matches rk4 on undamped solid
+    #    (with_bcs=True adds fluid radiation damping D_p, so rkl2_split applies
+    #    Strang splitting on D_p; at 0.25 * certified dt_limit the O(dt^3)
+    #    coupled splitting difference is ~3e-12, dropping below 1e-13 at half dt).
     u0 = np.sin(np.pi * m.s_nodes_gll[:, 0]) * np.sin(np.pi * m.s_nodes_gll[:, 1])
     init_u = (u0, np.zeros_like(u0), np.zeros_like(u0))
     _, h_rk4, _, _ = exe.run(dt, 8, 2, integrator="rk4", initial_u=init_u, record_energy=False)
@@ -1272,7 +1277,16 @@ def test_uhex3d_cpu_rkl2_initial_u_and_phased_fluid() -> None:
         dt, 8, 2, integrator="rkl2_split", initial_u=init_u, record_energy=False
     )
     assert float(np.max(np.abs(h_rkl[0]))) > 0.1
-    assert float(np.max(np.abs(h_rk4[0] - h_rkl[0]))) / float(np.max(np.abs(h_rk4[0]))) < 1e-13
+    assert float(np.max(np.abs(h_rk4[0] - h_rkl[0]))) / float(np.max(np.abs(h_rk4[0]))) < 1e-11
+    _, h_rk4_h, _, _ = exe.run(
+        0.5 * dt, 8, 2, integrator="rk4", initial_u=init_u, record_energy=False
+    )
+    _, h_rkl_h, _, _ = exe.run(
+        0.5 * dt, 8, 2, integrator="rkl2_split", initial_u=init_u, record_energy=False
+    )
+    assert (
+        float(np.max(np.abs(h_rk4_h[0] - h_rkl_h[0]))) / float(np.max(np.abs(h_rk4_h[0]))) < 1e-13
+    )
 
     # 2. phased_fluid on CPU (both rk4 & rkl2_split) produces exact nonzero fluid pressure
     raw_p = _flat_box_cfg(degree=1, with_fluid=True, with_bcs=True, observable="pressure")
@@ -1475,3 +1489,205 @@ def test_uhex3d_greedy_color_cells_fast_low_memory_and_fallback() -> None:
     for g in groups_nc:
         nds = conn_nc[g].ravel()
         assert len(nds) == len(np.unique(nds))
+
+
+def _power_lam_uhex_solid(
+    m: UnstructuredHexModel3D, *, include_k: bool, include_d: bool, n_iter: int = 100
+) -> float:
+    from wavesimfem.matrix_free._uhex.mesh import _apply_uhex_solid_op_cpu
+
+    if m.n_solid_nodes == 0:
+        return 0.0
+    rng = np.random.default_rng(7)
+    ns = m.n_solid_nodes
+    u1, u2, u3 = rng.standard_normal(ns), rng.standard_normal(ns), rng.standard_normal(ns)
+    if m.has_s_dir:
+        u1 *= m.free_u[:, 0]
+        u2 *= m.free_u[:, 1]
+        u3 *= m.free_u[:, 2]
+    lam = 0.0
+    for _ in range(n_iter):
+        nrm = float(np.sqrt(np.dot(u1, u1) + np.dot(u2, u2) + np.dot(u3, u3)))
+        if nrm == 0.0:
+            return 0.0
+        u1, u2, u3 = u1 / nrm, u2 / nrm, u3 / nrm
+        r1, r2, r3 = _apply_uhex_solid_op_cpu(
+            m,
+            u1 * m.inv_sqrt_ms,
+            u2 * m.inv_sqrt_ms,
+            u3 * m.inv_sqrt_ms,
+            include_k=include_k,
+            include_d=include_d,
+        )
+        r1, r2, r3 = r1 * m.inv_sqrt_ms, r2 * m.inv_sqrt_ms, r3 * m.inv_sqrt_ms
+        if include_d and m.alpha_sp > 0.0:
+            r1 = r1 + (m.alpha_sp * m.s_gamma_alpha) * u1
+            r2 = r2 + (m.alpha_sp * m.s_gamma_alpha) * u2
+            r3 = r3 + (m.alpha_sp * m.s_gamma_alpha) * u3
+        if m.has_s_dir:
+            r1 *= m.free_u[:, 0]
+            r2 *= m.free_u[:, 1]
+            r3 *= m.free_u[:, 2]
+        lam = float(np.dot(u1, r1) + np.dot(u2, r2) + np.dot(u3, r3))
+        u1, u2, u3 = r1, r2, r3
+    return lam
+
+
+def _power_lam_uhex_fluid(
+    m: UnstructuredHexModel3D, *, include_k: bool, include_d: bool, n_iter: int = 100
+) -> float:
+    from wavesimfem.matrix_free._uhex.mesh import _apply_uhex_fluid_op_cpu_raw, _gll_1d_m11
+
+    if m.n_fluid_nodes == 0:
+        return 0.0
+    rng = np.random.default_rng(11)
+    nf = m.n_fluid_nodes
+    p_v = rng.standard_normal(nf)
+    if m.has_f_dir:
+        p_v *= m.free_p
+    _, w1, D = _gll_1d_m11(m.degree)
+    lam = 0.0
+    for _ in range(n_iter):
+        nrm = float(np.linalg.norm(p_v))
+        if nrm == 0.0:
+            return 0.0
+        p_v = p_v / nrm
+        rp = _apply_uhex_fluid_op_cpu_raw(
+            m.f_nodes_gll,
+            m.f_conn,
+            m.f_cell_inv_rho,
+            m.f_gamma,
+            m.degree,
+            D,
+            w1,
+            p_v * m.inv_sqrt_mp,
+            include_k=include_k,
+            include_d=include_d,
+            beta_sp=m.beta_sp if include_d else 0.0,
+            f_cell_sponge=m.f_cell_sponge,
+        )
+        rp = rp * m.inv_sqrt_mp
+        if include_d:
+            if m.has_f_rad:
+                rp = rp + m.f_rad_diag * p_v
+            if m.alpha_sp > 0.0:
+                rp = rp + (m.alpha_sp * m.f_gamma_alpha) * p_v
+        if m.has_f_dir:
+            rp *= m.free_p
+        lam = float(np.dot(p_v, rp))
+        p_v = rp
+    return lam
+
+
+def test_uhex3d_local_rq_bound_certified_and_tight() -> None:
+    """WS6.2 #5: curved-hex local Rayleigh-quotient bound is certified >= global lambda_max and tight."""
+    # 1. Curved twisted Q2 coupled solid-fluid mesh with viscoelasticity, Dirichlet BCs, & sponge
+    raw = _flat_box_cfg(degree=2, with_fluid=True, with_bcs=True, observable="pressure")
+    raw["structure"]["regions"][0]["material_model"] = "viscoelastic"
+    raw["structure"]["regions"][0]["Cv"] = [
+        [2.0e3, 0.5e3, 0.5e3, 0.0, 0.0, 0.0],
+        [0.5e3, 2.0e3, 0.5e3, 0.0, 0.0, 0.0],
+        [0.5e3, 0.5e3, 2.0e3, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.8e3, 0.0, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.8e3, 0.0],
+        [0.0, 0.0, 0.0, 0.0, 0.0, 0.8e3],
+    ]
+    raw["absorbing_boundaries"] = {
+        "type": "radial",
+        "radial": {"center": [0.5, 0.5, 0.5], "r_in": 0.25, "r_out": 0.75},
+        "alpha": 500.0,
+        "beta": 1.0e-7,
+    }
+    raw["structure"]["parametric"]["interface_amplitude"] = 0.06
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    m = build_problem(cfg)
+    assert isinstance(m, UnstructuredHexModel3D)
+    b = unstructured_hex3d_bounds(m)
+
+    lam_ks = _power_lam_uhex_solid(m, include_k=True, include_d=False)
+    lam_ds = _power_lam_uhex_solid(m, include_k=False, include_d=True)
+    lam_kp = _power_lam_uhex_fluid(m, include_k=True, include_d=False)
+    lam_dp = _power_lam_uhex_fluid(m, include_k=False, include_d=True)
+
+    assert b["stiffness_solid"] >= lam_ks
+    assert b["damping_solid"] >= lam_ds
+    assert b["stiffness_fluid"] >= lam_kp
+    assert b["damping_fluid"] >= lam_dp
+    # Certified local RQ stays tight even on curved meshes
+    assert b["stiffness_solid"] / lam_ks < 4.0
+    assert b["stiffness_fluid"] / lam_kp < 2.5
+
+    # 2. Gmsh curved Hex27 sphere-in-fluid (previously ~34x-40x conservative, now < 3x!)
+    if HAS_GMSH:
+        from wavesimfem.meshing import load_msh
+
+        frozen = Path("tests/golden/meshes/feat_3d_unstruct_hex27_mf_coupled.msh")
+        if frozen.is_file():
+            raw_sp = {
+                "geometry": {"dimension": 3},
+                "structure": {
+                    "mode": "custom_mesh",
+                    "regions": [
+                        {
+                            "name": "sphere",
+                            "material_model": "isotropic",
+                            "rho": 2700.0,
+                            "E": 70e9,
+                            "nu": 0.33,
+                        },
+                        {
+                            "name": "fluid",
+                            "material_model": "fluid",
+                            "rho": 1000.0,
+                            "c": 1500.0,
+                        },
+                    ],
+                    "parametric": {
+                        "geometry": "sphere_in_fluid",
+                        "radius_sphere": 0.004,
+                        "radius_outer": 0.016,
+                        "radius_inner_sponge": 0.011,
+                        "h_sphere": 0.004,
+                        "h_fluid": 0.005,
+                    },
+                },
+                "absorbing_boundaries": {
+                    "type": "radial",
+                    "radial": {"center": [0.0, 0.0, 0.0], "r_in": 0.011, "r_out": 0.016},
+                },
+                "acoustic_boundaries": {"outer": "radiation"},
+                "mesh": {"source": "parametric_defect", "element_type": "hex", "degree": 2},
+                "excitation": {
+                    "source_kind": "acoustic_volume",
+                    "source_region": "fluid",
+                    "source_type": "ricker",
+                    "f_center": 300e3,
+                    "source_amplitude": 1e5,
+                    "source_center": [-0.008, 0.0, 0.0],
+                    "excitation_width": 0.003,
+                },
+                "sensors": {
+                    "observable": "pressure",
+                    "region": "fluid",
+                    "points": [[-0.006, 0.003, 0.0]],
+                },
+                "solver": {
+                    "type": "explicit",
+                    "engine": "matrix_free",
+                    "CFL": 0.7,
+                    "duration": 1e-6,
+                },
+                "postprocess": {"run_postprocess": False},
+                "output": {"quick_plot": False},
+            }
+            cfg_sp = parse_and_resolve_config(custom_cfg=raw_sp)
+            sum_sp = structure_from_config(cfg_sp)
+            spec_sp = parse_irregular_spec(cfg_sp, sum_sp["all_regions"])
+            m_sp = build_unstructured_hex_model_3d(cfg_sp, sum_sp, spec_sp, load_msh(frozen, dim=3))
+            b_sp = unstructured_hex3d_bounds(m_sp)
+            lam_sp_s = _power_lam_uhex_solid(m_sp, include_k=True, include_d=False)
+            lam_sp_p = _power_lam_uhex_fluid(m_sp, include_k=True, include_d=False)
+            assert b_sp["stiffness_solid"] >= lam_sp_s
+            assert b_sp["stiffness_fluid"] >= lam_sp_p
+            assert b_sp["stiffness_solid"] / lam_sp_s < 3.5
+            assert b_sp["stiffness_fluid"] / lam_sp_p < 1.5
