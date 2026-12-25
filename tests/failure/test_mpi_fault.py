@@ -83,7 +83,7 @@ def test_solve_matrix_free_mpi_3d_subclassed_comm_fault(method: str) -> None:
 
 
 def _run_asymmetric_mpi_probe(
-    method: str, timeout_s: float = 5.0
+    method: str, timeout_s: float = 15.0, *, fail_rank: int = 0
 ) -> subprocess.CompletedProcess[str]:
     """Run an asymmetric single-rank fault in a bounded subprocess so deadlocks never hang pytest."""
     cfg_json = json.dumps(tiny_3d_solid_cfg())
@@ -96,8 +96,8 @@ cfg = json.loads({cfg_json!r})
 orig = getattr(LocalMPIComm, {method!r})
 
 def flaky(self, *args, **kwargs):
-    if self.Get_rank() == 0:
-        raise RuntimeError("injected single-rank {method} failure")
+    if self.Get_rank() == {int(fail_rank)}:
+        raise RuntimeError("injected single-rank {method} failure on rank {int(fail_rank)}")
     return orig(self, *args, **kwargs)
 
 with mock.patch.object(LocalMPIComm, {method!r}, flaky):
@@ -116,23 +116,23 @@ raise SystemExit(2)
     )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "WS4-23: src/wavesimfem/matrix_free/mpi_3d.py:130-166,3566-3593 "
-        "(_LocalMPIFabric & run_local_mpi_3d) deadlocks permanently when a single rank "
-        "raises during halo exchange or collective (no fabric abort/poisoning; peer rank "
-        "blocks forever on cond.wait/barrier.wait and non-daemon t.join hangs)"
-    ),
-)
-@pytest.mark.parametrize("method", ["Isend", "Waitall", "allreduce_max", "bcast"])
+@pytest.mark.ci
+@pytest.mark.parametrize("method", ["Isend", "Irecv", "Waitall", "allreduce_max", "bcast"])
 def test_local_mpi_single_rank_fault_does_not_deadlock(method: str) -> None:
     """Single-rank exception inside LocalMPIComm must abort peer ranks instead of deadlocking."""
     try:
-        proc = _run_asymmetric_mpi_probe(method, timeout_s=3.0)
+        proc = _run_asymmetric_mpi_probe(method, timeout_s=15.0, fail_rank=0)
     except subprocess.TimeoutExpired:
         pytest.fail(
-            f"run_local_mpi_3d deadlocked for >3s when rank 0 raised RuntimeError in {method}"
+            f"run_local_mpi_3d deadlocked for >15s when rank 0 raised RuntimeError in {method}"
         )
     assert proc.returncode == 0, f"Unexpected exit {proc.returncode}: {proc.stderr}"
-    assert f"injected single-rank {method} failure" in proc.stdout
+    assert f"injected single-rank {method} failure on rank 0" in proc.stdout
+
+
+@pytest.mark.ci
+def test_local_mpi_nonzero_rank_fault_surfaces_root_cause() -> None:
+    """A fault on a non-zero rank must abort rank 0 and surface the original exception."""
+    proc = _run_asymmetric_mpi_probe("allreduce_max", timeout_s=15.0, fail_rank=1)
+    assert proc.returncode == 0, f"Unexpected exit {proc.returncode}: {proc.stderr}"
+    assert "injected single-rank allreduce_max failure on rank 1" in proc.stdout

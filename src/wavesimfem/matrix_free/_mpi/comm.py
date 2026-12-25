@@ -24,13 +24,44 @@ _TAG_ZP = 21  # sending front face (iz=-1) to nbr_zp -> received as back face (b
 _MISSING = object()
 
 
+class _LocalMPIAbortedError(RuntimeError):
+    """Raised on peer ranks when another rank in ``LocalMPIComm`` aborts the fabric."""
+
+
 class _LocalRequest:
-    def __init__(self, event: threading.Event, recv_target: np.ndarray | None = None) -> None:
+    def __init__(
+        self,
+        event: threading.Event | None = None,
+        recv_target: np.ndarray | None = None,
+        *,
+        fabric: _LocalMPIFabric | None = None,
+        recv_key: tuple[int, int, int] | None = None,
+    ) -> None:
         self._event = event
         self._recv_target = recv_target
+        self._fabric = fabric
+        self._recv_key = recv_key
+        self._completed = event is not None and event.is_set()
 
     def Wait(self) -> None:
-        self._event.wait()
+        if self._completed:
+            if self._fabric is not None:
+                self._fabric._raise_if_aborted()
+            return
+        if (
+            self._fabric is not None
+            and self._recv_key is not None
+            and self._recv_target is not None
+        ):
+            data = self._fabric._wait_recv(self._recv_key)
+            np.copyto(self._recv_target, data)
+            self._completed = True
+            return
+        if self._event is not None:
+            self._event.wait()
+            self._completed = True
+        if self._fabric is not None:
+            self._fabric._raise_if_aborted()
 
 
 class _LocalMPIFabric:
@@ -47,42 +78,65 @@ class _LocalMPIFabric:
         self._coll_slots: dict[int, list[Any]] = {}
         self._coll_events: dict[int, threading.Event] = {}
         self._coll_seq = [0] * self.size
+        self._aborted = False
+        self._abort_exc: BaseException | None = None
+
+    def abort(self, exc: BaseException | None = None) -> None:
+        """Poison the fabric and immediately wake every blocked peer rank."""
+        with self._cond:
+            self._aborted = True
+            if (
+                exc is not None
+                and not isinstance(exc, _LocalMPIAbortedError)
+                and self._abort_exc is None
+            ):
+                self._abort_exc = exc
+            self._cond.notify_all()
+        with self._coll_lock:
+            for ev in self._coll_events.values():
+                ev.set()
+        self._barrier.abort()
+
+    def _raise_if_aborted(self) -> None:
+        if self._aborted:
+            if self._abort_exc is not None:
+                raise _LocalMPIAbortedError(
+                    f"LocalMPIComm aborted by peer rank: {self._abort_exc}"
+                ) from self._abort_exc
+            raise _LocalMPIAbortedError("LocalMPIComm aborted by peer rank")
+
+    def _wait_recv(self, key: tuple[int, int, int]) -> np.ndarray:
+        with self._cond:
+            while not self._aborted and not self._mailboxes.get(key):
+                self._cond.wait()
+            self._raise_if_aborted()
+            return self._mailboxes[key].pop(0)
 
     def send_buf(self, src: int, dst: int, tag: int, buf: np.ndarray) -> _LocalRequest:
         copy_arr = np.array(buf, copy=True)
         with self._cond:
+            self._raise_if_aborted()
             self._mailboxes.setdefault((src, dst, tag), []).append(copy_arr)
             self._cond.notify_all()
         ev = threading.Event()
         ev.set()
-        return _LocalRequest(ev)
+        return _LocalRequest(ev, fabric=self)
 
     def recv_into(self, src: int, dst: int, tag: int, out_buf: np.ndarray) -> _LocalRequest:
-        ev = threading.Event()
-
-        def _waiter() -> None:
-            key = (src, dst, tag)
-            with self._cond:
-                while not self._mailboxes.get(key):
-                    self._cond.wait()
-                data = self._mailboxes[key].pop(0)
-            np.copyto(out_buf, data)
-            ev.set()
-
-        # Fast path if already arrived
         key = (src, dst, tag)
         with self._cond:
+            self._raise_if_aborted()
             if self._mailboxes.get(key):
                 data = self._mailboxes[key].pop(0)
                 np.copyto(out_buf, data)
+                ev = threading.Event()
                 ev.set()
-                return _LocalRequest(ev, out_buf)
-        t = threading.Thread(target=_waiter, daemon=True)
-        t.start()
-        return _LocalRequest(ev, out_buf)
+                return _LocalRequest(ev, out_buf, fabric=self)
+        return _LocalRequest(None, out_buf, fabric=self, recv_key=key)
 
     def collective_exchange(self, rank: int, payload: Any) -> list[Any]:
         with self._coll_lock:
+            self._raise_if_aborted()
             seq = self._coll_seq[rank]
             self._coll_seq[rank] = seq + 1
             if seq not in self._coll_slots:
@@ -94,7 +148,13 @@ class _LocalMPIFabric:
             if all(v is not _MISSING for v in slots):
                 ev.set()
         ev.wait()
-        self._barrier.wait()
+        self._raise_if_aborted()
+        try:
+            self._barrier.wait()
+        except threading.BrokenBarrierError:
+            self._raise_if_aborted()
+            raise
+        self._raise_if_aborted()
         result = list(slots)
         if rank == 0:
             with self._coll_lock:
@@ -119,6 +179,10 @@ class LocalMPIComm:
         fabric = _LocalMPIFabric(size)
         return [cls(r, size, fabric) for r in range(size)]
 
+    def _abort(self, exc: BaseException | None = None) -> None:
+        """Abort the shared local fabric so peer ranks wake immediately."""
+        self._fabric.abort(exc)
+
     def Get_rank(self) -> int:
         return self._rank
 
@@ -136,7 +200,12 @@ class LocalMPIComm:
             req.Wait()
 
     def Barrier(self) -> None:
-        self._fabric._barrier.wait()
+        self._fabric._raise_if_aborted()
+        try:
+            self._fabric._barrier.wait()
+        except threading.BrokenBarrierError:
+            self._fabric._raise_if_aborted()
+            raise
 
     def allreduce_sum(self, value: Any) -> Any:
         gathered = self._fabric.collective_exchange(self._rank, value)

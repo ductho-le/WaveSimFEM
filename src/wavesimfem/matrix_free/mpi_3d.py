@@ -395,6 +395,7 @@ def run_local_mpi_3d(
             )
         except BaseException as exc:  # pragma: no cover - surfaced on main thread
             errors[r] = exc
+            comms[r]._abort(exc)
 
     threads = [threading.Thread(target=_worker, args=(r,)) for r in range(size)]
     for t in threads:
@@ -402,6 +403,9 @@ def run_local_mpi_3d(
     for t in threads:
         t.join()
 
+    root_err = comms[0]._fabric._abort_exc
+    if root_err is not None:
+        raise root_err
     for err in errors:
         if err is not None:
             raise err
