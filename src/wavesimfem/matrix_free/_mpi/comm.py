@@ -1,0 +1,309 @@
+"""MPI communicator wrappers, local in-process fabric, and CUDA-aware detection."""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+from typing import Any
+
+import numpy as np
+
+from wavesimfem.reporting import warn
+
+# Distinct MPI tags so Px==2 or Pz==2 periodic rings never collide!
+_TAG_XM = 10  # sending left face (ix=0) to nbr_xm -> received as right face (buf_xp)
+_TAG_XP = 11  # sending right face (ix=-1) to nbr_xp -> received as left face (buf_xm)
+_TAG_ZM = 20  # sending back face (iz=0) to nbr_zm -> received as front face (buf_zp)
+_TAG_ZP = 21  # sending front face (iz=-1) to nbr_zp -> received as back face (buf_zm)
+
+
+# ---------------------------------------------------------------------------
+# Communicator Abstraction: Real mpi4py + In-Process Deterministic LocalMPIComm
+# ---------------------------------------------------------------------------
+_MISSING = object()
+
+
+class _LocalRequest:
+    def __init__(self, event: threading.Event, recv_target: np.ndarray | None = None) -> None:
+        self._event = event
+        self._recv_target = recv_target
+
+    def Wait(self) -> None:
+        self._event.wait()
+
+
+class _LocalMPIFabric:
+    """Thread-safe in-memory point-to-point and collective broker for ``LocalMPIComm``."""
+
+    def __init__(self, size: int) -> None:
+        self.size = int(size)
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        # (src, dst, tag) -> list[np.ndarray] (FIFO per channel)
+        self._mailboxes: dict[tuple[int, int, int], list[np.ndarray]] = {}
+        self._barrier = threading.Barrier(self.size)
+        self._coll_lock = threading.Lock()
+        self._coll_slots: dict[int, list[Any]] = {}
+        self._coll_events: dict[int, threading.Event] = {}
+        self._coll_seq = [0] * self.size
+
+    def send_buf(self, src: int, dst: int, tag: int, buf: np.ndarray) -> _LocalRequest:
+        copy_arr = np.array(buf, copy=True)
+        with self._cond:
+            self._mailboxes.setdefault((src, dst, tag), []).append(copy_arr)
+            self._cond.notify_all()
+        ev = threading.Event()
+        ev.set()
+        return _LocalRequest(ev)
+
+    def recv_into(self, src: int, dst: int, tag: int, out_buf: np.ndarray) -> _LocalRequest:
+        ev = threading.Event()
+
+        def _waiter() -> None:
+            key = (src, dst, tag)
+            with self._cond:
+                while not self._mailboxes.get(key):
+                    self._cond.wait()
+                data = self._mailboxes[key].pop(0)
+            np.copyto(out_buf, data)
+            ev.set()
+
+        # Fast path if already arrived
+        key = (src, dst, tag)
+        with self._cond:
+            if self._mailboxes.get(key):
+                data = self._mailboxes[key].pop(0)
+                np.copyto(out_buf, data)
+                ev.set()
+                return _LocalRequest(ev, out_buf)
+        t = threading.Thread(target=_waiter, daemon=True)
+        t.start()
+        return _LocalRequest(ev, out_buf)
+
+    def collective_exchange(self, rank: int, payload: Any) -> list[Any]:
+        with self._coll_lock:
+            seq = self._coll_seq[rank]
+            self._coll_seq[rank] = seq + 1
+            if seq not in self._coll_slots:
+                self._coll_slots[seq] = [_MISSING] * self.size
+                self._coll_events[seq] = threading.Event()
+            slots = self._coll_slots[seq]
+            slots[rank] = payload
+            ev = self._coll_events[seq]
+            if all(v is not _MISSING for v in slots):
+                ev.set()
+        ev.wait()
+        self._barrier.wait()
+        result = list(slots)
+        if rank == 0:
+            with self._coll_lock:
+                self._coll_slots.pop(seq, None)
+                self._coll_events.pop(seq, None)
+        return result
+
+
+class LocalMPIComm:
+    """In-process deterministic MPI-like communicator for multi-rank CPU/GPU execution & testing."""
+
+    def __init__(self, rank: int, size: int, fabric: _LocalMPIFabric) -> None:
+        self._rank = int(rank)
+        self._size = int(size)
+        self._fabric = fabric
+
+    @classmethod
+    def create_group(cls, size: int) -> list[LocalMPIComm]:
+        """Create ``size`` peer :class:`LocalMPIComm` handles sharing one in-memory fabric."""
+        if size < 1:
+            raise ValueError(f"MPI group size must be >= 1, got {size}")
+        fabric = _LocalMPIFabric(size)
+        return [cls(r, size, fabric) for r in range(size)]
+
+    def Get_rank(self) -> int:
+        return self._rank
+
+    def Get_size(self) -> int:
+        return self._size
+
+    def Isend(self, buf: np.ndarray, dest: int, tag: int = 0) -> _LocalRequest:
+        return self._fabric.send_buf(self._rank, int(dest), int(tag), buf)
+
+    def Irecv(self, buf: np.ndarray, source: int, tag: int = 0) -> _LocalRequest:
+        return self._fabric.recv_into(int(source), self._rank, int(tag), buf)
+
+    def Waitall(self, reqs: list[_LocalRequest]) -> None:
+        for req in reqs:
+            req.Wait()
+
+    def Barrier(self) -> None:
+        self._fabric._barrier.wait()
+
+    def allreduce_sum(self, value: Any) -> Any:
+        gathered = self._fabric.collective_exchange(self._rank, value)
+        if isinstance(value, np.ndarray):
+            out = np.zeros_like(value)
+            for g in gathered:
+                out += g
+            return out
+        return sum(gathered)
+
+    def allreduce_min(self, value: float) -> float:
+        gathered = self._fabric.collective_exchange(self._rank, float(value))
+        return float(min(gathered))
+
+    def allreduce_max(self, value: float) -> float:
+        gathered = self._fabric.collective_exchange(self._rank, float(value))
+        return float(max(gathered))
+
+    def gather(self, value: Any, root: int = 0) -> list[Any] | None:
+        gathered = self._fabric.collective_exchange(self._rank, value)
+        return gathered if self._rank == root else None
+
+    def bcast(self, value: Any, root: int = 0) -> Any:
+        gathered = self._fabric.collective_exchange(self._rank, value if self._rank == root else 0)
+        return gathered[root]
+
+
+class _MPI4PyWrapper:
+    """Thin adapter normalizing ``mpi4py.MPI.Comm`` to WaveSimFEM's communicator interface."""
+
+    def __init__(self, mpi_comm: Any, *, cuda_aware: str | bool = "auto") -> None:
+        from mpi4py import MPI
+
+        self._MPI = MPI
+        self._comm = mpi_comm
+        self.cuda_aware = _resolve_cuda_aware(cuda_aware)
+
+    def Get_rank(self) -> int:
+        return int(self._comm.Get_rank())
+
+    def Get_size(self) -> int:
+        return int(self._comm.Get_size())
+
+    def Isend(self, buf: Any, dest: int, tag: int = 0) -> Any:
+        return self._comm.Isend(buf, dest=int(dest), tag=int(tag))
+
+    def Irecv(self, buf: Any, source: int, tag: int = 0) -> Any:
+        return self._comm.Irecv(buf, source=int(source), tag=int(tag))
+
+    def Waitall(self, reqs: list[Any]) -> None:
+        if reqs:
+            self._MPI.Request.Waitall(reqs)
+
+    def Barrier(self) -> None:
+        self._comm.Barrier()
+
+    def allreduce_sum(self, value: Any) -> Any:
+        return self._comm.allreduce(value, op=self._MPI.SUM)
+
+    def allreduce_min(self, value: float) -> float:
+        return float(self._comm.allreduce(float(value), op=self._MPI.MIN))
+
+    def allreduce_max(self, value: float) -> float:
+        return float(self._comm.allreduce(float(value), op=self._MPI.MAX))
+
+    def gather(self, value: Any, root: int = 0) -> list[Any] | None:
+        return self._comm.gather(value, root=int(root))
+
+    def bcast(self, value: Any, root: int = 0) -> Any:
+        return self._comm.bcast(value, root=int(root))
+
+
+def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
+    """Detect whether the active MPI runtime supports direct CUDA device-pointer transfers."""
+    if isinstance(cuda_aware, bool):
+        return cuda_aware
+    mode = str(cuda_aware).strip().lower()
+    if mode in ("true", "1", "yes", "on"):
+        return True
+    if mode in ("false", "0", "no", "off"):
+        return False
+    # Parse UCX_TLS tokens first so explicit ^cuda* exclusions always win
+    ucx = os.environ.get("UCX_TLS", "").strip().lower()
+    if ucx:
+        tokens = [t.strip() for t in ucx.split(",") if t.strip()]
+        if any(t.startswith("^cuda") for t in tokens):
+            return False
+        if any(t.startswith("cuda") for t in tokens):
+            return True
+    # Auto-detect common CUDA-aware MPI environments (MPICH/OpenMPI/Cray)
+    if os.environ.get("MPICH_GPU_SUPPORT_ENABLED") == "1":
+        return True
+    return (
+        os.environ.get("OMPI_MCA_opal_cuda_support") == "1"  # noqa: SIM112
+        or os.environ.get("OMPI_MCA_OPAL_CUDA_SUPPORT") == "1"
+    )
+
+
+def _probe_cuda_aware_mpi(comm: Any, dev_id: int) -> bool:
+    """Probe a 1-element CuPy device Isend/Irecv across all ranks with safe host-staging fallback."""
+    import cupy as cp
+
+    rank = int(comm.Get_rank())
+    local_ok = 1
+    err_msg = ""
+    try:
+        with cp.cuda.Device(dev_id):
+            send_buf = cp.ones(1, dtype=np.float64)
+            recv_buf = cp.zeros(1, dtype=np.float64)
+            cp.cuda.get_current_stream().synchronize()
+            req_r = comm.Irecv(recv_buf, source=rank, tag=999)
+            req_s = comm.Isend(send_buf, dest=rank, tag=999)
+            comm.Waitall([req_r, req_s])
+            if float(cp.asnumpy(recv_buf)[0]) != 1.0:
+                local_ok = 0
+                err_msg = "device self-send/recv returned mismatched value"
+    except Exception as exc:
+        local_ok = 0
+        err_msg = str(exc)
+    all_ok = int(comm.allreduce_min(float(local_ok))) == 1
+    if not all_ok and rank == 0:
+        warn(
+            "CUDA-aware MPI probe failed"
+            + (f" ({err_msg})" if err_msg else "")
+            + "; falling back to host-staged GPU halo exchanges."
+        )
+    return all_ok
+
+
+def _detect_local_rank(wcomm: Any) -> int:
+    """Derive node-local MPI rank for multi-node GPU device binding."""
+    for env_var in (
+        "SLURM_LOCALID",
+        "OMPI_COMM_WORLD_LOCAL_RANK",
+        "PMI_LOCAL_RANK",
+        "MV2_COMM_WORLD_LOCAL_RANK",
+    ):
+        val = os.environ.get(env_var)
+        if val is not None:
+            try:
+                return int(val)
+            except ValueError:
+                pass
+    if isinstance(wcomm, _MPI4PyWrapper):
+        shared = None
+        try:
+            shared = wcomm._comm.Split_type(wcomm._MPI.COMM_TYPE_SHARED)
+            return int(shared.Get_rank())
+        except Exception:
+            pass
+        finally:
+            if shared is not None:
+                with contextlib.suppress(Exception):
+                    shared.Free()
+    return int(wcomm.Get_rank())
+
+
+def _wrap_comm(comm: Any | None, *, cuda_aware: str | bool = "auto") -> Any:
+    if comm is None:
+        try:
+            from mpi4py import MPI
+        except ImportError as exc:
+            raise ImportError(
+                "Multi-GPU MPI execution requires 'mpi4py' (install with "
+                "`pip install 'wavesimfem[mpi]'`) or an explicit LocalMPIComm."
+            ) from exc
+        return _MPI4PyWrapper(MPI.COMM_WORLD, cuda_aware=cuda_aware)
+    if isinstance(comm, (LocalMPIComm, _MPI4PyWrapper)):
+        return comm
+    return _MPI4PyWrapper(comm, cuda_aware=cuda_aware)
