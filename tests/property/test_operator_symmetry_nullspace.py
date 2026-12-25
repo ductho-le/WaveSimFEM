@@ -407,7 +407,6 @@ def test_3d_operator_self_adjoint_wrt_mass(
             assert float(np.sum(p1 * ap1)) >= -1e-12 * scale
 
 
-@pytest.mark.ci
 @settings(max_examples=15, derandomize=True, database=None, deadline=None)
 @given(
     degree=st.integers(1, 3),
