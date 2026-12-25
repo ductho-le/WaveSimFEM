@@ -1,0 +1,480 @@
+"""Unit & integration tests for WS7.2 (HPC validation kit) and WS9.2 (offline full-suite runner)."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import runpy
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+HPC_SCRIPT = REPO / "tools" / "hpc_validate.py"
+FULL_SUITE_SCRIPT = REPO / "tools" / "full_suite.py"
+HPC_DIR = REPO / "tools" / "hpc"
+
+_hpc_mod = runpy.run_path(str(HPC_SCRIPT))
+_full_mod = runpy.run_path(str(FULL_SUITE_SCRIPT))
+
+
+def _git_rev(ref: str) -> str:
+    proc = subprocess.run(
+        ["git", "rev-parse", ref],
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _clean_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+# ---------------------------------------------------------------------------
+# WS7.2: HPC validation CLI, parsers, Slurm templates & local-test harness
+# ---------------------------------------------------------------------------
+@pytest.mark.ci
+def test_hpc_cli_parsers_and_git_hashes() -> None:
+    parse_grid = _hpc_mod["parse_grid"]
+    parse_modes = _hpc_mod["parse_modes"]
+    parse_cpu_ranks = _hpc_mod["parse_cpu_ranks"]
+    git_tree_hashes = _hpc_mod["git_tree_hashes"]
+
+    assert parse_grid("auto", 1) == (1, 1)
+    assert parse_grid("auto", 2) == (2, 1)
+    assert parse_grid("auto", 4) == (2, 2)
+    assert parse_grid("auto", 6) == (3, 2)
+    assert parse_grid("auto", 8) == (4, 2)
+    assert parse_grid("2x2", 4) == (2, 2)
+    assert parse_grid("4x2", 8) == (4, 2)
+
+    with pytest.raises(ValueError, match="requires 4 ranks"):
+        parse_grid("2x2", 2)
+    with pytest.raises(ValueError, match="expected 'auto' or 'PXxPZ'"):
+        parse_grid("badgrid", 4)
+
+    assert parse_modes("off,on,auto") == ["off", "on", "auto"]
+    assert parse_modes("auto") == ["auto"]
+    with pytest.raises(ValueError, match="Invalid --modes"):
+        parse_modes("off,bogus")
+
+    assert parse_cpu_ranks("1,2,4,6") == [1, 2, 4, 6]
+    with pytest.raises(ValueError, match="Invalid --cpu-ranks"):
+        parse_cpu_ranks("0,2")
+
+    hashes = git_tree_hashes(REPO)
+    assert hashes["head"] == _git_rev("HEAD")
+    assert hashes["src_tree"] == _git_rev("HEAD:src")
+    assert hashes["tests_tree"] == _git_rev("HEAD:tests")
+
+
+@pytest.mark.ci
+def test_slurm_templates_and_readme_contract() -> None:
+    readme = HPC_DIR / "README.md"
+    assert readme.is_file()
+    readme_text = readme.read_text(encoding="utf-8")
+    for tpl_name in ("run_1n2g.sbatch", "run_2n2g.sbatch", "run_2n4g.sbatch"):
+        assert tpl_name in readme_text
+
+    parser = _hpc_mod["build_parser"]()
+    expected_grids = {
+        "run_1n2g.sbatch": "2x1",
+        "run_2n2g.sbatch": "2x2",
+        "run_2n4g.sbatch": "4x2",
+    }
+
+    for fname, expected_grid in expected_grids.items():
+        fpath = HPC_DIR / fname
+        assert fpath.is_file(), f"Missing Slurm template: {fpath}"
+        raw_bytes = fpath.read_bytes()
+        assert b"\r\n" not in raw_bytes, f"{fname} must use LF line endings for Linux Slurm"
+        text = raw_bytes.decode("utf-8")
+
+        assert text.startswith("#!/bin/bash\n")
+        for placeholder in ("<ACCOUNT>", "<PARTITION>", "<ENV>"):
+            assert placeholder in text, f"{fname} missing placeholder {placeholder}"
+
+        # Walltime must be <= 30 minutes per plan risk register
+        m_time = re.search(r"^#SBATCH\s+--time=(\d{2}):(\d{2}):(\d{2})\s*$", text, re.MULTILINE)
+        assert m_time is not None, f"{fname} missing #SBATCH --time=HH:MM:SS"
+        hh, mm, ss = (int(g) for g in m_time.groups())
+        total_minutes = hh * 60 + mm + ss / 60.0
+        assert 0 < total_minutes <= 30.0, f"{fname} walltime {total_minutes}m exceeds 30m limit"
+
+        # Collapse line continuations and parse every tools/hpc_validate.py invocation
+        collapsed = text.replace("\\\n", " ")
+        invocations = re.findall(r"python\s+tools/hpc_validate\.py([^\n]+)", collapsed)
+        assert invocations, f"{fname} does not invoke tools/hpc_validate.py"
+
+        found_expected_grid = False
+        for raw_args in invocations:
+            concrete = raw_args.replace("${r}", "2")
+            argv = shlex.split(concrete)
+            parsed = parser.parse_args(argv)
+            if parsed.gpu_grid == expected_grid:
+                found_expected_grid = True
+        assert found_expected_grid, f"{fname} missing expected --gpu-grid {expected_grid}"
+
+
+def test_hpc_validate_local_test_end_to_end(tmp_path: Path) -> None:
+    report_path = tmp_path / "hpc_local_report.json"
+    cmd = [
+        sys.executable,
+        str(HPC_SCRIPT),
+        "--local-test",
+        "--modes",
+        "off,auto",
+        "--cpu-ranks",
+        "1,2,4,6",
+        "--device",
+        "cpu",
+        "--abort-timeout",
+        "60",
+        "--out",
+        str(report_path),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=REPO, env=_clean_env(), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert report_path.is_file()
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 1
+    assert report["report_kind"] == "hpc_validate"
+    assert report["git_commit"] == _git_rev("HEAD")
+    assert report["git_src_tree"] == _git_rev("HEAD:src")
+    assert report["git_tests_tree"] == _git_rev("HEAD:tests")
+    assert report["passed"] is True
+
+    checks = report["checks"]
+    for name in (
+        "parity",
+        "cpu_rank_sweep",
+        "device_binding",
+        "ucx_host_staging",
+        "scaling",
+        "memory_onp_and_publish",
+        "clean_abort",
+    ):
+        assert checks[name]["passed"] is True, f"Check {name!r} failed: {checks[name]}"
+
+    # Parity cases: FP64 <= 1e-12 and FP32 <= 1e-5
+    parity_cases = {c["case"]: c for c in checks["parity"]["cases"]}
+    for expected_case in (
+        "q2_rk4_nonperiodic_fp64",
+        "q2_rk4_periodic_fp64",
+        "q3_rk4_nonperiodic_fp64",
+        "q2_rkl2_nonperiodic_fp64",
+        "q2_rk4_nonperiodic_fp32",
+    ):
+        assert expected_case in parity_cases
+        assert parity_cases[expected_case]["rel_linf"] <= parity_cases[expected_case]["tolerance"]
+
+    # CPU rank sweep: 1, 2, 4, 6 ranks
+    sweep_ranks = [c["ranks"] for c in checks["cpu_rank_sweep"]["cases"]]
+    assert sweep_ranks == [1, 2, 4, 6]
+    assert all(c["rel_linf"] <= 1e-12 for c in checks["cpu_rank_sweep"]["cases"])
+
+    # UCX host-staging fallback
+    ucx = checks["ucx_host_staging"]
+    assert ucx["ucx_tls"] == "rc,sm,^cuda"
+    assert ucx["resolved_cuda_aware"] is False
+    assert ucx["runtime_cuda_aware"] is False
+    assert ucx["rel_linf"] <= 1e-12
+
+    # O(N/P) local DOFs & rank-0 archive publishing
+    mem = checks["memory_onp_and_publish"]
+    assert mem["max_local_to_global_dof_ratio"] < 0.85
+    assert mem["rank0_meta_publish_ok"] is True
+
+    # Bounded-timeout clean abort
+    abort = checks["clean_abort"]
+    assert abort["returncode"] != 0
+    assert abort["elapsed_s"] <= 60.0
+
+
+# ---------------------------------------------------------------------------
+# WS9.2: Offline full-suite runner gates (G6, G8, G14, G15)
+# ---------------------------------------------------------------------------
+@pytest.mark.ci
+def test_compare_benchmarks_g8_regression_gate() -> None:
+    compare_benchmarks = _full_mod["compare_benchmarks"]
+
+    baseline: dict[str, Any] = {
+        "environment": {"gpu": {"available": True}},
+        "benchmarks": [
+            {
+                "key": "struct_3d_q4_cpu_fp64",
+                "device": "cpu",
+                "ms_per_step": 10.0,
+                "setup_s": 0.20,
+                "ram_delta_mb": 4.0,
+                "peak_vram_mb": 0.0,
+                "preflight_mem_est_mb": 4.0,
+            },
+            {
+                "key": "struct_3d_q4_gpu_fp64",
+                "device": "cuda:0",
+                "ms_per_step": 2.0,
+                "setup_s": 0.15,
+                "ram_delta_mb": 2.0,
+                "peak_vram_mb": 22.0,
+                "preflight_mem_est_mb": 20.0,
+            },
+            {
+                "key": "setup_coloring_uhex_3d_q3",
+                "device": "cpu",
+                "ms_per_step": None,
+                "setup_s": 0.50,
+                "ram_delta_mb": 1.0,
+                "peak_vram_mb": 0.0,
+                "preflight_mem_est_mb": None,
+            },
+            {
+                "key": "setup_tiny_fast",
+                "device": "cpu",
+                "ms_per_step": None,
+                "setup_s": 0.002,
+                "ram_delta_mb": 0.1,
+                "peak_vram_mb": 0.0,
+                "preflight_mem_est_mb": None,
+            },
+        ],
+    }
+
+    # Within 5% tolerance (+4.5%) and speedup (-15%) passes; sub-10ms noise ignored
+    ok_cur = json.loads(json.dumps(baseline))
+    ok_cur["benchmarks"][0]["ms_per_step"] = 10.45  # +4.5%
+    ok_cur["benchmarks"][1]["ms_per_step"] = 1.70  # -15.0%
+    ok_cur["benchmarks"][2]["setup_s"] = 0.52  # +4.0%
+    ok_cur["benchmarks"][3]["setup_s"] = 0.004  # below 10ms noise floor
+    res_ok = compare_benchmarks(baseline, ok_cur, max_regression_pct=5.0)
+    assert res_ok["passed"] is True
+    assert res_ok["regressions"] == []
+    assert res_ok["compared_count"] == 4
+    assert len(res_ok["memory_audit"]) == 2
+
+    # Simulated >5% solver regression (+5.5%) must fail and name the benchmark
+    reg_cur = json.loads(json.dumps(baseline))
+    reg_cur["benchmarks"][0]["ms_per_step"] = 10.55  # +5.5%
+    res_reg = compare_benchmarks(baseline, reg_cur, max_regression_pct=5.0)
+    assert res_reg["passed"] is False
+    assert res_reg["regression_count"] == 1
+    assert res_reg["regressions"][0]["key"] == "struct_3d_q4_cpu_fp64"
+    assert res_reg["regressions"][0]["metric"] == "ms_per_step"
+    assert res_reg["regressions"][0]["delta_pct"] == pytest.approx(5.5, abs=1e-3)
+
+    # Simulated >5% setup-only regression (+12%) must fail
+    setup_reg = json.loads(json.dumps(baseline))
+    setup_reg["benchmarks"][2]["setup_s"] = 0.56  # +12%
+    res_setup = compare_benchmarks(baseline, setup_reg, max_regression_pct=5.0)
+    assert res_setup["passed"] is False
+    assert [r["key"] for r in res_setup["regressions"]] == ["setup_coloring_uhex_3d_q3"]
+
+    # CPU-only host omitting GPU benchmarks passes and records skipped_no_gpu
+    cpu_only = {
+        "environment": {"gpu": {"available": False}},
+        "benchmarks": [b for b in baseline["benchmarks"] if b["device"] == "cpu"],
+    }
+    res_cpu = compare_benchmarks(baseline, cpu_only, max_regression_pct=5.0)
+    assert res_cpu["passed"] is True
+    assert res_cpu["skipped_no_gpu"] == ["struct_3d_q4_gpu_fp64"]
+    assert res_cpu["missing_in_current"] == []
+
+
+@pytest.mark.ci
+def test_evaluate_coverage_g6_gate(tmp_path: Path) -> None:
+    evaluate_coverage = _full_mod["evaluate_coverage"]
+
+    def _write_cov(name: str, stmts: int, cov: int, branches: int, cov_br: int) -> Path:
+        p = tmp_path / name
+        payload = {
+            "totals": {
+                "num_statements": stmts,
+                "covered_lines": cov,
+                "num_branches": branches,
+                "covered_branches": cov_br,
+                "percent_covered": 100.0 * (cov + cov_br) / max(1, stmts + branches),
+            },
+            "files": {
+                "src/wavesimfem/example.py": {
+                    "summary": {
+                        "num_statements": stmts,
+                        "covered_lines": cov,
+                        "num_branches": branches,
+                        "covered_branches": cov_br,
+                    }
+                }
+            },
+        }
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    ok_p = _write_cov("ok.json", 1000, 920, 400, 330)  # 92% line, 82.5% branch
+    r_ok = evaluate_coverage(ok_p, min_line_cov=90.0, min_branch_cov=80.0)
+    assert r_ok["passed"] is True
+    assert r_ok["line_pct"] == 92.0
+    assert r_ok["branch_pct"] == 82.5
+
+    low_line = _write_cov("low_line.json", 1000, 895, 400, 340)  # 89.5% line
+    r_line = evaluate_coverage(low_line, min_line_cov=90.0, min_branch_cov=80.0)
+    assert r_line["passed"] is False
+    assert any("line coverage" in f for f in r_line["failures"])
+
+    low_br = _write_cov("low_br.json", 1000, 950, 400, 316)  # 79.0% branch
+    r_br = evaluate_coverage(low_br, min_line_cov=90.0, min_branch_cov=80.0)
+    assert r_br["passed"] is False
+    assert any("branch coverage" in f for f in r_br["failures"])
+
+    r_unenforced = evaluate_coverage(
+        low_br, min_line_cov=90.0, min_branch_cov=80.0, enforce_gate=False
+    )
+    assert r_unenforced["gate_met"] is False
+    assert r_unenforced["passed"] is True
+
+
+@pytest.mark.ci
+def test_docs_check_and_extra_envs(tmp_path: Path) -> None:
+    run_docs_check = _full_mod["run_docs_check"]
+    parse_extra_env = _full_mod["parse_extra_env"]
+    run_extra_envs = _full_mod["run_extra_envs"]
+
+    docs_ok = run_docs_check(REPO, quick=True)
+    assert docs_ok["passed"] is True
+    assert docs_ok["cells_checked"] >= 4
+    assert docs_ok["readme_yaml_blocks"] >= 1
+
+    # Broken notebook syntax must fail
+    bad_nb_dir = tmp_path / "notebooks"
+    bad_nb_dir.mkdir()
+    (bad_nb_dir / "quickstart.ipynb").write_text(
+        json.dumps({"cells": [{"cell_type": "code", "source": ["def broken(:\n"]}]}),
+        encoding="utf-8",
+    )
+    docs_bad = run_docs_check(tmp_path, quick=True)
+    assert docs_bad["passed"] is False
+    assert "SyntaxError" in docs_bad["error"]
+
+    # Missing notebook must fail
+    docs_missing = run_docs_check(tmp_path / "missing_repo", quick=True)
+    assert docs_missing["passed"] is False
+
+    # Extra env parsing & execution
+    with pytest.raises(ValueError, match="expected NAME=CMD"):
+        parse_extra_env("no_equals_sign")
+    with pytest.raises(ValueError, match="non-empty"):
+        parse_extra_env("name=")
+
+    ex_ok = run_extra_envs([f'py_ver="{sys.executable}" -V'], cwd=REPO)
+    assert ex_ok["passed"] is True
+    assert ex_ok["runs"][0]["returncode"] == 0
+
+    ex_fail = run_extra_envs([f'py_fail="{sys.executable}" -c "import sys; sys.exit(3)"'], cwd=REPO)
+    assert ex_fail["passed"] is False
+    assert ex_fail["runs"][0]["returncode"] == 3
+
+
+@pytest.mark.ci
+def test_full_suite_failing_extra_env_flips_overall_passed(tmp_path: Path) -> None:
+    report_path = tmp_path / "fail_extra.json"
+    cmd = [
+        sys.executable,
+        str(FULL_SUITE_SCRIPT),
+        "--quick-selftest",
+        "--skip-coverage",
+        "--skip-benchmarks",
+        "--skip-docs",
+        "--pytest-args",
+        "tests/unit/test_release_checks.py -k test_release_reads_version -q",
+        "--extra-env",
+        f'broken_env="{sys.executable}" -c "import sys; sys.exit(2)"',
+        "--out",
+        str(report_path),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=REPO, env=_clean_env(), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 1
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["pytest"]["passed"] is True
+    assert report["extra_envs"]["passed"] is False
+    assert report["passed"] is False
+
+
+def test_full_suite_quick_selftest_end_to_end(tmp_path: Path) -> None:
+    pytest.importorskip("pytest_cov")
+    report_path = tmp_path / "full_suite_selftest.json"
+    repo_cov_before = (REPO / ".coverage").exists()
+    cmd = [
+        sys.executable,
+        str(FULL_SUITE_SCRIPT),
+        "--quick-selftest",
+        "--extra-env",
+        f'py_smoke="{sys.executable}" -V',
+        "--out",
+        str(report_path),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=REPO, env=_clean_env(), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert report_path.is_file()
+    if not repo_cov_before:
+        assert not (REPO / ".coverage").exists(), "full_suite.py must not leave .coverage in repo"
+
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["schema_version"] == 1
+    assert report["report_kind"] == "full_suite"
+    assert report["quick_selftest"] is True
+    assert report["git_commit"] == _git_rev("HEAD")
+    assert report["git_src_tree"] == _git_rev("HEAD:src")
+    assert report["git_tests_tree"] == _git_rev("HEAD:tests")
+    assert report["passed"] is True
+    assert report["pytest"]["passed"] is True
+    assert report["pytest"]["tests"] >= 1
+    assert report["coverage"]["passed"] is True
+    assert report["coverage"]["num_statements"] > 0
+    assert report["coverage"]["line_pct"] > 0.0
+    assert report["benchmarks"]["passed"] is True
+    assert report["benchmarks"]["compared_count"] >= 30
+    assert report["docs"]["passed"] is True
+    assert report["extra_envs"]["passed"] is True
+
+
+def test_full_suite_coverage_gate_failure_flips_passed(tmp_path: Path) -> None:
+    pytest.importorskip("pytest_cov")
+    report_path = tmp_path / "cov_fail.json"
+    cmd = [
+        sys.executable,
+        str(FULL_SUITE_SCRIPT),
+        "--pytest-args",
+        "tests/unit/test_units_sources.py -q",
+        "--skip-benchmarks",
+        "--skip-docs",
+        "--min-line-cov",
+        "99.9",
+        "--min-branch-cov",
+        "99.9",
+        "--out",
+        str(report_path),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=REPO, env=_clean_env(), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 1
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["pytest"]["passed"] is True
+    assert report["coverage"]["gate_enforced"] is True
+    assert report["coverage"]["passed"] is False
+    assert report["passed"] is False
