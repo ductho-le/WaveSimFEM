@@ -1,0 +1,4 @@
+*.sbatch text eol=lf
+*.sh text eol=lf
+*.msh text eol=lf
+*.npz binary
