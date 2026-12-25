@@ -535,19 +535,7 @@ def test_unstructured_3d_hex8_hex27_csr_voigt21_all_components_fd(degree: int, d
         pytest.param("quad9", marks=pytest.mark.skipif(not HAS_GMSH, reason="gmsh required")),
         "quad9_mr",
         pytest.param("tet4", marks=pytest.mark.skipif(not HAS_GMSH, reason="gmsh required")),
-        pytest.param(
-            "tet15",
-            marks=[
-                pytest.mark.skipif(not HAS_GMSH, reason="gmsh required"),
-                pytest.mark.xfail(
-                    strict=True,
-                    reason=(
-                        "WS4-24: _CupyBackend.spmv calls non-deterministic cuSPARSE "
-                        "CUSPARSE_CSRMV_ALG1 on wide-row Tet15 CSR (solvers_gpu.py:80-81)"
-                    ),
-                ),
-            ],
-        ),
+        pytest.param("tet15", marks=pytest.mark.skipif(not HAS_GMSH, reason="gmsh required")),
         "hex8",
         "hex27",
     ],

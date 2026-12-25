@@ -125,6 +125,7 @@ class _CupyBackend(_NumpyLikeBackend):
             "out = -r * inv_mass",
             f"wavesim_force_balance_zero_{c_type}",
         )
+        self._det_spmv_kernel: Any = None
 
     def context(self) -> contextlib.AbstractContextManager[Any]:
         return self.xp.cuda.Device(self.device_id)
@@ -137,6 +138,77 @@ class _CupyBackend(_NumpyLikeBackend):
 
     def to_host(self, array: Any) -> np.ndarray:
         return self.xp.asnumpy(array)
+
+    def _get_det_spmv_kernel(self) -> Any:
+        """Compile and cache the deterministic 8-lane sub-warp CSR SpMV RawKernel."""
+        if self._det_spmv_kernel is not None:
+            return self._det_spmv_kernel
+        raw_kernel = getattr(self.xp, "RawKernel", None)
+        if raw_kernel is None:
+            return None
+        t = "float" if self.dtype == np.dtype(np.float32) else "double"
+        suf = "f32" if t == "float" else "f64"
+        self._det_spmv_kernel = raw_kernel(
+            f"""
+            extern "C" __global__ void wavesim_det_csr_spmv_{suf}(
+                const int* __restrict__ indptr,
+                const int* __restrict__ indices,
+                const {t}* __restrict__ data,
+                const {t}* __restrict__ x,
+                {t}* __restrict__ y,
+                int n_rows
+            ) {{
+                int row = (blockIdx.x << 5) + (threadIdx.x >> 3);
+                int lane = threadIdx.x & 7;
+                if (row >= n_rows) return;
+                int r0 = indptr[row];
+                int r1 = indptr[row + 1];
+                {t} sum = ({t})0.0;
+                for (int k = r0 + lane; k < r1; k += 8) {{
+                    sum += data[k] * x[indices[k]];
+                }}
+                unsigned submask = 0xFFu << (threadIdx.x & 24);
+                sum += __shfl_down_sync(submask, sum, 4, 8);
+                sum += __shfl_down_sync(submask, sum, 2, 8);
+                sum += __shfl_down_sync(submask, sum, 1, 8);
+                if (lane == 0) {{
+                    y[row] = sum;
+                }}
+            }}
+            """,
+            f"wavesim_det_csr_spmv_{suf}",
+        )
+        return self._det_spmv_kernel
+
+    def spmv(self, matrix: Any, vector: Any) -> Any:
+        """Deterministic sub-warp CSR SpMV (zero atomics, bit-identical across runs)."""
+        kernel = self._get_det_spmv_kernel()
+        if (
+            kernel is not None
+            and getattr(matrix, "format", None) == "csr"
+            and getattr(vector, "ndim", 0) == 1
+            and matrix.dtype == self.dtype
+            and matrix.indptr.dtype == np.int32
+            and matrix.indices.dtype == np.int32
+        ):
+            n_rows, n_cols = matrix.shape
+            if vector.shape[0] != n_cols:
+                raise ValueError(
+                    f"Dimension mismatch in CSR spmv: matrix {matrix.shape} vs vector {vector.shape}"
+                )
+            if n_rows == 0:
+                return self.xp.empty(0, dtype=self.dtype)
+            if matrix.nnz == 0:
+                return self.xp.zeros(n_rows, dtype=self.dtype)
+            x = self.xp.ascontiguousarray(vector, dtype=self.dtype)
+            out = self.xp.empty(n_rows, dtype=self.dtype)
+            kernel(
+                ((n_rows + 31) // 32,),
+                (256,),
+                (matrix.indptr, matrix.indices, matrix.data, x, out, np.int32(n_rows)),
+            )
+            return out
+        return matrix @ vector
 
     def axpy(self, out: Any, x: Any, a: float, y: Any) -> None:
         self._axpy_kernel(x, self.dtype.type(a), y, out)
