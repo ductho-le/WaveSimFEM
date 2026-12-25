@@ -892,10 +892,10 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
             "mesh": {
                 "source": "parametric_defect",
                 "element_type": "tet",
-                "degree": 1,
-                "lumping": "row_sum",
-                "mesh_size": 0.0035,
-                "defect_mesh_size": 0.0010,
+                "degree": 2,
+                "lumping": "cjt",
+                "mesh_size": 0.0060,
+                "defect_mesh_size": 0.0020,
             },
             "structure": {
                 "mode": "custom_mesh",
@@ -904,8 +904,8 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
                     "length": L,
                     "thickness": H,
                     "width": W,
-                    "h_mesh": 0.0035,
-                    "h_defect": 0.0010,
+                    "h_mesh": 0.0060,
+                    "h_defect": 0.0020,
                 },
                 "regions": [
                     {
@@ -960,7 +960,7 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
         }
     )
     model = build_problem(cfg)
-    assert model.mesh.cell_type == "tet4"
+    assert model.mesh.cell_type == "tet15"
     # Verify Plugin(Crack) created duplicated interior nodes at y = cy inside r < r_crack
     crack_nodes = model.mesh.nodes[np.abs(model.mesh.nodes[:, 1] - cy) < 1e-6]
     r_cn = np.hypot(crack_nodes[:, 0] - cx, crack_nodes[:, 2] - cz)
