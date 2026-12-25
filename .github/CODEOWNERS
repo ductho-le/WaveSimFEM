@@ -1,0 +1,16 @@
+# Default repository owner for code review
+* @ductho-le
+
+# Core package, numerics, and GPU/MPI engines
+/src/wavesimfem/ @ductho-le
+
+# Verification, goldens, compatibility fixtures, and release tooling
+/tests/ @ductho-le
+/tools/ @ductho-le
+/benchmarks/ @ductho-le
+
+# Public API contract, documentation, configs, and CI/CD
+/docs/ @ductho-le
+/configs/ @ductho-le
+/.github/ @ductho-le
+/pyproject.toml @ductho-le
