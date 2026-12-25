@@ -1104,6 +1104,11 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             )
         cfg["spatial_profile"] = profile
         if profile == "piston":
+            if kind == "acoustic_volume":
+                raise ValueError(
+                    "spatial_profile='piston' is a 2D face profile and does not apply to "
+                    "source_kind='acoustic_volume'; use 'gaussian', 'line_z', or 'uniform'"
+                )
             if cfg.get("piston_radius") is None:
                 raise ValueError("spatial_profile='piston' requires excitation.piston_radius > 0")
             _float(cfg, "piston_radius", positive=True)
@@ -1363,11 +1368,24 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             ]
 
         if kind == "traction":
-            if not touching(fluid=False):
+            eligible = touching(fluid=False)
+            if not eligible:
                 raise ValueError(
                     "A traction source must act on a solid or explicitly regularized_elastic "
                     "region; choose an acoustic source_kind for fluid"
                 )
+            if (
+                dim == 3
+                and source_face in ("left", "right", "back", "front")
+                and cfg.get("source_y") is not None
+            ):
+                y_lo = min(r["y_bot"] for r in eligible)
+                y_hi = max(r["y_top"] for r in eligible)
+                if not (y_lo - tol <= source_y <= y_hi + tol):
+                    raise ValueError(
+                        f"source_y={source_y:g} m lies outside eligible lateral region range "
+                        f"[{y_lo:g}, {y_hi:g}] m"
+                    )
             if dim == 3 and source_face != "interface" and resolved_solid is not None:
                 sb = resolved_solid[source_face]
                 if sb == "periodic":
@@ -1409,6 +1427,18 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             eligible = touching(fluid=True)
             if not eligible:
                 raise ValueError("Acoustic boundary source does not touch an acoustic fluid")
+            if (
+                dim == 3
+                and source_face in ("left", "right", "back", "front")
+                and cfg.get("source_y") is not None
+            ):
+                y_lo = min(r["y_bot"] for r in eligible)
+                y_hi = max(r["y_top"] for r in eligible)
+                if not (y_lo - tol <= source_y <= y_hi + tol):
+                    raise ValueError(
+                        f"source_y={source_y:g} m lies outside eligible lateral region range "
+                        f"[{y_lo:g}, {y_hi:g}] m"
+                    )
             if resolved[source_face] != "rigid":
                 raise ValueError(
                     "A driven pressure face must not also specify pressure_release, radiation, or periodic"

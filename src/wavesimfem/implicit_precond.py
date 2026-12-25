@@ -159,10 +159,25 @@ def _coupled_block_tols(
     x_s_norm: float,
     x_p_norm: float,
     rtol: float,
+    *,
+    mat_norm: float | None = None,
 ) -> tuple[float, float]:
-    """Block-balanced tolerances scaled to each block's RHS/solution and clamped above float64 roundoff."""
-    eff_rtol = max(float(rtol), 100.0 * float(np.finfo(np.float64).eps))
-    return eff_rtol * max(b_s_norm, x_s_norm), eff_rtol * max(b_p_norm, x_p_norm)
+    """Block-balanced tolerances scaled to each block's RHS/solution and clamped above float64 roundoff.
+
+    When ``mat_norm`` is given, each block tolerance is additionally floored by the
+    IEEE-754 float64 residual roundoff scale ``100 * eps * max(||b||, mat_norm * ||x||)``.
+    """
+    eps_floor = 100.0 * float(np.finfo(np.float64).eps)
+    eff_rtol = max(float(rtol), eps_floor)
+    tol_s = eff_rtol * max(b_s_norm, x_s_norm)
+    tol_p = eff_rtol * max(b_p_norm, x_p_norm)
+    if mat_norm is not None:
+        b_tot = math.hypot(b_s_norm, b_p_norm)
+        x_tot = math.hypot(x_s_norm, x_p_norm)
+        res_floor = eps_floor * max(b_tot, max(float(mat_norm), 0.0) * x_tot)
+        tol_s = max(tol_s, res_floor)
+        tol_p = max(tol_p, res_floor)
+    return tol_s, tol_p
 
 
 # ---------------------------------------------------------------------------
@@ -242,7 +257,7 @@ def preconditioned_cg(
             continue
         z = precond(r) if precond is not None else r
         rz_new = float(xp.dot(r, z))
-        if not math.isfinite(rz_new) or abs(rz) <= 1e-300:
+        if not math.isfinite(rz_new) or rz_new <= 0.0 or abs(rz) <= 1e-300:
             r_true = float(xp.linalg.norm(b - matvec(x)))
             rel = r_true / b_norm if math.isfinite(r_true) else float("nan")
             return x, it, rel, bool(math.isfinite(r_true) and r_true <= tol_abs)
@@ -265,6 +280,7 @@ def preconditioned_minres(
     maxiter: int = 1000,
     xp: Any = np,
     split_idx: int = 0,
+    mat_norm: float = 1.0,
 ) -> tuple[Any, int, float, bool]:
     """Warm-started Paige-Saunders Preconditioned MINRES on NumPy or CuPy arrays.
 
@@ -283,25 +299,30 @@ def preconditioned_minres(
     b_s_norm = float(xp.linalg.norm(b[:split_idx])) if split_idx > 0 else 0.0
     b_p_norm = float(xp.linalg.norm(b[split_idx:])) if split_idx > 0 else 0.0
 
-    def _is_converged(r_vec: Any, x_vec: Any) -> tuple[bool, float]:
+    def _is_converged(
+        r_vec: Any, x_vec: Any, *, allow_roundoff_floor: bool = False
+    ) -> tuple[bool, float, bool]:
         r_tot = float(xp.linalg.norm(r_vec))
         if not math.isfinite(r_tot) or r_tot > tol_abs:
-            return False, r_tot
+            return False, r_tot, False
         if split_idx > 0:
             r_s = float(xp.linalg.norm(r_vec[:split_idx]))
             r_p = float(xp.linalg.norm(r_vec[split_idx:]))
             if not (math.isfinite(r_s) and math.isfinite(r_p)):
-                return False, float("nan")
-            tol_s, tol_p = _coupled_block_tols(
-                b_s_norm,
-                b_p_norm,
-                float(xp.linalg.norm(x_vec[:split_idx])),
-                float(xp.linalg.norm(x_vec[split_idx:])),
-                float(rtol),
+                return False, float("nan"), False
+            x_s_n = float(xp.linalg.norm(x_vec[:split_idx]))
+            x_p_n = float(xp.linalg.norm(x_vec[split_idx:]))
+            tol_s, tol_p = _coupled_block_tols(b_s_norm, b_p_norm, x_s_n, x_p_n, float(rtol))
+            if r_s <= tol_s and r_p <= tol_p:
+                return True, r_tot, True
+            tol_s_fl, tol_p_fl = _coupled_block_tols(
+                b_s_norm, b_p_norm, x_s_n, x_p_n, float(rtol), mat_norm=mat_norm
             )
-            if r_s > tol_s or r_p > tol_p:
-                return False, r_tot
-        return True, r_tot
+            floor_ok = bool(r_s <= tol_s_fl and r_p <= tol_p_fl)
+            if allow_roundoff_floor and floor_ok:
+                return True, r_tot, True
+            return False, r_tot, floor_ok
+        return True, r_tot, True
 
     if x0 is not None:
         x = x0.copy()
@@ -314,7 +335,7 @@ def preconditioned_minres(
         x = xp.zeros_like(b)
         r1 = b.copy()
 
-    done0, r1_norm = _is_converged(r1, x)
+    done0, r1_norm, _ = _is_converged(r1, x)
     if done0:
         return x, 0, r1_norm / b_norm, True
 
@@ -336,6 +357,8 @@ def preconditioned_minres(
     sn = 0.0
     w = xp.zeros_like(b)
     w2 = xp.zeros_like(b)
+    prev_floor_r: float | None = None
+    floor_stall = 0
 
     for it in range(1, maxiter + 1):
         s = 1.0 / beta
@@ -354,7 +377,7 @@ def preconditioned_minres(
         beta_sq = float(xp.dot(r2, y))
         if not math.isfinite(beta_sq):
             r_true = b - matvec(x)
-            _, true_r = _is_converged(r_true, x)
+            _, true_r, _ = _is_converged(r_true, x)
             rel = true_r / b_norm if math.isfinite(true_r) else float("nan")
             return x, it, rel, False
         if beta_sq < 0.0:
@@ -362,7 +385,7 @@ def preconditioned_minres(
                 beta_sq = 0.0
             else:
                 r_true = b - matvec(x)
-                _, true_r = _is_converged(r_true, x)
+                _, true_r, _ = _is_converged(r_true, x)
                 rel = true_r / b_norm if math.isfinite(true_r) else float("nan")
                 return x, it, rel, False
         beta = math.sqrt(beta_sq)
@@ -388,13 +411,24 @@ def preconditioned_minres(
         # Check true Euclidean (and block-balanced) residual when close, or every 10 iters
         if phibar * phi_to_euclid <= tol_abs * 5.0 or it % 10 == 0 or beta == 0.0:
             r_true = b - matvec(x)
-            done, true_r = _is_converged(r_true, x)
+            done, true_r, floor_ok = _is_converged(r_true, x, allow_roundoff_floor=(beta == 0.0))
+            if not done and floor_ok:
+                if prev_floor_r is not None and true_r >= 0.9 * prev_floor_r:
+                    floor_stall += 1
+                    if floor_stall >= 2:
+                        done = True
+                else:
+                    floor_stall = 0
+                prev_floor_r = true_r
+            else:
+                prev_floor_r = None
+                floor_stall = 0
             if done or beta == 0.0:
                 rel = true_r / b_norm if math.isfinite(true_r) else float("nan")
                 return x, it, rel, bool(done)
 
     r_true = b - matvec(x)
-    done, true_r = _is_converged(r_true, x)
+    done, true_r, _ = _is_converged(r_true, x, allow_roundoff_floor=(floor_stall >= 1))
     rel = true_r / b_norm if math.isfinite(true_r) else float("nan")
     return x, maxiter, rel, bool(done)
 
@@ -518,6 +552,19 @@ class AdaptiveImplicitLinearSolver:
         self._escalated = False
         self._allow_escalation = False
         self._force_minres = req_solver == "minres"
+        self._coupled_mat_norm = (
+            max(
+                float(spla.norm(self._As, np.inf)),
+                float(spla.norm(self._Ap, np.inf)),
+                float(spla.norm(self._C, np.inf)),
+                1.0,
+            )
+            if self.is_coupled
+            and self._As is not None
+            and self._Ap is not None
+            and self._C is not None
+            else 1.0
+        )
         self._mode = "direct"
         self.description = ""
         self._solve_impl: Callable[[np.ndarray], np.ndarray]
@@ -641,6 +688,7 @@ class AdaptiveImplicitLinearSolver:
                     maxiter=500,
                     xp=np,
                     split_idx=ns,
+                    mat_norm=self._coupled_mat_norm,
                 )
                 return self._post_krylov_check(b, sol, iters, rel, converged)
 
@@ -744,6 +792,7 @@ class AdaptiveImplicitLinearSolver:
                         maxiter=500,
                         xp=cp,
                         split_idx=ns,
+                        mat_norm=self._coupled_mat_norm,
                     )
                     if (
                         self._allow_escalation
@@ -1029,18 +1078,27 @@ class AdaptiveImplicitLinearSolver:
                 )
             if self.is_coupled:
                 r = b - A_op.matvec(sol)
+                b_s_n = float(np.linalg.norm(b[:ns]))
+                b_p_n = float(np.linalg.norm(b[ns:]))
+                x_s_n = float(np.linalg.norm(sol[:ns]))
+                x_p_n = float(np.linalg.norm(sol[ns:]))
                 tol_s, tol_p = _coupled_block_tols(
-                    float(np.linalg.norm(b[:ns])),
-                    float(np.linalg.norm(b[ns:])),
-                    float(np.linalg.norm(sol[:ns])),
-                    float(np.linalg.norm(sol[ns:])),
+                    b_s_n,
+                    b_p_n,
+                    x_s_n,
+                    x_p_n,
                     self.tol,
+                    mat_norm=self._coupled_mat_norm,
                 )
                 r_s = float(np.linalg.norm(r[:ns]))
                 r_p = float(np.linalg.norm(r[ns:]))
-                eps_floor_rel = 100.0 * float(np.finfo(np.float64).eps)
-                if (r_s > tol_s or r_p > tol_p) and max(r_s, r_p) > eps_floor_rel * b_norm:
-                    rtol_ref = max(0.5 * min(tol_s, tol_p) / b_norm, eps_floor_rel)
+                if r_s > tol_s or r_p > tol_p:
+                    eps_floor_rel = 100.0 * float(np.finfo(np.float64).eps)
+                    x_tot = math.hypot(x_s_n, x_p_n)
+                    floor_rel = eps_floor_rel * max(
+                        1.0, self._coupled_mat_norm * x_tot / max(b_norm, 1e-300)
+                    )
+                    rtol_ref = max(0.5 * min(tol_s, tol_p) / b_norm, floor_rel)
                     sol, info = spla.gmres(
                         A_op,
                         b,
@@ -1108,6 +1166,7 @@ class AdaptiveImplicitLinearSolver:
                     maxiter=500,
                     xp=np,
                     split_idx=ns,
+                    mat_norm=self._coupled_mat_norm,
                 )
                 self._x_prev_host = sol
                 return self._record_finish(b, sol, iters, rel, converged)

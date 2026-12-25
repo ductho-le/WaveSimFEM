@@ -57,7 +57,7 @@ from wavesimfem.numerics import (
     rkl2_stage_count,
     strang_split_dt_limit,
 )
-from wavesimfem.reporting import log
+from wavesimfem.reporting import log, warn
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
 from wavesimfem.unstructured_ops import UnstructuredLayout
@@ -79,6 +79,8 @@ __all__ = [
     "solve_unstructured_hex_3d",
     "unstructured_hex3d_bounds",
 ]
+
+_MAX_GRAPH_NODES = 32768
 
 # ---------------------------------------------------------------------------
 # Machine-verified Gmsh 4.15.2 <-> 3D/2D Tensor-Product Node Permutations
@@ -4085,6 +4087,38 @@ class UnstructuredHexCUDAExecutor3D:
                     else None
                 )
 
+    def _capture_graph(self, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:
+        """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
+        if est_nodes > _MAX_GRAPH_NODES:
+            warn(
+                f"Skipping 3D uhex CUDA Graph capture ({est_nodes} nodes > {_MAX_GRAPH_NODES}); "
+                "using direct kernel launches."
+            )
+            self.used_cuda_graphs = False
+            return None
+        cap_stream = cp.cuda.Stream(non_blocking=True)
+        capturing = False
+        try:
+            cp.cuda.get_current_stream().synchronize()
+            with cap_stream:
+                cap_stream.begin_capture()
+                capturing = True
+                emit_fn()
+                graph = cap_stream.end_capture()
+                capturing = False
+            self.used_cuda_graphs = True
+            return graph
+        except Exception as exc:
+            if capturing:
+                with contextlib.suppress(Exception):
+                    cap_stream.end_capture()
+            warn(
+                f"3D uhex CUDA Graph capture unavailable ({exc}); "
+                "falling back to direct kernel launches."
+            )
+            self.used_cuda_graphs = False
+            return None
+
     def _launch_solid_colors(
         self,
         u1: Any,
@@ -4886,24 +4920,31 @@ class UnstructuredHexCUDAExecutor3D:
                 and (vtk_writer is None or save_every_use % stride == 0)
             )
             if can_graph:
-                cap_stream = cp.cuda.Stream(non_blocking=True)
-                try:
-                    cp.cuda.get_current_stream().synchronize()
-                    with cap_stream:
-                        cap_stream.begin_capture()
-                        for off_s in range(stride):
-                            _emit_step(off_s)
-                        _emit_sample()
-                        self._k_bump(
-                            (1,),
-                            (1,),
-                            (d_step, np.int32(stride), d_row, np.int32(1), d_sidx, np.int32(1)),
-                        )
-                        stride_graph = cap_stream.end_capture()
-                    self.used_cuda_graphs = True
-                except Exception:
-                    stride_graph = None
-                    self.used_cuda_graphs = False
+                n_s_col = sum(1 for d_c in self._d_s_colors if int(d_c.size) > 0) if ns > 0 else 0
+                n_f_col = sum(1 for d_c in self._d_f_colors if int(d_c.size) > 0) if nf > 0 else 0
+                step_nodes = 4 * (
+                    (n_s_col + 2 if ns > 0 else 0)
+                    + (n_f_col + 2 if nf > 0 else 0)
+                    + (1 if m.n_ifaces > 0 else 0)
+                    + (1 if ph_n_entries > 0 else 0)
+                )
+                if is_rkl2:
+                    if rkl_s is not None and ns > 0:
+                        step_nodes += 2 * s_s * (1 + (n_s_col if has_s_nondiag_damp else 0))
+                    if rkl_p is not None and nf > 0:
+                        step_nodes += 2 * s_p * (1 + (n_f_col if has_f_nondiag_damp else 0))
+
+                def _emit_run_graph() -> None:
+                    for off_s in range(stride):
+                        _emit_step(off_s)
+                    _emit_sample()
+                    self._k_bump(
+                        (1,),
+                        (1,),
+                        (d_step, np.int32(stride), d_row, np.int32(1), d_sidx, np.int32(1)),
+                    )
+
+                stride_graph = self._capture_graph(cp, stride * step_nodes + 4, _emit_run_graph)
 
             cp.cuda.get_current_stream().synchronize()
             t_loop = pytime.perf_counter()

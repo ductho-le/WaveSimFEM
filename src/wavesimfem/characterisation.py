@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import csv
 import json
+import warnings
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +29,18 @@ _SPREADING_EXPONENTS: dict[str, float] = {
     "3d_guided": 0.5,
     "3d_body": 1.0,
 }
+
+
+@dataclass(frozen=True)
+class PacketRecord:
+    """Gated packet traces and envelope returned by :func:`measure_packets` when ``as_record=True``."""
+
+    times: np.ndarray
+    positions: np.ndarray
+    ux: np.ndarray
+    uy: np.ndarray
+    envelope: np.ndarray
+    uz: np.ndarray | None = None
 
 
 def validate_options(value: Mapping[str, Any] | None, *, dim: int = 2) -> dict[str, Any] | None:
@@ -133,7 +147,8 @@ def measure_packets(
     *,
     uz: np.ndarray | None = None,
     source_position: float | None = None,
-) -> tuple[dict[str, Any], tuple[np.ndarray, ...]]:
+    as_record: bool = False,
+) -> tuple[dict[str, Any], PacketRecord | tuple[np.ndarray, ...]]:
     """Measure isolated packets and report only resolved, coherent spatial fits.
 
     A constant baseline is removed from each complete trace before optional
@@ -145,6 +160,11 @@ def measure_packets(
     When ``spreading_model`` is ``'2d_body'``, ``'3d_guided'``, or ``'3d_body'``,
     amplitudes are multiplied by ``r^p`` (``p = 0.5, 0.5, 1.0``) relative to
     ``source_position`` before log-linear attenuation regression.
+
+    Pass ``as_record=True`` to receive a :class:`PacketRecord` dataclass with
+    fixed fields instead of the legacy variable-length tuple (returning a
+    6-tuple when ``uz`` is supplied is deprecated and emits a
+    :class:`DeprecationWarning`).
     """
     raw_opts = {} if options is None else options
     use_3d = uz is not None or (isinstance(raw_opts, Mapping) and raw_opts.get("component") == "z")
@@ -409,7 +429,22 @@ def measure_packets(
             gated_samples=len(t),
         ),
     )
+    if as_record:
+        return report, PacketRecord(
+            times=t,
+            positions=positions,
+            ux=ux[mask],
+            uy=uy[mask],
+            envelope=envelope,
+            uz=uz_arr[mask] if uz_arr is not None else None,
+        )
     if uz_arr is not None:
+        warnings.warn(
+            "measure_packets() returning a 6-tuple when 'uz' is supplied is deprecated; "
+            "pass as_record=True to receive a PacketRecord dataclass instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         return report, (t, positions, ux[mask], uy[mask], envelope, uz_arr[mask])
     return report, (t, positions, ux[mask], uy[mask], envelope)
 
@@ -461,13 +496,14 @@ def write_characterisation(
                 )
             resolved_options = {**validated_options, "component": "pressure"}
             signal = archive["sensor_data_pressure"]
-            report, arrays = measure_packets(
+            report, record = measure_packets(
                 archive["times"],
                 archive["sensor_x"],
                 np.zeros_like(signal),
                 signal,
                 options=resolved_options,
                 source_position=src_pos,
+                as_record=True,
             )
         else:
             if validated_options["component"] == "pressure":
@@ -478,12 +514,14 @@ def write_characterisation(
                 else validated_options
             )
             uz_data = archive[key_z] if key_z is not None else None
-            report, arrays = measure_packets(
+            report, record = measure_packets(
                 *(archive[k] for k in required),
                 options=resolved_options,
                 uz=uz_data,
                 source_position=src_pos,
+                as_record=True,
             )
+        assert isinstance(record, PacketRecord)
         raw_prov = _scalar(archive, "provenance", None)
         provenance = str(raw_prov) if raw_prov is not None else None
     report.update(
@@ -515,7 +553,13 @@ def write_characterisation(
     destination.mkdir(parents=True, exist_ok=True)
     tex = resolve_usetex(usetex)
     with _PLOT_LOCK, matplotlib.rc_context(_rc(tex)):
-        paths = render_characterisation(report, arrays, destination, formats)
+        paths = render_characterisation(
+            report,
+            (record.times, record.positions, record.ux, record.uy, record.envelope),
+            destination,
+            formats,
+            uz=record.uz,
+        )
     report["figures"] = [str(p) for p in paths]
     with atomic_output(destination / "metrics.json") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
