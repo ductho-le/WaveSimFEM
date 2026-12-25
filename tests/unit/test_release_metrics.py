@@ -188,7 +188,7 @@ def test_full_reports_all_sections_and_out_file(tmp_path: Path) -> None:
                     "errors": 0,
                     "skipped": 2,
                 },
-                "coverage": {"passed": True, "line_percent": 92.5, "branch_percent": 84.0},
+                "coverage": {"passed": True, "line_pct": 92.5, "branch_pct": 84.0},
                 "benchmarks": {
                     "passed": True,
                     "skipped": False,
@@ -231,7 +231,7 @@ def test_full_reports_all_sections_and_out_file(tmp_path: Path) -> None:
                 "checks": {
                     "parity": {
                         "passed": True,
-                        "cases": [{"rel_err": 1.2e-14}, {"rel_err": 3.4e-14}],
+                        "cases": [{"rel_linf": 1.2e-14}, {"rel_linf": 3.4e-14}],
                     },
                     "clean_abort": {"passed": True},
                     "scaling": {"passed": True},
@@ -258,6 +258,8 @@ def test_full_reports_all_sections_and_out_file(tmp_path: Path) -> None:
     text = out_md.read_text(encoding="utf-8")
     assert "92.50%" in text
     assert "84.00%" in text
+    assert "91.00%" in text
+    assert "81.20%" in text
     assert "struct_3d_q4_gpu_fp64" in text
     assert "setup_coloring_uhex_3d_q3" in text
     assert "| `windows-host.json` |" in text

@@ -186,8 +186,16 @@ def _summarize_full_suite_reports(full_suite_dir: Path) -> dict[str, Any]:
                 "pytest_failures": _as_int(pt.get("failures")),
                 "pytest_errors": _as_int(pt.get("errors")),
                 "pytest_skipped": _as_int(pt.get("skipped")),
-                "line_percent": _as_float(cov.get("line_percent")),
-                "branch_percent": _as_float(cov.get("branch_percent")),
+                "line_percent": _as_float(
+                    cov.get("line_pct")
+                    if cov.get("line_pct") is not None
+                    else cov.get("line_percent")
+                ),
+                "branch_percent": _as_float(
+                    cov.get("branch_pct")
+                    if cov.get("branch_pct") is not None
+                    else cov.get("branch_percent")
+                ),
                 "benchmarks_passed": bool(bench.get("passed", False)),
                 "benchmarks_skipped": bool(bench.get("skipped", False)),
                 "benchmark_regressions": len(regressions) if isinstance(regressions, list) else 0,
@@ -213,13 +221,13 @@ def _summarize_hpc(path: Path) -> dict[str, Any]:
     parity_raw = _as_mapping(checks_raw.get("parity"))
     parity_cases = _as_list(parity_raw.get("cases"))
     max_rel_err: float | None = None
-    rel_errs = [
-        float(c["rel_err"])
-        for c in parity_cases
-        if isinstance(c, Mapping)
-        and c.get("rel_err") is not None
-        and not isinstance(c.get("rel_err"), bool)
-    ]
+    rel_errs: list[float] = []
+    for c in parity_cases:
+        if not isinstance(c, Mapping):
+            continue
+        raw_err = c.get("rel_linf") if c.get("rel_linf") is not None else c.get("rel_err")
+        if raw_err is not None and not isinstance(raw_err, bool):
+            rel_errs.append(float(raw_err))
     if rel_errs:
         max_rel_err = max(rel_errs)
     return {
