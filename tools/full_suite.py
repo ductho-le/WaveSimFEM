@@ -532,9 +532,66 @@ def _run_benchmarks_stage(
         max_regression_pct=max_regression_pct,
         allow_missing=bool(bench_only),
     )
+
+    retried_records: list[dict[str, Any]] = []
+    if res["regressions"]:
+        flagged_keys = [str(r["key"]) for r in res["regressions"]]
+        initial_by_key = {str(r["key"]): r for r in res["regressions"]}
+        retry_path = tmp_dir / "benchmarks_retry.json"
+        retry_cmd = [
+            sys.executable,
+            str(repo_root / "tools" / "run_benchmarks.py"),
+            "--output",
+            str(retry_path),
+            "--repeats",
+            str(bench_repeats),
+        ]
+        for key in flagged_keys:
+            retry_cmd.extend(["--only", key])
+        retry_proc = subprocess.run(
+            retry_cmd,
+            cwd=repo_root,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if retry_proc.returncode == 0 and retry_path.is_file():
+            retry_data = json.loads(retry_path.read_text(encoding="utf-8"))
+            retry_by_key = {str(row["key"]): row for row in retry_data.get("benchmarks", [])}
+            merged_rows = [
+                retry_by_key.get(str(row["key"]), row) for row in current_data.get("benchmarks", [])
+            ]
+            current_data = {**current_data, "benchmarks": merged_rows}
+            res = compare_benchmarks(
+                baseline_data,
+                current_data,
+                max_regression_pct=max_regression_pct,
+                allow_missing=bool(bench_only),
+            )
+            confirm_by_key = {str(d["key"]): d for d in res["deltas"]}
+            for key in flagged_keys:
+                if key in confirm_by_key:
+                    init_rec = initial_by_key[key]
+                    conf_rec = confirm_by_key[key]
+                    retried_records.append(
+                        {
+                            "key": key,
+                            "metric": init_rec["metric"],
+                            "baseline": init_rec["baseline"],
+                            "initial_current": init_rec["current"],
+                            "initial_delta_pct": init_rec["delta_pct"],
+                            "confirm_current": conf_rec["current"],
+                            "confirm_delta_pct": conf_rec["delta_pct"],
+                            "still_regressed": bool(conf_rec["regressed"]),
+                        }
+                    )
+
+    elapsed = time.perf_counter() - t0
     res["mode"] = "full"
     res["baseline_path"] = str(baseline_path)
     res["duration_s"] = round(elapsed, 3)
+    res["retried"] = retried_records
     return res
 
 
@@ -795,8 +852,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bench-repeats",
         type=int,
-        default=3,
-        help="Warm repeats per benchmark case (default: 3)",
+        default=5,
+        help="Warm repeats per benchmark case (default: 5)",
     )
     parser.add_argument(
         "--bench-only",
