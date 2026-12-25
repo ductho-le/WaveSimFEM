@@ -1,0 +1,5249 @@
+{
+  "schema_version": 1,
+  "baseline_version": "1.5.0",
+  "platform": "Windows-10-10.0.19044-SP0",
+  "python": "3.11.15",
+  "numpy": "2.4.4",
+  "scipy": "1.17.1",
+  "n_cases": 55,
+  "total_data_bytes": 504712,
+  "cases": [
+    {
+      "id": "cfg_01_plate_aluminum_lamb",
+      "group": "shipped_config",
+      "description": "Shipped 01_plate_aluminum_lamb.yaml: 2D 3 mm Al Lamb plate",
+      "config_file": "configs/01_plate_aluminum_lamb.yaml",
+      "overrides": {
+        "nx": 140,
+        "ny_per_region": [
+          4
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.008,
+        "sensor_pitch": 0.002,
+        "duration": 6e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_01_plate_aluminum_lamb.npz",
+      "npz_sha256": "44bbbb0a4a398f8ef3003ddbcf79418cd8e6ebea004b4fdb701828c95d76646d",
+      "npz_bytes": 23166,
+      "config_sha256": "e4ad20d521317bc182c0a3a84d2b101ddbb312da83a099f363b6da40c97b6caf",
+      "dt": 3.3898305084745764e-08,
+      "n_steps": 177,
+      "n_samples_raw": 178,
+      "n_samples_stored": 60,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.064
+    },
+    {
+      "id": "cfg_02_plate_cfrp",
+      "group": "shipped_config",
+      "description": "Shipped 02_plate_cfrp.yaml: 2D 8-ply anisotropic CFRP cross-ply",
+      "config_file": "configs/02_plate_cfrp.yaml",
+      "overrides": {
+        "nx": 140,
+        "ny_per_region": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.006,
+        "sensor_pitch": 0.002,
+        "duration": 4e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_02_plate_cfrp.npz",
+      "npz_sha256": "6d15b7948cf8a4d6949d72b50fa7e2c89bdb5f0d51d971ce4373f427a62339e8",
+      "npz_bytes": 20609,
+      "config_sha256": "8f2d1bf88b831eb9eb6cef31e0cbbbaca1ff7d816a0e0c59951bd6fb44931b5c",
+      "dt": 1.30718954248366e-08,
+      "n_steps": 306,
+      "n_samples_raw": 103,
+      "n_samples_stored": 52,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.198
+    },
+    {
+      "id": "cfg_03_halfspace_steel_rayleigh",
+      "group": "shipped_config",
+      "description": "Shipped 03_halfspace_steel_rayleigh.yaml: 2D steel halfspace Rayleigh",
+      "config_file": "configs/03_halfspace_steel_rayleigh.yaml",
+      "overrides": {
+        "nx": 110,
+        "ny_per_region": [
+          12
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.006,
+        "sensor_pitch": 0.002,
+        "duration": 5e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_03_halfspace_steel_rayleigh.npz",
+      "npz_sha256": "6633d20eb02b7c07103d31e1560f298de32793eef85e4c44501b0c1310dc97aa",
+      "npz_bytes": 18197,
+      "config_sha256": "dfd3e9342f717cf46938b92dbbe7859bf95c7d70760e98b6ab8491db00b7f01b",
+      "dt": 5.617977528089888e-08,
+      "n_steps": 89,
+      "n_samples_raw": 90,
+      "n_samples_stored": 46,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.112
+    },
+    {
+      "id": "cfg_04_plate_on_halfspace_soil_bedrock",
+      "group": "shipped_config",
+      "description": "Shipped 04_plate_on_halfspace_soil_bedrock.yaml: 2D seismic soil-bedrock",
+      "config_file": "configs/04_plate_on_halfspace_soil_bedrock.yaml",
+      "overrides": {
+        "nx": 100,
+        "ny_per_region": [
+          8,
+          4
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 12.0,
+        "sensor_pitch": 4.0,
+        "duration": 0.25
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_04_plate_on_halfspace_soil_bedrock.npz",
+      "npz_sha256": "54682b0142a999adee834e7339975f1bfa6b478fe7de97af52ca053a17fda208",
+      "npz_bytes": 17409,
+      "config_sha256": "879cdb09ac8b29d6d77fc1400c8bfe5da72b43c7e470854c5cf5bd142f30d22d",
+      "dt": 0.0006024096385542169,
+      "n_steps": 415,
+      "n_samples_raw": 84,
+      "n_samples_stored": 43,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.293
+    },
+    {
+      "id": "cfg_05_layers_bone_qus",
+      "group": "shipped_config",
+      "description": "Shipped 05_layers_bone_qus.yaml: 2D marrow-bone-tissue viscoelastic coupled",
+      "config_file": "configs/05_layers_bone_qus.yaml",
+      "overrides": {
+        "nx": 110,
+        "ny_per_region": [
+          2,
+          4,
+          2
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.002,
+        "duration": 6e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_05_layers_bone_qus.npz",
+      "npz_sha256": "b64219ddddce61dc89f13b83ab7df7d43b8e8ba09180dfc78715b9aa315f01c5",
+      "npz_bytes": 15040,
+      "config_sha256": "d0c10f1fed632f409aaddccf50b8176953cd67b84325faf201954658e33250c8",
+      "dt": 6.000000000000001e-08,
+      "n_steps": 100,
+      "n_samples_raw": 101,
+      "n_samples_stored": 51,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.071
+    },
+    {
+      "id": "cfg_06_plate_in_halfspaces_immersed_water",
+      "group": "shipped_config",
+      "description": "Shipped 06_plate_in_halfspaces_immersed_water.yaml: 2D immersed Al plate",
+      "config_file": "configs/06_plate_in_halfspaces_immersed_water.yaml",
+      "overrides": {
+        "nx": 100,
+        "ny_per_region": [
+          6,
+          2,
+          6
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.002,
+        "duration": 5e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_06_plate_in_halfspaces_immersed_water.npz",
+      "npz_sha256": "a9fa31f164e9b4dc6354f1937008ef1819717a16644248fbab534599b621cb85",
+      "npz_bytes": 22325,
+      "config_sha256": "81f27b30ed3946948726572e30472ad5df748a1c12db24aa1b25ec0a7389a17c",
+      "dt": 2.358490566037736e-08,
+      "n_steps": 212,
+      "n_samples_raw": 107,
+      "n_samples_stored": 54,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.117
+    },
+    {
+      "id": "cfg_07_fluid_acoustic",
+      "group": "shipped_config",
+      "description": "Shipped 07_fluid_acoustic.yaml: 2D pure water acoustic channel",
+      "config_file": "configs/07_fluid_acoustic.yaml",
+      "overrides": {
+        "nx": 140,
+        "ny_per_region": [
+          6
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.001,
+        "duration": 8e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_07_fluid_acoustic.npz",
+      "npz_sha256": "9e419de1e40682c0287ed058873b417a1d0bfb0904c430e6aa0de92561913d4d",
+      "npz_bytes": 13843,
+      "config_sha256": "c8376ce9cf68918e3d243298ca8b87bed9191e4967d8022878ec6984abe6132b",
+      "dt": 6.89655172413793e-08,
+      "n_steps": 116,
+      "n_samples_raw": 117,
+      "n_samples_stored": 59,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.037
+    },
+    {
+      "id": "cfg_08_fluid_solid_acoustic",
+      "group": "shipped_config",
+      "description": "Shipped 08_fluid_solid_acoustic.yaml: 2D Al plate on water halfspace",
+      "config_file": "configs/08_fluid_solid_acoustic.yaml",
+      "overrides": {
+        "nx": 120,
+        "ny_per_region": [
+          14,
+          2
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.002,
+        "duration": 5e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_08_fluid_solid_acoustic.npz",
+      "npz_sha256": "7f4383b565b422ae89e87db321075923f987edd2a0b48479d46f5d662a3ed2e9",
+      "npz_bytes": 12494,
+      "config_sha256": "5fb46dfb6d849fb552e5e499dd3918055ff73a5ff47478ff98f8c7a7d3e2178d",
+      "dt": 1.724137931034483e-08,
+      "n_steps": 290,
+      "n_samples_raw": 146,
+      "n_samples_stored": 50,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.192
+    },
+    {
+      "id": "cfg_10_cylinder_faran_scattering",
+      "group": "shipped_config",
+      "description": "Shipped 10_cylinder_faran_scattering.yaml: 2D curved Q2 cylinder scattering",
+      "config_file": "configs/10_cylinder_faran_scattering.yaml",
+      "overrides": {
+        "parametric": {
+          "h_cylinder": 0.0025,
+          "h_fluid": 0.003,
+          "h_outer": 0.0055
+        },
+        "duration": 7e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_10_cylinder_faran_scattering.npz",
+      "npz_sha256": "54da71eb7587d37380dde3f218166d42a7aa3c41a5c477a65f922a1f9d17e6e2",
+      "npz_bytes": 14983,
+      "config_sha256": "cb6812b3522b6675f3fc8318556129e700b1324d0bfc63d3a5679461c741292f",
+      "dt": 1.5555555555555554e-08,
+      "n_steps": 450,
+      "n_samples_raw": 76,
+      "n_samples_stored": 39,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.635
+    },
+    {
+      "id": "cfg_11_plate_3d_aluminum_lamb_sh",
+      "group": "shipped_config",
+      "description": "Shipped 11_plate_3d_aluminum_lamb_sh.yaml: 3D Q3 GLL Al Lamb/SH plate",
+      "config_file": "configs/11_plate_3d_aluminum_lamb_sh.yaml",
+      "overrides": {
+        "nx": 10,
+        "nz": 8,
+        "ny_per_region": [
+          1
+        ],
+        "n_sensors": 9,
+        "sensor_offset": 0.008,
+        "sensor_pitch": 0.003,
+        "duration": 4e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_11_plate_3d_aluminum_lamb_sh.npz",
+      "npz_sha256": "e93de742339172c1c4cc0011f25918223a772c39b91b809b53c9d5b930a9d2c4",
+      "npz_bytes": 16780,
+      "config_sha256": "53b7c3c8e1ddf0f680cc33d8f2588410ceee484106558ce7a0c76f44f355032e",
+      "dt": 6.666666666666667e-08,
+      "n_steps": 60,
+      "n_samples_raw": 61,
+      "n_samples_stored": 61,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.966
+    },
+    {
+      "id": "cfg_12_plate_3d_cfrp_anisotropic",
+      "group": "shipped_config",
+      "description": "Shipped 12_plate_3d_cfrp_anisotropic.yaml: 3D 8-ply Bond-rotated CFRP Q3",
+      "config_file": "configs/12_plate_3d_cfrp_anisotropic.yaml",
+      "overrides": {
+        "nx": 4,
+        "nz": 4,
+        "ny_per_region": [
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1,
+          1
+        ],
+        "sensor_layout": {
+          "type": "grid",
+          "origin": [
+            0.032,
+            0.002,
+            0.032
+          ],
+          "axis1": [
+            0.02,
+            0.0,
+            0.0
+          ],
+          "axis2": [
+            0.0,
+            0.0,
+            0.02
+          ],
+          "n1": 5,
+          "n2": 5
+        },
+        "duration": 1.2e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_12_plate_3d_cfrp_anisotropic.npz",
+      "npz_sha256": "e64d7b11f419b8a717f0adb5f6204b6f284a1bd31ea734a8eef69f8d86d867f6",
+      "npz_bytes": 10170,
+      "config_sha256": "08ba0652d12004cbbd176a03c5d85d0c65ed4c7d505aff6c49a341e7302c8c48",
+      "dt": 1.7142857142857143e-08,
+      "n_steps": 70,
+      "n_samples_raw": 15,
+      "n_samples_stored": 15,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 5.137
+    },
+    {
+      "id": "cfg_13_immersed_plate_3d_water",
+      "group": "shipped_config",
+      "description": "Shipped 13_immersed_plate_3d_water.yaml: 3D immersed Al plate in water Q3",
+      "config_file": "configs/13_immersed_plate_3d_water.yaml",
+      "overrides": {
+        "nx": 8,
+        "nz": 6,
+        "ny_per_region": [
+          2,
+          1,
+          2
+        ],
+        "n_sensors": 9,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.002,
+        "duration": 4e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_13_immersed_plate_3d_water.npz",
+      "npz_sha256": "9f279627d9a9c5b44f6c6e81230cd6119cb321ea1d3e45721d97d966504e59f1",
+      "npz_bytes": 7581,
+      "config_sha256": "fd824639de4b536b3d96c13382616b41701710ac6c170978be8b5c9583b5bff3",
+      "dt": 4.444444444444444e-08,
+      "n_steps": 90,
+      "n_samples_raw": 46,
+      "n_samples_stored": 46,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 2.602
+    },
+    {
+      "id": "cfg_14_sphere_3d_faran_scattering",
+      "group": "shipped_config",
+      "description": "Shipped 14_sphere_3d_faran_scattering.yaml: 3D Tet15-CJT sphere scattering",
+      "config_file": "configs/14_sphere_3d_faran_scattering.yaml",
+      "overrides": {
+        "parametric": {
+          "h_sphere": 0.0045,
+          "h_fluid": 0.0055,
+          "h_outer": 0.0095
+        },
+        "duration": 6e-06
+      },
+      "config": null,
+      "frozen_mesh": "tests/golden/meshes/cfg_14_sphere_3d_faran_scattering.msh",
+      "frozen_mesh_sha256": "4782ba49069f0b1ba227582ead09a1705f8802bb138af9347b750861951c2f30",
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_14_sphere_3d_faran_scattering.npz",
+      "npz_sha256": "f1d593cecace4203238e36ac8c9c919957b2f8e92fb13cb0ad0f08b1ea833f72",
+      "npz_bytes": 10439,
+      "config_sha256": "30a9631be76f7f88f3344a854b9ceed16881b22d9b815164dad57e1196782e13",
+      "dt": 1.4705882352941177e-08,
+      "n_steps": 408,
+      "n_samples_raw": 69,
+      "n_samples_stored": 35,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": "Gmsh cross-process mesh jitter (initial max_rel=8.61e-11); froze .msh mesh file for bit-identical replay",
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 2.371
+    },
+    {
+      "id": "cfg_15_plate_3d_penny_crack",
+      "group": "shipped_config",
+      "description": "Shipped 15_plate_3d_penny_crack.yaml: 3D Tet15-CJT penny crack + LTS",
+      "config_file": "configs/15_plate_3d_penny_crack.yaml",
+      "overrides": {
+        "parametric": {
+          "h_mesh": 0.0055,
+          "h_defect": 0.003
+        },
+        "duration": 2.5e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_15_plate_3d_penny_crack.npz",
+      "npz_sha256": "182283ccff7aab8061147e517db6a802e46a8f178a6e13f8f719b47f6de10f6a",
+      "npz_bytes": 30395,
+      "config_sha256": "a65fbf6c473852539dc60b20f51295c3a36c4ec7b18367c5605e922ff79b5357",
+      "dt": 2.604166666666667e-08,
+      "n_steps": 96,
+      "n_samples_raw": 33,
+      "n_samples_stored": 33,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 2.312
+    },
+    {
+      "id": "cfg_template",
+      "group": "shipped_config",
+      "description": "Shipped template.yaml: 2D 1 mm Al plate Q2 CSR explicit",
+      "config_file": "configs/template.yaml",
+      "overrides": {
+        "nx": 120,
+        "ny_per_region": [
+          3
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.005,
+        "sensor_pitch": 0.002,
+        "duration": 6e-06
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_template.npz",
+      "npz_sha256": "2a1a1a3ea9dd74a5d653aef3e00c8adaa46d1632900ddbf28fdddbca2461e5e5",
+      "npz_bytes": 14401,
+      "config_sha256": "287abaff117eac3599e023421a37459a2cd625803461cbe5e8a5c161968026f3",
+      "dt": 1.5151515151515152e-08,
+      "n_steps": 396,
+      "n_samples_raw": 67,
+      "n_samples_stored": 34,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.123
+    },
+    {
+      "id": "feat_2d_solid_q1_csr_rk4",
+      "group": "feature_matrix",
+      "description": "2D isotropic solid Q1 CSR RK4 displacement lossless (alpha=beta=0)",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.014,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "al",
+            "thickness": 0.002,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "mesh": {
+          "nx": 20,
+          "ny_per_region": [
+            3
+          ],
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002,
+          "source_fx": 0.5,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 5,
+          "sensor_offset": 0.002,
+          "sensor_pitch": 0.002,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_q1_csr_rk4.npz",
+      "npz_sha256": "8f2790eac5c6d97efe2f3aba651c281510303de6def20f06bcf356ee3f27d8d5",
+      "npz_bytes": 5739,
+      "config_sha256": "944e66c94f8d9d1304bf44d26d67bce9c0eaf6ba28ee47e611c887a5b2e351f2",
+      "dt": 8.333333333333334e-08,
+      "n_steps": 30,
+      "n_samples_raw": 31,
+      "n_samples_stored": 31,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "ci"
+      ],
+      "baseline_wall_s": 0.004
+    },
+    {
+      "id": "feat_2d_solid_q2_mf_rk4",
+      "group": "feature_matrix",
+      "description": "2D isotropic solid Q2 exact matrix_free RK4 tone_burst velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.016,
+          "absorb_length": 0.004
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "al",
+            "thickness": 0.002,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "mesh": {
+          "nx": 16,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 2,
+          "quadrature": "exact"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "tone_burst",
+          "n_cycles": 3,
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.008,
+          "excitation_width": 0.002,
+          "source_fx": 0.2,
+          "source_fy": -1.0
+        },
+        "sensors": {
+          "observable": "velocity",
+          "n_sensors": 5,
+          "sensor_offset": 0.002,
+          "sensor_pitch": 0.002,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_q2_mf_rk4.npz",
+      "npz_sha256": "1ba84260f569061faa91462df15a4d80b022f53c1bfd863453532d5f6e8410be",
+      "npz_bytes": 7306,
+      "config_sha256": "f106bf08895287afcf150caa3fc2bf99a6bcc2b9fa62f70c423a3403ec884a53",
+      "dt": 5.4347826086956524e-08,
+      "n_steps": 46,
+      "n_samples_raw": 47,
+      "n_samples_stored": 47,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "ci"
+      ],
+      "baseline_wall_s": 0.06
+    },
+    {
+      "id": "feat_2d_fluid_q2_mf_cd2",
+      "group": "feature_matrix",
+      "description": "2D pure fluid Q2 matrix_free central_diff acoustic_normal_acceleration pressure radiation",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "water",
+            "thickness": 0.004,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1500.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "radiation",
+          "right": "radiation"
+        },
+        "mesh": {
+          "nx": 14,
+          "ny_per_region": [
+            4
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_normal_acceleration",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "source_amplitude": 100000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 5,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "central_diff",
+          "step_bound": "certified",
+          "CFL": 0.6,
+          "duration": 3.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_fluid_q2_mf_cd2.npz",
+      "npz_sha256": "cdeaceafa317113f5bdfc7247f76d072d780c4d1d470da7bd066075c07ebfdb1",
+      "npz_bytes": 6744,
+      "config_sha256": "2fc503dc17beed8798c46312fdaf9021abe4f7550b0bf0da18f401e936476a94",
+      "dt": 5.932203389830508e-08,
+      "n_steps": 59,
+      "n_samples_raw": 60,
+      "n_samples_stored": 60,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "ci"
+      ],
+      "baseline_wall_s": 0.024
+    },
+    {
+      "id": "feat_2d_coupled_q2_csr_rk4",
+      "group": "feature_matrix",
+      "description": "2D coupled solid+fluid Q2 CSR RK4 acoustic_volume particle_velocity pressure_release",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.0015,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "water",
+              "thickness": 0.003,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "pressure_release",
+          "bottom": "rigid",
+          "left": "rigid",
+          "right": "radiation"
+        },
+        "mesh": {
+          "nx": 12,
+          "ny_per_region": [
+            2,
+            3
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "source_amplitude": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.003
+        },
+        "absorbing_boundaries": {
+          "alpha": 50000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_coupled_q2_csr_rk4.npz",
+      "npz_sha256": "d934208e62386d1edf7c5112534247188741727caefc7f5be0d57047130a5516",
+      "npz_bytes": 8643,
+      "config_sha256": "9a4f5b40541b0f39cff12f87d004b317398991777513d85b091886af9845e939",
+      "dt": 2.5000000000000002e-08,
+      "n_steps": 120,
+      "n_samples_raw": 121,
+      "n_samples_stored": 61,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "ci"
+      ],
+      "baseline_wall_s": 0.017
+    },
+    {
+      "id": "feat_3d_solid_q1_mf_rk4",
+      "group": "feature_matrix",
+      "description": "3D isotropic solid Q1 GLL matrix_free RK4 fixed+roller_z displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.012,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "fixed",
+          "left": "free",
+          "right": "free",
+          "back": "roller_z",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 6,
+          "nz": 5,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 1,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.004,
+          "source_z": 0.005,
+          "excitation_width": 0.0025,
+          "source_fx": 0.3,
+          "source_fy": -1.0,
+          "source_fz": 0.2
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.002,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q1_mf_rk4.npz",
+      "npz_sha256": "a5829df221db3f1632649b82a838b0ae9b0d9f3ad4490f8b19c1a51e7786a04d",
+      "npz_bytes": 4727,
+      "config_sha256": "0e825395d8ea5a7788be9469f9862d9d0b6c4bd8de16e42475c4109f64dccb7f",
+      "dt": 1.818181818181818e-07,
+      "n_steps": 11,
+      "n_samples_raw": 12,
+      "n_samples_stored": 12,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "ci"
+      ],
+      "baseline_wall_s": 0.035
+    },
+    {
+      "id": "feat_2d_solid_q3_mf_gll",
+      "group": "feature_matrix",
+      "description": "2D anisotropic solid Q3 GLL matrix_free RK4 certified velocity sponges",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.014,
+          "absorb_length": 0.003
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "cfrp",
+            "thickness": 0.002,
+            "material_model": "anisotropic",
+            "rho": 1600.0,
+            "C": [
+              140000000000.0,
+              6200000000.0,
+              0.0,
+              13300000000.0,
+              0.0,
+              5700000000.0
+            ]
+          }
+        },
+        "mesh": {
+          "nx": 10,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 3,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.007,
+          "excitation_width": 0.002,
+          "source_fx": 1.0,
+          "source_fy": 0.5
+        },
+        "sensors": {
+          "observable": "velocity",
+          "n_sensors": 5,
+          "sensor_offset": 0.0015,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 200000.0,
+          "beta": 1e-09
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_q3_mf_gll.npz",
+      "npz_sha256": "8ad974b42bf6e5d6a6468a23845c15dac360b18bb7cb0d38108faa8ae5365958",
+      "npz_bytes": 8509,
+      "config_sha256": "48e0c9cd02125a982acbd78b8a209bf696f7760511534ac4f6b9cc12f41eb7c9",
+      "dt": 4.166666666666667e-08,
+      "n_steps": 60,
+      "n_samples_raw": 61,
+      "n_samples_stored": 61,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.12
+    },
+    {
+      "id": "feat_2d_solid_q4_mf_rkl2",
+      "group": "feature_matrix",
+      "description": "2D viscoelastic solid Q4 GLL matrix_free rkl2_split displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.003
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "visco_al",
+            "thickness": 0.002,
+            "material_model": "viscoelastic",
+            "rho": 2000.0,
+            "C": [
+              32000000000.0,
+              13000000000.0,
+              0.0,
+              20000000000.0,
+              0.0,
+              6500000000.0
+            ],
+            "Cv": [
+              8000.0,
+              3000.0,
+              0.0,
+              5000.0,
+              0.0,
+              1500.0
+            ]
+          }
+        },
+        "mesh": {
+          "nx": 8,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 4,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002,
+          "source_fx": 0.4,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 5,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 200000.0,
+          "beta": 5e-09
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rkl2_split",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 3e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_q4_mf_rkl2.npz",
+      "npz_sha256": "cf879c2bef2ae362678f39aec559c8935c373a8e3df2688c25a389b0460a7b77",
+      "npz_bytes": 7164,
+      "config_sha256": "39ca6fcc0bf162d5c5a94ca4c7661909888061a0ed87e7679d0e02f22dcfadf8",
+      "dt": 6.521739130434783e-08,
+      "n_steps": 46,
+      "n_samples_raw": 47,
+      "n_samples_stored": 47,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.262
+    },
+    {
+      "id": "feat_2d_solid_q5_mf_gll",
+      "group": "feature_matrix",
+      "description": "2D isotropic solid Q5 GLL matrix_free RK4 certified displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "al",
+            "thickness": 0.002,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "mesh": {
+          "nx": 6,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 5,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002,
+          "source_fx": 0.0,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 5,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_q5_mf_gll.npz",
+      "npz_sha256": "30b0169e5599d76d5b5116ff0fc9ddbef724cd46aad45759a6f27d8855fb3b7d",
+      "npz_bytes": 6602,
+      "config_sha256": "4ad40a336a857bffe670887d4d3bf26128514673334a1ee948d9d2c553d285ab",
+      "dt": 2.531645569620253e-08,
+      "n_steps": 79,
+      "n_samples_raw": 80,
+      "n_samples_stored": 41,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.193
+    },
+    {
+      "id": "feat_2d_fluid_2layer_pressure_src",
+      "group": "feature_matrix",
+      "description": "2D 2-fluid layers Q2 CSR RK4 acoustic_pressure top particle_velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "water",
+              "thickness": 0.002,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            },
+            {
+              "name": "oil",
+              "thickness": 0.002,
+              "material_model": "fluid",
+              "rho": 850.0,
+              "c": 1300.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "rigid",
+          "right": "radiation"
+        },
+        "mesh": {
+          "nx": 14,
+          "ny_per_region": [
+            2,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_pressure",
+          "source_boundary": "top",
+          "source_region": "oil",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "source_amplitude": 100000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "water",
+          "n_sensors": 5,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.001
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 4e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_fluid_2layer_pressure_src.npz",
+      "npz_sha256": "0417dae662d19ca55c260ff8de5004a18f5d22ff1675e77349eff68b9396639e",
+      "npz_bytes": 8758,
+      "config_sha256": "40d939458f5143fe196fcb54fcf74d5e0c561887e0c6679dd7d874096b526436",
+      "dt": 7.547169811320755e-08,
+      "n_steps": 53,
+      "n_samples_raw": 54,
+      "n_samples_stored": 54,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.01
+    },
+    {
+      "id": "feat_2d_coupled_multilayer_rkl2_csr",
+      "group": "feature_matrix",
+      "description": "2D 3-layer fluid-viscoelastic-fluid Q2 CSR rkl2_split interface traction",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "fluid_bot",
+              "thickness": 0.0015,
+              "material_model": "fluid",
+              "rho": 950.0,
+              "c": 1450.0
+            },
+            {
+              "name": "bone",
+              "thickness": 0.002,
+              "material_model": "viscoelastic",
+              "rho": 1900.0,
+              "C": [
+                30000000000.0,
+                12000000000.0,
+                0.0,
+                20000000000.0,
+                0.0,
+                6000000000.0
+              ],
+              "Cv": [
+                5000.0,
+                2000.0,
+                0.0,
+                3000.0,
+                0.0,
+                1000.0
+              ]
+            },
+            {
+              "name": "fluid_top",
+              "thickness": 0.0015,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "radiation",
+          "bottom": "radiation",
+          "left": "rigid",
+          "right": "rigid"
+        },
+        "mesh": {
+          "nx": 10,
+          "ny_per_region": [
+            2,
+            2,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "interface",
+          "source_region": "bone",
+          "source_y": 0.0035,
+          "source_type": "ricker",
+          "f_center": 450000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002,
+          "source_fx": 0.3,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid_top",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.0042
+        },
+        "absorbing_boundaries": {
+          "alpha": 200000.0,
+          "beta": 5e-09
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rkl2_split",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_coupled_multilayer_rkl2_csr.npz",
+      "npz_sha256": "fb93653b933df8f81b6ef1704e5e1697d6ff5379c1dde709c231bb1b5bdd5b19",
+      "npz_bytes": 6050,
+      "config_sha256": "90bfa76188876e7c062c1df0906f9eeb7f3d788cd8c3051197884c68184996b8",
+      "dt": 6.000000000000001e-08,
+      "n_steps": 50,
+      "n_samples_raw": 51,
+      "n_samples_stored": 51,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.017
+    },
+    {
+      "id": "feat_2d_coupled_lts_csr",
+      "group": "feature_matrix",
+      "description": "2D plate_on_halfspace Q2 CSR RK4 LTS subcycling=2 pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.02,
+          "absorb_length": 0.004
+        },
+        "structure": {
+          "mode": "plate_on_halfspace",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.001,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            }
+          ],
+          "substrate": {
+            "name": "water",
+            "thickness": 0.01,
+            "absorb_depth": 0.003,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1480.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "rigid",
+          "right": "rigid"
+        },
+        "mesh": {
+          "nx": 16,
+          "ny_per_region": [
+            8,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.01,
+          "excitation_width": 0.002,
+          "source_fx": 0.5,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.002,
+          "sensor_pitch": 0.002,
+          "sensor_y": -0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "subcycling": 2,
+          "CFL": 0.75,
+          "duration": 4e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_coupled_lts_csr.npz",
+      "npz_sha256": "67f3f18c945536ff3d8b4d5b81f00ef5bf8d936d553b0e91ab767885b128dc3d",
+      "npz_bytes": 6038,
+      "config_sha256": "31e67c1e126f9bf51b4dc6e98072eabcedc33976418054af003a977b5e883952",
+      "dt": 3.96039603960396e-08,
+      "n_steps": 101,
+      "n_samples_raw": 102,
+      "n_samples_stored": 52,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.046
+    },
+    {
+      "id": "feat_2d_coupled_lts_mf",
+      "group": "feature_matrix",
+      "description": "2D plate_on_halfspace Q2 matrix_free RK4 certified LTS subcycling=2 displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.02,
+          "absorb_length": 0.004
+        },
+        "structure": {
+          "mode": "plate_on_halfspace",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.001,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            }
+          ],
+          "substrate": {
+            "name": "water",
+            "thickness": 0.01,
+            "absorb_depth": 0.003,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1480.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "rigid",
+          "right": "rigid"
+        },
+        "mesh": {
+          "nx": 16,
+          "ny_per_region": [
+            8,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.01,
+          "excitation_width": 0.002,
+          "source_fx": 0.5,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "region": "plate",
+          "n_sensors": 4,
+          "sensor_offset": 0.002,
+          "sensor_pitch": 0.002,
+          "sensor_y": 0.001
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "subcycling": 2,
+          "CFL": 0.75,
+          "duration": 4e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_coupled_lts_mf.npz",
+      "npz_sha256": "640b35aa6396a5436288c45da7a418a43de848644a497abda50078c0a3b93e27",
+      "npz_bytes": 6492,
+      "config_sha256": "3bdc7dc3cb32816d63d476f657ce3a6769b9cdf79817f02083fd33ca64077806",
+      "dt": 5.797101449275362e-08,
+      "n_steps": 69,
+      "n_samples_raw": 70,
+      "n_samples_stored": 36,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.434
+    },
+    {
+      "id": "feat_2d_solid_left_traction_mf",
+      "group": "feature_matrix",
+      "description": "2D solid Q2 matrix_free left-boundary traction displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "al",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "mesh": {
+          "nx": 14,
+          "ny_per_region": [
+            3
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "left",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "excitation_width": 0.0015,
+          "source_fx": 1.0,
+          "source_fy": 0.3
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 5,
+          "sensor_offset": 0.002,
+          "sensor_pitch": 0.002,
+          "sensor_y": 0.0015
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_left_traction_mf.npz",
+      "npz_sha256": "306700e5e67424393ce7d3fc6688d01533dd1401738cdc9e8dcd5001851e0252",
+      "npz_bytes": 6509,
+      "config_sha256": "77c14ca913435f5b4ea9880010edbb5d8b27afb52dbc9586c6a1a491789bb652",
+      "dt": 3.424657534246576e-08,
+      "n_steps": 73,
+      "n_samples_raw": 74,
+      "n_samples_stored": 38,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.063
+    },
+    {
+      "id": "feat_2d_solid_implicit_newmark",
+      "group": "feature_matrix",
+      "description": "2D viscoelastic solid Q2 implicit Newmark-beta displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "visco_plate",
+            "thickness": 0.002,
+            "material_model": "viscoelastic",
+            "rho": 1950.0,
+            "C": [
+              31700000000.0,
+              13400000000.0,
+              0.0,
+              20200000000.0,
+              0.0,
+              6380000000.0
+            ],
+            "Cv": [
+              1000.0,
+              400.0,
+              0.0,
+              600.0,
+              0.0,
+              200.0
+            ]
+          }
+        },
+        "mesh": {
+          "nx": 12,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002,
+          "source_fx": 0.5,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 5,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.002
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "beta": 0.25,
+          "gamma": 0.5,
+          "steps_per_period": 20,
+          "duration": 3e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_solid_implicit_newmark.npz",
+      "npz_sha256": "18d60834bbc90d0a3bf68dabacd6c1617b57c28373b476ebd47e1cd6f8e887df",
+      "npz_bytes": 6293,
+      "config_sha256": "f21337f72f57460fb5bb0c1b81695c9e3c443f48618984cea8dec5e58d7aa327",
+      "dt": 4.166666666666667e-08,
+      "n_steps": 72,
+      "n_samples_raw": 73,
+      "n_samples_stored": 37,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.009
+    },
+    {
+      "id": "feat_2d_coupled_implicit_rho_inf",
+      "group": "feature_matrix",
+      "description": "2D coupled solid+fluid Q2 implicit Generalized-alpha rho_inf=0.6 acoustic_pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "sensing_length": 0.012,
+          "absorb_length": 0.002
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.0015,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "water",
+              "thickness": 0.0025,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "rigid",
+          "left": "radiation",
+          "right": "radiation"
+        },
+        "mesh": {
+          "nx": 10,
+          "ny_per_region": [
+            2,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_pressure",
+          "source_boundary": "top",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 100000.0,
+          "source_x": 0.006,
+          "excitation_width": 0.002
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.0028
+        },
+        "absorbing_boundaries": {
+          "alpha": 50000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "rho_inf": 0.6,
+          "steps_per_period": 20,
+          "duration": 3.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_coupled_implicit_rho_inf.npz",
+      "npz_sha256": "70212b886870d1bce608a7a7897b2dd10f469c473e5f57744ed0ed8433e829d1",
+      "npz_bytes": 5506,
+      "config_sha256": "02551b1d0c3e42b543e42b71e7cf69d34913806a81ea7d97b7ea5f73a16eb6c0",
+      "dt": 4.166666666666667e-08,
+      "n_steps": 84,
+      "n_samples_raw": 85,
+      "n_samples_stored": 43,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.019
+    },
+    {
+      "id": "feat_2d_unstruct_tri7_body_force",
+      "group": "feature_matrix",
+      "description": "2D unstructured Tri7-CJT plate_with_defect body_force uniform fixed BC displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 2
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "plate",
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            }
+          ],
+          "parametric": {
+            "geometry": "plate_with_defect",
+            "length": 0.016,
+            "thickness": 0.004,
+            "h_mesh": 0.0015,
+            "h_defect": 0.001,
+            "defect": {
+              "type": "hole",
+              "x_center": 0.008,
+              "y_center": 0.002,
+              "radius": 0.0008
+            }
+          }
+        },
+        "solid_boundaries": {
+          "left": "fixed",
+          "right": "roller_x"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "triangle",
+          "degree": 2,
+          "lumping": "cjt"
+        },
+        "excitation": {
+          "source_kind": "body_force",
+          "source_region": "plate",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 10000.0,
+          "source_center": [
+            0.004,
+            0.002
+          ],
+          "excitation_width": 0.002,
+          "spatial_profile": "uniform",
+          "source_fx": 0.3,
+          "source_fy": 1.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "region": "plate",
+          "points": [
+            [
+              0.006,
+              0.0038
+            ],
+            [
+              0.01,
+              0.0038
+            ],
+            [
+              0.012,
+              0.002
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_unstruct_tri7_body_force.npz",
+      "npz_sha256": "01c73e9c1a1b4bed7ad93e23e437baad4554e35d800eef6ab24d71c6b2ad7d80",
+      "npz_bytes": 5264,
+      "config_sha256": "80f44e75f3ba5e424cec15d4c9e127d66d36f121211caec142a720efde062c88",
+      "dt": 1.7361111111111113e-08,
+      "n_steps": 144,
+      "n_samples_raw": 73,
+      "n_samples_stored": 37,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.046
+    },
+    {
+      "id": "feat_2d_unstruct_quad9_cavity_acoustic",
+      "group": "feature_matrix",
+      "description": "2D unstructured Quad9 irregular_cavity coupled traction tangent + particle_velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 2
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "solid",
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "irregular_cavity",
+            "width": 0.012,
+            "height": 0.008,
+            "interface_amplitude": 0.0005,
+            "h_mesh": 0.0018
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "quad",
+          "degree": 2,
+          "lumping": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_physical_group": "bottom",
+          "source_orientation": "tangent",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_center": [
+            0.006,
+            0.0
+          ],
+          "excitation_width": 0.0025,
+          "spatial_profile": "gaussian"
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "fluid",
+          "points": [
+            [
+              0.004,
+              0.006
+            ],
+            [
+              0.006,
+              0.006
+            ],
+            [
+              0.008,
+              0.006
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 4e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_2d_unstruct_quad9_cavity_acoustic.npz",
+      "npz_sha256": "15d615ed96967ca13f0445b0648f590d0b26eb56aa6fb34a2e1891022c7f1093",
+      "npz_bytes": 7369,
+      "config_sha256": "4cda1f1d5c4c240e72b235608112c1a0c450c90588fd2850a4763ab371c973a6",
+      "dt": 1.8018018018018017e-08,
+      "n_steps": 222,
+      "n_samples_raw": 112,
+      "n_samples_stored": 57,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.129
+    },
+    {
+      "id": "feat_3d_solid_q2_csr_rk4",
+      "group": "feature_matrix",
+      "description": "3D isotropic solid Q2 CSR RK4 roller_x+roller_z displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "free",
+          "left": "roller_x",
+          "right": "free",
+          "back": "roller_z",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.004,
+          "source_z": 0.005,
+          "excitation_width": 0.0025,
+          "source_fx": 0.3,
+          "source_fy": -1.0,
+          "source_fz": 0.4
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 1.8e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q2_csr_rk4.npz",
+      "npz_sha256": "203dc52194d11436b017a2c550d6359caef8feeeb36d34774975fc4f7df4eb04",
+      "npz_bytes": 7328,
+      "config_sha256": "dbe02d7b5b7b19fa5de3f6cada8e060e68ece576085d1f4e9769f69ff5363326",
+      "dt": 5e-08,
+      "n_steps": 36,
+      "n_samples_raw": 37,
+      "n_samples_stored": 37,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.012
+    },
+    {
+      "id": "feat_3d_solid_q2_mf_cd2",
+      "group": "feature_matrix",
+      "description": "3D Bunge-rotated anisotropic solid Q2 GLL matrix_free central_diff tone_burst velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.002,
+          "sensing_width": 0.01,
+          "absorb_width": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "aniso_plate",
+            "thickness": 0.003,
+            "material_model": "anisotropic",
+            "rho": 2400.0,
+            "C": [
+              [
+                94031853243.90352,
+                41493034560.86969,
+                37307234985.46549,
+                376028811.6694963,
+                565613852.9112923,
+                6704700037.695095
+              ],
+              [
+                41493034560.86969,
+                84705535062.48338,
+                36839739468.86058,
+                267995172.82336053,
+                164694770.12622574,
+                2563194893.8174324
+              ],
+              [
+                37307234985.46549,
+                36839739468.86058,
+                74478375101.55019,
+                2159331158.7576904,
+                -870421621.2442093,
+                235371420.98409975
+              ],
+              [
+                376028811.6694963,
+                267995172.82336053,
+                2159331158.7576904,
+                22376099452.789867,
+                235371420.9840998,
+                164694770.12622488
+              ],
+              [
+                565613852.9112923,
+                164694770.12622574,
+                -870421621.2442093,
+                235371420.9840998,
+                22843594969.394775,
+                376028811.66949683
+              ],
+              [
+                6704700037.695095,
+                2563194893.8174324,
+                235371420.98409975,
+                164694770.12622488,
+                376028811.66949683,
+                27029394544.798985
+              ]
+            ]
+          }
+        },
+        "mesh": {
+          "nx": 5,
+          "nz": 5,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "tone_burst",
+          "n_cycles": 3,
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.006,
+          "source_z": 0.006,
+          "excitation_width": 0.0025,
+          "source_fx": 0.5,
+          "source_fy": -1.0,
+          "source_fz": 0.3
+        },
+        "sensors": {
+          "observable": "velocity",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.003,
+          "sensor_z": 0.007
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "central_diff",
+          "step_bound": "certified",
+          "CFL": 0.6,
+          "duration": 1.8e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q2_mf_cd2.npz",
+      "npz_sha256": "77fe1e004d2eecd4eab2f4dd93875bb15c61b65d77dc4de6bf8fe652d98872a9",
+      "npz_bytes": 7469,
+      "config_sha256": "02bf2ae5fa39b9d575b9a40bc398d63a7dc23890e3c188e27129b3fd51af47e3",
+      "dt": 5.294117647058823e-08,
+      "n_steps": 34,
+      "n_samples_raw": 35,
+      "n_samples_stored": 35,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.077
+    },
+    {
+      "id": "feat_3d_solid_q3_mf_piston",
+      "group": "feature_matrix",
+      "description": "3D solid Q3 GLL matrix_free spatial_profile=piston source_orientation=inward_normal",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "roller_y",
+          "left": "free",
+          "right": "free",
+          "back": "free",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 3,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_orientation": "inward_normal",
+          "spatial_profile": "piston",
+          "piston_radius": 0.002,
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.005,
+          "source_z": 0.005
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 1.6e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q3_mf_piston.npz",
+      "npz_sha256": "6cfdc6ce98dc924096de8a14a575991704ed8b0016ee98c5e0e3a0d1927b5b26",
+      "npz_bytes": 6507,
+      "config_sha256": "aae8772b21890dcbf207cee3473b82dcc01762405053dd5a594e1d09a1e7eed2",
+      "dt": 5.714285714285714e-08,
+      "n_steps": 28,
+      "n_samples_raw": 29,
+      "n_samples_stored": 29,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.166
+    },
+    {
+      "id": "feat_3d_solid_q4_mf_line_z",
+      "group": "feature_matrix",
+      "description": "3D solid Q4 GLL matrix_free spatial_profile=line_z roller_z velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.008,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "free",
+          "left": "free",
+          "right": "free",
+          "back": "roller_z",
+          "front": "roller_z"
+        },
+        "mesh": {
+          "nx": 3,
+          "nz": 2,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 4,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "spatial_profile": "line_z",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.004,
+          "source_z": 0.004,
+          "excitation_width": 0.002,
+          "source_fx": 0.4,
+          "source_fy": -1.0,
+          "source_fz": 0.0
+        },
+        "sensors": {
+          "observable": "velocity",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.003,
+          "sensor_z": 0.004
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 1.4e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q4_mf_line_z.npz",
+      "npz_sha256": "51a5eb81d54984826c476e38fe9b98a2d753bf205800a80cbc99474fdf2219d1",
+      "npz_bytes": 6706,
+      "config_sha256": "f8120ab58969442f856c8f3302e8e8049d32dec0186ffaaa385a791e7904349e",
+      "dt": 4.666666666666667e-08,
+      "n_steps": 30,
+      "n_samples_raw": 31,
+      "n_samples_stored": 31,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.29
+    },
+    {
+      "id": "feat_3d_solid_q5_mf_uniform",
+      "group": "feature_matrix",
+      "description": "3D solid Q5 GLL matrix_free spatial_profile=uniform fixed bottom displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.008,
+          "absorb_length": 0.0,
+          "sensing_width": 0.008,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "fixed",
+          "left": "free",
+          "right": "free",
+          "back": "free",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 2,
+          "nz": 2,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 5,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "spatial_profile": "uniform",
+          "source_orientation": "normal",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 3,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.003,
+          "sensor_z": 0.004
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 1.2e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_q5_mf_uniform.npz",
+      "npz_sha256": "c3da21caa2194387b241f46d3131506ff18fb150a69ad1138caa5bf88be2e1ee",
+      "npz_bytes": 6465,
+      "config_sha256": "ee74c9dfa7741aa7b9bd848e841a41df02a8dbf878965eb6e5e6385eac1df9b2",
+      "dt": 3.3333333333333334e-08,
+      "n_steps": 36,
+      "n_samples_raw": 37,
+      "n_samples_stored": 37,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.567
+    },
+    {
+      "id": "feat_3d_solid_periodic_xz",
+      "group": "feature_matrix",
+      "description": "3D anisotropic solid Q2 GLL matrix_free periodic x & z displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "anisotropic",
+            "rho": 2400.0,
+            "C": [
+              [
+                94031853243.90352,
+                41493034560.86969,
+                37307234985.46549,
+                376028811.6694963,
+                565613852.9112923,
+                6704700037.695095
+              ],
+              [
+                41493034560.86969,
+                84705535062.48338,
+                36839739468.86058,
+                267995172.82336053,
+                164694770.12622574,
+                2563194893.8174324
+              ],
+              [
+                37307234985.46549,
+                36839739468.86058,
+                74478375101.55019,
+                2159331158.7576904,
+                -870421621.2442093,
+                235371420.98409975
+              ],
+              [
+                376028811.6694963,
+                267995172.82336053,
+                2159331158.7576904,
+                22376099452.789867,
+                235371420.9840998,
+                164694770.12622488
+              ],
+              [
+                565613852.9112923,
+                164694770.12622574,
+                -870421621.2442093,
+                235371420.9840998,
+                22843594969.394775,
+                376028811.66949683
+              ],
+              [
+                6704700037.695095,
+                2563194893.8174324,
+                235371420.98409975,
+                164694770.12622488,
+                376028811.66949683,
+                27029394544.798985
+              ]
+            ]
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "free",
+          "left": "periodic",
+          "right": "periodic",
+          "back": "periodic",
+          "front": "periodic"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 500000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.005,
+          "source_z": 0.005,
+          "excitation_width": 0.0015,
+          "source_fx": 0.3,
+          "source_fy": -1.0,
+          "source_fz": 0.4
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 1.8e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_periodic_xz.npz",
+      "npz_sha256": "b60d083d1a659524d9ad3746606df06175c4b64fd846ff3775ab50c5423663d8",
+      "npz_bytes": 6451,
+      "config_sha256": "c02397d6fcd1520e90aaa9fba2543defec1f6e232cafd909c6317522aaa920fd",
+      "dt": 7.826086956521739e-08,
+      "n_steps": 23,
+      "n_samples_raw": 24,
+      "n_samples_stored": 24,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.122
+    },
+    {
+      "id": "feat_3d_fluid_q2_mf_acoustic_pressure",
+      "group": "feature_matrix",
+      "description": "3D pure fluid Q2 GLL matrix_free acoustic_pressure top pressure radiation",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.002,
+          "sensing_width": 0.01,
+          "absorb_width": 0.002
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "water",
+            "thickness": 0.004,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1500.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "radiation",
+          "right": "radiation",
+          "back": "radiation",
+          "front": "radiation"
+        },
+        "mesh": {
+          "nx": 5,
+          "nz": 5,
+          "ny_per_region": [
+            3
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "acoustic_pressure",
+          "source_boundary": "top",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 100000.0,
+          "source_x": 0.007,
+          "source_z": 0.007,
+          "excitation_width": 0.0025
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.0025,
+          "sensor_z": 0.007
+        },
+        "absorbing_boundaries": {
+          "alpha": 100000.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_fluid_q2_mf_acoustic_pressure.npz",
+      "npz_sha256": "4fde2a754e39f55a8cd00ad52301b9c04156b78b9015032d5e5b9e077140ace7",
+      "npz_bytes": 4456,
+      "config_sha256": "76728d873c74cbb6bd9564424a2ba2d7a8a753de62696b8b8c1586be38d12310",
+      "dt": 1.3043478260869566e-07,
+      "n_steps": 23,
+      "n_samples_raw": 24,
+      "n_samples_stored": 24,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.074
+    },
+    {
+      "id": "feat_3d_fluid_q2_mf_normal_accel_piston",
+      "group": "feature_matrix",
+      "description": "3D pure fluid Q2 GLL matrix_free acoustic_normal_acceleration piston particle_velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "water",
+            "thickness": 0.004,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1500.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "pressure_release",
+          "left": "radiation",
+          "right": "radiation",
+          "back": "rigid",
+          "front": "rigid"
+        },
+        "mesh": {
+          "nx": 5,
+          "nz": 5,
+          "ny_per_region": [
+            3
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "acoustic_normal_acceleration",
+          "source_boundary": "top",
+          "source_region": "water",
+          "spatial_profile": "piston",
+          "piston_radius": 0.002,
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 10000.0,
+          "source_x": 0.005,
+          "source_z": 0.005
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.0025,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_fluid_q2_mf_normal_accel_piston.npz",
+      "npz_sha256": "30002b3f597a879cc41cd42d127282858134b2dd87ca8e82b7ab0d26b9aee495",
+      "npz_bytes": 4811,
+      "config_sha256": "9a06c726ff35bafbdf9a35ff39442b458407002d4bd0e1018a2a033065ac81d1",
+      "dt": 2.3076923076923078e-07,
+      "n_steps": 13,
+      "n_samples_raw": 14,
+      "n_samples_stored": 14,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.041
+    },
+    {
+      "id": "feat_3d_fluid_2layer_csr_volume",
+      "group": "feature_matrix",
+      "description": "3D 2-fluid layers Q2 CSR RK4 acoustic_volume periodic x + radiation",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "water",
+              "thickness": 0.0025,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            },
+            {
+              "name": "oil",
+              "thickness": 0.0025,
+              "material_model": "fluid",
+              "rho": 850.0,
+              "c": 1280.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "radiation",
+          "bottom": "rigid",
+          "left": "periodic",
+          "right": "periodic",
+          "back": "radiation",
+          "front": "radiation"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            2,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 10000000.0,
+          "source_x": 0.005,
+          "source_y": 0.0012,
+          "source_z": 0.005,
+          "excitation_width": 0.0015
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "oil",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.0035,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_fluid_2layer_csr_volume.npz",
+      "npz_sha256": "1f745964c7ec310844e67e9d1bf3d4f03a4a2193898a142f754c867a697f62a6",
+      "npz_bytes": 4075,
+      "config_sha256": "8c2e6006d8fd8ae6be403e9c0887a8493d134326cdc828376b5bef2240b0d9a8",
+      "dt": 1.875e-07,
+      "n_steps": 16,
+      "n_samples_raw": 17,
+      "n_samples_stored": 17,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.007
+    },
+    {
+      "id": "feat_3d_coupled_q2_mf_periodic",
+      "group": "feature_matrix",
+      "description": "3D coupled solid+fluid Q2 GLL matrix_free periodic x & z + radiation top",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.002,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "water",
+              "thickness": 0.003,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "free",
+          "left": "periodic",
+          "right": "periodic",
+          "back": "periodic",
+          "front": "periodic"
+        },
+        "acoustic_boundaries": {
+          "top": "radiation",
+          "bottom": "rigid",
+          "left": "periodic",
+          "right": "periodic",
+          "back": "periodic",
+          "front": "periodic"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            2,
+            2
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "bottom",
+          "source_type": "ricker",
+          "f_center": 450000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.005,
+          "source_z": 0.005,
+          "excitation_width": 0.0015,
+          "source_fx": 0.3,
+          "source_fy": 1.0,
+          "source_fz": 0.2
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.0035,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_coupled_q2_mf_periodic.npz",
+      "npz_sha256": "7abd1c3f99448ba16eff42e95ac8c651f0f7fecab8cbe7ab7b22ef34f2e510fe",
+      "npz_bytes": 6012,
+      "config_sha256": "b41e1727e0b0a7f9c7ef20208fb0962bda732821ec063d38f567427f35f1838e",
+      "dt": 4.901960784313726e-08,
+      "n_steps": 51,
+      "n_samples_raw": 52,
+      "n_samples_stored": 52,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.35
+    },
+    {
+      "id": "feat_3d_coupled_multilayer_visco_rkl2",
+      "group": "feature_matrix",
+      "description": "3D 3-layer fluid-viscoelastic-fluid Q2 GLL matrix_free rkl2_split particle_velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.002,
+          "sensing_width": 0.01,
+          "absorb_width": 0.002
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "fluid_bot",
+              "thickness": 0.0015,
+              "material_model": "fluid",
+              "rho": 950.0,
+              "c": 1450.0
+            },
+            {
+              "name": "visco_plate",
+              "thickness": 0.002,
+              "material_model": "viscoelastic",
+              "rho": 2000.0,
+              "C": [
+                [
+                  94031853243.90352,
+                  41493034560.86969,
+                  37307234985.46549,
+                  376028811.6694963,
+                  565613852.9112923,
+                  6704700037.695095
+                ],
+                [
+                  41493034560.86969,
+                  84705535062.48338,
+                  36839739468.86058,
+                  267995172.82336053,
+                  164694770.12622574,
+                  2563194893.8174324
+                ],
+                [
+                  37307234985.46549,
+                  36839739468.86058,
+                  74478375101.55019,
+                  2159331158.7576904,
+                  -870421621.2442093,
+                  235371420.98409975
+                ],
+                [
+                  376028811.6694963,
+                  267995172.82336053,
+                  2159331158.7576904,
+                  22376099452.789867,
+                  235371420.9840998,
+                  164694770.12622488
+                ],
+                [
+                  565613852.9112923,
+                  164694770.12622574,
+                  -870421621.2442093,
+                  235371420.9840998,
+                  22843594969.394775,
+                  376028811.66949683
+                ],
+                [
+                  6704700037.695095,
+                  2563194893.8174324,
+                  235371420.98409975,
+                  164694770.12622488,
+                  376028811.66949683,
+                  27029394544.798985
+                ]
+              ],
+              "Cv": [
+                [
+                  107692.30769230769,
+                  46153.84615384615,
+                  46153.84615384615,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  46153.84615384615,
+                  107692.30769230769,
+                  46153.84615384615,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  46153.84615384615,
+                  46153.84615384615,
+                  107692.30769230769,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  30769.23076923077,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  30769.23076923077,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  30769.23076923077
+                ]
+              ]
+            },
+            {
+              "name": "fluid_top",
+              "thickness": 0.0015,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "radiation",
+          "bottom": "radiation",
+          "left": "radiation",
+          "right": "radiation",
+          "back": "radiation",
+          "front": "radiation"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            1,
+            2,
+            1
+          ],
+          "degree": 2,
+          "quadrature": "gll"
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "interface",
+          "source_region": "visco_plate",
+          "source_y": 0.0035,
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000000.0,
+          "source_x": 0.007,
+          "source_z": 0.007,
+          "excitation_width": 0.0025,
+          "source_fx": 0.3,
+          "source_fy": 1.0,
+          "source_fz": 0.2
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "fluid_top",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.0042,
+          "sensor_z": 0.007
+        },
+        "absorbing_boundaries": {
+          "alpha": 200000.0,
+          "beta": 5e-09
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rkl2_split",
+          "step_bound": "certified",
+          "CFL": 0.65,
+          "duration": 2.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_coupled_multilayer_visco_rkl2.npz",
+      "npz_sha256": "44bdd67e9940bb1a4811beebd3ff68b461ea938d930d50315ad4cf94a07f08d7",
+      "npz_bytes": 10107,
+      "config_sha256": "5d7472241564359edca2ee56a2e3e7cb5231c6e749cfd222dcd45afdf21da97e",
+      "dt": 5.102040816326531e-08,
+      "n_steps": 49,
+      "n_samples_raw": 50,
+      "n_samples_stored": 50,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 1.708
+    },
+    {
+      "id": "feat_3d_coupled_q2_csr_rkl2",
+      "group": "feature_matrix",
+      "description": "3D coupled viscoelastic+fluid Q2 CSR rkl2_split acoustic_volume displacement",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "visco_plate",
+              "thickness": 0.002,
+              "material_model": "viscoelastic",
+              "rho": 2000.0,
+              "C": [
+                [
+                  94031853243.90352,
+                  41493034560.86969,
+                  37307234985.46549,
+                  376028811.6694963,
+                  565613852.9112923,
+                  6704700037.695095
+                ],
+                [
+                  41493034560.86969,
+                  84705535062.48338,
+                  36839739468.86058,
+                  267995172.82336053,
+                  164694770.12622574,
+                  2563194893.8174324
+                ],
+                [
+                  37307234985.46549,
+                  36839739468.86058,
+                  74478375101.55019,
+                  2159331158.7576904,
+                  -870421621.2442093,
+                  235371420.98409975
+                ],
+                [
+                  376028811.6694963,
+                  267995172.82336053,
+                  2159331158.7576904,
+                  22376099452.789867,
+                  235371420.9840998,
+                  164694770.12622488
+                ],
+                [
+                  565613852.9112923,
+                  164694770.12622574,
+                  -870421621.2442093,
+                  235371420.9840998,
+                  22843594969.394775,
+                  376028811.66949683
+                ],
+                [
+                  6704700037.695095,
+                  2563194893.8174324,
+                  235371420.98409975,
+                  164694770.12622488,
+                  376028811.66949683,
+                  27029394544.798985
+                ]
+              ],
+              "Cv": [
+                [
+                  5384.615384615385,
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  5384.615384615385,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  5384.615384615385,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383
+                ]
+              ]
+            },
+            {
+              "name": "water",
+              "thickness": 0.003,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "radiation",
+          "bottom": "rigid",
+          "left": "rigid",
+          "right": "rigid",
+          "back": "rigid",
+          "front": "rigid"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            1,
+            2
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 10000000.0,
+          "source_x": 0.005,
+          "source_y": 0.0032,
+          "source_z": 0.005,
+          "excitation_width": 0.002
+        },
+        "sensors": {
+          "observable": "displacement",
+          "region": "visco_plate",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.001,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rkl2_split",
+          "CFL": 0.65,
+          "duration": 2.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_coupled_q2_csr_rkl2.npz",
+      "npz_sha256": "3040f8c283026cf6fb15bd6f29368901c04acaf56eb4e6f2d083be051716c199",
+      "npz_bytes": 9734,
+      "config_sha256": "ff56944e3ed2dfe328a8eb8c878fd5902a39f19d4581c588084b37e780288e95",
+      "dt": 5.319148936170213e-08,
+      "n_steps": 47,
+      "n_samples_raw": 48,
+      "n_samples_stored": 48,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.031
+    },
+    {
+      "id": "feat_3d_solid_implicit_newmark_pcg",
+      "group": "feature_matrix",
+      "description": "3D orthotropic solid Q1 implicit Newmark PCG block_jacobi roller_x+roller_z",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.012,
+          "absorb_length": 0.0,
+          "sensing_width": 0.012,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.004,
+            "material_model": "anisotropic",
+            "rho": 2700.0,
+            "C": [
+              [
+                125000000000.0,
+                55000000000.0,
+                52000000000.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                55000000000.0,
+                108000000000.0,
+                54000000000.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                52000000000.0,
+                54000000000.0,
+                98000000000.0,
+                0.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                26000000000.0,
+                0.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                24000000000.0,
+                0.0
+              ],
+              [
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                28000000000.0
+              ]
+            ]
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "free",
+          "left": "roller_x",
+          "right": "free",
+          "back": "roller_z",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 5,
+          "nz": 5,
+          "ny_per_region": [
+            2
+          ],
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 100000.0,
+          "source_x": 0.004,
+          "source_z": 0.004,
+          "excitation_width": 0.0025,
+          "source_fx": 0.3,
+          "source_fy": -1.0,
+          "source_fz": 0.4
+        },
+        "sensors": {
+          "observable": "displacement",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0015,
+          "sensor_y": 0.004,
+          "sensor_z": 0.006
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "beta": 0.25,
+          "gamma": 0.5,
+          "steps_per_period": 16,
+          "duration": 3e-06,
+          "implicit_solver": "pcg",
+          "implicit_precond": "block_jacobi",
+          "implicit_tol": 1e-12
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_implicit_newmark_pcg.npz",
+      "npz_sha256": "b19859dd7d9c1e4e3afdcc8313905ac6b03637cbb18ba2db82c3be83c61ec72c",
+      "npz_bytes": 9592,
+      "config_sha256": "a333d8b487a57f0fe7eb4cfa58683be43d8ed506f2445d9f0a050d6cb52cd0a6",
+      "dt": 5.172413793103448e-08,
+      "n_steps": 58,
+      "n_samples_raw": 59,
+      "n_samples_stored": 59,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.014
+    },
+    {
+      "id": "feat_3d_coupled_implicit_newmark_minres",
+      "group": "feature_matrix",
+      "description": "3D coupled solid+fluid Q1 implicit Newmark MINRES Schur pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "N_layers",
+          "layers": [
+            {
+              "name": "plate",
+              "thickness": 0.002,
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "water",
+              "thickness": 0.003,
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ]
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "rigid",
+          "left": "rigid",
+          "right": "rigid",
+          "back": "rigid",
+          "front": "rigid"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            2,
+            2
+          ],
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "bottom",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 100000.0,
+          "source_x": 0.005,
+          "source_z": 0.005,
+          "excitation_width": 0.0025,
+          "source_fx": 0.0,
+          "source_fy": 1.0,
+          "source_fz": 0.0
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.0035,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "beta": 0.25,
+          "gamma": 0.5,
+          "steps_per_period": 16,
+          "duration": 3e-06,
+          "implicit_solver": "minres",
+          "implicit_precond": "schur",
+          "implicit_tol": 1e-12,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_coupled_implicit_newmark_minres.npz",
+      "npz_sha256": "6a172cf5fbab7ae1ed3864f7a6c0ee91cd9e4db40b0fd0edaf7fea46b754cd53",
+      "npz_bytes": 6417,
+      "config_sha256": "ce99a4303e5a160ec08449e14e573c6ed32c834dd9c3fdf297d4bcc8c08a1ceb",
+      "dt": 5.172413793103448e-08,
+      "n_steps": 58,
+      "n_samples_raw": 59,
+      "n_samples_stored": 59,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.042
+    },
+    {
+      "id": "feat_3d_solid_implicit_rho_inf_q2",
+      "group": "feature_matrix",
+      "description": "3D isotropic solid Q2 implicit Generalized-alpha rho_inf=0.7 PCG velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "plate",
+            "thickness": 0.003,
+            "material_model": "isotropic",
+            "rho": 2700.0,
+            "E": 70000000000.0,
+            "nu": 0.33
+          }
+        },
+        "solid_boundaries": {
+          "top": "free",
+          "bottom": "fixed",
+          "left": "free",
+          "right": "free",
+          "back": "free",
+          "front": "free"
+        },
+        "mesh": {
+          "nx": 3,
+          "nz": 3,
+          "ny_per_region": [
+            1
+          ],
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "traction",
+          "source_boundary": "top",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 100000.0,
+          "source_x": 0.005,
+          "source_z": 0.005,
+          "excitation_width": 0.0025,
+          "source_fx": 0.4,
+          "source_fy": -1.0,
+          "source_fz": 0.3
+        },
+        "sensors": {
+          "observable": "velocity",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "rho_inf": 0.7,
+          "steps_per_period": 16,
+          "duration": 2.5e-06,
+          "implicit_solver": "pcg",
+          "implicit_precond": "block_jacobi",
+          "implicit_tol": 1e-12
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_solid_implicit_rho_inf_q2.npz",
+      "npz_sha256": "44002dfc86f51c3997276ccfb7133a52c6a505d6b99859438cb14017edf16864",
+      "npz_bytes": 8693,
+      "config_sha256": "06bb8ea82ccf0befee67359e82340a27a45a252a582aa6909a7f4749618e34f8",
+      "dt": 5.102040816326531e-08,
+      "n_steps": 49,
+      "n_samples_raw": 50,
+      "n_samples_stored": 50,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.015
+    },
+    {
+      "id": "feat_3d_fluid_implicit_rho_inf_direct",
+      "group": "feature_matrix",
+      "description": "3D pure fluid Q1 implicit Generalized-alpha rho_inf=0.5 direct acoustic_pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3,
+          "sensing_length": 0.01,
+          "absorb_length": 0.0,
+          "sensing_width": 0.01,
+          "absorb_width": 0.0
+        },
+        "structure": {
+          "mode": "1_layer",
+          "single_layer": {
+            "name": "water",
+            "thickness": 0.005,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": 1500.0
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "rigid",
+          "bottom": "radiation",
+          "left": "rigid",
+          "right": "rigid",
+          "back": "rigid",
+          "front": "rigid"
+        },
+        "mesh": {
+          "nx": 4,
+          "nz": 4,
+          "ny_per_region": [
+            3
+          ],
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "acoustic_pressure",
+          "source_boundary": "top",
+          "source_region": "water",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 100000.0,
+          "source_x": 0.005,
+          "source_z": 0.005,
+          "excitation_width": 0.0025
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "water",
+          "n_sensors": 4,
+          "sensor_offset": 0.001,
+          "sensor_pitch": 0.0012,
+          "sensor_y": 0.003,
+          "sensor_z": 0.005
+        },
+        "absorbing_boundaries": {
+          "alpha": 0.0,
+          "beta": 0.0
+        },
+        "solver": {
+          "type": "implicit",
+          "rho_inf": 0.5,
+          "steps_per_period": 16,
+          "duration": 3.5e-06,
+          "implicit_solver": "direct",
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_fluid_implicit_rho_inf_direct.npz",
+      "npz_sha256": "d18b4c4e6bf522cf9f49a366a56d3e0f28761c1b5a2741e0aa7caa2badbe91a3",
+      "npz_bytes": 5059,
+      "config_sha256": "433490905717f0539ea2fb4b39f3afdeed975d9b491ba21bca25c37f8227a586",
+      "dt": 5.147058823529412e-08,
+      "n_steps": 68,
+      "n_samples_raw": 69,
+      "n_samples_stored": 35,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.009
+    },
+    {
+      "id": "feat_3d_unstruct_tet4_body_force",
+      "group": "feature_matrix",
+      "description": "3D unstructured Tet4 plate_with_defect_3d CSR RK4 body_force fixed BC velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "plate",
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            }
+          ],
+          "parametric": {
+            "geometry": "plate_with_defect_3d",
+            "length": 0.016,
+            "thickness": 0.004,
+            "width": 0.012,
+            "h_mesh": 0.0032
+          }
+        },
+        "solid_boundaries": {
+          "left": "fixed",
+          "back": "roller_z"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "tet",
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "body_force",
+          "source_region": "plate",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "traction_max": 1000.0,
+          "source_center": [
+            0.006,
+            0.002,
+            0.006
+          ],
+          "excitation_width": 0.003,
+          "source_fx": 0.3,
+          "source_fy": 1.0,
+          "source_fz": 0.2
+        },
+        "sensors": {
+          "observable": "velocity",
+          "region": "plate",
+          "points": [
+            [
+              0.008,
+              0.004,
+              0.006
+            ],
+            [
+              0.01,
+              0.004,
+              0.006
+            ],
+            [
+              0.012,
+              0.002,
+              0.006
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_tet4_body_force.npz",
+      "npz_sha256": "72a04f7cc69815a7f9a1065c14524a4f833eb0eef6de08cc1ab7f5a65f3569ab",
+      "npz_bytes": 5290,
+      "config_sha256": "c64c090f5fe0f369cf85f235d1594ccf369c6710e207907fc7cff2ad56196143",
+      "dt": 1.1904761904761906e-07,
+      "n_steps": 21,
+      "n_samples_raw": 22,
+      "n_samples_stored": 22,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.087
+    },
+    {
+      "id": "feat_3d_unstruct_tet15_cavity_rkl2",
+      "group": "feature_matrix",
+      "description": "3D unstructured Tet15-CJT irregular_cavity_3d CSR rkl2_split radiation pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "solid",
+              "material_model": "viscoelastic",
+              "rho": 2000.0,
+              "C": [
+                [
+                  94031853243.90352,
+                  41493034560.86969,
+                  37307234985.46549,
+                  376028811.6694963,
+                  565613852.9112923,
+                  6704700037.695095
+                ],
+                [
+                  41493034560.86969,
+                  84705535062.48338,
+                  36839739468.86058,
+                  267995172.82336053,
+                  164694770.12622574,
+                  2563194893.8174324
+                ],
+                [
+                  37307234985.46549,
+                  36839739468.86058,
+                  74478375101.55019,
+                  2159331158.7576904,
+                  -870421621.2442093,
+                  235371420.98409975
+                ],
+                [
+                  376028811.6694963,
+                  267995172.82336053,
+                  2159331158.7576904,
+                  22376099452.789867,
+                  235371420.9840998,
+                  164694770.12622488
+                ],
+                [
+                  565613852.9112923,
+                  164694770.12622574,
+                  -870421621.2442093,
+                  235371420.9840998,
+                  22843594969.394775,
+                  376028811.66949683
+                ],
+                [
+                  6704700037.695095,
+                  2563194893.8174324,
+                  235371420.98409975,
+                  164694770.12622488,
+                  376028811.66949683,
+                  27029394544.798985
+                ]
+              ],
+              "Cv": [
+                [
+                  5384.615384615385,
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  5384.615384615385,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  5384.615384615385,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383
+                ]
+              ]
+            },
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "irregular_cavity_3d",
+            "width": 0.01,
+            "height": 0.008,
+            "depth": 0.008,
+            "interface_amplitude": 0.0004,
+            "h_mesh": 0.0035
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "tet",
+          "degree": 2,
+          "lumping": "cjt"
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "fluid",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 100000.0,
+          "source_center": [
+            0.005,
+            0.006,
+            0.004
+          ],
+          "excitation_width": 0.0025
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid",
+          "points": [
+            [
+              0.003,
+              0.006,
+              0.004
+            ],
+            [
+              0.005,
+              0.0055,
+              0.004
+            ],
+            [
+              0.007,
+              0.006,
+              0.004
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rkl2_split",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_tet15_cavity_rkl2.npz",
+      "npz_sha256": "12f654763cae9973063e63cbbc0d89d4950ea636febe8106a198b23be4ab6349",
+      "npz_bytes": 5266,
+      "config_sha256": "10d2fcd8827ca0adb4838cfe1bbe17949d4fc937d96132ec152a41edfc30f0cb",
+      "dt": 1.3020833333333335e-08,
+      "n_steps": 192,
+      "n_samples_raw": 65,
+      "n_samples_stored": 33,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 3.053
+    },
+    {
+      "id": "feat_3d_unstruct_tet15_lts",
+      "group": "feature_matrix",
+      "description": "3D unstructured Tet15-CJT sphere_in_fluid CSR RK4 LTS subcycling=2 pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "sphere",
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "sphere_in_fluid",
+            "radius_sphere": 0.004,
+            "radius_outer": 0.016,
+            "h_sphere": 0.0035,
+            "h_fluid": 0.0045,
+            "h_outer": 0.0065
+          }
+        },
+        "acoustic_boundaries": {
+          "outer": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "tet",
+          "degree": 2,
+          "lumping": "cjt"
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "fluid",
+          "source_type": "ricker",
+          "f_center": 300000.0,
+          "source_amplitude": 100000.0,
+          "source_center": [
+            -0.008,
+            0.0,
+            0.0
+          ],
+          "excitation_width": 0.003
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid",
+          "points": [
+            [
+              -0.006,
+              0.003,
+              0.0
+            ],
+            [
+              0.0,
+              0.007,
+              0.0
+            ],
+            [
+              0.007,
+              0.0,
+              0.0
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "subcycling": 2,
+          "CFL": 0.7,
+          "duration": 4e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_tet15_lts.npz",
+      "npz_sha256": "154d53d5f0a73dc5ebcc8f6729449987f39f498932fe6dc31c04e10c8c559894",
+      "npz_bytes": 5254,
+      "config_sha256": "c8d4fe0130b69e543f4d911318ffed7052c337a21971152489c7da7b0f2a0620",
+      "dt": 4.705882352941176e-08,
+      "n_steps": 85,
+      "n_samples_raw": 86,
+      "n_samples_stored": 44,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.422
+    },
+    {
+      "id": "feat_3d_unstruct_hex8_csr",
+      "group": "feature_matrix",
+      "description": "3D unstructured Hex8 irregular_cavity_3d CSR RK4 acoustic_normal_acceleration particle_velocity",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "irregular_cavity_3d",
+            "width": 0.01,
+            "height": 0.008,
+            "depth": 0.008,
+            "interface_amplitude": 0.0,
+            "h_mesh": 0.0028
+          }
+        },
+        "acoustic_boundaries": {
+          "bottom": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "hex",
+          "degree": 1
+        },
+        "excitation": {
+          "source_kind": "acoustic_normal_acceleration",
+          "source_physical_group": "top",
+          "source_region": "fluid",
+          "spatial_profile": "piston",
+          "piston_radius": 0.0025,
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 10000.0,
+          "source_center": [
+            0.005,
+            0.008,
+            0.004
+          ]
+        },
+        "sensors": {
+          "observable": "particle_velocity",
+          "region": "fluid",
+          "points": [
+            [
+              0.005,
+              0.005,
+              0.004
+            ],
+            [
+              0.003,
+              0.005,
+              0.004
+            ],
+            [
+              0.007,
+              0.005,
+              0.004
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "csr",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 3.5e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_hex8_csr.npz",
+      "npz_sha256": "f84b12a4c992a568ca796a5f07e31585128a2deed6c38e198ab00c0a04549277",
+      "npz_bytes": 3663,
+      "config_sha256": "63b88241e9588fb01385f6eead7971f0cb511d0315403ac62cbea10b626b855b",
+      "dt": 1.1666666666666666e-06,
+      "n_steps": 3,
+      "n_samples_raw": 4,
+      "n_samples_stored": 4,
+      "history_keys": [
+        "sensor_data_vx",
+        "sensor_data_vy",
+        "sensor_data_vz"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.027
+    },
+    {
+      "id": "feat_3d_unstruct_hex27_mf_coupled",
+      "group": "feature_matrix",
+      "description": "3D curved unstructured Hex27 Q2 sphere_in_fluid matrix_free RK4 radial sponge",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "sphere",
+              "material_model": "isotropic",
+              "rho": 2700.0,
+              "E": 70000000000.0,
+              "nu": 0.33
+            },
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "sphere_in_fluid",
+            "radius_sphere": 0.004,
+            "radius_outer": 0.016,
+            "radius_inner_sponge": 0.011,
+            "h_sphere": 0.004,
+            "h_fluid": 0.005
+          }
+        },
+        "absorbing_boundaries": {
+          "type": "radial",
+          "radial": {
+            "center": [
+              0.0,
+              0.0,
+              0.0
+            ],
+            "r_in": 0.011,
+            "r_out": 0.016
+          }
+        },
+        "acoustic_boundaries": {
+          "outer": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "hex",
+          "degree": 2
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "fluid",
+          "source_type": "ricker",
+          "f_center": 300000.0,
+          "source_amplitude": 100000.0,
+          "source_center": [
+            -0.008,
+            0.0,
+            0.0
+          ],
+          "excitation_width": 0.003
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid",
+          "points": [
+            [
+              -0.006,
+              0.003,
+              0.0
+            ],
+            [
+              0.0,
+              0.007,
+              0.0
+            ],
+            [
+              0.007,
+              0.0,
+              0.0
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 3e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_hex27_mf_coupled.msh",
+      "frozen_mesh_sha256": "3a31038e548c35c83730031f12f0022518ba3f7a19a8cbaf422bac5a358be820",
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_hex27_mf_coupled.npz",
+      "npz_sha256": "4485cf474e9b174cc5288207d00f151ef01e2e5fd91fe29493d0a9b58bdf616d",
+      "npz_bytes": 6072,
+      "config_sha256": "fb805dcf1084dbc13392e3d974c14cc530b553f6dbf097d1cdd63f2526c6adfc",
+      "dt": 7.142857142857143e-09,
+      "n_steps": 420,
+      "n_samples_raw": 61,
+      "n_samples_stored": 61,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": "Gmsh cross-process mesh jitter (initial max_rel=4.82e-07); froze .msh mesh file for bit-identical replay",
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 3.745
+    },
+    {
+      "id": "feat_3d_unstruct_hex64_mf_q3_rkl2",
+      "group": "feature_matrix",
+      "description": "3D curved unstructured Hex64 Q3 sphere_in_fluid matrix_free rkl2_split viscoelastic",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "sphere",
+              "material_model": "viscoelastic",
+              "rho": 2700.0,
+              "C": [
+                [
+                  94031853243.90352,
+                  41493034560.86969,
+                  37307234985.46549,
+                  376028811.6694963,
+                  565613852.9112923,
+                  6704700037.695095
+                ],
+                [
+                  41493034560.86969,
+                  84705535062.48338,
+                  36839739468.86058,
+                  267995172.82336053,
+                  164694770.12622574,
+                  2563194893.8174324
+                ],
+                [
+                  37307234985.46549,
+                  36839739468.86058,
+                  74478375101.55019,
+                  2159331158.7576904,
+                  -870421621.2442093,
+                  235371420.98409975
+                ],
+                [
+                  376028811.6694963,
+                  267995172.82336053,
+                  2159331158.7576904,
+                  22376099452.789867,
+                  235371420.9840998,
+                  164694770.12622488
+                ],
+                [
+                  565613852.9112923,
+                  164694770.12622574,
+                  -870421621.2442093,
+                  235371420.9840998,
+                  22843594969.394775,
+                  376028811.66949683
+                ],
+                [
+                  6704700037.695095,
+                  2563194893.8174324,
+                  235371420.98409975,
+                  164694770.12622488,
+                  376028811.66949683,
+                  27029394544.798985
+                ]
+              ],
+              "Cv": [
+                [
+                  5384.615384615385,
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  5384.615384615385,
+                  2307.6923076923076,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  2307.6923076923076,
+                  2307.6923076923076,
+                  5384.615384615385,
+                  0.0,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383,
+                  0.0
+                ],
+                [
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  0.0,
+                  1538.4615384615383
+                ]
+              ]
+            },
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "sphere_in_fluid",
+            "radius_sphere": 0.004,
+            "radius_outer": 0.014,
+            "h_sphere": 0.0045,
+            "h_fluid": 0.0055
+          }
+        },
+        "acoustic_boundaries": {
+          "outer": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "hex",
+          "degree": 3
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "fluid",
+          "source_type": "ricker",
+          "f_center": 300000.0,
+          "source_amplitude": 100000.0,
+          "source_center": [
+            -0.007,
+            0.0,
+            0.0
+          ],
+          "excitation_width": 0.003
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid",
+          "points": [
+            [
+              -0.0055,
+              0.003,
+              0.0
+            ],
+            [
+              0.0,
+              0.0065,
+              0.0
+            ],
+            [
+              0.0065,
+              0.0,
+              0.0
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rkl2_split",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 5e-07,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_hex64_mf_q3_rkl2.npz",
+      "npz_sha256": "bb2473f75e4450eacf76103942ca15f309555c8f1cfacb609dff15d717ac78a1",
+      "npz_bytes": 4206,
+      "config_sha256": "d98c2d38c5c7c7fae17b5cb2c6fbf13476df17dc49a30ada4749b1b8a73c3131",
+      "dt": 2.67379679144385e-09,
+      "n_steps": 187,
+      "n_samples_raw": 12,
+      "n_samples_stored": 12,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [
+        "slow"
+      ],
+      "baseline_wall_s": 12.426
+    },
+    {
+      "id": "feat_3d_unstruct_hex125_mf_q4",
+      "group": "feature_matrix",
+      "description": "3D curved unstructured Hex125 Q4 irregular_cavity_3d matrix_free RK4 pressure",
+      "config_file": null,
+      "overrides": null,
+      "config": {
+        "geometry": {
+          "dimension": 3
+        },
+        "structure": {
+          "mode": "custom_mesh",
+          "regions": [
+            {
+              "name": "fluid",
+              "material_model": "fluid",
+              "rho": 1000.0,
+              "c": 1500.0
+            }
+          ],
+          "parametric": {
+            "geometry": "irregular_cavity_3d",
+            "width": 0.01,
+            "height": 0.008,
+            "depth": 0.008,
+            "interface_amplitude": 0.0,
+            "h_mesh": 0.005
+          }
+        },
+        "acoustic_boundaries": {
+          "top": "radiation"
+        },
+        "mesh": {
+          "source": "parametric_defect",
+          "element_type": "hex",
+          "degree": 4
+        },
+        "excitation": {
+          "source_kind": "acoustic_volume",
+          "source_region": "fluid",
+          "source_type": "ricker",
+          "f_center": 400000.0,
+          "source_amplitude": 100000.0,
+          "source_center": [
+            0.005,
+            0.004,
+            0.004
+          ],
+          "excitation_width": 0.0025
+        },
+        "sensors": {
+          "observable": "pressure",
+          "region": "fluid",
+          "points": [
+            [
+              0.003,
+              0.004,
+              0.004
+            ],
+            [
+              0.005,
+              0.006,
+              0.004
+            ],
+            [
+              0.007,
+              0.004,
+              0.004
+            ]
+          ],
+          "sample_rate": "20 MHz"
+        },
+        "solver": {
+          "type": "explicit",
+          "engine": "matrix_free",
+          "integrator": "rk4",
+          "step_bound": "certified",
+          "CFL": 0.7,
+          "duration": 2e-06,
+          "record_energy": true
+        }
+      },
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": true,
+      "decimate_max_samples": 64,
+      "npz_file": "data/feat_3d_unstruct_hex125_mf_q4.npz",
+      "npz_sha256": "cd0a83c54ce940555db6f9704502ec85262a5fe585a31f58d785f2f48731cea1",
+      "npz_bytes": 3534,
+      "config_sha256": "1f7d013148cfb5f3399dcf8ae102b151ceedb48619316720a7633c7bee637195",
+      "dt": 2e-07,
+      "n_steps": 10,
+      "n_samples_raw": 11,
+      "n_samples_stored": 11,
+      "history_keys": [
+        "sensor_data_pressure"
+      ],
+      "has_fluid_energy": true,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "baseline_wall_s": 0.101
+    }
+  ]
+}

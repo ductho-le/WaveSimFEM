@@ -1,0 +1,243 @@
+"""CPU FP64 golden regression suite (WS0 / Gate G5).
+
+Re-runs every case frozen in ``tests/golden/manifest.json`` on CPU FP64 and
+asserts exact bit-identity (``np.array_equal``) against the stored decimated
+sensor histories, energies, and time-grid metadata. Cases whose manifest entry
+explicitly documents cross-process floating-point jitter (with a recorded
+``tolerance_reason``) are checked within their recorded ``rtol <= 1e-12``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import math
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+GOLDEN_DIR = REPO_ROOT / "tests" / "golden"
+MANIFEST_PATH = GOLDEN_DIR / "manifest.json"
+MAX_TOTAL_BYTES = 20 * 1024 * 1024
+
+HAS_GMSH = importlib.util.find_spec("gmsh") is not None
+
+
+def _load_manifest() -> dict[str, Any]:
+    if not MANIFEST_PATH.is_file():
+        return {"cases": []}
+    return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 16), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _decimate_indices(n_samples: int, max_samples: int) -> np.ndarray:
+    if n_samples <= max_samples:
+        return np.arange(n_samples, dtype=np.int64)
+    stride = max(1, math.ceil(n_samples / max_samples))
+    idx = np.arange(0, n_samples, stride, dtype=np.int64)
+    if idx[-1] != n_samples - 1:
+        idx = np.append(idx, n_samples - 1)
+    return idx
+
+
+def _build_raw_cfg(entry: dict[str, Any]) -> dict[str, Any]:
+    from wavesimfem.config import flatten_config, load_config
+
+    if entry.get("config_file") is not None:
+        raw = flatten_config(load_config(str(REPO_ROOT / entry["config_file"])))
+        for k, v in (entry.get("overrides") or {}).items():
+            if (
+                k == "parametric"
+                and isinstance(v, dict)
+                and isinstance(raw.get("parametric"), dict)
+            ):
+                merged = dict(raw["parametric"])
+                merged.update(v)
+                raw["parametric"] = merged
+            else:
+                raw[k] = v
+    else:
+        raw = flatten_config(entry["config"])
+
+    raw["device"] = "cpu"
+    raw["precision"] = "double"
+    raw["run_postprocess"] = False
+    raw["write_vtk"] = False
+    raw["quick_plot"] = False
+    raw.pop("write_vtx", None)
+    raw.pop("output_dir", None)
+
+    frozen_mesh = entry.get("frozen_mesh")
+    if frozen_mesh is not None:
+        raw["mesh_source"] = "msh"
+        raw["mesh_file"] = str((REPO_ROOT / frozen_mesh).resolve())
+        raw.pop("parametric", None)
+        raw.pop("cracks", None)
+
+    return raw
+
+
+def _run_golden_case(entry: dict[str, Any]) -> dict[str, np.ndarray]:
+    from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.device import CPU_DEVICE
+    from wavesimfem.reporting import set_verbosity
+    from wavesimfem.solvers import build_problem, solve_explicit, solve_implicit
+
+    set_verbosity("ERROR")
+    raw = _build_raw_cfg(entry)
+    resolved = parse_and_resolve_config(custom_cfg=raw)
+    model = build_problem(resolved)
+    if resolved["solver_type"] == "implicit":
+        res = solve_implicit(model, device=CPU_DEVICE, quiet=True)
+    else:
+        res = solve_explicit(model, device=CPU_DEVICE, quiet=True)
+
+    times_full = np.asarray(res.times, dtype=np.float64)
+    idx = _decimate_indices(len(times_full), int(entry["decimate_max_samples"]))
+
+    arrays: dict[str, np.ndarray] = {
+        "times": times_full[idx],
+        "dt": np.array(float(res.dt), dtype=np.float64),
+        "n_steps": np.array(int(res.n_steps), dtype=np.int64),
+        "n_samples_raw": np.array(len(times_full), dtype=np.int64),
+        "decimate_indices": idx,
+    }
+    if hasattr(res, "histories"):
+        for key in sorted(res.histories):
+            arrays[key] = np.asarray(res.histories[key], dtype=np.float64)[idx]
+    else:
+        for key, val in (
+            ("sensor_data_x", res.sensor_data_x),
+            ("sensor_data_y", res.sensor_data_y),
+            ("sensor_data_z", getattr(res, "sensor_data_z", None)),
+        ):
+            if val is not None:
+                arrays[key] = np.asarray(val, dtype=np.float64)[idx]
+
+    if hasattr(res, "fluid_energy"):
+        fe = np.asarray(res.fluid_energy, dtype=np.float64)
+        if fe.size > 0:
+            arrays["fluid_energy"] = fe[idx] if fe.shape[0] == len(times_full) else fe
+
+    return arrays
+
+
+def _build_params() -> list[Any]:
+    manifest = _load_manifest()
+    params = []
+    for entry in manifest.get("cases", []):
+        marks: list[Any] = []
+        for m in entry.get("markers", []):
+            if m == "ci":
+                marks.append(pytest.mark.ci)
+            elif m == "slow":
+                marks.append(pytest.mark.slow)
+            else:
+                raise ValueError(f"Unsupported marker {m!r} in manifest for {entry['id']}")
+        if entry.get("requires_gmsh") and not HAS_GMSH:
+            marks.append(pytest.mark.skip(reason="gmsh is not installed"))
+        params.append(pytest.param(entry, id=entry["id"], marks=marks))
+    return params
+
+
+@pytest.mark.ci
+def test_golden_manifest_integrity() -> None:
+    """Verify golden manifest completeness, hashes, CI subset size, and <20 MB budget."""
+    assert MANIFEST_PATH.is_file(), f"Missing golden manifest: {MANIFEST_PATH}"
+    manifest = _load_manifest()
+    cases = manifest["cases"]
+    assert len(cases) >= 50
+    assert manifest["n_cases"] == len(cases)
+
+    # Every shipped configs/*.yaml must have a golden archive
+    shipped = {f"configs/{p.name}" for p in (REPO_ROOT / "configs").glob("*.yaml")}
+    covered = {c["config_file"] for c in cases if c.get("config_file")}
+    assert shipped <= covered, f"Shipped configs missing from goldens: {sorted(shipped - covered)}"
+
+    # Exactly 5 smallest cases tagged ci
+    ci_cases = [c["id"] for c in cases if "ci" in c.get("markers", [])]
+    assert len(ci_cases) == 5, f"Expected 5 ci golden cases, found {len(ci_cases)}: {ci_cases}"
+
+    # Total golden directory size under 20 MB
+    total_bytes = sum(p.stat().st_size for p in GOLDEN_DIR.rglob("*") if p.is_file())
+    assert total_bytes < MAX_TOTAL_BYTES, (
+        f"tests/golden/ size {total_bytes / (1024**2):.2f} MB >= 20 MB cap"
+    )
+
+    # Verify every NPZ hash, stored config hash, and frozen mesh hash
+    for entry in cases:
+        npz_path = GOLDEN_DIR / entry["npz_file"]
+        assert npz_path.is_file(), f"Missing golden archive {npz_path}"
+        assert _sha256_file(npz_path) == entry["npz_sha256"], (
+            f"SHA-256 mismatch for {entry['npz_file']}"
+        )
+        with np.load(npz_path, allow_pickle=False) as z:
+            stored_yaml = str(z["resolved_config_yaml"].item())
+        assert hashlib.sha256(stored_yaml.encode("utf-8")).hexdigest() == entry["config_sha256"]
+
+        if entry.get("frozen_mesh") is not None:
+            mesh_path = REPO_ROOT / entry["frozen_mesh"]
+            assert mesh_path.is_file(), f"Missing frozen mesh {mesh_path}"
+            assert _sha256_file(mesh_path) == entry["frozen_mesh_sha256"]
+
+
+@pytest.mark.parametrize("entry", _build_params())
+def test_golden_regression(entry: dict[str, Any]) -> None:
+    """Re-run one CPU FP64 golden case and verify exact (or documented rtol) agreement."""
+    npz_path = GOLDEN_DIR / entry["npz_file"]
+    with np.load(npz_path, allow_pickle=False) as z:
+        expected = {k: z[k] for k in z.files if k != "resolved_config_yaml"}
+
+    got = _run_golden_case(entry)
+
+    assert sorted(got.keys()) == sorted(expected.keys()), (
+        f"{entry['id']}: array keys changed: got={sorted(got.keys())} vs exp={sorted(expected.keys())}"
+    )
+
+    # Confirm non-trivial finite sensor output
+    hist_keys = [k for k in got if k.startswith("sensor_data_")]
+    assert hist_keys, f"{entry['id']}: no sensor_data_* arrays produced"
+    peak = 0.0
+    for k in hist_keys:
+        assert np.isfinite(got[k]).all(), f"{entry['id']}: non-finite values in {k}"
+        if got[k].size:
+            peak = max(peak, float(np.max(np.abs(got[k]))))
+    assert peak > 0.0, f"{entry['id']}: all sensor waveforms are identically zero"
+
+    det = entry["determinism"]
+    assert det in ("bit_identical", "rtol"), f"{entry['id']}: invalid determinism mode {det!r}"
+    if det == "bit_identical":
+        for k in sorted(expected):
+            assert np.array_equal(got[k], expected[k]), (
+                f"{entry['id']}: '{k}' is not bit-identical to golden archive "
+                f"(max abs diff={float(np.max(np.abs(got[k] - expected[k]))):.3e})"
+            )
+    else:
+        rtol = float(entry["rtol"])
+        assert 0.0 < rtol <= 1e-12, f"{entry['id']}: invalid rtol={rtol}"
+        assert entry.get("tolerance_reason"), f"{entry['id']}: missing tolerance_reason"
+        for k in ("n_steps", "n_samples_raw", "decimate_indices"):
+            assert np.array_equal(got[k], expected[k]), (
+                f"{entry['id']}: integer field '{k}' differs"
+            )
+        for k in sorted(expected):
+            if k in ("n_steps", "n_samples_raw", "decimate_indices"):
+                continue
+            va, vb = got[k], expected[k]
+            assert va.shape == vb.shape, f"{entry['id']}: shape mismatch in '{k}'"
+            denom = max(float(np.max(np.abs(vb))), 1e-30)
+            rel_err = float(np.max(np.abs(va - vb))) / denom
+            assert rel_err <= rtol, (
+                f"{entry['id']}: '{k}' rel L-inf error {rel_err:.3e} > rtol={rtol:.3e}"
+            )
