@@ -25,7 +25,15 @@ from typing import Any, TypeVar
 import numpy as np
 import scipy.sparse as sp
 
+from wavesimfem.errors import ConfigError
+
 ArrayT = TypeVar("ArrayT")
+
+#: Maximum signed 32-bit integer (host guard for ``int32`` kernel/grid indices).
+INT32_MAX = (1 << 31) - 1
+
+#: Conservative upper ceiling (1 TiB) for single state/scratch buffer allocations.
+DEFAULT_MAX_BUFFER_BYTES = 1 << 40
 
 #: Radius of the largest closed half-disk ``{|z| ≤ R, Re z ≤ 0}`` inside the
 #: classical RK4 stability region ``|1 + z + z²/2 + z³/6 + z⁴/24| ≤ 1``. The
@@ -422,3 +430,91 @@ def dispersion_spectrum(
     ki = np.flatnonzero(wavenumbers <= 0)[::-1]
     power = np.abs(transform[np.ix_(fi, ki)]) ** 2
     return frequencies[fi], -wavenumbers[ki] * 2.0 * np.pi, power
+
+
+def check_grid_index_bounds(
+    *,
+    nx: int = 1,
+    ny: int = 1,
+    nz: int = 1,
+    degree: int = 1,
+    dim: int = 2,
+    n_elements: int | None = None,
+    n_dofs: int | None = None,
+    buffer_bytes: int | None = None,
+    grid_dims: Sequence[int] | None = None,
+    max_index: int = INT32_MAX,
+    max_buffer_bytes: int = DEFAULT_MAX_BUFFER_BYTES,
+    context: str = "",
+) -> None:
+    """Reject grids, element DOF spans, buffers, or launch dims that overflow index bounds.
+
+    Raises :class:`~wavesimfem.errors.ConfigError` before allocating oversized host/device
+    buffers or launching kernels whose ``int32`` linear offsets or CUDA grid dimensions
+    would wrap around.
+    """
+    prefix = f"{context}: " if context else ""
+    for label, val in (
+        ("nx", nx),
+        ("ny", ny),
+        ("nz", nz),
+        ("degree", degree),
+        ("dim", dim),
+        ("max_index", max_index),
+        ("max_buffer_bytes", max_buffer_bytes),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise ConfigError(f"{prefix}{label} must be a non-negative integer, got {val!r}")
+    if degree < 1 or dim not in (1, 2, 3):
+        raise ConfigError(f"{prefix}invalid element order/dimension (degree={degree}, dim={dim})")
+
+    cell_prod = nx * ny * nz
+    if cell_prod > max_index:
+        raise ConfigError(
+            f"{prefix}grid cell count nx*ny*nz={cell_prod} ({nx}*{ny}*{nz}) exceeds "
+            f"int32 index limit {max_index}"
+        )
+
+    elem_count = cell_prod if n_elements is None else n_elements
+    if isinstance(elem_count, bool) or not isinstance(elem_count, int) or elem_count < 0:
+        raise ConfigError(f"{prefix}n_elements must be a non-negative integer, got {elem_count!r}")
+    if elem_count > max_index:
+        raise ConfigError(
+            f"{prefix}element count {elem_count} exceeds int32 index limit {max_index}"
+        )
+
+    elem_nodes_total = ((degree + 1) ** dim) * elem_count
+    if elem_nodes_total > max_index:
+        raise ConfigError(
+            f"{prefix}per-element node span (p+1)^d * n_elem = "
+            f"({degree}+1)^{dim} * {elem_count} = {elem_nodes_total} exceeds "
+            f"int32 index limit {max_index}"
+        )
+
+    if n_dofs is not None:
+        if isinstance(n_dofs, bool) or not isinstance(n_dofs, int) or n_dofs < 0:
+            raise ConfigError(f"{prefix}n_dofs must be a non-negative integer, got {n_dofs!r}")
+        if n_dofs > max_index:
+            raise ConfigError(f"{prefix}total DOFs {n_dofs} exceeds int32 index limit {max_index}")
+
+    if buffer_bytes is not None:
+        if isinstance(buffer_bytes, bool) or not isinstance(buffer_bytes, int) or buffer_bytes < 0:
+            raise ConfigError(
+                f"{prefix}buffer_bytes must be a non-negative integer, got {buffer_bytes!r}"
+            )
+        if buffer_bytes > max_buffer_bytes:
+            raise ConfigError(
+                f"{prefix}requested buffer size {buffer_bytes} bytes exceeds "
+                f"limit {max_buffer_bytes} bytes"
+            )
+
+    if grid_dims is not None:
+        for axis, g in enumerate(grid_dims):
+            if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+                raise ConfigError(
+                    f"{prefix}launch grid dim[{axis}] must be a non-negative integer, got {g!r}"
+                )
+            if g > max_index:
+                raise ConfigError(
+                    f"{prefix}launch grid dim[{axis}]={g} exceeds int32 limit {max_index}"
+                )

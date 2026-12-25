@@ -20,6 +20,7 @@ from wavesimfem._publishing import (
 )
 from wavesimfem.config import normalize_subcycling, parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.lts import build_slab_lts_partition
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.bounds import (
@@ -182,7 +183,7 @@ def solve_matrix_free(
                 else ("RKL2-split" if integrator == "rkl2_split" else "RK4")
             )
         )
-        raise ValueError(
+        raise StabilityBoundError(
             f"Requested dt={requested_dt:g} exceeds the {integ_label} stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
@@ -300,7 +301,7 @@ def solve_matrix_free(
             )
 
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
-        raise FloatingPointError("Non-finite sensor histories: matrix-free simulation failed")
+        raise NonFiniteStateError("Non-finite sensor histories: matrix-free simulation failed")
 
     exec_meta: Any = executor
     runtime: dict[str, Any] = {
@@ -319,6 +320,7 @@ def solve_matrix_free(
         "quadrature": model.quadrature,
         "step_bound": step_bound,
         "cuda_graphs": bool(exec_meta.used_cuda_graphs),
+        "fallbacks": list(getattr(exec_meta, "_last_fallbacks", ())),
         "record_energy": record_energy,
         "stiffness_bound": float(bounds["stiffness"]),
         "damping_bound": float(bounds["damping"]),

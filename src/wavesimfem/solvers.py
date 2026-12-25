@@ -36,6 +36,7 @@ from wavesimfem._publishing import (
 )
 from wavesimfem.config import normalize_subcycling, parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.implicit import solve_implicit as _solve_implicit_native
 from wavesimfem.materials import (
     AUTO_SAMPLES_PER_MESH_PERIOD,
@@ -365,7 +366,7 @@ def solve_explicit_csr(
     requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
         integ_label = "RKL2-split" if integrator == "rkl2_split" else "RK4"
-        raise ValueError(
+        raise StabilityBoundError(
             f"Requested dt={requested_dt:g} exceeds the {integ_label} stability limit {dt_limit:g}"
         )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, requested_dt)
@@ -476,7 +477,7 @@ def solve_explicit_csr(
                 not all(all_finite_history(h) for h in res_c.histories)
                 or not np.isfinite(res_c.fluid_energy).all()
             ):
-                raise FloatingPointError("Non-finite CSR RKL2-split sensor histories")
+                raise NonFiniteStateError("Non-finite CSR RKL2-split sensor histories")
             return package_solve_result(
                 model,
                 times=res_c.times,
@@ -499,6 +500,7 @@ def solve_explicit_csr(
                     "damping_bound": float(bounds["damping"]),
                     "dt_limit": dt_limit,
                     "sample_stride": stride,
+                    "fallbacks": list(res_c.fallbacks),
                 },
                 fluid_energy=res_c.fluid_energy,
                 coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
@@ -525,7 +527,7 @@ def solve_explicit_csr(
                 not all(all_finite_history(h) for h in res_c.histories)
                 or not np.isfinite(res_c.fluid_energy).all()
             ):
-                raise FloatingPointError("Non-finite CSR LTS explicit sensor histories")
+                raise NonFiniteStateError("Non-finite CSR LTS explicit sensor histories")
             return package_solve_result(
                 model,
                 times=res_c.times,
@@ -550,6 +552,7 @@ def solve_explicit_csr(
                     "damping_bound": float(bounds["damping"]),
                     "dt_limit": dt_limit,
                     "sample_stride": stride,
+                    "fallbacks": list(res_c.fallbacks),
                 },
                 fluid_energy=res_c.fluid_energy,
                 coupling_bound=float(bounds["coupling"]) if model.field_layout else None,
@@ -604,7 +607,7 @@ def solve_explicit_csr(
             sx_out = sensor_x if disk_history else res.sensor_data_x
             sy_out = sensor_y if disk_history else res.sensor_data_y
             if not (all_finite_history(sx_out) and all_finite_history(sy_out)):
-                raise FloatingPointError("Non-finite CSR explicit sensor histories")
+                raise NonFiniteStateError("Non-finite CSR explicit sensor histories")
             return SolveResult(
                 times=res.times,
                 sensor_data_x=sx_out,
@@ -625,6 +628,7 @@ def solve_explicit_csr(
                     "damping_bound": float(bounds["damping"]),
                     "dt_limit": dt_limit,
                     "sample_stride": stride,
+                    "fallbacks": [],
                 },
             )
 
@@ -648,7 +652,7 @@ def solve_explicit_csr(
         not all(all_finite_history(h) for h in res_c.histories)
         or not np.isfinite(res_c.fluid_energy).all()
     ):
-        raise FloatingPointError("Non-finite coupled CSR explicit sensor histories")
+        raise NonFiniteStateError("Non-finite coupled CSR explicit sensor histories")
 
     return package_solve_result(
         model,
@@ -670,6 +674,7 @@ def solve_explicit_csr(
             "damping_bound": float(bounds["damping"]),
             "dt_limit": dt_limit,
             "sample_stride": stride,
+            "fallbacks": list(res_c.fallbacks),
         },
         fluid_energy=res_c.fluid_energy,
         coupling_bound=float(bounds["coupling"]),
@@ -822,7 +827,7 @@ def run_simulation(
                     f"EXPLICIT, MPI 3D ({wcomm.Get_size()} ranks)",
                     setup_label="Setup / bounds   ",
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # rank-0 failure must broadcast to prevent peer deadlock
                 publish_err = exc
         err_msg = wcomm.bcast(
             f"{type(publish_err).__name__}: {publish_err}" if publish_err is not None else None,

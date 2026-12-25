@@ -24,7 +24,6 @@ _EXPORTS: dict[str, str] = {
     "bandpass_filter": "analysis",
     # autograd
     "DifferentiableWaveSolver": "autograd",
-    "StabilityBoundError": "autograd",
     # characterisation
     "measure_packets": "characterisation",
     "write_characterisation": "characterisation",
@@ -51,6 +50,15 @@ _EXPORTS: dict[str, str] = {
     "DeviceUnavailableError": "device",
     "detect_available_devices": "device",
     "select_device": "device",
+    # errors
+    "BackendUnavailableError": "errors",
+    "ConfigError": "errors",
+    "ConvergenceError": "errors",
+    "MPIError": "errors",
+    "MeshError": "errors",
+    "NonFiniteStateError": "errors",
+    "StabilityBoundError": "errors",
+    "WaveSimFEMError": "errors",
     # implicit
     "ImplicitNewmarkStepper": "implicit",
     # lamb
@@ -180,7 +188,10 @@ __all__ = [
     "SOURCE_TYPES",
     "AcousticSolveResult",
     "ArchiveRecord",
+    "BackendUnavailableError",
     "CartesianDecomp3D",
+    "ConfigError",
+    "ConvergenceError",
     "DeviceInfo",
     "DeviceUnavailableError",
     "DifferentiableWaveSolver",
@@ -188,11 +199,14 @@ __all__ = [
     "IrregularGeometrySpec",
     "LTSPartition",
     "LocalMPIComm",
+    "MPIError",
     "MatrixFreeAcousticResult",
     "MatrixFreeAdjoint3D",
     "MatrixFreeCPUExecutor3D",
     "MatrixFreeCUDAExecutor3D",
     "MatrixFreeSolveResult",
+    "MeshError",
+    "NonFiniteStateError",
     "ParallelStructuredVTKWriter",
     "SolveResult",
     "SparseWaveOperators",
@@ -204,6 +218,7 @@ __all__ = [
     "UnstructuredMesh",
     "UnstructuredVTKWriter",
     "UnstructuredWaveModel",
+    "WaveSimFEMError",
     "__version__",
     "assemble_sparse_operators",
     "assemble_unstructured_operators",
@@ -325,7 +340,7 @@ def __dir__() -> list[str]:
 
 if TYPE_CHECKING:  # pragma: no cover - static analysers only
     from wavesimfem.analysis import bandpass_filter, plot_full_analysis, plot_quick_overview
-    from wavesimfem.autograd import DifferentiableWaveSolver, StabilityBoundError
+    from wavesimfem.autograd import DifferentiableWaveSolver
     from wavesimfem.characterisation import measure_packets, write_characterisation
     from wavesimfem.config import (
         dump_config,
@@ -352,6 +367,16 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers only
         DeviceUnavailableError,
         detect_available_devices,
         select_device,
+    )
+    from wavesimfem.errors import (
+        BackendUnavailableError,
+        ConfigError,
+        ConvergenceError,
+        MeshError,
+        MPIError,
+        NonFiniteStateError,
+        StabilityBoundError,
+        WaveSimFEMError,
     )
     from wavesimfem.geometry_spec import IrregularGeometrySpec
     from wavesimfem.implicit import ImplicitNewmarkStepper

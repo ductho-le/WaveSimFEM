@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import (
     capture_cuda_graph,
     check_arrays_finite_gpu,
@@ -43,6 +44,8 @@ def run_central_diff(
 
     m = self.model
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     dt_t = self.dtype
     sc = self._scalar
     src_table_h, pres_g_steps, pres_I_steps = _precompute_source_table(
@@ -571,7 +574,6 @@ def run_central_diff(
                 self.cuda_graphs_requested
                 and (total_rec_samples - 1) >= graph_unit_samples
                 and chunk_rows >= graph_unit_samples
-                and unit_nodes <= 4096
             ):
 
                 def _emit_units(n_units: int) -> None:
@@ -600,6 +602,7 @@ def run_central_diff(
                     est_nodes=unit_nodes,
                     max_nodes=4096,
                     warn_prefix="CUDA Graph capture",
+                    fallbacks=fallbacks,
                 )
                 if unit_graph is not None:
                     cd2_target_steps = int(getattr(self, "_cd2_graph_target_steps", 256))
@@ -620,6 +623,7 @@ def run_central_diff(
                             est_nodes=target_units * unit_nodes,
                             max_nodes=4096,
                             warn_prefix="CUDA Graph capture",
+                            fallbacks=fallbacks,
                         )
                         if batch_graph is not None:
                             batch_samples = target_units * graph_unit_samples
@@ -659,7 +663,7 @@ def run_central_diff(
 
             def _check_finite(step_now: int) -> None:
                 if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite GPU matrix-free state at step {step_now}/{n_steps}"
                     )
 

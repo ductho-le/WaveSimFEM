@@ -47,6 +47,7 @@ from wavesimfem.matrix_free._model_2d_ops import (
 from wavesimfem.matrix_free._model_2d_ops import (
     _solid_cells_contract as _solid_cells_contract,
 )
+from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.sources import acoustic_waveform_vec, source_signal
 from wavesimfem.spec import (
     eval_axis_sponge_1d,
@@ -685,6 +686,16 @@ def build_matrix_free_model(
     # 1. Partition regions into contiguous solid slabs and fluid slabs
     regions, solid_slabs, fluid_slabs, Ny_s, Ny_f, ny_s_cells, ny_f_cells = (
         _partition_structured_regions(regions_raw, layout, degree)
+    )
+    n_dofs_all = 2 * Ny_s * Nx + Ny_f * Nx
+    check_grid_index_bounds(
+        nx=nx,
+        ny=ny_s_cells + ny_f_cells,
+        degree=degree,
+        dim=2,
+        n_dofs=n_dofs_all,
+        buffer_bytes=n_dofs_all * 8,
+        context="build_matrix_free_model",
     )
 
     # 2. Build cell-row / node-row mappings & material arrays

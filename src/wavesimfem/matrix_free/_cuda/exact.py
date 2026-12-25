@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import (
     capture_cuda_graph,
     check_arrays_finite_gpu,
@@ -82,6 +83,8 @@ def run_rk4(
 
     m = self.model
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     dt_t = self.dtype
     sc = self._scalar
     src_table_h, pres_g_steps, pres_I_steps = _precompute_source_table(
@@ -628,7 +631,7 @@ def run_rk4(
                 4 * per_field_k * ((1 if m.Ny_s > 0 else 0) + (1 if m.Ny_f > 0 else 0))
             )
             nodes_per_sample = stride * max(1, kernels_per_step)
-            if self.cuda_graphs_requested and total_rec_samples > 0 and nodes_per_sample <= 4096:
+            if self.cuda_graphs_requested and total_rec_samples > 0:
                 # Target ~256 steps per batch graph launch, bounded by chunk_rows, run length, and node cap
                 target_steps = int(getattr(self, "_rk4_graph_target_steps", 256))
                 max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
@@ -656,6 +659,7 @@ def run_rk4(
                     est_nodes=nodes_per_sample,
                     max_nodes=4096,
                     warn_prefix="CUDA Graph capture",
+                    fallbacks=fallbacks,
                 )
                 if sample_graph is not None and target_batch > 1:
 
@@ -675,6 +679,7 @@ def run_rk4(
                         est_nodes=target_batch * nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="CUDA Graph capture",
+                        fallbacks=fallbacks,
                     )
                     if batch_graph is not None:
                         batch_samples = target_batch
@@ -715,7 +720,7 @@ def run_rk4(
 
             def _check_finite(step_now: int) -> None:
                 if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite GPU matrix-free state at step {step_now}/{n_steps}"
                     )
 

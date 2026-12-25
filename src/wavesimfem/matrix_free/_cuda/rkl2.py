@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import (
     capture_cuda_graph,
     check_arrays_finite_gpu,
@@ -49,6 +50,8 @@ def run_rkl2_split(
 
     m = self.model
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     dt_t = self.dtype
     sc = self._scalar
 
@@ -792,7 +795,7 @@ def run_rkl2_split(
             )
             kernels_per_step = max(1, 2 * (rkl_s_k + rkl_p_k) + wave_k)
             nodes_per_sample = stride * kernels_per_step
-            if self.cuda_graphs_requested and total_rec_samples > 0 and nodes_per_sample <= 4096:
+            if self.cuda_graphs_requested and total_rec_samples > 0:
                 target_steps = int(getattr(self, "_rk4_graph_target_steps", 256))
                 max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
                 target_batch = max(
@@ -819,6 +822,7 @@ def run_rkl2_split(
                     est_nodes=nodes_per_sample,
                     max_nodes=4096,
                     warn_prefix="RKL2-split CUDA Graph capture",
+                    fallbacks=fallbacks,
                 )
                 if sample_graph is not None and target_batch > 1:
 
@@ -838,6 +842,7 @@ def run_rkl2_split(
                         est_nodes=target_batch * nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="RKL2-split CUDA Graph capture",
+                        fallbacks=fallbacks,
                     )
                     if batch_graph is not None:
                         batch_samples = target_batch
@@ -876,7 +881,7 @@ def run_rkl2_split(
 
             def _check_finite(step_now: int) -> None:
                 if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite GPU RKL2-split state at step {step_now}/{n_steps}"
                     )
 

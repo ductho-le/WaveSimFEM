@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import time as pytime
 from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import capture_cuda_graph, check_arrays_finite_gpu
 from wavesimfem.matrix_free.cuda import _null_or_arr, _synced_stream
-from wavesimfem.reporting import warn
 
 
 def _effective_chunk_bytes() -> int:
@@ -30,6 +30,8 @@ def run_batched_central_diff(
 
     m0 = self.m0
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     B = self.B
     dt_t = self.dtype
     sc = self._scalar
@@ -420,39 +422,37 @@ def run_batched_central_diff(
                 self.cuda_graphs_requested
                 and (total_rec_samples - 1) >= graph_unit_samples
                 and chunk_rows >= graph_unit_samples
-                and unit_nodes <= 4096
             ):
-                capturing = False
-                try:
 
-                    def _emit_units(n_units: int) -> None:
-                        total_s = n_units * graph_unit_samples
-                        if do_energy:
-                            _launch_zero_energy(0, total_s)
-                        p_cur = aligned_parity
-                        for r_off in range(total_s):
-                            base_off = r_off * stride
-                            for k in range(stride):
-                                p_nxt = 1 - p_cur
-                                _launch_cd2_step(
-                                    p_cur, p_nxt, dt, step_offset=base_off + k, bump=False
-                                )
-                                p_cur = p_nxt
-                            _launch_record(
-                                p_cur,
-                                vel_mode="steady",
-                                row_offset=r_off,
-                                zero_energy=False,
-                                bump=False,
-                            )
-                        _launch_bump(total_s * stride, total_s, total_s)
+                def _emit_units(n_units: int) -> None:
+                    total_s = n_units * graph_unit_samples
+                    if do_energy:
+                        _launch_zero_energy(0, total_s)
+                    p_cur = aligned_parity
+                    for r_off in range(total_s):
+                        base_off = r_off * stride
+                        for k in range(stride):
+                            p_nxt = 1 - p_cur
+                            _launch_cd2_step(p_cur, p_nxt, dt, step_offset=base_off + k, bump=False)
+                            p_cur = p_nxt
+                        _launch_record(
+                            p_cur,
+                            vel_mode="steady",
+                            row_offset=r_off,
+                            zero_energy=False,
+                            bump=False,
+                        )
+                    _launch_bump(total_s * stride, total_s, total_s)
 
-                    active_stream.begin_capture()
-                    capturing = True
-                    _emit_units(1)
-                    unit_graph = active_stream.end_capture()
-                    capturing = False
-
+                unit_graph = capture_cuda_graph(
+                    lambda: _emit_units(1),
+                    stream=active_stream,
+                    est_nodes=unit_nodes,
+                    max_nodes=4096,
+                    warn_prefix="Batched CD2 CUDA Graph capture",
+                    fallbacks=fallbacks,
+                )
+                if unit_graph is not None:
                     max_units_nodes = max(1, 4096 // max(1, unit_nodes))
                     target_units = max(
                         1,
@@ -464,20 +464,17 @@ def run_batched_central_diff(
                         ),
                     )
                     if target_units > 1:
-                        batch_samples = target_units * graph_unit_samples
-                        active_stream.begin_capture()
-                        capturing = True
-                        _emit_units(target_units)
-                        batch_graph = active_stream.end_capture()
-                        capturing = False
-                except Exception as exc:
-                    if capturing:
-                        with contextlib.suppress(Exception):
-                            active_stream.end_capture()
-                    warn(f"Batched CD2 CUDA Graph capture unavailable ({exc}); falling back.")
-                    unit_graph = None
-                    batch_graph = None
-                    batch_samples = graph_unit_samples
+                        batch_graph = capture_cuda_graph(
+                            lambda: _emit_units(target_units),
+                            stream=active_stream,
+                            est_nodes=target_units * unit_nodes,
+                            max_nodes=4096,
+                            warn_prefix="Batched CD2 CUDA Graph capture",
+                            fallbacks=fallbacks,
+                        )
+                        if batch_graph is not None:
+                            batch_samples = target_units * graph_unit_samples
+                else:
                     self.used_cuda_graphs = False
 
             samples_done = 0
@@ -508,11 +505,10 @@ def run_batched_central_diff(
                 d_row.fill(0)
 
             def _check_finite(step_now: int) -> None:
-                for vec in (*solid_state_vecs, *fluid_state_vecs):
-                    if not bool(cp.isfinite(vec).all()):
-                        raise FloatingPointError(
-                            f"Non-finite batched CD2 GPU state at step {step_now}/{n_steps}"
-                        )
+                if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
+                    raise NonFiniteStateError(
+                        f"Non-finite batched CD2 GPU state at step {step_now}/{n_steps}"
+                    )
 
             t_loop = pytime.perf_counter()
             check_stride = max(1, total_rec_samples // 10)

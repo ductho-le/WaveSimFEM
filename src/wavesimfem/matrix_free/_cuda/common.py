@@ -11,6 +11,7 @@ import numpy as np
 from wavesimfem import storage as _storage
 from wavesimfem.device import DeviceInfo
 from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
+from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.storage import HISTORY_CHUNK_BYTES
 
 _DEFAULT_HISTORY_CHUNK_BYTES = HISTORY_CHUNK_BYTES
@@ -113,6 +114,7 @@ def init_executor(
     self.engine_name = "matrix_free_cuda"
     self.cuda_graphs_requested = bool(cuda_graphs)
     self.used_cuda_graphs = False
+    self._last_fallbacks = []
     self._is_gll = model.quadrature == "gll"
     self._block_2d = (BLOCK_THREADS,)
     self._block_1d = (256,)
@@ -153,10 +155,67 @@ def init_executor(
     self._s_has_nondiag_damp = bool(has_s_visco or has_s_beta_sp)
     self._f_has_nondiag_damp = bool(has_f_beta_sp)
 
+    ns_tot = int(model.Ny_s * model.Nx)
+    nf_tot = int(model.Ny_f * model.Nx)
     if self._is_gll:
         self._tile_thin_s = False
         self._tile_thin_f = False
         self._sem_kc, self._sem_blk = sem_gll_block_size(model.degree)
+        max_cells = int(model.nx) * max(int(model.ny_s_cells), int(model.ny_f_cells))
+        launch_grid_dims: tuple[int, ...] = (
+            max(
+                (ns_tot + 255) // 256,
+                (nf_tot + 255) // 256,
+                (max_cells + self._sem_kc - 1) // self._sem_kc,
+            ),
+        )
+    else:
+
+        def _auto_tile_thin(ny_nodes: int, ny_cells: int) -> bool:
+            if ny_nodes <= 0 or ny_cells <= 0:
+                return False
+            bx0, by0 = tile_dims(model.degree, tile_thin=False)
+            std_blocks = ((model.Nx + bx0 - 1) // bx0) * ((ny_nodes + by0 - 1) // by0)
+            return bool(std_blocks < self._sm_count)
+
+        if tile_thin is None:
+            self._tile_thin_s = _auto_tile_thin(model.Ny_s, model.ny_s_cells)
+            self._tile_thin_f = _auto_tile_thin(model.Ny_f, model.ny_f_cells)
+        elif isinstance(tile_thin, tuple):
+            self._tile_thin_s = bool(tile_thin[0])
+            self._tile_thin_f = bool(tile_thin[1])
+        else:
+            self._tile_thin_s = bool(tile_thin)
+            self._tile_thin_f = bool(tile_thin)
+
+        self._tile_bx_s, self._tile_by_s = tile_dims(model.degree, tile_thin=self._tile_thin_s)
+        self._tile_bx_f, self._tile_by_f = tile_dims(model.degree, tile_thin=self._tile_thin_f)
+        self._block_s = (block_threads(tile_thin=self._tile_thin_s),)
+        self._block_f = (block_threads(tile_thin=self._tile_thin_f),)
+        gx_s = (int(model.Nx) + self._tile_bx_s - 1) // self._tile_bx_s if model.Ny_s > 0 else 0
+        gy_s = (int(model.Ny_s) + self._tile_by_s - 1) // self._tile_by_s if model.Ny_s > 0 else 0
+        gx_f = (int(model.Nx) + self._tile_bx_f - 1) // self._tile_bx_f if model.Ny_f > 0 else 0
+        gy_f = (int(model.Ny_f) + self._tile_by_f - 1) // self._tile_by_f if model.Ny_f > 0 else 0
+        gx_e = (int(model.nx) + 31) // 32 if model.Ny_f > 0 else 0
+        gy_e = (int(model.ny_f_cells) + 7) // 8 if model.Ny_f > 0 else 0
+        launch_grid_dims = (max(gx_s, gx_f, gx_e), max(gy_s, gy_f, gy_e))
+
+    n_dofs_all = 2 * ns_tot + nf_tot
+    state_bytes = (
+        (18 if self._is_gll else 16) * ns_tot + (11 if self._is_gll else 10) * nf_tot
+    ) * self.dtype.itemsize
+    check_grid_index_bounds(
+        nx=int(model.nx),
+        ny=int(model.ny_s_cells + model.ny_f_cells),
+        degree=int(model.degree),
+        dim=2,
+        n_dofs=n_dofs_all,
+        buffer_bytes=state_bytes,
+        grid_dims=launch_grid_dims,
+        context="MatrixFreeCUDAExecutor",
+    )
+
+    if self._is_gll:
         self._mod_kwargs = {
             "has_s_visco": has_s_visco,
             "has_s_mono": has_s_mono,
@@ -196,29 +255,6 @@ def init_executor(
         self._k_bump_all = self._mod.get_function("bump_counters_kernel")
         self._k_zero_e = self._mod.get_function("zero_energy_row_kernel")
     else:
-
-        def _auto_tile_thin(ny_nodes: int, ny_cells: int) -> bool:
-            if ny_nodes <= 0 or ny_cells <= 0:
-                return False
-            bx0, by0 = tile_dims(model.degree, tile_thin=False)
-            std_blocks = ((model.Nx + bx0 - 1) // bx0) * ((ny_nodes + by0 - 1) // by0)
-            return bool(std_blocks < self._sm_count)
-
-        if tile_thin is None:
-            self._tile_thin_s = _auto_tile_thin(model.Ny_s, model.ny_s_cells)
-            self._tile_thin_f = _auto_tile_thin(model.Ny_f, model.ny_f_cells)
-        elif isinstance(tile_thin, tuple):
-            self._tile_thin_s = bool(tile_thin[0])
-            self._tile_thin_f = bool(tile_thin[1])
-        else:
-            self._tile_thin_s = bool(tile_thin)
-            self._tile_thin_f = bool(tile_thin)
-
-        self._tile_bx_s, self._tile_by_s = tile_dims(model.degree, tile_thin=self._tile_thin_s)
-        self._tile_bx_f, self._tile_by_f = tile_dims(model.degree, tile_thin=self._tile_thin_f)
-        self._block_s = (block_threads(tile_thin=self._tile_thin_s),)
-        self._block_f = (block_threads(tile_thin=self._tile_thin_f),)
-
         mod_kwargs = {
             "has_s_visco": has_s_visco,
             "has_s_gx": has_s_gx,

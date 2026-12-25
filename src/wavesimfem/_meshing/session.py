@@ -15,6 +15,8 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import MeshError, _MissingDependencyError
+
 # Gmsh element type codes supported in 2D and 3D
 _GMSH_2D_TYPES: dict[int, tuple[str, int, int]] = {
     2: ("tri3", 1, 3),
@@ -91,7 +93,7 @@ class UnstructuredMesh:
         if name in self.physical_groups:
             gdim, gtag = self.physical_groups[name]
             if dim is not None and gdim != dim:
-                raise ValueError(
+                raise MeshError(
                     f"Physical Group '{name}' has dimension {gdim}, expected dimension {dim}"
                 )
             return int(gtag)
@@ -103,7 +105,7 @@ class UnstructuredMesh:
                 {n for (d, n) in self.physical_groups_by_dim if dim is None or d == dim}
                 | {k for k, (d, _) in self.physical_groups.items() if dim is None or d == dim}
             )
-            raise ValueError(
+            raise MeshError(
                 f"Unknown Physical Group '{name}' (dim={dim}). Available groups: {avail}"
             ) from None
         return tag_int
@@ -118,7 +120,7 @@ def _import_gmsh() -> Any:
     try:
         import gmsh
     except ImportError as exc:
-        raise ImportError(
+        raise _MissingDependencyError(
             "Unstructured/CAD/Gmsh meshing requires the optional 'gmsh' package. "
             "Install it with: pip install 'wavesimfem[gmsh]' (or pip install gmsh)."
         ) from exc
@@ -200,13 +202,13 @@ def _validate_mesh_parameters(
 ) -> None:
     valid_elems = ("tet", "hex") if dim == 3 else ("triangle", "quad")
     if element_type not in valid_elems:
-        raise ValueError(f"element_type must be one of {valid_elems} for {dim}D")
+        raise MeshError(f"element_type must be one of {valid_elems} for {dim}D")
     valid_degrees = (1, 2, 3, 4) if (dim == 3 and element_type == "hex") else (1, 2)
     if isinstance(degree, (bool, np.bool_)) or degree not in valid_degrees:
-        raise ValueError(f"degree must be in {valid_degrees} for {dim}D {element_type}")
+        raise MeshError(f"degree must be in {valid_degrees} for {dim}D {element_type}")
     for name, value in sizes.items():
         if not math.isfinite(value) or value <= 0.0:
-            raise ValueError(f"{name} must be finite and positive")
+            raise MeshError(f"{name} must be finite and positive")
 
 
 def _configure_gmsh_meshing(

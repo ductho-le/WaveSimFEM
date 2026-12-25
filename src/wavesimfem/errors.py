@@ -38,6 +38,10 @@ class BackendUnavailableError(WaveSimFEMError, RuntimeError):
     """Requested compute device or optional backend dependency is unavailable."""
 
 
+class _MissingDependencyError(BackendUnavailableError, ImportError):
+    """Internal optional-dependency error matching both ImportError and BackendUnavailableError."""
+
+
 class MPIError(WaveSimFEMError, RuntimeError):
     """Distributed MPI decomposition, communicator, or halo-exchange failure."""
 

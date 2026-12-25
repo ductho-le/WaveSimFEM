@@ -18,6 +18,7 @@ from wavesimfem._unstructured.types import (
     _VolumeQuadRule,
 )
 from wavesimfem.constitutive_3d import isotropic_voigt_3d, lame_voigt_3d, parse_voigt_3d
+from wavesimfem.errors import MeshError
 from wavesimfem.meshing import UnstructuredMesh
 
 # ---------------------------------------------------------------------------
@@ -321,7 +322,7 @@ def eval_reference_basis_3d(
         dN_zeta = np.stack([lx[i] * ly[j] * dlz[k] for i, j, k in _HEX27_GRID_POS], axis=-1)
         return N, dN_xi, dN_eta, dN_zeta
 
-    raise ValueError(f"Unsupported 3D cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported 3D cell_type {cell_type!r}")
 
 
 def reference_quadrature_3d(
@@ -342,7 +343,7 @@ def reference_quadrature_3d(
         xi, eta, zeta = np.meshgrid(p1, p1, p1, indexing="ij")
         w = (w1[:, None, None] * w1[None, :, None] * w1[None, None, :]).ravel()
         return xi.ravel(), eta.ravel(), zeta.ravel(), w
-    raise ValueError(f"Unsupported 3D cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported 3D cell_type {cell_type!r}")
 
 
 def _hex_gll_nodes_weights_3d(
@@ -362,7 +363,7 @@ def _hex_gll_nodes_weights_3d(
             dtype=np.float64,
         )
         return pts[:, 0], pts[:, 1], pts[:, 2], w
-    raise ValueError(f"3D GLL nodal quadrature only applies to hex elements, got {cell_type!r}")
+    raise MeshError(f"3D GLL nodal quadrature only applies to hex elements, got {cell_type!r}")
 
 
 def _tet15_cjt_nodes_weights() -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -437,7 +438,7 @@ def _element_jacobians_3d(
     c02 = j10 * j21 - j11 * j20
     detJ = j00 * c00 + j01 * c01 + j02 * c02
     if np.any(~np.isfinite(detJ) | (detJ <= 0.0)):
-        raise ValueError(
+        raise MeshError(
             f"Non-positive or non-finite 3D isoparametric Jacobian determinant detected "
             f"(min={float(np.min(detJ)):g}). Check 3D mesh quality or curvature."
         )
@@ -504,7 +505,7 @@ def enrich_tet10_to_tet15(mesh: UnstructuredMesh) -> UnstructuredMesh:
     IDs, and validates positive isoparametric Jacobians at all 15 nodes.
     """
     if mesh.cell_type != "tet10":
-        raise ValueError(f"enrich_tet10_to_tet15 expects cell_type='tet10', got {mesh.cell_type!r}")
+        raise MeshError(f"enrich_tet10_to_tet15 expects cell_type='tet10', got {mesh.cell_type!r}")
 
     E = mesh.n_cells
     n_old = mesh.n_nodes
@@ -609,7 +610,7 @@ def _cell_local_faces_3d(cell_type: str) -> tuple[tuple[int, ...], ...]:
         return _HEX8_FACES
     if cell_type == "hex27":
         return _HEX27_FACES
-    raise ValueError(f"Unsupported 3D cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported 3D cell_type {cell_type!r}")
 
 
 def _facet_cell_type_for_3d(cell_type: str) -> tuple[str, int, int]:
@@ -677,7 +678,7 @@ def _facet_adjacent_cells_3d(
         return np.empty(0, dtype=np.int64)
     _, _, n_fn = _facet_cell_type_for_3d(mesh.cell_type)
     if facets.shape[1] != n_fn:
-        raise ValueError(f"Expected {n_fn} nodes per 3D facet, got {facets.shape[1]}")
+        raise MeshError(f"Expected {n_fn} nodes per 3D facet, got {facets.shape[1]}")
     keys, cids, _ = _build_cell_face_index_3d(mesh, allowed_cells)
     if len(keys) == 0:
         return np.full(len(facets), -1, dtype=np.int64)
@@ -701,7 +702,7 @@ def _facet_surface_metrics(
     cross = np.cross(t_xi, t_eta)
     dA = np.linalg.norm(cross, axis=2)
     if np.any(~np.isfinite(dA) | (dA <= 0.0)):
-        raise ValueError("Degenerate 2D boundary/interface facet encountered in 3D mesh")
+        raise MeshError("Degenerate 2D boundary/interface facet encountered in 3D mesh")
     n_vec = cross / dA[:, :, None]
     if outward_ref is not None:
         n_v = 3 if coords_f.shape[1] in (3, 6, 7) else 4
@@ -751,7 +752,7 @@ def _resolve_unstructured_source_3d(
         if boundary is None:
             boundary = mesh.facets[mesh.facet_indices(group)]
         if len(boundary) == 0:
-            raise ValueError(f"Source Physical Group '{group}' has no 2D facets")
+            raise MeshError(f"Source Physical Group '{group}' has no 2D facets")
 
     center = cfg.get("source_center")
     if center is not None:

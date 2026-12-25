@@ -7,6 +7,18 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
+
+
+def _arrays_finite(is_cuda: bool, *arrays: Any) -> bool:
+    """Return ``True`` iff every non-``None``, non-empty array is finite."""
+    if is_cuda:
+        return check_arrays_finite_gpu(*arrays)
+    return all(
+        bool(np.isfinite(a).all()) for a in arrays if a is not None and getattr(a, "size", 0) > 0
+    )
+
 
 # ------------------------------------------------------------------
 # Physical Forward & Adjoint RK4 Stage Operators
@@ -250,6 +262,7 @@ def _run_forward_core(
 
     ckpts: list[tuple[list[Any], Any | None]] = []
     K = self.checkpoint_every
+    rep = max(1, self.n_steps // 10)
     for step_idx in range(self.n_steps):
         if step_idx % K == 0:
             ckpts.append((self._copy_state(st), p_int.copy() if p_int is not None else None))
@@ -261,6 +274,12 @@ def _run_forward_core(
             out_dev[step // self.sample_every] = self._sample_row_dev(
                 st, p_int, step, inv_sens_rho_d
             )
+        if step % rep == 0 or step == self.n_steps:
+            extra = (out_dev,) if step == self.n_steps else ()
+            if not _arrays_finite(self.is_cuda, *st, p_int, *extra):
+                raise NonFiniteStateError(
+                    f"Non-finite adjoint forward state at step {step}/{self.n_steps}"
+                )
     return out_dev, ckpts
 
 
@@ -350,6 +369,7 @@ def _run_backward_core(
 
     # Solid/fluid parameterization mode for strain kernel
     basis_param_mode = 1 if self.parameterization == "isotropic" else 2
+    rep = max(1, self.n_steps // 10)
 
     for seg_idx in range(len(ckpts) - 1, -1, -1):
         seg_start = seg_idx * K
@@ -581,6 +601,26 @@ def _run_backward_core(
                         for idx in range(8)
                     ]
             lam = z_bar
+            bwd_step = self.n_steps - step_idx
+            if (
+                bwd_step % rep == 0
+                and bwd_step < self.n_steps
+                and not _arrays_finite(
+                    self.is_cuda,
+                    *lam,
+                    lam_I,
+                    g_stiff_d,
+                    g_basis_d,
+                    g_dens_d,
+                    g_damp_d,
+                    g_fbulk_d,
+                    g_fdens_d,
+                    g_src_d,
+                )
+            ):
+                raise NonFiniteStateError(
+                    f"Non-finite adjoint backward state or gradient at step {step}/{self.n_steps}"
+                )
 
     if (
         g_fdens_d is not None
@@ -599,6 +639,20 @@ def _run_backward_core(
 
     if g_basis_d is not None and need_basis_mask is not None:
         g_basis_d = g_basis_d * bk.from_host(need_basis_mask.astype(np.float64))
+
+    if not _arrays_finite(
+        self.is_cuda,
+        *lam,
+        lam_I,
+        g_stiff_d,
+        g_basis_d,
+        g_dens_d,
+        g_damp_d,
+        g_fbulk_d,
+        g_fdens_d,
+        g_src_d,
+    ):
+        raise NonFiniteStateError("Non-finite adjoint backward state or accumulated gradient")
 
     return {
         "stiffness_scale": bk.to_host(g_stiff_d) if g_stiff_d is not None else None,

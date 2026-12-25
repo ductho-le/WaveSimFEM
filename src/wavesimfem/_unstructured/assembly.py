@@ -17,6 +17,7 @@ from wavesimfem._unstructured.types import (
     _NodalQuadRule,
     _SensorProjection,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import IrregularGeometrySpec, SpongeSpec
 from wavesimfem.meshing import UnstructuredMesh
 from wavesimfem.numerics import operator_bound
@@ -112,7 +113,7 @@ def build_sponge_evaluator(
     f_idx = mesh.facet_indices(sponge.distance_from)
     if len(f_idx) == 0:
         facet_dim = "1D" if dim == 2 else "2D"
-        raise ValueError(
+        raise MeshError(
             f"absorbing_boundaries.regions.distance_from='{sponge.distance_from}' "
             f"has no {facet_dim} facets"
         )
@@ -147,16 +148,16 @@ def resolve_lumping(cell_type: str, requested: str, *, dim: int) -> str:
                 )
             )
         if lumping == "gll" and not cell_type.startswith("quad"):
-            raise ValueError(
+            raise MeshError(
                 f"GLL mass lumping applies to quadrilateral elements only, "
                 f"not cell_type={cell_type!r}"
             )
         if lumping == "cjt" and cell_type != "tri7":
-            raise ValueError(
+            raise MeshError(
                 f"CJT mass lumping requires cell_type='tri7', got cell_type={cell_type!r}"
             )
         if lumping == "row_sum" and cell_type in ("tri6", "tri7"):
-            raise ValueError(
+            raise MeshError(
                 f"Row-sum mass lumping is invalid on P2 triangles ({cell_type}); "
                 "use 'hrz', 'cjt', or 'auto'"
             )
@@ -172,15 +173,15 @@ def resolve_lumping(cell_type: str, requested: str, *, dim: int) -> str:
         else:
             lumping = "hrz"
     if lumping == "gll" and not cell_type.startswith("hex"):
-        raise ValueError(
+        raise MeshError(
             f"3D GLL mass lumping applies to hexahedral elements only, not cell_type={cell_type!r}"
         )
     if lumping == "cjt" and cell_type != "tet15":
-        raise ValueError(
+        raise MeshError(
             f"3D CJT mass lumping requires cell_type='tet15', got cell_type={cell_type!r}"
         )
     if lumping == "row_sum" and cell_type in ("tet10", "tet15"):
-        raise ValueError(
+        raise MeshError(
             f"Row-sum mass lumping is invalid on P2 tetrahedra ({cell_type}); "
             "use 'cjt', 'hrz', or 'auto'"
         )
@@ -226,11 +227,11 @@ def compute_element_lumped_mass(
             ml_e = m_diag * (m_tot / np.sum(m_diag, axis=1))[:, None]
     else:
         prefix = "3D " if ops.dim == 3 else ""
-        raise ValueError(f"Unsupported {prefix}{phase_label} mass lumping '{lumping}'")
+        raise MeshError(f"Unsupported {prefix}{phase_label} mass lumping '{lumping}'")
 
     if validate and np.any(~np.isfinite(ml_e) | (ml_e <= 0.0)):
         prefix = "3D " if ops.dim == 3 else ""
-        raise ValueError(
+        raise MeshError(
             f"Non-positive or non-finite {prefix}lumped {phase_label} mass "
             f"with lumping='{lumping}' on cell_type='{cell_type}' (min={float(np.min(ml_e)):g})"
         )
@@ -783,7 +784,7 @@ def assemble_forcing(
             ]
         if not len(target_cells):
             prefix = "3D " if dim == 3 else ""
-            raise ValueError(f"No matching {prefix}cells for {kind} source")
+            raise MeshError(f"No matching {prefix}cells for {kind} source")
 
         quad_q = ops.volume_quad(mesh.cell_type, True)
         nodes_map = model.global_to_solid if solid else model.global_to_fluid
@@ -895,7 +896,7 @@ def assemble_sensors(
         cand_cells = cand_cells[mesh.cell_tags[cand_cells] == rtag]
     if len(cand_cells) == 0:
         prefix = "3D " if dim == 3 else ""
-        raise ValueError(
+        raise MeshError(
             f"No {prefix}{'fluid' if on_fluid else 'solid'} cells available "
             f"for sensor observable '{obs}'"
         )
@@ -1084,7 +1085,7 @@ def build_model_core(
     free_p_idx = np.flatnonzero(~fluid_fixed).astype(np.int64)
     if not (free_s_idx.size or free_p_idx.size):
         prefix = "3D " if dim == 3 else ""
-        raise ValueError(f"Boundary conditions constrain all {prefix}degrees of freedom")
+        raise MeshError(f"Boundary conditions constrain all {prefix}degrees of freedom")
 
     sens = resolve_unstructured_sensors(spec, mesh, binding)
     sensor_coords = sens.coords

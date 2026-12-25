@@ -31,6 +31,7 @@ from wavesimfem._meshing.session import (
     _validate_mesh_parameters,
     _write_mesh,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import CrackSpec
 
 
@@ -48,14 +49,14 @@ def load_msh(
     if not msh_path.is_file():
         raise FileNotFoundError(f"Gmsh mesh file not found: {msh_path}")
     if not math.isfinite(unit_scale) or unit_scale <= 0.0:
-        raise ValueError("unit_scale must be finite and positive")
+        raise MeshError("unit_scale must be finite and positive")
     allowed_deg = (1, 2) if dim == 2 else (1, 2, 3, 4)
     if degree is not None and (isinstance(degree, (bool, np.bool_)) or degree not in allowed_deg):
-        raise ValueError(f"degree must be in {allowed_deg}")
+        raise MeshError(f"degree must be in {allowed_deg}")
     if save_msh_path is not None:
         target = Path(save_msh_path)
         if target.exists() and target.samefile(msh_path):
-            raise ValueError(
+            raise MeshError(
                 "Refusing to overwrite the input mesh. Choose a different output directory."
             )
     with _gmsh_session(model_name=f"msh_{msh_path.stem}") as gmsh:
@@ -68,7 +69,7 @@ def load_msh(
             )
             detected_dim = 3 if has_3d else 2
         if degree is not None and detected_dim == 2 and degree not in (1, 2):
-            raise ValueError("degree must be in (1, 2) for 2D meshes")
+            raise MeshError("degree must be in (1, 2) for 2D meshes")
         if degree is not None:
             gmsh.option.setNumber("Mesh.SecondOrderIncomplete", 0)
             gmsh.model.mesh.setOrder(int(degree))
@@ -174,7 +175,7 @@ def _add_occ_3d_crack_surface(occ: Any, crack: CrackSpec, unit_scale: float) -> 
         lines = [occ.addLine(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))]
         cl = occ.addCurveLoop(lines)
         return (2, int(occ.addPlaneSurface([cl])))
-    raise ValueError(f"3D Crack '{crack.name}' requires center+radius or polygon")
+    raise MeshError(f"3D Crack '{crack.name}' requires center+radius or polygon")
 
 
 def _build_cad_mesh_3d(
@@ -202,7 +203,7 @@ def _build_cad_mesh_3d(
         gmsh.model.occ.synchronize()
         vols = [(d, t) for d, t in imported if d == 3]
         if not vols:
-            raise ValueError(f"3D CAD file '{fpath}' contains no 3D volumes")
+            raise MeshError(f"3D CAD file '{fpath}' contains no 3D volumes")
         original_vols = {t for _, t in vols}
         original_surfs = {t for _, t in gmsh.model.getEntities(2)}
         for label, mapping, available in (
@@ -211,7 +212,7 @@ def _build_cad_mesh_3d(
         ):
             for name, tags in (mapping or {}).items():
                 if not tags or not set(tags) <= available:
-                    raise ValueError(f"3D CAD {label} '{name}' references missing tags {tags}")
+                    raise MeshError(f"3D CAD {label} '{name}' references missing tags {tags}")
 
         # OCC's fragment history drops reconstructed shell surfaces when
         # embedding a 3D crack; keep reference copies for closest-point fallback.
@@ -287,15 +288,15 @@ def _build_cad_mesh_3d(
             for name, tags in region_volumes.items():
                 mapped = sorted({new for t in tags for new in vol_map[int(t)]})
                 if not mapped:
-                    raise ValueError(f"3D CAD region '{name}' vanished during fragmentation")
+                    raise MeshError(f"3D CAD region '{name}' vanished during fragmentation")
                 mapped_regions[name] = mapped
             assigned: set[int] = set()
             for name, mapped in mapped_regions.items():
                 if assigned.intersection(mapped):
-                    raise ValueError(f"3D CAD region '{name}' overlaps another material region")
+                    raise MeshError(f"3D CAD region '{name}' overlaps another material region")
                 assigned.update(mapped)
             if assigned != set(all_vols):
-                raise ValueError("3D CAD region_volumes must cover every volume exactly once")
+                raise MeshError("3D CAD region_volumes must cover every volume exactly once")
             for name in sorted(mapped_regions, key=lambda n: n not in (region_tags or {})):
                 gmsh.model.addPhysicalGroup(
                     3, mapped_regions[name], tag=(region_tags or {}).get(name, -1), name=str(name)
@@ -311,7 +312,7 @@ def _build_cad_mesh_3d(
             for name, tags in boundary_surfaces.items():
                 mapped = sorted({new for t in tags for new in surf_map[int(t)]})
                 if not mapped:
-                    raise ValueError(f"3D CAD boundary '{name}' vanished during fragmentation")
+                    raise MeshError(f"3D CAD boundary '{name}' vanished during fragmentation")
                 gmsh.model.addPhysicalGroup(2, mapped, name=str(name))
 
         for crack, (_, stag) in crack_surfs:
@@ -389,7 +390,7 @@ def build_cad_mesh(
         ):
             for name, tags in (mapping or {}).items():
                 if not tags or not set(tags) <= available:
-                    raise ValueError(f"CAD {label} '{name}' references missing entity tags {tags}")
+                    raise MeshError(f"CAD {label} '{name}' references missing entity tags {tags}")
 
         crack_lines = []
         for crack in cracks:
@@ -444,21 +445,21 @@ def build_cad_mesh(
 
         all_surfs = [t for _, t in gmsh.model.getEntities(2)]
         if not all_surfs:
-            raise ValueError(f"CAD file '{fpath}' contains no 2D surfaces")
+            raise MeshError(f"CAD file '{fpath}' contains no 2D surfaces")
         if region_surfaces:
             mapped_regions = {}
             for name, tags in region_surfaces.items():
                 mapped = sorted({new for t in tags for new in surface_map[int(t)]})
                 if not mapped:
-                    raise ValueError(f"CAD region '{name}' vanished during fragmentation")
+                    raise MeshError(f"CAD region '{name}' vanished during fragmentation")
                 mapped_regions[name] = mapped
             assigned: set[int] = set()
             for name, mapped in mapped_regions.items():
                 if assigned.intersection(mapped):
-                    raise ValueError(f"CAD region '{name}' overlaps another material region")
+                    raise MeshError(f"CAD region '{name}' overlaps another material region")
                 assigned.update(mapped)
             if assigned != set(all_surfs):
-                raise ValueError("CAD region_surfaces must cover every surface exactly once")
+                raise MeshError("CAD region_surfaces must cover every surface exactly once")
             # Reserve explicit physical tags before allocating automatic tags.
             for name in sorted(mapped_regions, key=lambda n: n not in (region_tags or {})):
                 gmsh.model.addPhysicalGroup(
@@ -475,7 +476,7 @@ def build_cad_mesh(
             for name, tags in boundary_curves.items():
                 mapped = sorted({new for t in tags for new in curve_map[int(t)]})
                 if not mapped:
-                    raise ValueError(f"CAD boundary '{name}' vanished during fragmentation")
+                    raise MeshError(f"CAD boundary '{name}' vanished during fragmentation")
                 gmsh.model.addPhysicalGroup(1, mapped, name=str(name))
 
         endpoint_cracks = [

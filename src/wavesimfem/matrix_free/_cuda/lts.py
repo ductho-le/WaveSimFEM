@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import (
     capture_cuda_graph,
     check_arrays_finite_gpu,
@@ -46,6 +47,8 @@ def run_lts(
     p = int(partition.p)
     dt_f = float(dt_c) / p
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     dt_t = self.dtype
     sc = self._scalar
     src_coarse_h, src_fine_h, pres_g_steps, pres_I_steps = precompute_lts_source_tables(
@@ -823,8 +826,8 @@ def run_lts(
                 op_mult * (1 + n_fine_r) + len(unattached_cuts)
             )
             nodes_per_sample = stride * max(1, nodes_per_macro) + 5
-            if self.cuda_graphs_requested and total_rec_samples > 0 and nodes_per_sample <= 4096:
-                max_batch_nodes = max(1, 4096 // nodes_per_sample)
+            if self.cuda_graphs_requested and total_rec_samples > 0:
+                max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
                 target_batch = max(
                     1,
                     min(
@@ -849,6 +852,7 @@ def run_lts(
                     est_nodes=nodes_per_sample,
                     max_nodes=4096,
                     warn_prefix="Slab LTS CUDA Graph capture",
+                    fallbacks=fallbacks,
                 )
                 if sample_graph is not None and target_batch > 1:
 
@@ -868,6 +872,7 @@ def run_lts(
                         est_nodes=target_batch * nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="Slab LTS CUDA Graph capture",
+                        fallbacks=fallbacks,
                     )
                     if batch_graph is not None:
                         batch_samples = target_batch
@@ -906,7 +911,7 @@ def run_lts(
 
             def _check_finite(step_now: int) -> None:
                 if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
-                    raise FloatingPointError(
+                    raise NonFiniteStateError(
                         f"Non-finite GPU slab LTS state at step {step_now}/{n_coarse}"
                     )
 

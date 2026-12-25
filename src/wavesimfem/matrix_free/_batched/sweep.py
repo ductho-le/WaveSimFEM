@@ -15,6 +15,7 @@ from wavesimfem._publishing import (
 )
 from wavesimfem.config import flatten_config, parse_and_resolve_config
 from wavesimfem.device import DeviceInfo
+from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.bounds import (
     _central_diff_dt_limit,
@@ -132,9 +133,10 @@ def _package_mf_result(
     dt_limit: float,
     batched: bool,
     batch_size: int,
+    fallbacks: Sequence[str] = (),
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     if not all(all_finite_history(h) for h in raw_histories) or not np.isfinite(fluid_energy).all():
-        raise FloatingPointError("Non-finite sensor histories: matrix-free simulation failed")
+        raise NonFiniteStateError("Non-finite sensor histories: matrix-free simulation failed")
     return package_solve_result(
         model,
         times=times,
@@ -150,6 +152,7 @@ def _package_mf_result(
             "precision": dtype.name,
             "step_bound": step_bound,
             "cuda_graphs": bool(used_cuda_graphs),
+            "fallbacks": list(fallbacks),
             "record_energy": bool(record_energy),
             "stiffness_bound": float(bounds["stiffness"]),
             "damping_bound": float(bounds["damping"]),
@@ -346,7 +349,7 @@ def run_batched_sweep(
             dt_req = float(m.cfg["dt"] or float(m.cfg["CFL"]) * dt_lim)
             if dt_req > dt_lim * (1.0 + 1e-12):
                 integ_label = "central-difference" if integ_g == "central_diff" else "RK4"
-                raise ValueError(
+                raise StabilityBoundError(
                     f"Requested dt={dt_req:g} exceeds the {integ_label} stability limit {dt_lim:g}"
                 )
             dt_lim_map[i] = dt_lim
@@ -396,6 +399,7 @@ def run_batched_sweep(
                     record_energy=rec_e_g,
                 )
                 used_cg = bool(exec_b.used_cuda_graphs)
+                exec_fallbacks = list(getattr(exec_b, "_last_fallbacks", ()))
                 dt_dtype = exec_b.dtype
                 del exec_b
 
@@ -422,6 +426,7 @@ def run_batched_sweep(
                         dt_limit=dt_lim_map[orig_i],
                         batched=True,
                         batch_size=B_now,
+                        fallbacks=exec_fallbacks,
                     )
 
     return [r for r in results if r is not None]

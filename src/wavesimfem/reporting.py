@@ -27,7 +27,7 @@ class _StdoutHandler(logging.Handler):
             stream = sys.stdout
             stream.write(self.format(record) + "\n")
             stream.flush()
-        except Exception:  # pragma: no cover - logging must never raise
+        except Exception:  # pragma: no cover - logging.Handler.emit must never raise
             self.handleError(record)
 
 

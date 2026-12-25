@@ -8,16 +8,13 @@ from typing import Any
 import numpy as np
 import scipy.sparse as sp
 
+from wavesimfem.errors import (
+    StabilityBoundError as StabilityBoundError,
+)
+from wavesimfem.errors import (
+    _MissingDependencyError,
+)
 from wavesimfem.solvers_gpu import _CupyBackend
-
-
-class StabilityBoundError(ValueError):
-    """Raised when trial parameters violate positivity or Proposition 1 RK4 stability.
-
-    Subclass of :class:`ValueError` so existing ``except ValueError:`` handlers
-    remain backward compatible while ``LBFGS(line_search_fn='strong_wolfe')``
-    closures can catch ``StabilityBoundError`` and return ``+inf`` cleanly.
-    """
 
 
 def _import_torch() -> Any:
@@ -25,7 +22,7 @@ def _import_torch() -> Any:
     try:
         import torch
     except ImportError as exc:  # pragma: no cover - optional dependency guard
-        raise ImportError(
+        raise _MissingDependencyError(
             "PyTorch is required for DifferentiableWaveSolver. "
             "Install it with: pip install 'wavesimfem[torch]'"
         ) from exc

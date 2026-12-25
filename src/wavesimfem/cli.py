@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import sys
 from collections.abc import Sequence
@@ -115,7 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog="Options left unset fall back to the configuration file, then built-in defaults.",
     )
-    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "--version",
+        action="store_true",
+        help="Show program version and exit (combine with -v/--verbose for feature maturity status)",
+    )
     parser.add_argument(
         "-c",
         "--config",
@@ -356,10 +361,44 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _format_verbose_version(prog: str) -> str:
+    """Format version line plus feature maturity & optional-backend status table."""
+    optional_pkgs = ("cupy", "torch", "gmsh", "mpi4py", "pyamg")
+    present = [
+        f"{pkg}={'yes' if importlib.util.find_spec(pkg) is not None else 'no'}"
+        for pkg in optional_pkgs
+    ]
+    rows = [
+        ("2D/3D structured layered explicit (Q1-Q5 MF & CSR, CPU/CUDA)", "Stable"),
+        ("2D/3D unstructured irregular/CAD (Gmsh, CSR & curved-hex Q1-Q4 MF)", "Stable"),
+        ("Implicit Newmark / Generalized-alpha (SuperLU, PCG/MINRES, spilu, AMG)", "Stable"),
+        ("Differentiable inverse / adjoint wave solvers (2D CSR & 3D MF)", "Stable"),
+        ("LTS-RK4 subcycling & Strang RKL2-split damped explicit", "Stable"),
+        ("Multi-GPU 3D domain-decomposed MPI (--mpi / CUDA-aware MPI)", "Experimental (HPC)"),
+    ]
+    lines = [
+        f"{prog} {__version__}",
+        "",
+        "Feature Maturity Matrix:",
+    ]
+    col_w = max(len(name) for name, _ in rows)
+    for name, status in rows:
+        lines.append(f"  {name:<{col_w}}  {status}")
+    lines.append("")
+    lines.append("Optional backends: " + ", ".join(present))
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     """Parse command-line arguments and orchestrate simulation and post-processing."""
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.version:
+        if args.verbose:
+            print(_format_verbose_version(parser.prog))
+        else:
+            print(f"{parser.prog} {__version__}")
+        sys.exit(0)
     previous_level = logger.level
     try:
         if args.quiet:

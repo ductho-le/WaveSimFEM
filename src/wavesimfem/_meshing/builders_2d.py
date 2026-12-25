@@ -24,6 +24,7 @@ from wavesimfem._meshing.session import (
     _validate_mesh_parameters,
     _write_mesh,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import CrackSpec
 
 
@@ -54,9 +55,9 @@ def build_cylinder_in_fluid_mesh(
     r_out = float(radius_outer)
     cx, cy = float(center[0]), float(center[1])
     if not all(map(math.isfinite, (a, r_out, cx, cy))):
-        raise ValueError("Cylinder center and radii must be finite")
+        raise MeshError("Cylinder center and radii must be finite")
     if a <= 0.0 or r_out <= a:
-        raise ValueError(f"Require 0 < radius_cylinder ({a}) < radius_outer ({r_out})")
+        raise MeshError(f"Require 0 < radius_cylinder ({a}) < radius_outer ({r_out})")
     h_cyl = float(h_cylinder)
     h_fl = float(h_fluid if h_fluid is not None else h_cyl)
     h_ext = float(h_outer if h_outer is not None else 1.5 * h_fl)
@@ -240,7 +241,7 @@ def build_plate_with_defect_mesh(
                 depth = float(defect["depth"])
                 side = str(defect.get("side", "top")).strip().lower()
                 if side not in ("top", "bottom"):
-                    raise ValueError("Notch side must be top or bottom")
+                    raise MeshError("Notch side must be top or bottom")
                 y0 = H - depth if side == "top" else 0.0
                 cutter = occ.addRectangle(x_c - 0.5 * w, y0, 0.0, w, depth)
                 out, _ = occ.cut(plate_surfs, [(2, cutter)])
@@ -278,7 +279,7 @@ def build_plate_with_defect_mesh(
                 defect_focus_pt = (x_c, y_c)
                 defect_focus_r = max(rx, ry) * 2.5
             else:
-                raise ValueError(
+                raise MeshError(
                     f"Unsupported plate defect type {dkind!r}; choose 'notch', 'hole', or 'inclusion'"
                 )
 
@@ -287,7 +288,7 @@ def build_plate_with_defect_mesh(
         crack_lines: list[tuple[int, int]] = []
         for cspec in cracks:
             if cspec.endpoints is None:
-                raise ValueError(f"Parametric crack '{cspec.name}' requires endpoints")
+                raise MeshError(f"Parametric crack '{cspec.name}' requires endpoints")
             (x0, y0), (x1, y1) = cspec.endpoints
             p0 = occ.addPoint(x0, y0, 0.0)
             p1 = occ.addPoint(x1, y1, 0.0)
@@ -404,9 +405,7 @@ def build_irregular_cavity_mesh(
 
     _validate_mesh_parameters(element_type, degree, width=W, height=H, h_mesh=h_mesh)
     if not math.isfinite(amp) or abs(amp) >= y_mid:
-        raise ValueError(
-            "interface_amplitude must be finite and smaller in magnitude than height/2"
-        )
+        raise MeshError("interface_amplitude must be finite and smaller in magnitude than height/2")
     with _gmsh_session(model_name="irregular_cavity") as gmsh:
         occ = gmsh.model.occ
         p_bl = occ.addPoint(0.0, 0.0, 0.0)

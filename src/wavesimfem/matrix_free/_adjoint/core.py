@@ -11,6 +11,7 @@ import numpy as np
 
 from wavesimfem.constitutive_3d import lame_voigt_3d, voigt21_to_matrix
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.errors import StabilityBoundError
 from wavesimfem.materials import _gll_1d, sampled_time_grid
 from wavesimfem.matrix_free._adjoint.cell_field import (
     _apply_solid_cell_hetero_cpu as _cf_apply_solid_cell_hetero_cpu,
@@ -425,7 +426,7 @@ class MatrixFreeAdjoint3D:
         else:
             req_dt = float(dt if dt is not None else cfl_use * dt_limit_box)
             if req_dt > dt_limit_box * (1.0 + 1e-12):
-                raise ValueError(
+                raise StabilityBoundError(
                     f"Requested dt={req_dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
                 )
             dt_g, n_g, stride_g = sampled_time_grid(self.cfg, model.layout, req_dt)
@@ -433,7 +434,7 @@ class MatrixFreeAdjoint3D:
             self.n_steps = int(n_steps if n_steps is not None else n_g)
             self.sample_every = int(sample_every if sample_every is not None else stride_g)
         if self.dt > dt_limit_box * (1.0 + 1e-12):
-            raise ValueError(
+            raise StabilityBoundError(
                 f"Configured dt={self.dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
             )
         if self.n_steps < 1 or self.sample_every < 1:

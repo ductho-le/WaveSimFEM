@@ -30,6 +30,7 @@ def capture_cuda_graph(
     stream: Any | None = None,
     est_nodes: int | None = None,
     warn_on_node_cap: bool = False,
+    fallbacks: list[str] | None = None,
 ) -> Any | None:
     """Capture ``fn()`` into a CUDA Graph with node-cap, warmup, and error cleanup.
 
@@ -55,6 +56,9 @@ def capture_cuda_graph(
         ``max_nodes``, capture is skipped and ``None`` is returned.
     warn_on_node_cap:
         If ``True``, emit a warning when skipping capture due to ``max_nodes``.
+    fallbacks:
+        Optional list that receives a human-readable fallback note whenever
+        CUDA Graph capture is skipped or falls back to direct launches.
 
     Returns
     -------
@@ -63,11 +67,14 @@ def capture_cuda_graph(
         or failed (in which case any partial capture is terminated cleanly).
     """
     if est_nodes is not None and est_nodes > max_nodes:
+        reason = (
+            f"Skipping {warn_prefix} ({est_nodes} nodes > {max_nodes}); "
+            "falling back to direct kernel launches."
+        )
+        if fallbacks is not None:
+            fallbacks.append(reason)
         if warn_on_node_cap:
-            warn(
-                f"Skipping {warn_prefix} ({est_nodes} nodes > {max_nodes}); "
-                "falling back to direct kernel launches."
-            )
+            warn(reason)
         return None
 
     if stream is None:
@@ -92,11 +99,14 @@ def capture_cuda_graph(
             graph = cap_stream.end_capture()
             capturing = False
         return graph
-    except Exception as exc:
+    except Exception as exc:  # CuPy/CUDA driver capture errors vary by backend
         if capturing:
-            with contextlib.suppress(Exception):
+            with contextlib.suppress(Exception):  # best-effort capture teardown
                 cap_stream.end_capture()
-        warn(f"{warn_prefix} unavailable ({exc}); falling back to direct kernel launches.")
+        reason = f"{warn_prefix} unavailable ({exc}); falling back to direct kernel launches."
+        if fallbacks is not None:
+            fallbacks.append(reason)
+        warn(reason)
         return None
 
 

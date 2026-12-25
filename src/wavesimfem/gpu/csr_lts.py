@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 import scipy.sparse as sp
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.backends import (
     _RK4_STAGES,
     DEFAULT_HISTORY_CHUNK_BYTES,
@@ -485,6 +486,7 @@ def integrate_coupled_explicit_rk4_lts(
         check_every = report_interval if report_interval > 0 else max(1, n_coarse // 10)
         log = log_func or (lambda _msg: None)
         used_cuda_graphs = False
+        fallbacks: list[str] = []
 
         def _is_int32_csr(mat: Any) -> bool:
             if mat is None:
@@ -993,6 +995,7 @@ def integrate_coupled_explicit_rk4_lts(
                         est_nodes=nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="CSR LTS CUDA Graph capture",
+                        fallbacks=fallbacks,
                     )
                     if sample_graph is not None and target_batch > 1:
 
@@ -1010,6 +1013,7 @@ def integrate_coupled_explicit_rk4_lts(
                             est_nodes=target_batch * nodes_per_sample,
                             max_nodes=4096,
                             warn_prefix="CSR LTS CUDA Graph capture",
+                            fallbacks=fallbacks,
                         )
                         if batch_graph is not None:
                             batch_samples = target_batch
@@ -1076,7 +1080,7 @@ def integrate_coupled_explicit_rk4_lts(
                         _flush_gpu()
                         active_stream.synchronize()
                         if not check_arrays_finite_gpu(z, p_int):
-                            raise FloatingPointError(
+                            raise NonFiniteStateError(
                                 f"Non-finite CSR LTS state at step {step_now}/{n_coarse}"
                             )
                         if report_interval > 0 and step_now >= next_check:
@@ -1104,7 +1108,7 @@ def integrate_coupled_explicit_rk4_lts(
                     _launch_bump(tail_steps, 0)
                     active_stream.synchronize()
                     if not check_arrays_finite_gpu(z, p_int):
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite CSR LTS state at step {n_coarse}/{n_coarse}"
                         )
                 if vtk_writer is not None and last_vtk_step != n_coarse:
@@ -1121,6 +1125,7 @@ def integrate_coupled_explicit_rk4_lts(
                 fluid_energy=fluid_energy,
                 loop_seconds=loop_seconds,
                 used_cuda_graphs=used_cuda_graphs,
+                fallbacks=tuple(fallbacks),
             )
 
         # CPU / direct-backend exact parity loop
@@ -1387,7 +1392,7 @@ def integrate_coupled_explicit_rk4_lts(
                 if not backend.all_finite(z) or (
                     p_int is not None and not backend.all_finite(p_int)
                 ):
-                    raise FloatingPointError(f"Non-finite CSR LTS state at step {step}/{n_coarse}")
+                    raise NonFiniteStateError(f"Non-finite CSR LTS state at step {step}/{n_coarse}")
                 if report_interval > 0 and step % check_every == 0:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_coarse - step)
@@ -1404,4 +1409,5 @@ def integrate_coupled_explicit_rk4_lts(
         histories=histories,
         fluid_energy=fluid_energy,
         loop_seconds=loop_seconds,
+        fallbacks=tuple(fallbacks),
     )

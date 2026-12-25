@@ -37,7 +37,7 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 
 from wavesimfem.device import DeviceInfo
-from wavesimfem.errors import ConvergenceError, NonFiniteStateError
+from wavesimfem.errors import ConvergenceError, NonFiniteStateError, _MissingDependencyError
 
 __all__ = [
     "CPU_AUTO_NDOFS_THRESHOLD",
@@ -692,7 +692,7 @@ class AdaptiveImplicitLinearSolver:
                     f"{req_precond!r}."
                 )
             if req_precond == "amg" and _try_import_pyamg() is None:
-                raise ImportError(
+                raise _MissingDependencyError(
                     "implicit_precond='amg' requires the optional 'pyamg' package. "
                     "Install it with: pip install 'wavesimfem[amg]' (or use 'auto'/'spilu')."
                 )
@@ -719,6 +719,7 @@ class AdaptiveImplicitLinearSolver:
         )
         self._mode = "direct"
         self.description = ""
+        self.fallbacks: list[str] = []
         self._solve_impl: Callable[[np.ndarray], np.ndarray]
 
         if use_direct:
@@ -762,6 +763,10 @@ class AdaptiveImplicitLinearSolver:
             self._solve_impl = lambda b: np.asarray(lu.solve(b), dtype=np.float64)
             self._As = self._Ap = self._C = self._CT = None
         except MemoryError:
+            self.fallbacks.append(
+                f"Direct SuperLU OOM on {label} system ({self.ndofs} DOFs); "
+                "falling back to GMRES + spilu."
+            )
             self._setup_ilu_gmres()
 
     # -- SPD Schur complement S_hat = -A_p + C_eq^T C_eq ---------------------
@@ -1121,9 +1126,13 @@ class AdaptiveImplicitLinearSolver:
             return self._solve_impl(b)
         except (MemoryError, RuntimeError) as exc:
             if prior_converged and prior_sol is not None:
-                warnings.warn(
+                reason = (
                     f"Implicit solver escalation failed ({exc}); keeping converged prior solver "
-                    f"({prev_desc}).",
+                    f"({prev_desc})."
+                )
+                self.fallbacks.append(reason)
+                warnings.warn(
+                    reason,
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1153,9 +1162,13 @@ class AdaptiveImplicitLinearSolver:
             except (MemoryError, RuntimeError):
                 if not fallback_to_bj:
                     raise
-                warnings.warn(
+                reason = (
                     "Implicit spilu factorization failed on coupled system; "
-                    "falling back to Block-Jacobi/Schur MINRES.",
+                    "falling back to Block-Jacobi/Schur MINRES."
+                )
+                self.fallbacks.append(reason)
+                warnings.warn(
+                    reason,
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -1190,9 +1203,13 @@ class AdaptiveImplicitLinearSolver:
             except (MemoryError, RuntimeError):
                 if not fallback_to_bj:
                     raise
-                warnings.warn(
+                reason = (
                     f"Implicit spilu factorization failed on {label} system; "
-                    "falling back to Block-Jacobi.",
+                    "falling back to Block-Jacobi."
+                )
+                self.fallbacks.append(reason)
+                warnings.warn(
+                    reason,
                     RuntimeWarning,
                     stacklevel=2,
                 )

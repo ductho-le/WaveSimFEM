@@ -890,6 +890,15 @@ def solve_implicit(
     active_dev = (
         stepper._adaptive_solver.active_device if stepper._adaptive_solver is not None else "cpu"
     )
+    fallbacks: list[str] = []
+    if str(cfg.get("precision", "double")) != "double":
+        fallbacks.append("precision='single' is ignored by implicit solver; running float64")
+    if int(cfg.get("dimension", 2)) != 3 and str(cfg.get("device", "auto")) not in ("auto", "cpu"):
+        fallbacks.append(
+            f"device={cfg.get('device')!r} is ignored by 2D implicit solver; running SciPy CPU"
+        )
+    if stepper._adaptive_solver is not None:
+        fallbacks.extend(stepper._adaptive_solver.fallbacks)
     runtime: dict[str, Any] = {
         "integrator": "Generalized-alpha" if rho_inf is not None else "Newmark",
         "engine": "cupy" if active_dev != "cpu" else "scipy",
@@ -899,6 +908,7 @@ def solve_implicit(
         "sample_stride": stride,
         "record_energy": record_energy,
         "dt_limit": None,
+        "fallbacks": fallbacks,
     }
     if stepper._adaptive_solver is not None and stepper._adaptive_solver._mode != "direct":
         runtime["mean_krylov_iters"] = float(stepper._adaptive_solver.mean_iterations)

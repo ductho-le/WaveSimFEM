@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import time as pytime
 from typing import Any
 
 import numpy as np
 
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import capture_cuda_graph, check_arrays_finite_gpu
 from wavesimfem.matrix_free.cuda import _null_or_arr, _synced_stream
-from wavesimfem.reporting import warn
 
 
 def _effective_chunk_bytes() -> int:
@@ -45,6 +45,8 @@ def run_batched_rk4(
 
     m0 = self.m0
     self.used_cuda_graphs = False
+    fallbacks: list[str] = []
+    self._last_fallbacks = fallbacks
     B = self.B
     dt_t = self.dtype
     sc = self._scalar
@@ -422,56 +424,58 @@ def run_batched_rk4(
             batch_samples = 1
             total_rec_samples = n_samples - 1
             kernels_per_step = 4 * ((1 if m0.Ny_s > 0 else 0) + (1 if m0.Ny_f > 0 else 0))
-            if (
-                self.cuda_graphs_requested
-                and total_rec_samples > 0
-                and stride * max(1, kernels_per_step) <= 4096
-            ):
-                capturing = False
-                try:
-                    max_batch_nodes = max(1, 4096 // max(1, stride * max(1, kernels_per_step)))
-                    target_batch = max(
-                        1,
-                        min(
-                            chunk_rows,
-                            total_rec_samples,
-                            256 // max(1, stride),
-                            max_batch_nodes,
-                        ),
-                    )
-                    active_stream.begin_capture()
-                    capturing = True
+            nodes_per_sample = stride * max(1, kernels_per_step)
+            if self.cuda_graphs_requested and total_rec_samples > 0:
+                max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
+                target_batch = max(
+                    1,
+                    min(
+                        chunk_rows,
+                        total_rec_samples,
+                        256 // max(1, stride),
+                        max_batch_nodes,
+                    ),
+                )
+
+                def _emit_sample() -> None:
                     if do_energy:
                         _launch_zero_energy(0, 1)
                     for s_off in range(stride):
                         _launch_one_step(s_off, bump=False)
                     _launch_record(0, zero_energy=False, bump=False)
                     _launch_bump(stride, 1, 1)
-                    sample_graph = active_stream.end_capture()
-                    capturing = False
 
-                    if target_batch > 1:
-                        batch_samples = target_batch
-                        active_stream.begin_capture()
-                        capturing = True
+                sample_graph = capture_cuda_graph(
+                    _emit_sample,
+                    stream=active_stream,
+                    est_nodes=nodes_per_sample,
+                    max_nodes=4096,
+                    warn_prefix="Batched CUDA Graph capture",
+                    fallbacks=fallbacks,
+                )
+                if sample_graph is not None and target_batch > 1:
+
+                    def _emit_batch() -> None:
                         if do_energy:
-                            _launch_zero_energy(0, batch_samples)
-                        for r_off in range(batch_samples):
+                            _launch_zero_energy(0, target_batch)
+                        for r_off in range(target_batch):
                             base_off = r_off * stride
                             for k in range(stride):
                                 _launch_one_step(base_off + k, bump=False)
                             _launch_record(r_off, zero_energy=False, bump=False)
-                        _launch_bump(batch_samples * stride, batch_samples, batch_samples)
-                        batch_graph = active_stream.end_capture()
-                        capturing = False
-                except Exception as exc:
-                    if capturing:
-                        with contextlib.suppress(Exception):
-                            active_stream.end_capture()
-                    warn(f"Batched CUDA Graph capture unavailable ({exc}); falling back.")
-                    sample_graph = None
-                    batch_graph = None
-                    batch_samples = 1
+                        _launch_bump(target_batch * stride, target_batch, target_batch)
+
+                    batch_graph = capture_cuda_graph(
+                        _emit_batch,
+                        stream=active_stream,
+                        est_nodes=target_batch * nodes_per_sample,
+                        max_nodes=4096,
+                        warn_prefix="Batched CUDA Graph capture",
+                        fallbacks=fallbacks,
+                    )
+                    if batch_graph is not None:
+                        batch_samples = target_batch
+                if sample_graph is None:
                     self.used_cuda_graphs = False
 
             samples_done = 0
@@ -502,11 +506,10 @@ def run_batched_rk4(
                 d_row.fill(0)
 
             def _check_finite(step_now: int) -> None:
-                for vec in (*solid_state_vecs, *fluid_state_vecs):
-                    if not bool(cp.isfinite(vec).all()):
-                        raise FloatingPointError(
-                            f"Non-finite batched GPU state at step {step_now}/{n_steps}"
-                        )
+                if not check_arrays_finite_gpu(*solid_state_vecs, *fluid_state_vecs):
+                    raise NonFiniteStateError(
+                        f"Non-finite batched GPU state at step {step_now}/{n_steps}"
+                    )
 
             t_loop = pytime.perf_counter()
             check_stride = max(1, total_rec_samples // 10)

@@ -72,6 +72,7 @@ from wavesimfem.matrix_free.model import (
     _partition_structured_regions,
     _uses_field_layout_mf,
 )
+from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.spec import (
     BoundarySpec,
     eval_axis_sponge_1d,
@@ -354,6 +355,8 @@ def _build_structured_model_3d_window(
     glob_pz = window.global_periodic_z
     Nx = degree * nx if loc_px else degree * nx + 1
     Nz = degree * nz if loc_pz else degree * nz + 1
+    if layout.h_z is None:
+        raise ValueError("3D mesh layout requires finite transverse spacing h_z")
     hx = float(layout.h_x)
     hz = float(layout.h_z)
     p1 = degree + 1
@@ -362,6 +365,17 @@ def _build_structured_model_3d_window(
     # 1. Partition vertical regions into contiguous solid slabs and fluid slabs
     regions, solid_slabs, fluid_slabs, Ny_s, Ny_f, ny_s_cells, ny_f_cells = (
         _partition_structured_regions(regions_raw, layout, degree)
+    )
+    n_dofs_all = 3 * Ny_s * Nz * Nx + Ny_f * Nz * Nx
+    check_grid_index_bounds(
+        nx=nx,
+        ny=ny_s_cells + ny_f_cells,
+        nz=nz,
+        degree=degree,
+        dim=3,
+        n_dofs=n_dofs_all,
+        buffer_bytes=n_dofs_all * 8,
+        context="build_matrix_free_model_3d",
     )
     s_cell_lo, s_cell_hi, s_cell_node_base = _build_slab_maps(solid_slabs, Ny_s, ny_s_cells, degree)
     f_cell_lo, f_cell_hi, f_cell_node_base = _build_slab_maps(fluid_slabs, Ny_f, ny_f_cells, degree)
@@ -844,9 +858,9 @@ def _build_structured_model_3d_window(
     def _xz_face_load() -> np.ndarray:
         """Return element-owned ``(Nz, Nx)`` integrated face load for top/bottom/interface faces."""
         if profile == "uniform":
-            return wz_own[:, None] * wx_own[None, :]
+            return np.asarray(wz_own[:, None] * wx_own[None, :], dtype=np.float64)
         if profile == "line_z":
-            return wz_own[:, None] * _gx_load()[None, :]
+            return np.asarray(wz_own[:, None] * _gx_load()[None, :], dtype=np.float64)
         if profile == "piston":
             return _build_2d_piston_load(
                 degree,
@@ -866,13 +880,13 @@ def _build_structured_model_3d_window(
                 global_periodic_a=glob_px,
                 global_periodic_b=glob_pz,
             )
-        return _gz_load()[:, None] * _gx_load()[None, :]
+        return np.asarray(_gz_load()[:, None] * _gx_load()[None, :], dtype=np.float64)
 
     def _yz_face_load(rs: RegionSlice) -> np.ndarray:
         """Return element-owned ``(Ny_rs, Nz)`` integrated face load for left/right faces."""
         wy_reg = _region_y_unit_load(rs)
         if profile in ("uniform", "line_z"):
-            return wy_reg[:, None] * wz_own[None, :]
+            return np.asarray(wy_reg[:, None] * wz_own[None, :], dtype=np.float64)
         if profile == "piston":
             return _build_2d_piston_load(
                 degree,
@@ -889,13 +903,13 @@ def _build_structured_model_3d_window(
                 na_glob=window.nz_glob,
                 global_periodic_a=glob_pz,
             )
-        return wy_reg[:, None] * _gz_load()[None, :]
+        return np.asarray(wy_reg[:, None] * _gz_load()[None, :], dtype=np.float64)
 
     def _yx_face_load(rs: RegionSlice) -> np.ndarray:
         """Return element-owned ``(Ny_rs, Nx)`` integrated face load for back/front faces."""
         wy_reg = _region_y_unit_load(rs)
         if profile == "uniform":
-            return wy_reg[:, None] * wx_own[None, :]
+            return np.asarray(wy_reg[:, None] * wx_own[None, :], dtype=np.float64)
         if profile == "piston":
             return _build_2d_piston_load(
                 degree,
@@ -912,7 +926,7 @@ def _build_structured_model_3d_window(
                 na_glob=window.nx_glob,
                 global_periodic_a=glob_px,
             )
-        return wy_reg[:, None] * _gx_load()[None, :]
+        return np.asarray(wy_reg[:, None] * _gx_load()[None, :], dtype=np.float64)
 
     if source_kind == "acoustic_volume":
         rs = eligible[0]
@@ -1305,7 +1319,9 @@ def build_matrix_free_model_3d(
     cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = None
 ) -> StructuredWaveModel3D:
     """Construct a :class:`StructuredWaveModel3D` directly from resolved config in pure NumPy."""
-    cfg_dict = dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=cfg)
+    cfg_dict = (
+        dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
+    )
     if int(cfg_dict.get("dimension", 2)) != 3:
         raise ValueError("build_matrix_free_model_3d requires geometry.dimension=3")
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":

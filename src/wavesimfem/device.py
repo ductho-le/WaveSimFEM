@@ -188,7 +188,7 @@ def is_cupy_available() -> bool:
         return avail
     except ImportError:
         return False
-    except Exception as exc:  # driver/runtime errors
+    except Exception as exc:  # CUDA driver/runtime probe may raise backend-specific errors
         logger.debug("CuPy present but unusable: %s", exc)
         return False
 
@@ -215,7 +215,7 @@ def detect_available_devices() -> list[DeviceInfo]:
                         compute_capability=cc,
                     )
                 )
-            except Exception as exc:
+            except Exception as exc:  # CUDA device property probe may raise driver errors
                 logger.debug("Failed querying CuPy device %d: %s", i, exc)
 
     devices.append(CPU_DEVICE)

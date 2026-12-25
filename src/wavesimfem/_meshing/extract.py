@@ -15,6 +15,7 @@ from wavesimfem._meshing.session import (
     MeshQualityReport,
     UnstructuredMesh,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import CrackSpec
 
 
@@ -84,7 +85,7 @@ _NODAL_CHECK_PTS: dict[str, tuple[np.ndarray, np.ndarray]] = {
 def _nodal_basis_derivatives(cell_type: str) -> tuple[np.ndarray, np.ndarray]:
     """Return ``(dN_dxi, dN_deta)`` evaluated at the element's nodal/GLL check points."""
     if cell_type not in _NODAL_CHECK_PTS:
-        raise ValueError(f"Unsupported cell_type {cell_type!r}")
+        raise MeshError(f"Unsupported cell_type {cell_type!r}")
     from wavesimfem.unstructured_ops import eval_reference_basis
 
     xi, eta = _NODAL_CHECK_PTS[cell_type]
@@ -246,7 +247,7 @@ def _min_nodal_jacobian_3d(
     elif cell_type == "hex27":
         pts = np.asarray(_HEX27_GRID_POS, dtype=np.float64)
     else:
-        raise ValueError(f"Unsupported 3D cell_type {cell_type!r}")
+        raise MeshError(f"Unsupported 3D cell_type {cell_type!r}")
 
     _, dxi, deta, dzeta = eval_reference_basis_3d(cell_type, pts[:, 0], pts[:, 1], pts[:, 2])
     min_j = float("inf")
@@ -305,7 +306,7 @@ def _extract_from_gmsh_model_3d(
         if not name:
             name = f"group_{gdim}d_{tag}"
         if (gdim, name) in phys_groups_by_dim:
-            raise ValueError(f"Duplicate Physical Group name {name!r} in dimension {gdim}")
+            raise MeshError(f"Duplicate Physical Group name {name!r} in dimension {gdim}")
         phys_groups[name] = (int(gdim), int(tag))
         phys_groups_by_dim[(int(gdim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(gdim, tag)]
@@ -316,11 +317,11 @@ def _extract_from_gmsh_model_3d(
 
     node_tags, coords_flat, _ = gmsh.model.mesh.getNodes()
     if len(node_tags) == 0:
-        raise ValueError("3D Gmsh mesh contains zero nodes")
+        raise MeshError("3D Gmsh mesh contains zero nodes")
     node_tags_arr = np.asarray(node_tags, dtype=np.int64)
     coords_3d = np.asarray(coords_flat, dtype=np.float64).reshape(-1, 3)
     if not np.isfinite(coords_3d).all():
-        raise ValueError("3D Gmsh mesh contains non-finite node coordinates")
+        raise MeshError("3D Gmsh mesh contains non-finite node coordinates")
     nodes_all = coords_3d * float(unit_scale)
 
     order = np.argsort(node_tags_arr)
@@ -330,27 +331,27 @@ def _extract_from_gmsh_model_3d(
     def _remap(raw_conn: np.ndarray) -> np.ndarray:
         idx = np.searchsorted(sorted_tags, raw_conn)
         if np.any(idx >= len(sorted_tags)) or not np.all(sorted_tags[idx] == raw_conn):
-            raise ValueError("3D mesh element references unknown Gmsh node tag")
+            raise MeshError("3D mesh element references unknown Gmsh node tag")
         return idx.astype(np.int64)
 
     entity_to_pg3: dict[int, int] = {}
     for ptag, ents in phys_entities_3d.items():
         for ent in ents:
             if ent in entity_to_pg3 and entity_to_pg3[ent] != ptag:
-                raise ValueError(
+                raise MeshError(
                     f"3D volume entity {ent} belongs to multiple 3D Physical Groups "
                     f"({entity_to_pg3[ent]} and {ptag}); assign each volume to exactly one region."
                 )
             entity_to_pg3[ent] = ptag
 
     if not entity_to_pg3:
-        raise ValueError(
+        raise MeshError(
             "3D Gmsh mesh defines no 3D Physical Groups. Assign at least one named 3D Physical "
             "Volume so WaveSimFEM can map 3D mesh regions to materials."
         )
     for _, ent in gmsh.model.getEntities(3):
         if ent not in entity_to_pg3 and len(gmsh.model.mesh.getElementTypes(3, ent)):
-            raise ValueError(f"Meshed 3D volume entity {ent} has no Physical Group")
+            raise MeshError(f"Meshed 3D volume entity {ent} has no Physical Group")
 
     detected_3d_types: set[int] = set()
     cell_blocks: list[np.ndarray] = []
@@ -360,7 +361,7 @@ def _extract_from_gmsh_model_3d(
         for etype, enodes in zip(etypes, enode_lists, strict=True):
             et = int(etype)
             if et not in _GMSH_3D_TYPES:
-                raise ValueError(
+                raise MeshError(
                     f"Unsupported 3D Gmsh element type {et}. Supported types: "
                     "Tet4 (4), Tet10 (11), Hex8 (5), Hex27 (12), Hex64 (92), Hex125 (93). "
                     "For Q2-Q4 hexes, ensure Mesh.SecondOrderIncomplete = 0."
@@ -372,10 +373,10 @@ def _extract_from_gmsh_model_3d(
             cell_tag_blocks.append(np.full(len(conn), ptag, dtype=np.int32))
 
     if len(detected_3d_types) == 0:
-        raise ValueError("No 3D volume elements found inside declared 3D Physical Groups")
+        raise MeshError("No 3D volume elements found inside declared 3D Physical Groups")
     if len(detected_3d_types) > 1:
         names = [_GMSH_3D_TYPES[t][0] for t in sorted(detected_3d_types)]
-        raise ValueError(
+        raise MeshError(
             f"Mixed 3D element types {names} are not supported in v1.5; "
             "use pure tetrahedra (element_type: tet) or pure hexahedra (element_type: hex)."
         )
@@ -405,7 +406,7 @@ def _extract_from_gmsh_model_3d(
                 if et not in _GMSH_2D_FACET_TYPES:
                     continue
                 if et != expected_2d_et:
-                    raise ValueError(
+                    raise MeshError(
                         f"2D facet element type {et} does not match 3D cell type '{cell_type}' "
                         f"(expected Gmsh type {expected_2d_et})"
                     )
@@ -433,7 +434,7 @@ def _extract_from_gmsh_model_3d(
     cells, elem_jac = _orient_cells_positive_3d(nodes, cells, cell_type)
     min_jac = _min_nodal_jacobian_3d(nodes, cells, cell_type, elem_jac)
     if not np.isfinite(min_jac) or min_jac <= 0.0:
-        raise ValueError(f"Degenerate or inverted 3D element detected (min Jacobian={min_jac:g})")
+        raise MeshError(f"Degenerate or inverted 3D element detected (min Jacobian={min_jac:g})")
 
     h_min, h_max = _edge_lengths_3d(nodes, cells, cell_type)
     bbox = (
@@ -500,7 +501,7 @@ def _extract_from_gmsh_model(
         if not name:
             name = f"group_{dim}d_{tag}"
         if (dim, name) in phys_groups_by_dim:
-            raise ValueError(f"Duplicate Physical Group name {name!r} in dimension {dim}")
+            raise MeshError(f"Duplicate Physical Group name {name!r} in dimension {dim}")
         phys_groups[name] = (int(dim), int(tag))
         phys_groups_by_dim[(int(dim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(dim, tag)]
@@ -512,13 +513,13 @@ def _extract_from_gmsh_model(
     # Extract all nodes and map Gmsh 1-based tags -> dense 0-based indices
     node_tags, coords_flat, _ = gmsh.model.mesh.getNodes()
     if len(node_tags) == 0:
-        raise ValueError("Gmsh mesh contains zero nodes")
+        raise MeshError("Gmsh mesh contains zero nodes")
     node_tags_arr = np.asarray(node_tags, dtype=np.int64)
     coords_3d = np.asarray(coords_flat, dtype=np.float64).reshape(-1, 3)
     if not np.isfinite(coords_3d).all():
-        raise ValueError("Gmsh mesh contains non-finite node coordinates")
+        raise MeshError("Gmsh mesh contains non-finite node coordinates")
     if np.max(np.abs(coords_3d[:, 2])) > 1e-6 * max(1.0, float(np.ptp(coords_3d[:, :2]))):
-        raise ValueError(
+        raise MeshError(
             "Input mesh is not planar 2D (non-negligible z coordinates found); "
             "WaveSimFEM irregular meshes must lie in the x-y plane (z = 0)."
         )
@@ -531,7 +532,7 @@ def _extract_from_gmsh_model(
     def _remap(raw_conn: np.ndarray) -> np.ndarray:
         idx = np.searchsorted(sorted_tags, raw_conn)
         if np.any(idx >= len(sorted_tags)) or not np.all(sorted_tags[idx] == raw_conn):
-            raise ValueError("Mesh element references unknown Gmsh node tag")
+            raise MeshError("Mesh element references unknown Gmsh node tag")
         return idx.astype(np.int64)
 
     # Extract 2D elements grouped by 2D Physical Group
@@ -539,21 +540,21 @@ def _extract_from_gmsh_model(
     for ptag, ents in phys_entities_2d.items():
         for ent in ents:
             if ent in entity_to_pg2 and entity_to_pg2[ent] != ptag:
-                raise ValueError(
+                raise MeshError(
                     f"2D surface entity {ent} belongs to multiple 2D Physical Groups "
                     f"({entity_to_pg2[ent]} and {ptag}); assign each surface to exactly one region."
                 )
             entity_to_pg2[ent] = ptag
 
     if not entity_to_pg2:
-        raise ValueError(
+        raise MeshError(
             "Gmsh mesh defines no 2D Physical Groups. Assign at least one named 2D Physical "
             "Surface so WaveSimFEM can map mesh regions to materials."
         )
 
     for _, ent in gmsh.model.getEntities(2):
         if ent not in entity_to_pg2 and len(gmsh.model.mesh.getElementTypes(2, ent)):
-            raise ValueError(f"Meshed 2D surface entity {ent} has no Physical Group")
+            raise MeshError(f"Meshed 2D surface entity {ent} has no Physical Group")
 
     detected_2d_types: set[int] = set()
     cell_blocks: list[np.ndarray] = []
@@ -564,7 +565,7 @@ def _extract_from_gmsh_model(
         for etype, enodes in zip(etypes, enode_lists, strict=True):
             et = int(etype)
             if et not in _GMSH_2D_TYPES:
-                raise ValueError(
+                raise MeshError(
                     f"Unsupported 2D Gmsh element type {et}. Supported types: "
                     "Tri3 (2), Tri6 (9), Quad4 (3), Quad9 (10). "
                     "For Q2 quads, ensure Mesh.SecondOrderIncomplete = 0."
@@ -576,10 +577,10 @@ def _extract_from_gmsh_model(
             cell_tag_blocks.append(np.full(len(conn), ptag, dtype=np.int32))
 
     if len(detected_2d_types) == 0:
-        raise ValueError("No 2D mesh elements found inside declared 2D Physical Groups")
+        raise MeshError("No 2D mesh elements found inside declared 2D Physical Groups")
     if len(detected_2d_types) > 1:
         names = [_GMSH_2D_TYPES[t][0] for t in sorted(detected_2d_types)]
-        raise ValueError(
+        raise MeshError(
             f"Mixed 2D element types {names} are not supported in v1.2; "
             "recombine all cells into quads (element_type: quad) or use pure triangles."
         )
@@ -603,7 +604,7 @@ def _extract_from_gmsh_model(
                 if et not in _GMSH_1D_TYPES:
                     continue
                 if et != expected_1d_et:
-                    raise ValueError(
+                    raise MeshError(
                         f"1D facet element type {et} does not match 2D mesh degree {degree}"
                     )
                 fconn = _remap(np.asarray(enodes, dtype=np.int64)).reshape(-1, n_edge)
@@ -631,7 +632,7 @@ def _extract_from_gmsh_model(
     cells, elem_jac = _orient_cells_positive(nodes, cells, cell_type)
     min_jac = _min_nodal_jacobian(nodes, cells, cell_type, elem_jac)
     if not np.isfinite(min_jac) or min_jac <= 0.0:
-        raise ValueError(f"Degenerate or inverted 2D element detected (min Jacobian={min_jac:g})")
+        raise MeshError(f"Degenerate or inverted 2D element detected (min Jacobian={min_jac:g})")
 
     h_min, h_max = _edge_lengths(nodes, cells, cell_type)
     bbox = (
@@ -734,12 +735,12 @@ def _prepare_imported_cracks_3d(
             try:
                 tag = int(group)
             except ValueError:
-                raise ValueError(
+                raise MeshError(
                     f"3D Crack '{crack.name}': unknown 2D surface Physical Group '{group}'"
                 ) from None
         surfs = [int(s) for s in gmsh.model.getEntitiesForPhysicalGroup(2, tag)]
         if not surfs:
-            raise ValueError(f"3D Crack '{crack.name}' Physical Group '{group}' has no 2D surfaces")
+            raise MeshError(f"3D Crack '{crack.name}' Physical Group '{group}' has no 2D surfaces")
         boundary_curves = gmsh.model.getBoundary(
             [(2, s) for s in surfs], combined=True, oriented=False
         )
@@ -751,7 +752,7 @@ def _prepare_imported_cracks_3d(
         elif crack.open_tips == "auto":
             open_curves = tuple(c for c in perim if c in exterior_curves)
         else:
-            raise ValueError(
+            raise MeshError(
                 f"3D Crack '{crack.name}' does not support open_tips='{crack.open_tips}'; "
                 "use 'auto', 'none', or 'both'."
             )
@@ -773,7 +774,7 @@ def _apply_cracks_plugin_3d(
         for etype, node_list in zip(types3, node_lists3, strict=True):
             et = int(etype)
             if et not in _GMSH_3D_TYPES:
-                raise ValueError(f"3D Crack '{name}': unsupported 3D element type {et}")
+                raise MeshError(f"3D Crack '{name}': unsupported 3D element type {et}")
             ctype, _, n_loc = _GMSH_3D_TYPES[et]
             local_faces = (
                 ((1, 2, 3), (0, 3, 2), (0, 1, 3), (0, 2, 1))
@@ -798,20 +799,20 @@ def _apply_cracks_plugin_3d(
             for etype, node_list in zip(types2, node_lists2, strict=True):
                 et = int(etype)
                 if et not in _GMSH_2D_FACET_TYPES:
-                    raise ValueError(f"3D Crack '{name}': unsupported 2D facet type {et}")
+                    raise MeshError(f"3D Crack '{name}': unsupported 2D facet type {et}")
                 ftype, _, n_fn = _GMSH_2D_FACET_TYPES[et]
                 n_v = 3 if ftype.startswith("tri") else 4
                 for fac in np.asarray(node_list, dtype=np.int64).reshape(-1, n_fn):
                     key = tuple(sorted(int(fac[k]) for k in range(n_v)))
                     if face_counts.get(key) != 2:
-                        raise ValueError(
+                        raise MeshError(
                             f"3D Crack '{name}' must be an unsplit embedded 2D surface with two "
                             "adjacent 3D cells per facet; exterior or already split cracks cannot "
                             "be split again"
                         )
                     n_facets += 1
         if n_facets == 0:
-            raise ValueError(f"3D Crack '{name}' has no 2D mesh facets")
+            raise MeshError(f"3D Crack '{name}' has no 2D mesh facets")
 
         n_before = len(gmsh.model.mesh.getNodes()[0])
         if open_curve_tags:
@@ -825,7 +826,7 @@ def _apply_cracks_plugin_3d(
         gmsh.plugin.setNumber("Crack", "OpenBoundaryPhysicalGroup", int(open_pg))
         gmsh.plugin.run("Crack")
         if len(gmsh.model.mesh.getNodes()[0]) <= n_before:
-            raise ValueError(f"3D Crack '{name}' produced no split nodes; refine the crack mesh")
+            raise MeshError(f"3D Crack '{name}' produced no split nodes; refine the crack mesh")
     gmsh.model.mesh.renumberNodes()
     gmsh.model.mesh.renumberElements()
 
@@ -844,7 +845,7 @@ def _apply_cracks_plugin(
         types, _, node_lists = gmsh.model.mesh.getElements(2)
         for element_type, node_list in zip(types, node_lists, strict=True):
             if int(element_type) not in _GMSH_2D_TYPES:
-                raise ValueError(f"Crack '{name}': unsupported 2D element type {element_type}")
+                raise MeshError(f"Crack '{name}': unsupported 2D element type {element_type}")
             cell_type, _, n_local = _GMSH_2D_TYPES[int(element_type)]
             pairs = (
                 ((0, 1), (1, 2), (2, 0))
@@ -861,19 +862,19 @@ def _apply_cracks_plugin(
             types, _, node_lists = gmsh.model.mesh.getElements(1, int(curve))
             for element_type, node_list in zip(types, node_lists, strict=True):
                 if int(element_type) not in _GMSH_1D_TYPES:
-                    raise ValueError(f"Crack '{name}': unsupported 1D element type {element_type}")
+                    raise MeshError(f"Crack '{name}': unsupported 1D element type {element_type}")
                 n_local = _GMSH_1D_TYPES[int(element_type)][2]
                 for edge in np.asarray(node_list).reshape(-1, n_local):
                     e0, e1 = int(edge[0]), int(edge[1])
                     key = (e0, e1) if e0 <= e1 else (e1, e0)
                     if edge_counts.get(key) != 2:
-                        raise ValueError(
+                        raise MeshError(
                             f"Crack '{name}' must be an unsplit embedded curve with two adjacent "
                             "cells per segment; exterior or already split cracks cannot be split again"
                         )
                     n_segments += 1
         if n_segments == 0:
-            raise ValueError(f"Crack '{name}' has no mesh segments")
+            raise MeshError(f"Crack '{name}' has no mesh segments")
         n_before = len(gmsh.model.mesh.getNodes()[0])
         if open_tip_point_tags:
             tip_pg = gmsh.model.addPhysicalGroup(
@@ -886,7 +887,7 @@ def _apply_cracks_plugin(
         gmsh.plugin.setNumber("Crack", "OpenBoundaryPhysicalGroup", int(tip_pg))
         gmsh.plugin.run("Crack")
         if len(gmsh.model.mesh.getNodes()[0]) <= n_before:
-            raise ValueError(f"Crack '{name}' produced no split nodes; refine the crack mesh")
+            raise MeshError(f"Crack '{name}' produced no split nodes; refine the crack mesh")
     if crack_curve_tags:
         gmsh.model.mesh.renumberNodes()
         gmsh.model.mesh.renumberElements()
@@ -920,7 +921,7 @@ def _prepare_imported_cracks(
             try:
                 tag = int(group)
             except ValueError:
-                raise ValueError(
+                raise MeshError(
                     f"Crack '{crack.name}': unknown curve Physical Group '{group}'"
                 ) from None
         curves = list(gmsh.model.getEntitiesForPhysicalGroup(1, tag))
@@ -930,10 +931,10 @@ def _prepare_imported_cracks(
         endpoints = gmsh.model.getBoundary([(1, c) for c in curves], oriented=False)
         tips = sorted({t for d, t in endpoints if d == 0})
         if not tips:
-            raise ValueError(f"Crack '{crack.name}' must be an unsplit embedded open curve")
+            raise MeshError(f"Crack '{crack.name}' must be an unsplit embedded open curve")
         open_points = []
         if crack.open_tips in ("start", "end") and crack.endpoints is None:
-            raise ValueError(
+            raise MeshError(
                 f"Crack '{crack.name}' needs endpoints for open_tips='{crack.open_tips}'"
             )
         for point in tips:
@@ -948,7 +949,7 @@ def _prepare_imported_cracks(
             if requested:
                 open_points.append(point)
         if crack.open_tips in ("start", "end") and not open_points:
-            raise ValueError(
+            raise MeshError(
                 f"Crack '{crack.name}': requested open tip does not match a curve endpoint"
             )
         result.append((crack.name, int(tag), tuple(open_points)))

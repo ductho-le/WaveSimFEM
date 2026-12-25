@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
     _apply_1d_mass_x,
@@ -55,6 +56,7 @@ class MatrixFreeCPUExecutor:
         self.precision = prec
         self.engine_name = "matrix_free_cpu"
         self.used_cuda_graphs = False
+        self._last_fallbacks: list[str] = []
 
         # Precompute 2D scaling factors in working precision
         self._inv_s = (
@@ -356,6 +358,7 @@ class MatrixFreeCPUExecutor:
             )
         m = self.model
         self.used_cuda_graphs = False
+        self._last_fallbacks = []
         dt_t = self.dtype
         dt_s = dt_t.type(dt)
         half_dt = dt_t.type(0.5 * dt)
@@ -548,7 +551,7 @@ class MatrixFreeCPUExecutor:
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
-                        raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
+                        raise NonFiniteStateError(f"Non-finite state at step {step}/{n_steps}")
                 if log_func is not None and step % rep == 0:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_steps - step)
@@ -661,6 +664,7 @@ class MatrixFreeCPUExecutor:
         p_ratio = int(partition.p)
         dt_f = float(dt_c) / p_ratio
         self.used_cuda_graphs = False
+        self._last_fallbacks = []
         dt_t = self.dtype
         two = dt_t.type(2.0)
         three_neg = dt_t.type(-3.0)
@@ -916,7 +920,7 @@ class MatrixFreeCPUExecutor:
             if step % rep == 0 or step == n_coarse:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if not np.isfinite(arr).all():
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite slab LTS state at step {step}/{n_coarse}"
                         )
                 if log_func is not None and step % rep == 0:
@@ -954,6 +958,7 @@ class MatrixFreeCPUExecutor:
         """Run leapfrog with lagged velocity for damping in central-difference time integration on CPU."""
         m = self.model
         self.used_cuda_graphs = False
+        self._last_fallbacks = []
         dt_t = self.dtype
         dt_s = dt_t.type(dt)
         half_dt = dt_t.type(0.5 * dt)
@@ -1064,7 +1069,7 @@ class MatrixFreeCPUExecutor:
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
-                        raise FloatingPointError(f"Non-finite state at step {step}/{n_steps}")
+                        raise NonFiniteStateError(f"Non-finite state at step {step}/{n_steps}")
                 if log_func is not None and step % rep == 0:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_steps - step)
@@ -1104,6 +1109,7 @@ class MatrixFreeCPUExecutor:
 
         m = self.model
         self.used_cuda_graphs = False
+        self._last_fallbacks = []
         dt_t = self.dtype
         dt_s = dt_t.type(dt)
         half_dt = dt_t.type(0.5 * dt)
@@ -1399,7 +1405,7 @@ class MatrixFreeCPUExecutor:
             if step % rep == 0 or step == n_steps:
                 for arr in (u1, u2, v1, v2, z, p):
                     if arr is not None and not np.isfinite(arr).all():
-                        raise FloatingPointError(
+                        raise NonFiniteStateError(
                             f"Non-finite RKL2-split state at step {step}/{n_steps}"
                         )
                 if log_func is not None and step % rep == 0:

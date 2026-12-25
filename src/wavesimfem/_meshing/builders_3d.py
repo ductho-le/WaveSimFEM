@@ -35,6 +35,7 @@ from wavesimfem._meshing.session import (
     _validate_mesh_parameters,
     _write_mesh,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import CrackSpec, IrregularGeometrySpec
 
 
@@ -66,9 +67,9 @@ def build_sphere_in_fluid_mesh(
     r_out = float(radius_outer)
     cx, cy, cz = (float(v) for v in center)
     if not all(map(math.isfinite, (a, r_out, cx, cy, cz))):
-        raise ValueError("Sphere center and radii must be finite")
+        raise MeshError("Sphere center and radii must be finite")
     if a <= 0.0 or r_out <= a:
-        raise ValueError(f"Require 0 < radius_sphere ({a}) < radius_outer ({r_out})")
+        raise MeshError(f"Require 0 < radius_sphere ({a}) < radius_outer ({r_out})")
     h_sph = float(h_sphere)
     h_fl = float(h_fluid if h_fluid is not None else h_sph)
     h_ext = float(h_outer if h_outer is not None else 1.5 * h_fl)
@@ -372,7 +373,7 @@ def build_plate_with_defect_3d_mesh(
                 depth = float(defect["depth"])
                 side = str(defect.get("side", "top")).strip().lower()
                 if side not in ("top", "bottom"):
-                    raise ValueError("3D notch side must be 'top' or 'bottom'")
+                    raise MeshError("3D notch side must be 'top' or 'bottom'")
                 z_c = float(defect.get("z_center", 0.5 * W))
                 w_z = float(defect.get("z_width", W))
                 y0 = H - depth if side == "top" else 0.0
@@ -395,7 +396,7 @@ def build_plate_with_defect_3d_mesh(
                 focus_pt = (x_c, y_c, z_c)
                 focus_r = rad * 2.5
             else:
-                raise ValueError(
+                raise MeshError(
                     f"Unsupported 3D plate defect type {dkind!r}; choose 'hole', "
                     "'spherical_cavity', 'notch', or 'inclusion'"
                 )
@@ -527,9 +528,7 @@ def build_irregular_cavity_3d_mesh(
         element_type, degree, dim=3, width=W, height=H, depth=D, h_mesh=h_mesh
     )
     if not math.isfinite(amp) or abs(amp) >= y_mid:
-        raise ValueError(
-            "interface_amplitude must be finite and smaller in magnitude than height/2"
-        )
+        raise MeshError("interface_amplitude must be finite and smaller in magnitude than height/2")
 
     with _gmsh_session(model_name="irregular_cavity_3d") as gmsh:
         occ = gmsh.model.occ
@@ -578,7 +577,7 @@ def build_irregular_cavity_3d_mesh(
             occ.synchronize()
             split_vols = sorted({t for d, t in out_map[0] if d == 3})
             if len(split_vols) != 2:
-                raise ValueError(
+                raise MeshError(
                     f"Expected curved 3D interface to split cavity into 2 volumes, got {len(split_vols)}"
                 )
             # Lower centroid y = solid, upper centroid y = fluid
@@ -782,7 +781,7 @@ def build_mesh_from_spec(
                 single_region_name=single_name,
                 save_msh_path=save_path,
             )
-        raise ValueError(
+        raise MeshError(
             f"Unknown 3D parametric geometry {geom!r}; choose from "
             "('sphere_in_fluid', 'plate_with_defect_3d', 'irregular_cavity_3d')"
         )
@@ -842,7 +841,7 @@ def build_mesh_from_spec(
             fluid_name=fluid_names[0] if fluid_names else "fluid",
             save_msh_path=save_path,
         )
-    raise ValueError(
+    raise MeshError(
         f"Unknown parametric geometry {geom!r}; choose from "
         "('cylinder_in_fluid', 'plate_with_defect', 'irregular_cavity')"
     )

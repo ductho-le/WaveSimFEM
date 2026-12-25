@@ -951,3 +951,4 @@ class CoupledExplicitRK4Result:
     fluid_energy: np.ndarray
     loop_seconds: float
     used_cuda_graphs: bool = False
+    fallbacks: tuple[str, ...] = ()

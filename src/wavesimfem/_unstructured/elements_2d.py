@@ -15,6 +15,7 @@ from wavesimfem._unstructured.types import (
     _NodalQuadRule,
     _VolumeQuadRule,
 )
+from wavesimfem.errors import MeshError
 from wavesimfem.meshing import UnstructuredMesh
 
 # ---------------------------------------------------------------------------
@@ -159,7 +160,7 @@ def eval_reference_basis(
         )
         return N, dN_xi, dN_eta
 
-    raise ValueError(f"Unsupported 2D cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported 2D cell_type {cell_type!r}")
 
 
 def _eval_edge_basis_1d(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -177,7 +178,7 @@ def _eval_edge_basis_1d(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.nda
         )
         dN = np.stack([xi - 0.5, xi + 0.5, -2.0 * xi], axis=-1)
         return N, dN
-    raise ValueError(f"Unsupported edge degree {degree}")
+    raise MeshError(f"Unsupported edge degree {degree}")
 
 
 def reference_quadrature(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -234,7 +235,7 @@ def reference_quadrature(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.nda
         )
         return xi, eta, w
 
-    raise ValueError(f"Unsupported 2D cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported 2D cell_type {cell_type!r}")
 
 
 def _quad_gll_nodes_weights(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -252,7 +253,7 @@ def _quad_gll_nodes_weights(cell_type: str) -> tuple[np.ndarray, np.ndarray, np.
             dtype=np.float64,
         )
         return xi, eta, w
-    raise ValueError(f"GLL nodal quadrature only applies to quads, got {cell_type!r}")
+    raise MeshError(f"GLL nodal quadrature only applies to quads, got {cell_type!r}")
 
 
 def _tri7_cjt_nodes_weights() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -266,7 +267,7 @@ def _tri7_cjt_nodes_weights() -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 def _enrich_tri6_to_tri7(mesh: UnstructuredMesh) -> UnstructuredMesh:
     """Append one curved isoparametric centroid node per ``tri6`` cell to form ``tri7``."""
     if mesh.cell_type != "tri6":
-        raise ValueError(f"_enrich_tri6_to_tri7 expects cell_type='tri6', got {mesh.cell_type!r}")
+        raise MeshError(f"_enrich_tri6_to_tri7 expects cell_type='tri6', got {mesh.cell_type!r}")
     c_xy = mesh.nodes[mesh.cells]  # (E, 6, 2)
     x6 = (-1.0 / 9.0) * (c_xy[:, 0] + c_xy[:, 1] + c_xy[:, 2]) + (4.0 / 9.0) * (
         c_xy[:, 3] + c_xy[:, 4] + c_xy[:, 5]
@@ -298,7 +299,7 @@ def _cell_local_edges(cell_type: str) -> tuple[tuple[int, ...], ...]:
         return ((0, 1), (1, 2), (2, 0))
     if cell_type in ("tri6", "tri7"):
         return ((0, 1, 3), (1, 2, 4), (2, 0, 5))
-    raise ValueError(f"Unsupported cell_type {cell_type!r}")
+    raise MeshError(f"Unsupported cell_type {cell_type!r}")
 
 
 def _build_cell_edge_index(
@@ -343,7 +344,7 @@ def _discover_fluid_solid_edges(
         return np.zeros((0, n_edge), dtype=np.int64), np.zeros(0, dtype=np.int64)
     hits = pos[valid]
     if mesh.degree == 2 and np.any(s_enodes[hits, 2] != f_enodes[valid, 2]):
-        raise ValueError("Nonconforming fluid-solid interface: mismatched mid-edge nodes")
+        raise MeshError("Nonconforming fluid-solid interface: mismatched mid-edge nodes")
     return np.ascontiguousarray(s_enodes[hits], dtype=np.int64), np.ascontiguousarray(
         s_cids[hits], dtype=np.int64
     )
@@ -366,7 +367,7 @@ def _facet_adjacent_cells(
     found = (pos < len(keys)) & (keys[np.minimum(pos, len(keys) - 1)] == fkeys)
     out = np.full(len(facets), -1, dtype=np.int64)
     if mesh.degree == 2 and np.any(edge_nodes[pos[found], 2] != facets[found, 2]):
-        raise ValueError("Nonconforming boundary facet: mismatched mid-edge nodes")
+        raise MeshError("Nonconforming boundary facet: mismatched mid-edge nodes")
     out[found] = cids[pos[found]]
     return out
 
@@ -415,7 +416,7 @@ def _element_jacobians(
     dy_deta = np.einsum("qa,ea->eq", dN_eta, coords_e[:, :, 1])
     detJ = dx_dxi * dy_deta - dx_deta * dy_dxi
     if np.any(~np.isfinite(detJ) | (detJ <= 0.0)):
-        raise ValueError(
+        raise MeshError(
             f"Non-positive or non-finite isoparametric Jacobian determinant detected "
             f"(min={float(np.min(detJ)):g}). Check mesh element quality or curvature."
         )
@@ -451,7 +452,7 @@ def _nearest_boundary_point(edges: np.ndarray, target: np.ndarray) -> np.ndarray
     chord = right - left
     length_sq = np.einsum("ij,ij->i", chord, chord)
     if np.any(length_sq <= 0.0):
-        raise ValueError("Degenerate source boundary edge")
+        raise MeshError("Degenerate source boundary edge")
     t = np.clip(np.einsum("ij,ij->i", target - left, chord) / length_sq, 0.0, 1.0)
     projected = left + t[:, None] * chord
     if edges.shape[1] == 2:
@@ -486,7 +487,7 @@ def _resolve_unstructured_source(
         if boundary is None:
             boundary = mesh.facets[mesh.facet_indices(group)]
         if len(boundary) == 0:
-            raise ValueError(f"Source Physical Group '{group}' has no 1D facets")
+            raise MeshError(f"Source Physical Group '{group}' has no 1D facets")
 
     center = cfg.get("source_center")
     if center is not None:
