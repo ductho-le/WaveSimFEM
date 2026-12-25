@@ -20,7 +20,7 @@ import numpy as np
 from matplotlib.axes import Axes
 from matplotlib.layout_engine import ConstrainedLayoutEngine
 from matplotlib.ticker import MaxNLocator
-from mpl_toolkits.axes_grid1 import make_axes_locatable  # type: ignore[import-untyped]
+from mpl_toolkits.axes_grid1 import make_axes_locatable
 from scipy.signal import butter, sosfiltfilt
 
 from wavesimfem import _plotting

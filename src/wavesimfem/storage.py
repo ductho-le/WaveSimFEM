@@ -123,7 +123,7 @@ class HistoryStore:
                 if mapping is not None:
                     try:
                         mapping.close()
-                    except BaseException as exc:  # close() preserves first error and re-raises
+                    except BaseException as exc:  # noqa: BLE001 — close() preserves first error and re-raises
                         if first_error is None:
                             first_error = exc
         finally:
@@ -131,7 +131,7 @@ class HistoryStore:
             if self._scratch is not None:
                 try:
                     self._scratch.cleanup()
-                except BaseException as exc:  # close() preserves first error and re-raises
+                except BaseException as exc:  # noqa: BLE001 — close() preserves first error and re-raises
                     if first_error is None:
                         first_error = exc
                 finally:

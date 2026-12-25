@@ -27,6 +27,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import gc
 import importlib.metadata
@@ -190,7 +191,7 @@ def _gpu_info(*, probe_cuda: bool = True) -> dict[str, Any]:
     }
     if not probe_cuda:
         return info
-    try:
+    with contextlib.suppress(ImportError, RuntimeError, OSError, AttributeError):
         from wavesimfem.device import ensure_cuda_dll_directories
 
         ensure_cuda_dll_directories()
@@ -209,22 +210,18 @@ def _gpu_info(*, probe_cuda: bool = True) -> dict[str, Any]:
                 info["vram_gb"] = round(float(props["totalGlobalMem"]) / (1024.0**3), 2)
                 rt = int(cp.cuda.runtime.runtimeGetVersion())
                 info["cuda_runtime"] = f"{rt // 1000}.{(rt % 1000) // 10}"
-    except Exception:
-        pass
     return info
 
 
 def _vram_pool_mb(dev_idx: int = 0) -> float:
     if "cupy" not in sys.modules:
         return 0.0
-    try:
+    with contextlib.suppress(RuntimeError, OSError, AttributeError):
         cp = sys.modules["cupy"]
         if cp.cuda.is_available():
             with cp.cuda.Device(dev_idx):
                 cp.cuda.runtime.deviceSynchronize()
                 return float(cp.get_default_memory_pool().total_bytes()) / (1024.0**2)
-    except Exception:
-        pass
     return 0.0
 
 
@@ -265,12 +262,10 @@ def _collect_environment(
 
     mpi_vendor = None
     if libs["mpi4py"] is not None and mode == "mpi":
-        try:
+        with contextlib.suppress(ImportError, RuntimeError, OSError, AttributeError):
             from mpi4py import MPI
 
             mpi_vendor = MPI.Get_library_version().splitlines()[0].strip()
-        except Exception:
-            pass
 
     slurm = {
         k: os.environ.get(k)
@@ -779,7 +774,7 @@ def _measure_local_dofs_local_mpi(
             bundle = build_local_submodel_3d(cfg, decomp, comms[r], summary)
             local_counts[r] = int(bundle.model.n_solid_dofs + bundle.model.n_fluid_dofs)
             global_dofs[r] = int(bundle.ndofs_global)
-        except BaseException as exc:
+        except BaseException as exc:  # noqa: BLE001 — capture worker thread exception to re-raise on main thread
             errors[r] = exc
 
     threads = [threading.Thread(target=_worker, args=(r,)) for r in range(size)]
@@ -1127,7 +1122,7 @@ def _inject_abort_worker() -> int:
                     device="cpu",
                     quiet=True,
                 )
-            except BaseException as exc:
+            except BaseException as exc:  # noqa: BLE001 — capture worker thread exception to re-raise on main thread
                 errors[r] = exc
 
         threads = [threading.Thread(target=_rank_worker, args=(r,)) for r in range(2)]

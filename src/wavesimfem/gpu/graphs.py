@@ -99,7 +99,7 @@ def capture_cuda_graph(
             graph = cap_stream.end_capture()
             capturing = False
         return graph
-    except Exception as exc:  # CuPy/CUDA driver capture errors vary by backend
+    except Exception as exc:  # noqa: BLE001 — CuPy/CUDA driver capture errors vary by backend
         if capturing:
             with contextlib.suppress(Exception):  # best-effort capture teardown
                 cap_stream.end_capture()

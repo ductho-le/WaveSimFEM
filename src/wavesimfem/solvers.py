@@ -827,7 +827,7 @@ def run_simulation(
                     f"EXPLICIT, MPI 3D ({wcomm.Get_size()} ranks)",
                     setup_label="Setup / bounds   ",
                 )
-            except BaseException as exc:  # rank-0 failure must broadcast to prevent peer deadlock
+            except BaseException as exc:  # noqa: BLE001 — rank-0 failure must broadcast to prevent peer deadlock
                 publish_err = exc
         err_msg = wcomm.bcast(
             f"{type(publish_err).__name__}: {publish_err}" if publish_err is not None else None,

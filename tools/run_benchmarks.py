@@ -23,6 +23,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import gc
 import json
@@ -348,7 +349,7 @@ def _gpu_sync_and_vram(dev_idx: int = 0) -> tuple[float, float, float]:
     used_mb = 0.0
     torch_mb = 0.0
     if "cupy" in sys.modules:
-        try:
+        with contextlib.suppress(RuntimeError, OSError, AttributeError):
             cp = sys.modules["cupy"]
             if cp.cuda.is_available():
                 with cp.cuda.Device(dev_idx):
@@ -356,39 +357,31 @@ def _gpu_sync_and_vram(dev_idx: int = 0) -> tuple[float, float, float]:
                     pool_mb = float(cp.get_default_memory_pool().total_bytes()) / (1024.0**2)
                     free_b, total_b = cp.cuda.runtime.memGetInfo()
                     used_mb = float(total_b - free_b) / (1024.0**2)
-        except Exception:
-            pass
     if "torch" in sys.modules:
-        try:
+        with contextlib.suppress(RuntimeError, OSError, AttributeError):
             torch = sys.modules["torch"]
             if torch.cuda.is_available():
                 torch_mb = float(torch.cuda.max_memory_allocated(dev_idx)) / (1024.0**2)
-        except Exception:
-            pass
     return pool_mb, used_mb, torch_mb
 
 
 def _gpu_reset_pools(dev_idx: int = 0) -> None:
     gc.collect()
     if "cupy" in sys.modules:
-        try:
+        with contextlib.suppress(RuntimeError, OSError, AttributeError):
             cp = sys.modules["cupy"]
             if cp.cuda.is_available():
                 with cp.cuda.Device(dev_idx):
                     cp.cuda.runtime.deviceSynchronize()
                     cp.get_default_memory_pool().free_all_blocks()
                     cp.get_default_pinned_memory_pool().free_all_blocks()
-        except Exception:
-            pass
     if "torch" in sys.modules:
-        try:
+        with contextlib.suppress(RuntimeError, OSError, AttributeError):
             torch = sys.modules["torch"]
             if torch.cuda.is_available():
                 torch.cuda.synchronize(dev_idx)
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats(dev_idx)
-        except Exception:
-            pass
 
 
 def collect_environment() -> dict[str, Any]:
@@ -443,7 +436,7 @@ def collect_environment() -> dict[str, Any]:
         "vram_gb": None,
         "cuda_runtime": None,
     }
-    try:
+    with contextlib.suppress(ImportError, RuntimeError, OSError, AttributeError):
         from wavesimfem.device import ensure_cuda_dll_directories
 
         ensure_cuda_dll_directories()
@@ -458,8 +451,6 @@ def collect_environment() -> dict[str, Any]:
             gpu["vram_gb"] = round(float(props["totalGlobalMem"]) / (1024.0**3), 2)
             rt = int(cp.cuda.runtime.runtimeGetVersion())
             gpu["cuda_runtime"] = f"{rt // 1000}.{(rt % 1000) // 10}"
-    except Exception:
-        pass
 
     return {
         "timestamp_utc": datetime.datetime.now(datetime.UTC).isoformat(),

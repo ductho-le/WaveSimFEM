@@ -62,8 +62,7 @@ repos:
       - id: mypy
         args: ["--config-file=pyproject.toml", "src/wavesimfem"]
         pass_filenames: false
-        additional_dependencies: ["types-PyYAML>=6"]
-        stages: [manual]
+        additional_dependencies: ["numpy>=2.0", "types-PyYAML>=6"]
 
   # Keep this block LAST so manual runs also remove caches created by earlier hooks.
   - repo: local

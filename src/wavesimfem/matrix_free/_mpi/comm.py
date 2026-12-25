@@ -383,7 +383,7 @@ def _probe_cuda_aware_mpi(comm: Any, dev_id: int, *, fallbacks: list[str] | None
             if float(cp.asnumpy(recv_buf)[0]) != 1.0:
                 local_ok = 0
                 err_msg = "device self-send/recv returned mismatched value"
-    except Exception as exc:  # CUDA/MPI probe errors vary by driver and MPI stack
+    except Exception as exc:  # noqa: BLE001 — CUDA/MPI probe errors vary by driver and MPI stack
         local_ok = 0
         err_msg = str(exc)
     all_ok = int(comm.allreduce_min(float(local_ok))) == 1

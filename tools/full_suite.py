@@ -29,6 +29,7 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import importlib.metadata
 import importlib.util
@@ -106,7 +107,7 @@ def _probe_gpu(*, probe_cuda: bool = True) -> dict[str, Any]:
     }
     if not probe_cuda:
         return info
-    try:
+    with contextlib.suppress(ImportError, RuntimeError, OSError, AttributeError):
         from wavesimfem.device import ensure_cuda_dll_directories
 
         ensure_cuda_dll_directories()
@@ -125,8 +126,6 @@ def _probe_gpu(*, probe_cuda: bool = True) -> dict[str, Any]:
                 info["vram_gb"] = round(float(props["totalGlobalMem"]) / (1024.0**3), 2)
                 rt = int(cp.cuda.runtime.runtimeGetVersion())
                 info["cuda_runtime"] = f"{rt // 1000}.{(rt % 1000) // 10}"
-    except Exception:
-        pass
     return info
 
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -523,7 +523,15 @@ def forward_cell_field(
 
     solver = self
 
-    class _CellFieldAdjointFn3D(torch.autograd.Function):
+    if TYPE_CHECKING:
+
+        class _TorchFnBase:
+            @classmethod
+            def apply(cls, *args: Any, **kwargs: Any) -> Any: ...
+    else:
+        _TorchFnBase = torch.autograd.Function
+
+    class _CellFieldAdjointFn3D(_TorchFnBase):
         @staticmethod
         def forward(ctx: Any, lame_in: Any, rho_in: Any) -> Any:
             lame_np = lame_in.detach().to(device="cpu", dtype=torch.float64).contiguous().numpy()
@@ -806,4 +814,4 @@ def forward_cell_field(
                         ).reshape(ctx.rho_meta[0])
                     return g_lame_out, g_rho_out
 
-    return _CellFieldAdjointFn3D.apply(cell_lame, cell_rho_t)  # type: ignore[no-untyped-call]
+    return _CellFieldAdjointFn3D.apply(cell_lame, cell_rho_t)

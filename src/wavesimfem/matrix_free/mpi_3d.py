@@ -421,9 +421,7 @@ def run_local_mpi_3d(
                 history_store=history_store if r == 0 else None,
                 quiet=quiet or (r != 0),
             )
-        except (
-            BaseException
-        ) as exc:  # pragma: no cover - capture worker fault, abort peers, rethrow
+        except BaseException as exc:  # noqa: BLE001  # pragma: no cover - capture worker fault, abort peers, rethrow
             errors[r] = exc
             comms[r]._abort(exc)
 
