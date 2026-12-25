@@ -1,0 +1,552 @@
+"""Batched 3D-grid CUDA RK4 time-stepping loop."""
+
+from __future__ import annotations
+
+import contextlib
+import time as pytime
+
+import numpy as np
+
+from wavesimfem.matrix_free.cuda import _null_or_arr, _synced_stream
+from wavesimfem.reporting import warn
+
+
+def _effective_chunk_bytes() -> int:
+    from wavesimfem.matrix_free import batched as _batched
+
+    return _batched._effective_chunk_bytes()
+
+
+def run_batched_rk4(
+    self,
+    dt: float,
+    n_steps: int,
+    stride: int,
+    *,
+    integrator: str = "rk4",
+    record_energy: bool = True,
+) -> tuple[np.ndarray, list[list[np.ndarray]], list[np.ndarray], float]:
+    """Run all ``B`` models concurrently on GPU with CUDA Graphs."""
+    if integrator == "central_diff":
+        return self._run_central_diff(dt, n_steps, stride, record_energy=record_energy)
+    if integrator == "rkl2_split":
+        # shortcut: batched 3D-grid CUDA path covers RK4 and central_diff only
+        raise ValueError(
+            "BatchedMatrixFreeCUDAExecutor does not support integrator='rkl2_split'; "
+            "use solve_matrix_free for RKL2-split sweeps."
+        )
+    if integrator != "rk4":
+        raise ValueError(f"Unknown integrator {integrator!r}; choose 'rk4' or 'central_diff'")
+    import cupy as cp
+
+    m0 = self.m0
+    self.used_cuda_graphs = False
+    B = self.B
+    dt_t = self.dtype
+    sc = self._scalar
+    n_samples = n_steps // stride + 1
+    times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
+    ncomp = 1 if m0.observable == "pressure" else 2
+    n_sensors = len(m0.sensor_x)
+    obs_mode = (
+        0
+        if m0.observable in ("displacement", "velocity")
+        else (1 if m0.observable == "pressure" else 2)
+    )
+    do_energy = bool(record_energy and m0.Ny_f > 0)
+    histories = [
+        [np.zeros((n_samples, n_sensors), dtype=dt_t) for _ in range(ncomp)] for _ in range(B)
+    ]
+    fluid_energies = [np.zeros((n_samples, 2), dtype=np.float64) for _ in range(B)]
+
+    sample_cols = ncomp * n_sensors
+    sample_bytes = max(1, B * (sample_cols * dt_t.itemsize + (16 if do_energy else 0)))
+    chunk_rows = int(min(max(1, n_samples - 1), max(1, _effective_chunk_bytes() // sample_bytes)))
+
+    with self.device_context():
+        active_stream = cp.cuda.Stream(non_blocking=True)
+        with _synced_stream(active_stream):
+            (
+                d_src_table,
+                src_stride_terms,
+                src_b_stride,
+                d_pres_g_hist,
+                d_pres_I_hist,
+                pres_hist_b_stride,
+            ) = self._prepare_batched_sources(cp, dt, n_steps, stride, n_samples, n_stages=4)
+
+            ns = m0.Ny_s * m0.Nx
+            nf = m0.Ny_f * m0.Nx
+            if m0.Ny_s > 0:
+                U1, U2, V1, V2 = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
+                U1_a, U2_a, V1_a, V2_a = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
+                U1_b, U2_b, V1_b, V2_b = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
+                acc_u1, acc_u2, acc_v1, acc_v2 = (cp.zeros((B, ns), dtype=dt_t) for _ in range(4))
+                solid_state_vecs = (U1, U2, V1, V2)
+            else:
+                U1 = U2 = V1 = V2 = None
+                U1_a = U2_a = V1_a = V2_a = None
+                U1_b = U2_b = V1_b = V2_b = None
+                acc_u1 = acc_u2 = acc_v1 = acc_v2 = None
+                solid_state_vecs = ()
+
+            need_p_int = bool(m0.Ny_f > 0 and (m0.observable == "particle_velocity" or do_energy))
+            if m0.Ny_f > 0:
+                P, W = (cp.zeros((B, nf), dtype=dt_t) for _ in range(2))
+                P_a, W_a = (cp.zeros((B, nf), dtype=dt_t) for _ in range(2))
+                P_b, W_b = (cp.zeros((B, nf), dtype=dt_t) for _ in range(2))
+                acc_p, acc_w = (cp.zeros((B, nf), dtype=dt_t) for _ in range(2))
+                if need_p_int:
+                    P_int = cp.zeros((B, nf), dtype=dt_t)
+                    acc_I = cp.zeros((B, nf), dtype=dt_t)
+                    fluid_state_vecs = (P, W, P_int)
+                else:
+                    P_int = None
+                    acc_I = None
+                    fluid_state_vecs = (P, W)
+            else:
+                P = W = P_int = P_a = W_a = P_b = W_b = acc_p = acc_w = acc_I = None
+                fluid_state_vecs = ()
+
+            d_au2_iface = (
+                cp.zeros((B, m0.n_ifaces * m0.Nx), dtype=dt_t) if m0.n_ifaces > 0 else None
+            )
+            d_ring = cp.zeros((B, chunk_rows, max(1, sample_cols)), dtype=dt_t)
+            d_energy_ring = cp.zeros((B, chunk_rows, 2), dtype=cp.float64) if do_energy else None
+            d_step = cp.zeros(1, dtype=cp.int32)
+            d_row = cp.zeros(1, dtype=cp.int32)
+            d_sample_idx = cp.zeros(1, dtype=cp.int32)
+
+            def _launch_bump(step_d: int, row_d: int, sidx_d: int) -> None:
+                self._k_bump_all(
+                    (1,),
+                    (1,),
+                    (
+                        d_step if step_d else np.uint64(0),
+                        np.int32(step_d),
+                        d_row if row_d else np.uint64(0),
+                        np.int32(row_d),
+                        d_sample_idx if sidx_d else np.uint64(0),
+                        np.int32(sidx_d),
+                    ),
+                )
+
+            def _launch_zero_energy(row_offset: int, count: int) -> None:
+                zgrid = ((count + 127) // 128, 1, B)
+                self._k_zero_e(
+                    zgrid,
+                    (128,),
+                    (
+                        d_energy_ring,
+                        d_row,
+                        np.int32(row_offset),
+                        np.int32(count),
+                        np.int32(chunk_rows),
+                    ),
+                )
+
+            def _launch_stage(stage_idx: int, step_offset: int = 0) -> None:
+                if stage_idx == 0:
+                    su_in, su_out = (U1, U2, V1, V2), (U1_a, U2_a, V1_a, V2_a)
+                    fp_in, fp_out = (P, W), (P_a, W_a)
+                elif stage_idx == 1:
+                    su_in, su_out = (U1_a, U2_a, V1_a, V2_a), (U1_b, U2_b, V1_b, V2_b)
+                    fp_in, fp_out = (P_a, W_a), (P_b, W_b)
+                elif stage_idx == 2:
+                    su_in, su_out = (U1_b, U2_b, V1_b, V2_b), (U1_a, U2_a, V1_a, V2_a)
+                    fp_in, fp_out = (P_b, W_b), (P_a, W_a)
+                else:
+                    su_in, su_out = (U1_a, U2_a, V1_a, V2_a), (None, None, None, None)
+                    fp_in, fp_out = (P_a, W_a), (None, None)
+
+                if m0.Ny_s > 0:
+                    self._k_solid(
+                        self._grid_s,
+                        self._block_s,
+                        (
+                            U1,
+                            U2,
+                            V1,
+                            V2,
+                            su_in[0],
+                            su_in[1],
+                            su_in[2],
+                            su_in[3],
+                            _null_or_arr(su_out[0]),
+                            _null_or_arr(su_out[1]),
+                            _null_or_arr(su_out[2]),
+                            _null_or_arr(su_out[3]),
+                            acc_u1,
+                            acc_u2,
+                            acc_v1,
+                            acc_v2,
+                            _null_or_arr(fp_in[0]),
+                            _null_or_arr(d_au2_iface),
+                            _null_or_arr(self._d_load_u1),
+                            _null_or_arr(self._d_load_u2),
+                            np.int32(self._s_load_row_lo),
+                            np.int32(self._s_load_row_hi),
+                            d_src_table,
+                            d_step,
+                            np.int32(step_offset),
+                            np.int32(src_stride_terms),
+                            np.int32(stage_idx),
+                            sc(dt),
+                            np.int32(m0.Nx),
+                            np.int32(m0.Ny_s),
+                            np.int32(m0.nx),
+                            self._d_hx,
+                            self._d_alpha_sp,
+                            self._d_beta_sp,
+                            self._d_inv_sqrt_wx,
+                            self._d_inv_sqrt_wy_s,
+                            _null_or_arr(self._d_inv_sqrt_wy_p),
+                            self._d_s_cell_lo,
+                            self._d_s_cell_hi,
+                            self._d_s_cell_node_base,
+                            self._d_s_cell_hy,
+                            self._d_s_cell_rho,
+                            self._d_s_cell_D,
+                            self._d_s_cell_Dv,
+                            self._d_s_cell_has_visco,
+                            self._d_s_cell_has_gy,
+                            self._d_s_sy_m,
+                            self._d_s_sy_k,
+                            self._d_s_sy_g,
+                            self._d_col_has_gx,
+                            self._d_sx_m,
+                            self._d_sx_k,
+                            self._d_sx_g,
+                            self._d_s_iface_frow,
+                            self._d_s_iface_slot,
+                            self._d_s_iface_sign,
+                            np.int32(1 if self._solid_has_damping else 0),
+                            np.int32(m0.Ny_f),
+                            np.int32(m0.ny_s_cells),
+                            np.int32(m0.n_ifaces),
+                            np.int64(src_b_stride),
+                        ),
+                    )
+
+                if m0.Ny_f > 0:
+                    self._k_fluid(
+                        self._grid_f,
+                        self._block_f,
+                        (
+                            P,
+                            W,
+                            _null_or_arr(P_int),
+                            fp_in[0],
+                            fp_in[1],
+                            _null_or_arr(fp_out[0]),
+                            _null_or_arr(fp_out[1]),
+                            acc_p,
+                            acc_w,
+                            _null_or_arr(acc_I),
+                            _null_or_arr(d_au2_iface),
+                            _null_or_arr(self._d_load_p0),
+                            _null_or_arr(self._d_load_dp),
+                            np.int32(self._f_load_row_lo),
+                            np.int32(self._f_load_row_hi),
+                            d_src_table,
+                            d_step,
+                            np.int32(step_offset),
+                            np.int32(src_stride_terms),
+                            np.int32(stage_idx),
+                            sc(dt),
+                            np.int32(m0.Nx),
+                            np.int32(m0.Ny_f),
+                            np.int32(m0.nx),
+                            self._d_hx,
+                            self._d_alpha_sp,
+                            self._d_beta_sp,
+                            self._d_inv_sqrt_wx,
+                            self._d_inv_sqrt_wy_p,
+                            self._d_free_p,
+                            self._d_f_cell_lo,
+                            self._d_f_cell_hi,
+                            self._d_f_cell_node_base,
+                            self._d_f_cell_hy,
+                            self._d_f_cell_inv_K,
+                            self._d_f_cell_inv_rho,
+                            self._d_f_cell_has_gy,
+                            self._d_f_sy_m,
+                            self._d_f_sy_k,
+                            self._d_col_has_gx,
+                            self._d_sx_m,
+                            self._d_sx_k,
+                            self._d_rad_horiz,
+                            self._d_rad_left,
+                            self._d_rad_right,
+                            self._d_f_iface_slot,
+                            self._d_f_iface_sign,
+                            np.int32(1 if self._fluid_has_damping else 0),
+                            np.int32(m0.ny_f_cells),
+                            np.int32(m0.n_ifaces),
+                            np.int64(src_b_stride),
+                        ),
+                    )
+
+            def _launch_one_step(step_offset: int = 0, *, bump: bool = False) -> None:
+                for s_i in range(4):
+                    _launch_stage(s_i, step_offset)
+                if bump:
+                    _launch_bump(1, 0, 0)
+
+            if obs_mode == 0:
+                f1_sens = U1 if m0.observable == "displacement" else V1
+                f2_sens = U2 if m0.observable == "displacement" else V2
+                inv_wy_sens = self._d_inv_sqrt_wy_s
+                pres_hist_sens = None
+                ny_field_sens = m0.Ny_s
+            elif obs_mode == 1:
+                f1_sens, f2_sens = P, None
+                inv_wy_sens = self._d_inv_sqrt_wy_p
+                pres_hist_sens = d_pres_g_hist
+                ny_field_sens = m0.Ny_f
+            else:
+                f1_sens, f2_sens = P_int, None
+                inv_wy_sens = self._d_inv_sqrt_wy_p
+                pres_hist_sens = d_pres_I_hist
+                ny_field_sens = m0.Ny_f
+
+            sens_grid = ((n_sensors + 127) // 128, 1, B) if n_sensors > 0 else (1, 1, 1)
+            energy_grid = (
+                ((m0.nx + 31) // 32, (m0.ny_f_cells + 7) // 8, B) if do_energy else (1, 1, 1)
+            )
+
+            def _launch_record(
+                row_offset: int = 0, *, zero_energy: bool = True, bump: bool = False
+            ) -> None:
+                if n_sensors > 0:
+                    self._k_sample(
+                        sens_grid,
+                        (128,),
+                        (
+                            f1_sens,
+                            _null_or_arr(f2_sens),
+                            self._d_inv_sqrt_wx,
+                            inv_wy_sens,
+                            self._d_sens_xbase,
+                            self._d_sens_ybase,
+                            self._d_sens_wx,
+                            self._d_sens_wy,
+                            _null_or_arr(self._d_sens_dwx),
+                            _null_or_arr(self._d_sens_dwy),
+                            _null_or_arr(self._d_sens_pres_val),
+                            _null_or_arr(self._d_sens_pres_gx),
+                            _null_or_arr(self._d_sens_pres_gy),
+                            _null_or_arr(pres_hist_sens),
+                            d_ring,
+                            d_row,
+                            d_sample_idx,
+                            np.int32(row_offset),
+                            np.int32(m0.Nx),
+                            np.int32(n_sensors),
+                            np.int32(obs_mode),
+                            np.int32(ny_field_sens),
+                            np.int32(chunk_rows),
+                            np.int32(pres_hist_b_stride),
+                        ),
+                    )
+                if do_energy:
+                    if zero_energy:
+                        _launch_zero_energy(row_offset, 1)
+                    self._k_energy(
+                        energy_grid,
+                        self._block_2d,
+                        (
+                            P,
+                            P_int,
+                            self._d_inv_sqrt_wx,
+                            self._d_inv_sqrt_wy_p,
+                            _null_or_arr(self._d_pres_field),
+                            _null_or_arr(d_pres_g_hist),
+                            _null_or_arr(d_pres_I_hist),
+                            self._d_f_cell_node_base,
+                            self._d_f_cell_hy,
+                            self._d_f_cell_inv_K,
+                            self._d_f_cell_inv_rho,
+                            d_energy_ring,
+                            d_row,
+                            d_sample_idx,
+                            np.int32(row_offset),
+                            np.int32(m0.Nx),
+                            np.int32(m0.nx),
+                            np.int32(m0.ny_f_cells),
+                            self._d_hx,
+                            np.int32(m0.Ny_f),
+                            np.int32(chunk_rows),
+                            np.int32(pres_hist_b_stride),
+                        ),
+                    )
+                if bump:
+                    _launch_bump(0, 1, 1)
+
+            # Record initial t = 0
+            _launch_record(0, zero_energy=True, bump=True)
+            active_stream.synchronize()
+            if n_sensors > 0:
+                init_h = cp.asnumpy(d_ring[:, 0, :sample_cols])
+                for b in range(B):
+                    if ncomp == 1:
+                        histories[b][0][0] = init_h[b]
+                    else:
+                        histories[b][0][0] = init_h[b, 0::2]
+                        histories[b][1][0] = init_h[b, 1::2]
+            if do_energy:
+                e_init = cp.asnumpy(d_energy_ring[:, 0, :])
+                for b in range(B):
+                    fluid_energies[b][0] = e_init[b]
+
+            if n_steps == 0:
+                return times, histories, fluid_energies, 0.0
+
+            # Warmup + reset
+            _launch_one_step(0, bump=True)
+            active_stream.synchronize()
+            for vec in (*solid_state_vecs, *fluid_state_vecs):
+                vec.fill(0)
+            d_step.fill(0)
+            d_row.fill(0)
+            d_sample_idx.fill(1)
+            active_stream.synchronize()
+
+            sample_graph = None
+            batch_graph = None
+            batch_samples = 1
+            total_rec_samples = n_samples - 1
+            kernels_per_step = 4 * ((1 if m0.Ny_s > 0 else 0) + (1 if m0.Ny_f > 0 else 0))
+            if (
+                self.cuda_graphs_requested
+                and total_rec_samples > 0
+                and stride * max(1, kernels_per_step) <= 4096
+            ):
+                capturing = False
+                try:
+                    max_batch_nodes = max(1, 4096 // max(1, stride * max(1, kernels_per_step)))
+                    target_batch = max(
+                        1,
+                        min(
+                            chunk_rows,
+                            total_rec_samples,
+                            256 // max(1, stride),
+                            max_batch_nodes,
+                        ),
+                    )
+                    active_stream.begin_capture()
+                    capturing = True
+                    if do_energy:
+                        _launch_zero_energy(0, 1)
+                    for s_off in range(stride):
+                        _launch_one_step(s_off, bump=False)
+                    _launch_record(0, zero_energy=False, bump=False)
+                    _launch_bump(stride, 1, 1)
+                    sample_graph = active_stream.end_capture()
+                    capturing = False
+
+                    if target_batch > 1:
+                        batch_samples = target_batch
+                        active_stream.begin_capture()
+                        capturing = True
+                        if do_energy:
+                            _launch_zero_energy(0, batch_samples)
+                        for r_off in range(batch_samples):
+                            base_off = r_off * stride
+                            for k in range(stride):
+                                _launch_one_step(base_off + k, bump=False)
+                            _launch_record(r_off, zero_energy=False, bump=False)
+                        _launch_bump(batch_samples * stride, batch_samples, batch_samples)
+                        batch_graph = active_stream.end_capture()
+                        capturing = False
+                except Exception as exc:
+                    if capturing:
+                        with contextlib.suppress(Exception):
+                            active_stream.end_capture()
+                    warn(f"Batched CUDA Graph capture unavailable ({exc}); falling back.")
+                    sample_graph = None
+                    batch_graph = None
+                    batch_samples = 1
+                    self.used_cuda_graphs = False
+
+            samples_done = 0
+            pending = 0
+            write_cursor = 1
+
+            def _flush_ring() -> None:
+                nonlocal pending, write_cursor
+                if pending == 0:
+                    return
+                active_stream.synchronize()
+                end = write_cursor + pending
+                if n_sensors > 0:
+                    vals_h = cp.asnumpy(d_ring[:, :pending, :sample_cols])
+                    for b in range(B):
+                        if ncomp == 1:
+                            histories[b][0][write_cursor:end] = vals_h[b]
+                        else:
+                            histories[b][0][write_cursor:end] = vals_h[b, :, 0::2]
+                            histories[b][1][write_cursor:end] = vals_h[b, :, 1::2]
+                if do_energy:
+                    e_h = cp.asnumpy(d_energy_ring[:, :pending, :])
+                    for b in range(B):
+                        fluid_energies[b][write_cursor:end] = e_h[b]
+                write_cursor = end
+                pending = 0
+                d_row.fill(0)
+
+            def _check_finite(step_now: int) -> None:
+                for vec in (*solid_state_vecs, *fluid_state_vecs):
+                    if not bool(cp.isfinite(vec).all()):
+                        raise FloatingPointError(
+                            f"Non-finite batched GPU state at step {step_now}/{n_steps}"
+                        )
+
+            t_loop = pytime.perf_counter()
+            check_stride = max(1, total_rec_samples // 10)
+            next_check = check_stride
+            while samples_done < total_rec_samples:
+                rem_tot = total_rec_samples - samples_done
+                rem_ring = chunk_rows - pending
+                if (
+                    batch_graph is not None
+                    and rem_tot >= batch_samples
+                    and rem_ring >= batch_samples
+                ):
+                    batch_graph.launch(stream=active_stream)
+                    self.used_cuda_graphs = True
+                    samples_done += batch_samples
+                    pending += batch_samples
+                elif sample_graph is not None:
+                    sample_graph.launch(stream=active_stream)
+                    self.used_cuda_graphs = True
+                    samples_done += 1
+                    pending += 1
+                else:
+                    for s_off in range(stride):
+                        _launch_one_step(s_off, bump=False)
+                    _launch_record(0, zero_energy=True, bump=False)
+                    _launch_bump(stride, 1, 1)
+                    samples_done += 1
+                    pending += 1
+
+                if pending >= chunk_rows:
+                    _flush_ring()
+                if samples_done >= next_check or samples_done == total_rec_samples:
+                    _flush_ring()
+                    _check_finite(samples_done * stride)
+                    while next_check <= samples_done:
+                        next_check += check_stride
+
+            tail_steps = n_steps - total_rec_samples * stride
+            for t_off in range(tail_steps):
+                _launch_one_step(t_off, bump=False)
+            if tail_steps > 0:
+                _launch_bump(tail_steps, 0, 0)
+                active_stream.synchronize()
+                _check_finite(n_steps)
+            _flush_ring()
+            active_stream.synchronize()
+            loop_seconds = pytime.perf_counter() - t_loop
+
+    return times, histories, fluid_energies, loop_seconds
