@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 from wavesimfem.matrix_free._cuda_3d.common import (
     _NODAL_THREADS,
     _count_8color_launches,
@@ -689,12 +690,10 @@ def run_lts(
             if step >= next_rep or step == n_coarse:
                 while next_rep <= step:
                     next_rep += rep
-                _flush_ring()
-                for arr in (u1, u2, u3, v1, v2, v3, p, w, p_int):
-                    if arr is not None and not bool(cp.isfinite(arr).all()):
-                        raise FloatingPointError(
-                            f"Non-finite 3D CUDA slab LTS state at step {step}/{n_coarse}"
-                        )
+                if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w, p_int):
+                    raise FloatingPointError(
+                        f"Non-finite 3D CUDA slab LTS state at step {step}/{n_coarse}"
+                    )
                 if log_func is not None:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_coarse - step)

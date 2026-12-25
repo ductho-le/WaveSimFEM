@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import contextlib
+import sys
 from collections.abc import Callable
 from typing import Any
 
 import numpy as np
 
-from wavesimfem import storage as _storage
 from wavesimfem.device import DeviceInfo
+from wavesimfem.gpu.graphs import (
+    DEFAULT_MAX_GRAPH_NODES,
+    capture_cuda_graph,
+    history_ring_rows,
+)
 from wavesimfem.matrix_free.cuda import (
     _null_or_arr,
     _to_device_checked,
@@ -23,16 +27,22 @@ from wavesimfem.matrix_free.model_3d import (
     MAX_CONST_REGIONS_3D,
     StructuredWaveModel3D,
 )
-from wavesimfem.reporting import warn
 
 _NODAL_THREADS = 256
-_MAX_GRAPH_NODES = 4096
+_MAX_GRAPH_NODES = DEFAULT_MAX_GRAPH_NODES
+
+
+def _max_graph_nodes_3d() -> int:
+    facade = sys.modules.get("wavesimfem.matrix_free.cuda_3d")
+    return (
+        int(getattr(facade, "_MAX_GRAPH_NODES", _MAX_GRAPH_NODES))
+        if facade is not None
+        else _MAX_GRAPH_NODES
+    )
 
 
 def _ring_rows(n_samples: int, ncomp: int, n_sensors: int, itemsize: int) -> int:
-    row_bytes = max(1, ncomp * n_sensors * itemsize)
-    rows = max(1, min(n_samples, _storage.HISTORY_CHUNK_BYTES // row_bytes))
-    return min(rows, 256)
+    return history_ring_rows(n_samples, max(1, ncomp * n_sensors * itemsize), max_rows=256)
 
 
 def _count_8color_launches(y_counts: list[int], nx: int, nz: int) -> int:
@@ -132,32 +142,16 @@ def init_executor(
 
 def capture_graph(executor: Any, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:
     """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
-    if est_nodes > _MAX_GRAPH_NODES:
-        warn(
-            f"Skipping 3D CUDA Graph capture ({est_nodes} nodes > {_MAX_GRAPH_NODES}); "
-            "using direct kernel launches."
-        )
-        executor.used_cuda_graphs = False
-        return None
-    cap_stream = cp.cuda.Stream(non_blocking=True)
-    capturing = False
-    try:
-        cp.cuda.get_current_stream().synchronize()
-        with cap_stream:
-            cap_stream.begin_capture()
-            capturing = True
-            emit_fn()
-            graph = cap_stream.end_capture()
-            capturing = False
-        executor.used_cuda_graphs = True
-        return graph
-    except Exception as exc:
-        if capturing:
-            with contextlib.suppress(Exception):
-                cap_stream.end_capture()
-        warn(f"3D CUDA Graph capture unavailable ({exc}); falling back to direct kernel launches.")
-        executor.used_cuda_graphs = False
-        return None
+    _ = cp
+    graph = capture_cuda_graph(
+        emit_fn,
+        max_nodes=_max_graph_nodes_3d(),
+        warn_prefix="3D CUDA Graph capture",
+        est_nodes=est_nodes,
+        warn_on_node_cap=True,
+    )
+    executor.used_cuda_graphs = graph is not None
+    return graph
 
 
 def to_dev(executor: Any, cp: Any, arr: np.ndarray | None, dtype: Any | None = None) -> Any:

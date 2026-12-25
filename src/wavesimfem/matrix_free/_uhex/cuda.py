@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import sys
 import time as pytime
 from collections.abc import Callable
@@ -11,6 +10,12 @@ from typing import Any
 import numpy as np
 
 from wavesimfem.device import DeviceInfo, ensure_cuda_dll_directories
+from wavesimfem.gpu import graphs as _gpu_graphs
+from wavesimfem.gpu.graphs import (
+    check_arrays_finite_gpu,
+    history_ring_rows,
+    validate_rkl2_stages,
+)
 from wavesimfem.matrix_free._uhex.cpu import UnstructuredHexCPUExecutor3D
 from wavesimfem.matrix_free._uhex.kernels import _compile_uhex_3d_module, _cuda_device_id
 from wavesimfem.matrix_free._uhex.mesh import _apply_uhex_fluid_op_cpu_raw, _gll_1d_m11
@@ -28,10 +33,9 @@ from wavesimfem.storage import HistoryStore
 _MAX_GRAPH_NODES = 32768
 
 
-def _uhex_warn(msg: str) -> None:
+def _resolve_uhex_warn() -> Callable[[str], None]:
     facade = sys.modules.get("wavesimfem.matrix_free.unstructured_hex3d")
-    fn = getattr(facade, "warn", warn) if facade is not None else warn
-    fn(msg)
+    return getattr(facade, "warn", warn) if facade is not None else warn
 
 
 def _max_graph_nodes() -> int:
@@ -205,35 +209,36 @@ class UnstructuredHexCUDAExecutor3D:
     def _capture_graph(self, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:
         """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
         cap = _max_graph_nodes()
-        if est_nodes > cap:
-            _uhex_warn(
-                f"Skipping 3D uhex CUDA Graph capture ({est_nodes} nodes > {cap}); "
-                "using direct kernel launches."
-            )
-            self.used_cuda_graphs = False
-            return None
-        cap_stream = cp.cuda.Stream(non_blocking=True)
-        capturing = False
+        facade_warn = _resolve_uhex_warn()
+        prev_warn = _gpu_graphs.warn
+        if facade_warn is not prev_warn:
+            _gpu_graphs.warn = facade_warn
         try:
-            cp.cuda.get_current_stream().synchronize()
-            with cap_stream:
-                cap_stream.begin_capture()
-                capturing = True
-                emit_fn()
-                graph = cap_stream.end_capture()
-                capturing = False
-            self.used_cuda_graphs = True
-            return graph
-        except Exception as exc:
-            if capturing:
-                with contextlib.suppress(Exception):
-                    cap_stream.end_capture()
-            _uhex_warn(
-                f"3D uhex CUDA Graph capture unavailable ({exc}); "
-                "falling back to direct kernel launches."
-            )
-            self.used_cuda_graphs = False
-            return None
+            if est_nodes > cap or cp is None:
+                graph = _gpu_graphs.capture_cuda_graph(
+                    emit_fn,
+                    max_nodes=cap,
+                    warn_prefix="3D uhex CUDA Graph capture",
+                    est_nodes=est_nodes,
+                    warn_on_node_cap=True,
+                )
+            else:
+                cp.cuda.get_current_stream().synchronize()
+                cap_stream = cp.cuda.Stream(non_blocking=True)
+                with cap_stream:
+                    graph = _gpu_graphs.capture_cuda_graph(
+                        emit_fn,
+                        max_nodes=cap,
+                        warn_prefix="3D uhex CUDA Graph capture",
+                        stream=cap_stream,
+                        est_nodes=est_nodes,
+                        warn_on_node_cap=True,
+                    )
+        finally:
+            if facade_warn is not prev_warn:
+                _gpu_graphs.warn = prev_warn
+        self.used_cuda_graphs = graph is not None
+        return graph
 
     def _launch_solid_colors(
         self,
@@ -353,11 +358,12 @@ class UnstructuredHexCUDAExecutor3D:
                     s_solid = rkl2_stage_count(dt, b["damping_solid"]) if m.solid_has_damping else 0
                 if s_fluid is None:
                     s_fluid = rkl2_stage_count(dt, b["damping_fluid"]) if m.fluid_has_damping else 0
-            for label, s_val in (("s_solid", int(s_solid)), ("s_fluid", int(s_fluid))):
-                if s_val != 0 and (s_val < 3 or s_val % 2 == 0):
-                    raise ValueError(f"{label} must be 0 or an odd integer >= 3, got {s_val}")
-            s_s = int(s_solid) if m.solid_has_damping else 0
-            s_p = int(s_fluid) if m.fluid_has_damping else 0
+            s_s, s_p = validate_rkl2_stages(
+                s_solid,
+                s_fluid,
+                has_solid_damping=m.solid_has_damping,
+                has_fluid_damping=m.fluid_has_damping,
+            )
             rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
             rkl_p = rkl2_coefficients(s_p) if s_p >= 3 else None
 
@@ -567,7 +573,9 @@ class UnstructuredHexCUDAExecutor3D:
             else:
                 p = w = p_int = tp = tw = acc_p = acc_w = acc_I = rp = ap = d_h0 = None
 
-            ring_rows = min(max(1, n_samples), 256)
+            ring_rows = history_ring_rows(
+                n_samples, max(1, n_sensors * ncomp) * dt_t.itemsize, max_rows=256
+            )
             d_ring = cp.zeros((ring_rows, max(1, n_sensors * ncomp)), dtype=dt_t)
             d_e_ring = (
                 cp.zeros((ring_rows, 2), dtype=cp.float64) if (record_energy and nf > 0) else None
@@ -1117,12 +1125,10 @@ class UnstructuredHexCUDAExecutor3D:
                 if step >= next_rep or step == n_steps:
                     while next_rep <= step:
                         next_rep += rep
-                    _flush_ring()
-                    for arr in (u1, u2, u3, v1, v2, v3, p, w):
-                        if arr is not None and not bool(cp.isfinite(arr).all()):
-                            raise FloatingPointError(
-                                f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
-                            )
+                    if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w):
+                        raise FloatingPointError(
+                            f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
+                        )
                     if log_func is not None:
                         elapsed = pytime.perf_counter() - t_loop
                         log_func(

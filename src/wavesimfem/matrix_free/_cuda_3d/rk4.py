@@ -8,6 +8,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu, validate_rkl2_stages
 from wavesimfem.matrix_free._cuda_3d.common import (
     _NODAL_THREADS,
     _count_8color_launches,
@@ -84,11 +85,12 @@ def run_rk4(
                     if (m.Ny_f > 0 and m.fluid_has_damping)
                     else 0
                 )
-        s_s = int(s_solid) if (m.Ny_s > 0 and m.solid_has_damping) else 0
-        s_p = int(s_fluid) if (m.Ny_f > 0 and m.fluid_has_damping) else 0
-        for label, s_val in (("s_solid", s_s), ("s_fluid", s_p)):
-            if s_val != 0 and (s_val < 3 or s_val % 2 == 0):
-                raise ValueError(f"{label} must be 0 or an odd integer >= 3, got {s_val}")
+        s_s, s_p = validate_rkl2_stages(
+            s_solid,
+            s_fluid,
+            has_solid_damping=bool(m.Ny_s > 0 and m.solid_has_damping),
+            has_fluid_damping=bool(m.Ny_f > 0 and m.fluid_has_damping),
+        )
         rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
         rkl_p = rkl2_coefficients(s_p) if s_p >= 3 else None
 
@@ -804,12 +806,8 @@ def run_rk4(
             if step >= next_rep or step == n_steps:
                 while next_rep <= step:
                     next_rep += rep
-                _flush_ring()
-                for arr in (u1, u2, u3, v1, v2, v3, p, w, p_int):
-                    if arr is not None and not bool(cp.isfinite(arr).all()):
-                        raise FloatingPointError(
-                            f"Non-finite 3D CUDA state at step {step}/{n_steps}"
-                        )
+                if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w, p_int):
+                    raise FloatingPointError(f"Non-finite 3D CUDA state at step {step}/{n_steps}")
                 if log_func is not None:
                     elapsed = pytime.perf_counter() - t_loop
                     eta = elapsed / step * (n_steps - step)
