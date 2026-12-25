@@ -1,0 +1,60 @@
+solver:
+  type: explicit
+  engine: matrix_free
+  CFL: 0.45
+  duration: 2.5e-06
+  device: cpu
+geometry:
+  sensing_length: 0.01
+  absorb_length: 0.002
+absorbing_boundaries:
+  alpha: 500000.0
+  beta: 2.0e-09
+structure:
+  mode: N_layers
+  layers:
+  - name: Al
+    thickness: 0.0015
+    material_model: isotropic
+    rho: 2700.0
+    E: 70000000000.0
+    nu: 0.33
+  - name: Water
+    thickness: 0.002
+    material_model: fluid
+    fluid_formulation: acoustic
+    rho: 1000.0
+    c: 1480.0
+acoustic_boundaries:
+  top: radiation
+  bottom: rigid
+  left: radiation
+  right: radiation
+excitation:
+  source_type: tone_burst
+  n_cycles: 3
+  f_center: 1000000.0
+  source_kind: traction
+  source_boundary: bottom
+  source_x: 0.003
+  excitation_width: 0.0012
+  traction_max: 1000000.0
+mesh:
+  nx: 10
+  ny_per_region:
+  - 2
+  - 2
+  degree: 2
+  quadrature: gll
+sensors:
+  n_sensors: 8
+  region: Water
+  sensor_y: 0.0022
+  sensor_offset: 0.001
+  sensor_pitch: 0.0008
+  sample_rate: 20000000.0
+  observable: pressure
+postprocess:
+  run_postprocess: false
+output:
+  quick_plot: false

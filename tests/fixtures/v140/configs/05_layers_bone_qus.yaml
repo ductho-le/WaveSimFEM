@@ -1,0 +1,136 @@
+# Multilayered solid-fluid plate: bone marrow / cortical bone / soft tissue
+# (Biomedical quantitative ultrasound, QUS axial transmission)
+# Dispersion and attenuation depend on cortical thickness and anisotropic loss.
+# The bone axis is x and the radial direction is y. The bottom is pressure-release;
+# the top has prescribed Gaussian pressure, tending to zero away from the source.
+# Particle-velocity sensing is on that driven skin surface.
+# Lateral sponges truncate the waveguide.
+#
+# Application
+#   Cortical-property sensitivity in axial-transmission quantitative ultrasound.
+# Model and numerical scope
+#   Flat 2D plane-strain surrogate with anisotropic Kelvin-Voigt cortical bone.
+#   Fluids use inviscid pressure acoustics with normal coupling and tangential slip.
+#   Skin measurements are particle velocity [m/s], replacing legacy displacement.
+#   The sizing band is 0.1-1 MHz and the skin-surface receiver aperture is 200 mm.
+#   Q2 spacing gives approximately 4.6 horizontal and 5.9 vertical elements per 1 MHz acoustic wavelength;
+#   shorter guided modes require a dispersion-based resolution check. Establish
+#   mesh, time-step, and arrival-window convergence using the same material tensors
+#   in an independent stratified-plate dispersion solution.
+# Usage
+#   wavesim -c configs/05_layers_bone_qus.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
+# Conventions
+#   Numeric inputs use SI units; C is in Pa and Cv in Pa*s. null selects automatic
+#   sizing. Layer and mesh lists run bottom-to-top. See template.yaml and README.md.
+#
+# References
+#   - Ductho Le et al. (2025), "Guided waves in anisotropic and viscoelastic
+#     stratified plates: application to bone quantitative ultrasound",
+#     Computers & Structures.
+#   - E. Bossy, M. Talmant, P. Laugier (2004), "Three-dimensional simulations of
+#     ultrasonic axial transmission velocity measurement on cortical bone models",
+#     J. Acoust. Soc. Am. 115, 2314-2324.
+#   - P. Moilanen (2008), "Ultrasonic guided waves in bone",
+#     IEEE Trans. Ultrason. Ferroelectr. Freq. Control 55, 1277-1286.
+
+solver:
+  type: "explicit"
+  CFL: 0.8                     # Fraction of the assembled RK4 stability limit
+  device: cpu                  # Float64 baseline for comparing small attenuation changes
+  precision: double
+  dt: null                     # Includes both elastic and viscous stability restrictions
+  duration: 160.0e-6           # Full guided-mode window across the 200 mm aperture
+  time_factor: 1.2             # Travel-time multiplier for automatic duration
+
+geometry:
+  sensing_length: 0.22          # [m]
+  absorb_length: 0.02           # [m]
+
+structure:
+  mode: "N_layers"
+  layers:
+    - name: "Bone marrow"
+      thickness: 1.0e-3         # [m]
+      material_model: "fluid"
+      fluid_formulation: "acoustic"
+      rho: 930.0                # [kg/m^3]
+      c: 1480.0                 # [m/s]
+
+    - name: "Cortical bone"
+      thickness: 4.0e-3         # [m]
+      material_model: "viscoelastic"
+      rho: 1948.0               # [kg/m^3]
+      # Plane-strain Voigt order [C11, C12, C16, C22, C26, C66]
+      C: [31.7e9, 13.4e9, 0.0, 20.2e9, 0.0, 6.38e9]   # [Pa]
+      Cv: [15.7, 12.1, 0.0, 10.9, 0.0, 1.8]           # [Pa*s]
+
+    - name: "Soft tissue"
+      thickness: 1.0e-3         # [m]
+      material_model: "fluid"
+      fluid_formulation: "acoustic"
+      rho: 1000.0               # [kg/m^3]
+      c: 1500.0                 # [m/s]
+
+absorbing_boundaries:
+  alpha: null                  # Frequency-scaled lateral sponge; separate from material Cv
+  beta: null
+
+acoustic_boundaries:
+  top: "rigid"                # Replaced by the prescribed-pressure source below
+  bottom: "pressure_release"
+  left: "rigid"                # Lateral sponges attenuate waves before these faces
+  right: "rigid"
+
+excitation:
+  source_kind: "acoustic_pressure"
+  source_boundary: "top"
+  source_region: "Soft tissue"
+  source_amplitude: 1.0e6      # [Pa] Compression-positive pressure pulse
+  source_type: "ricker"
+  f_center: 500.0e3             # [Hz]
+  excitation_width: 1.0e-3      # [m]
+  source_x: null               # [m] Automatic source position inside the sensing region
+
+mesh:
+  nx: 800                      # Full 260 mm domain; dx = 0.325 mm
+  ny_per_region: [4, 12, 4]     # Bone marrow, cortical bone, soft tissue
+  degree: 2
+  max_frequency: 1.0e6          # [Hz]
+  min_frequency: 0.1e6          # [Hz] Arrival-sizing edge, not a high-pass filter
+  min_wavelength: null          # Supply a bound from the multilayer dispersion solution
+
+sensors:
+  observable: "particle_velocity"
+  region: "Soft tissue"
+  n_sensors: 401
+  sensor_offset: 0.01           # [m]
+  sensor_pitch: 0.5e-3          # [m]; 200 mm aperture
+  sensor_y: null                # Skin surface, y = 6 mm
+  sample_rate: "10 MHz"        # Requested storage rate: 10 samples per band-edge period
+
+# Display limits do not filter the excitation or recorded histories.
+postprocess:
+  structure_analysis: true    # Structure-specific dispersion, wave references and transport panels
+  run_postprocess: true
+  # Receiver reports: guided and fluid-related arrivals may produce different peaks.
+  wave_characterisation:
+    enabled: true
+    component: y
+    frequency_band: ["0.3 MHz", "0.8 MHz"]
+    time_window: null          # Full record; specify [start, end] in seconds to isolate a mode
+    min_relative_amplitude: 0.01 # Exclude peaks below 1% of the array maximum
+  f_min: 0.0
+  f_max: "1 MHz"
+  k_min: 0.0
+  k_max: "4 rad/mm"
+
+# Receiver histories and figures; full-field output is optional.
+output:
+  output_dir: "results_05_layers_bone_qus"
+  write_vtk: false
+  quick_plot: true
+  compress_output: false
+  history_storage: memory
+  figure_formats: [png]
+  usetex: false                # true enables external LaTeX; default needs no TeX install

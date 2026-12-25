@@ -1,0 +1,105 @@
+# Rayleigh surface waves on steel (rail / weld / surface-crack NDE)
+# A normal surface load radiates bulk waves and a non-dispersive Rayleigh wave
+# (c_R ≈ 2.98 km/s), giving a straight dispersion branch f = c_R k / (2 pi).
+# A broadband Ricker traction pulse excites the surface at 1 MHz.
+# The 5 mm undamped depth is approximately 1.7 Rayleigh wavelengths at that
+# frequency; penetration and bottom-boundary effects require a depth study.
+#
+# Application
+#   Rayleigh-wave velocity measurement for steel surface inspection.
+# Model and numerical scope
+#   Flat, homogeneous 2D plane-strain halfspace approximation. The sizing band
+#   extends from 0.2 to 2 MHz; figures display 0-2 MHz around the pulse peak.
+#   Q2 elements discretise the truncated depth and lateral absorbing regions.
+#   Compare the measured speed with c_R ~ 2.98 km/s and establish mesh, time-step,
+#   and truncation-depth convergence over the 20-220 mm source-receiver offsets.
+# Usage
+#   wavesim -c configs/03_halfspace_steel_rayleigh.yaml
+#   Add --dry-run to inspect resource estimates, or --device cuda for NVIDIA GPU.
+# Conventions
+#   Numeric inputs use SI units; null selects automatic sizing. Mesh counts are
+#   elements. See template.yaml for parameter definitions and README.md for setup.
+#
+# References
+#   - I. A. Viktorov (1967), "Rayleigh and Lamb Waves: Physical Theory and Applications",
+#     Plenum Press, New York.
+#   - D. Hesse, P. Cawley (2006), "Surface wave modes in rails",
+#     J. Acoust. Soc. Am. 120, 733-740.
+
+solver:
+  type: "explicit"
+  CFL: 0.8                     # Fraction of the assembled RK4 stability limit
+  device: cpu
+  precision: double
+  dt: null                     # Automatic assembled stability certificate
+  duration: 110.0e-6           # Full Rayleigh traversal across the 200 mm array
+  time_factor: 1.2             # Travel-time multiplier for automatic duration
+
+geometry:
+  sensing_length: 0.24          # [m] Observation region, excluding lateral sponges
+  absorb_length: 0.03           # [m] 30 mm lateral sponges (10 Rayleigh wavelengths)
+
+structure:
+  mode: "halfspace"
+  halfspace:
+    name: "Rail steel"
+    thickness: 15.0e-3          # [m] Total truncation depth
+    absorb_depth: 10.0e-3       # [m] Bottom sponge inside the truncation depth
+    material_model: "isotropic"
+    rho: 7850.0                 # [kg/m^3]
+    E: 210.0e9                  # [Pa]
+    nu: 0.29
+
+absorbing_boundaries:
+  alpha: null                  # Frequency-scaled damping, only inside sponges
+  beta: null
+
+excitation:
+  source_type: "ricker"         # Broadband traction pulse for full-band Rayleigh dispersion
+  f_center: 1.0e6               # [Hz]
+  traction_max: 1.0e6           # [Pa]
+  excitation_width: 1.0e-3      # [m]
+  source_x: null               # [m] Automatic source position inside the sensing region
+  source_fx: 0.0
+  source_fy: 1.0
+
+mesh:
+  nx: 960                      # Full 300 mm domain; dx = 0.3125 mm
+  ny_per_region: [45]           # Steel halfspace, including bottom sponge
+  degree: 2
+  max_frequency: 2.0e6          # [Hz] Accuracy/sampling band edge; not a source filter
+  min_frequency: 0.2e6          # [Hz] Longest target Rayleigh wavelength
+  min_wavelength: null          # Homogeneous Rayleigh estimate is available
+
+sensors:
+  n_sensors: 401                # Free surface, y = 0
+  sensor_offset: 0.02           # [m]
+  sensor_pitch: 0.5e-3          # [m]; 200 mm aperture
+  sensor_y: null                # Free surface y = 0
+  sample_rate: "20 MHz"         # 10 samples/period at 2 MHz
+
+# Display limits do not filter the excitation or recorded histories.
+postprocess:
+  structure_analysis: true    # Structure-specific dispersion, wave references and transport panels
+  run_postprocess: true
+  # Receiver reports: distinguish Rayleigh peaks from bulk-wave arrivals.
+  wave_characterisation:
+    enabled: true
+    component: y
+    frequency_band: ["0.5 MHz", "1.5 MHz"]
+    time_window: null          # Full record; specify [start, end] in seconds to isolate a packet
+    min_relative_amplitude: 0.01 # Exclude peaks below 1% of the array maximum
+  f_min: 0.0
+  f_max: "2.0 MHz"
+  k_min: 0.0
+  k_max: "4.5 rad/mm"           # k_R(2 MHz) ≈ 4.2 rad/mm
+
+# Receiver histories and figures; full-field output is optional.
+output:
+  output_dir: "results_03_halfspace_steel_rayleigh"
+  write_vtk: false
+  quick_plot: true
+  compress_output: false
+  history_storage: memory
+  figure_formats: [png]
+  usetex: false                # true enables external LaTeX; default needs no TeX install

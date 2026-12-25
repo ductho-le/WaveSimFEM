@@ -1,0 +1,94 @@
+# WaveSimFEM 3D irregular-domain benchmark: embedded penny-shaped delamination crack
+# Demonstrates 3D zero-thickness slit meshing via Gmsh Plugin(Crack) (Dim=2),
+# curved Tet15 (CJT) elements, 2-level LTS-RK4 subcycling around the refined crack front,
+# and a 2D planar top-surface receiver array.
+#
+# Run:
+#   wavesim -c configs/15_plate_3d_penny_crack.yaml --device auto
+
+solver:
+  type: explicit
+  integrator: rk4
+  step_bound: certified
+  subcycling: auto
+  CFL: 0.75
+  duration: 16.0e-6
+  device: auto
+  precision: double
+
+geometry:
+  dimension: 3
+
+structure:
+  mode: custom_mesh
+  regions:
+    - name: plate
+      material_model: isotropic
+      rho: 2700.0
+      E: 70.0e9
+      nu: 0.33
+  cracks:
+    - name: penny_crack
+      center: [0.020, 2.0e-3, 0.015]
+      radius: 4.0e-3
+      normal: [0.0, 1.0, 0.0]
+  parametric:
+    geometry: plate_with_defect_3d
+    length: 0.040
+    width: 0.030
+    thickness: 4.0e-3
+    h_mesh: 2.5e-3
+    h_defect: 1.0e-3
+
+mesh:
+  source: parametric_defect
+  element_type: tet
+  degree: 2
+  lumping: cjt
+  save_mesh: false
+
+absorbing_boundaries:
+  type: box
+  box:
+    x_min: 0.006
+    x_max: 0.034
+    y_min: 0.0
+    y_max: 4.0e-3
+    z_min: 0.005
+    z_max: 0.025
+    left: 0.006
+    right: 0.006
+    back: 0.005
+    front: 0.005
+
+excitation:
+  source_kind: traction
+  source_type: ricker
+  f_center: 400.0e3
+  traction_max: 1.0e6
+  source_physical_group: top
+  source_center: [0.012, 4.0e-3, 0.015]
+  excitation_width: 3.0e-3
+  source_fx: 0.0
+  source_fy: -1.0
+  source_fz: 0.0
+
+sensors:
+  observable: displacement
+  layout:
+    type: grid
+    origin: [0.012, 4.0e-3, 0.008]
+    axis1: [0.018, 0.0, 0.0]
+    axis2: [0.0, 0.0, 0.014]
+    n1: 7
+    n2: 5
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_15_plate_3d_penny_crack
+  write_vtk: false
+  target_snapshots: 25
+  quick_plot: false
+
+postprocess:
+  run_postprocess: false

@@ -1,0 +1,98 @@
+# WaveSimFEM 3D benchmark: Immersed 3D aluminium plate in water (leaky guided waves)
+# Demonstrates 3D coupled acoustic-elastic interaction with collocated GLL Q3 matrix-free
+# kernels, 3D absorbing sponges, and 6-face Sommerfeld acoustic radiation boundaries.
+#
+# Run:
+#   wavesim -c configs/13_immersed_plate_3d_water.yaml --device auto
+
+solver:
+  type: explicit
+  integrator: rk4
+  step_bound: certified
+  CFL: 0.7
+  device: auto
+  precision: double
+  duration: 20.0e-6
+  record_energy: true
+
+geometry:
+  dimension: 3
+  sensing_length: 0.050
+  absorb_length: 0.012
+  sensing_width: 0.030
+  absorb_width: 0.012
+
+structure:
+  mode: "plate_in_halfspaces"
+  bottom_halfspace:
+    name: "water_bottom"
+    material_model: fluid
+    rho: 1000.0
+    c_fluid: 1500.0
+    thickness: 0.012
+    absorb_depth: 0.006
+  layers:
+    - name: "aluminum_plate"
+      thickness: 2.0e-3
+      material_model: isotropic
+      rho: 2700.0
+      E: 70.0e9
+      nu: 0.33
+  top_halfspace:
+    name: "water_top"
+    material_model: fluid
+    rho: 1000.0
+    c_fluid: 1500.0
+    thickness: 0.012
+    absorb_depth: 0.006
+
+acoustic_boundaries:
+  top: radiation
+  bottom: radiation
+  left: radiation
+  right: radiation
+  back: radiation
+  front: radiation
+
+absorbing_boundaries:
+  alpha: null
+  beta: null
+
+excitation:
+  source_kind: acoustic_volume
+  source_type: ricker
+  f_center: 500.0e3
+  source_amplitude: 1.0e8
+  source_x: 0.022
+  source_y: 0.006
+  source_z: 0.027
+  excitation_width: 3.0e-3
+  source_region: water_top
+
+mesh:
+  degree: 3
+  quadrature: gll
+  nx: 32
+  nz: 24
+  ny_per_region: [6, 2, 6]
+  max_frequency: 1.0e6
+
+sensors:
+  observable: pressure
+  region: water_top
+  n_sensors: 25
+  sensor_offset: 0.008
+  sensor_pitch: 1.25e-3
+  sensor_y: 0.005
+  sensor_z: 0.027
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_13_immersed_plate_3d_water
+  write_vtk: false
+  vtk_mode: slices
+  target_snapshots: 30
+  quick_plot: true
+
+postprocess:
+  run_postprocess: false

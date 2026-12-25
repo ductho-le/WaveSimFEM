@@ -1,0 +1,86 @@
+# WaveSimFEM 3D irregular-domain benchmark: elastic aluminium sphere in water (3D Faran 1951)
+# Demonstrates curved isoparametric Tet15 (CJT mass lumping) 3D fluid-solid coupling,
+# spherical quintic absorbing layer, certified explicit RK4 on CSR CUDA Graphs,
+# and a Fibonacci spherical receiver array.
+#
+# Run:
+#   wavesim -c configs/14_sphere_3d_faran_scattering.yaml --device auto
+
+solver:
+  type: explicit
+  integrator: rk4
+  step_bound: certified
+  CFL: 0.75
+  duration: 28.0e-6
+  device: auto
+  precision: double
+  record_energy: true
+
+geometry:
+  dimension: 3
+
+structure:
+  mode: custom_mesh
+  regions:
+    - name: sphere
+      material_model: isotropic
+      rho: 2700.0
+      E: 70.0e9
+      nu: 0.33
+    - name: fluid
+      material_model: fluid
+      rho: 1000.0
+      c_fluid: 1500.0
+  parametric:
+    geometry: sphere_in_fluid
+    radius_sphere: 5.0e-3
+    radius_outer: 36.0e-3
+    radius_inner_sponge: 22.0e-3
+    h_sphere: 1.8e-3
+    h_fluid: 2.0e-3
+    h_outer: 3.5e-3
+
+mesh:
+  source: parametric_defect
+  element_type: tet
+  degree: 2
+  lumping: cjt
+  save_mesh: false
+
+acoustic_boundaries:
+  outer: radiation
+
+absorbing_boundaries:
+  type: radial
+  radial:
+    center: [0.0, 0.0, 0.0]
+    r_in: 22.0e-3
+    r_out: 36.0e-3
+
+excitation:
+  source_kind: acoustic_volume
+  source_type: ricker
+  f_center: 200.0e3
+  source_amplitude: 1.0
+  source_center: [-14.0e-3, 0.0, 0.0]
+  excitation_width: 4.0e-3
+  source_region: fluid
+
+sensors:
+  observable: pressure
+  region: fluid
+  layout:
+    type: sphere
+    center: [0.0, 0.0, 0.0]
+    radius: 10.0e-3
+    n_fibonacci: 24
+  sample_rate: "10 MHz"
+
+output:
+  output_dir: results_14_sphere_3d_faran
+  write_vtk: false
+  target_snapshots: 30
+  quick_plot: false
+
+postprocess:
+  run_postprocess: false
