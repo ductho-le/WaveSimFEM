@@ -835,7 +835,7 @@ def _build_rejection_cases() -> list[RejectionCase]:
                     lambda d: d["excitation"].update({"spatial_profile": "piston"}),
                 ),
             ),
-            # Tracked PARITY-01 findings: UHex3D vs UCSR boundary-group validation mismatch
+            # Resolved PARITY-01 regressions: UHex3D vs UCSR boundary-group validation parity
             RejectionCase(
                 "rej_hex_fluid_bc_on_solid_only_face",
                 "hex3d",

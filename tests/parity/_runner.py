@@ -26,20 +26,7 @@ except ImportError:
 
 #: Tracked PARITY-NN discrepancies (populated only for real confirmed bugs in src/).
 #: Maps (scope, case_id) -> "PARITY-NN: short description".
-XFAIL_FINDINGS: dict[tuple[str, str], str] = {
-    (
-        "reject",
-        "rej_hex_fluid_bc_on_solid_only_face",
-    ): "PARITY-01: UHex3D silently ignores fluid BC on solid-only face while UCSR raises ValueError",
-    (
-        "reject",
-        "rej_hex_solid_bc_on_fluid_only_face",
-    ): "PARITY-01: UHex3D silently ignores solid BC on fluid-only face while UCSR raises ValueError",
-    (
-        "reject",
-        "rej_hex_unknown_free_or_rigid_bc_group",
-    ): "PARITY-01: UHex3D skips Physical Group validation for 'free'/'rigid' BCs while UCSR raises ValueError",
-}
+XFAIL_FINDINGS: dict[tuple[str, str], str] = {}
 
 
 def extract_histories(res: Any) -> list[np.ndarray]:
