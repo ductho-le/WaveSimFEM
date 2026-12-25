@@ -894,8 +894,8 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
                 "element_type": "tet",
                 "degree": 1,
                 "lumping": "row_sum",
-                "mesh_size": 0.0045,
-                "defect_mesh_size": 0.0014,
+                "mesh_size": 0.0035,
+                "defect_mesh_size": 0.0010,
             },
             "structure": {
                 "mode": "custom_mesh",
@@ -904,8 +904,8 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
                     "length": L,
                     "thickness": H,
                     "width": W,
-                    "h_mesh": 0.0045,
-                    "h_defect": 0.0014,
+                    "h_mesh": 0.0035,
+                    "h_defect": 0.0010,
                 },
                 "regions": [
                     {
@@ -930,21 +930,21 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
                 "source_kind": "traction",
                 "source_physical_group": "top",
                 "source_type": "ricker",
-                "f_center": 800e3,
+                "f_center": 500e3,
                 "traction_max": 1e6,
                 "source_center": [cx, H, cz],
                 "source_fx": 0.0,
                 "source_fy": -1.0,
                 "source_fz": 0.0,
-                "excitation_width": 0.003,
+                "excitation_width": 0.0045,
             },
             "sensors": {
                 "observable": "displacement",
                 "points": [
                     [cx, cy + 0.0012, cz],  # 0: just above penny crack
                     [cx, cy - 0.0012, cz],  # 1: directly beneath penny crack (shadow zone!)
-                    [cx + 0.006, H - 0.0005, cz],  # 2: +x symmetric sensor
-                    [cx - 0.006, H - 0.0005, cz],  # 3: -x symmetric sensor
+                    [cx + 0.005, H - 0.0005, cz],  # 2: +x symmetric sensor
+                    [cx - 0.005, H - 0.0005, cz],  # 3: -x symmetric sensor
                 ],
             },
             "absorbing_boundaries": {"type": "none", "alpha": 0.0, "beta": 0.0},
@@ -954,7 +954,7 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
                 "step_bound": "certified",
                 "subcycling": "off",
                 "CFL": 0.6,
-                "duration": 3.5e-6,
+                "duration": 4.5e-6,
             },
             "postprocess": {"run_postprocess": False},
         }
@@ -981,10 +981,11 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
         f"Expected strong penny-crack shielding: above={peak_above:.2e}, below={peak_below:.2e}"
     )
 
-    # Symmetric +x / -x diffraction signals should have matching energy/amplitude
-    peak_px = float(np.max(np.abs(uy[:, 2])))
-    peak_mx = float(np.max(np.abs(uy[:, 3])))
-    assert abs(peak_px - peak_mx) / max(peak_px, peak_mx) < 0.2
+    # Symmetric +x / -x diffraction signals should have matching energy and waveform
+    energy_px = float(np.linalg.norm(uy[:, 2]))
+    energy_mx = float(np.linalg.norm(uy[:, 3]))
+    assert abs(energy_px - energy_mx) / max(energy_px, energy_mx) < 0.2
+    assert float(np.corrcoef(uy[:, 2], uy[:, 3])[0, 1]) > 0.9
 
     # Verify graded 3D penny-crack mesh runs stably with 2-level LTS-RK4 on CPU and CUDA GPU!
     cfg_lts = {**cfg, "subcycling": 2}
