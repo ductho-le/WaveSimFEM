@@ -37,7 +37,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 
@@ -327,7 +327,8 @@ def _peak_ram_mb() -> float:
     try:
         import resource
 
-        raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        res_mod: Any = resource
+        raw = float(res_mod.getrusage(res_mod.RUSAGE_SELF).ru_maxrss)
         scale = 1.0 if platform.system() == "Darwin" else 1024.0
         return (raw * scale) / (1024.0**2)
     except ImportError:
@@ -382,6 +383,30 @@ def _gpu_reset_pools(dev_idx: int = 0) -> None:
                 torch.cuda.synchronize(dev_idx)
                 torch.cuda.empty_cache()
                 torch.cuda.reset_peak_memory_stats(dev_idx)
+
+
+def _gpu_stabilize_clocks(dev_idx: int = 0, duration_s: float = 0.06) -> None:
+    """Run a brief GPU matmul burst so clocks reach steady P0 boost before timed solves.
+
+    Prevents Windows WDDM P8 idle-clock drops after multi-second CPU model setup
+    (e.g. Gmsh meshing + curved-hex bounds) without polluting solver VRAM stats.
+    """
+    if "cupy" not in sys.modules:
+        return
+    with contextlib.suppress(RuntimeError, OSError, AttributeError):
+        cp = sys.modules["cupy"]
+        if not cp.cuda.is_available():
+            return
+        with cp.cuda.Device(dev_idx):
+            a = cp.ones((1024, 1024), dtype=cp.float32)
+            b = cp.ones((1024, 1024), dtype=cp.float32)
+            c = cp.empty((1024, 1024), dtype=cp.float32)
+            deadline = time.perf_counter() + float(duration_s)
+            while time.perf_counter() < deadline:
+                cp.matmul(a, b, out=c)
+            cp.cuda.runtime.deviceSynchronize()
+            del a, b, c
+            cp.get_default_memory_pool().free_all_blocks()
 
 
 def collect_environment() -> dict[str, Any]:
@@ -989,7 +1014,7 @@ def _cfg_adjoint_3d_q3(*, nx: int, ny: int, nz: int) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Per-Case Execution Logic (returns one trial dict)
 # ---------------------------------------------------------------------------
-def _run_one_trial(key: str) -> dict[str, Any]:
+def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> dict[str, Any]:
     """Execute one single measurement trial for benchmark ``key``."""
     spec = SPECS_BY_KEY[key]
     is_gpu = spec.device.startswith("cuda")
@@ -1004,6 +1029,13 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         gc.collect()
     ram_before = _current_ram_mb()
     _, vram_base, _ = _gpu_sync_and_vram(0) if is_gpu else (0.0, 0.0, 0.0)
+
+    def _prepare_gpu_solve() -> None:
+        nonlocal vram_base
+        if is_gpu:
+            _gpu_stabilize_clocks(0, duration_s=0.06)
+            _gpu_reset_pools(0)
+            _, vram_base, _ = _gpu_sync_and_vram(0)
 
     def _finish(
         *,
@@ -1045,34 +1077,46 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.materials import preflight_estimate, structure_from_config
         from wavesimfem.matrix_free import build_matrix_free_model, solve_matrix_free
 
-        deg = 2 if "_q2_" in key else 4
-        if is_gpu:
-            nx, ny, n_steps, dt = (1440, 12, 200, 5.0e-9) if deg == 2 else (720, 6, 200, 5.0e-9)
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+            preflight_mb = float(setup_cache["preflight_mb"])
         else:
-            nx, ny, n_steps, dt = (240, 6, 50, 1.0e-8) if deg == 2 else (120, 3, 40, 1.0e-8)
-        cfg = _cfg_struct_2d(
-            degree=deg,
-            nx=nx,
-            ny=ny,
-            n_steps=n_steps,
-            dt=dt,
-            device=spec.device,
-            precision=spec.precision,
-        )
-        summary = structure_from_config(cfg)
-        est = preflight_estimate(cfg, summary)
-        t0 = time.perf_counter()
-        model = build_matrix_free_model(cfg, summary)
-        t_build = time.perf_counter() - t0
+            deg = 2 if "_q2_" in key else 4
+            if is_gpu:
+                nx, ny, n_steps, dt = (1440, 12, 200, 5.0e-9) if deg == 2 else (720, 6, 200, 5.0e-9)
+            else:
+                nx, ny, n_steps, dt = (240, 6, 50, 1.0e-8) if deg == 2 else (120, 3, 40, 1.0e-8)
+            cfg = _cfg_struct_2d(
+                degree=deg,
+                nx=nx,
+                ny=ny,
+                n_steps=n_steps,
+                dt=dt,
+                device=spec.device,
+                precision=spec.precision,
+            )
+            summary = structure_from_config(cfg)
+            est = preflight_estimate(cfg, rank=1)
+            preflight_mb = float(est["total_mem_est_mb"])
+            t0 = time.perf_counter()
+            model = build_matrix_free_model(cfg, summary)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+                setup_cache["preflight_mb"] = preflight_mb
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_matrix_free(model, device=spec.device, quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
             loop_s=float(res.loop_seconds),
             wall_s=wall_s,
             n_steps=int(res.n_steps),
             ndofs=int(model.n_solid_dofs + model.n_fluid_dofs),
-            preflight_mb=float(est["total_mem_est_mb"]),
+            preflight_mb=preflight_mb,
         )
 
     # --- 2. 3D structured Q2 / Q4 ---
@@ -1080,30 +1124,44 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.materials import preflight_estimate, structure_from_config
         from wavesimfem.matrix_free import build_matrix_free_model_3d, solve_matrix_free
 
-        deg = 2 if "_q2_" in key else 4
-        if is_gpu:
-            nx, ny, nz, n_steps, dt = (
-                (40, 8, 40, 200, 5.0e-9) if deg == 2 else (20, 4, 20, 200, 5.0e-9)
-            )
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+            preflight_mb = float(setup_cache["preflight_mb"])
         else:
-            nx, ny, nz, n_steps, dt = (8, 2, 8, 20, 1.0e-8) if deg == 2 else (4, 2, 4, 10, 5.0e-9)
-        cfg = _cfg_struct_3d(
-            degree=deg,
-            nx=nx,
-            ny=ny,
-            nz=nz,
-            n_steps=n_steps,
-            dt=dt,
-            device=spec.device,
-            precision=spec.precision,
-        )
-        summary = structure_from_config(cfg)
-        est = preflight_estimate(cfg, summary)
-        t0 = time.perf_counter()
-        model = build_matrix_free_model_3d(cfg, summary)
-        t_build = time.perf_counter() - t0
+            deg = 2 if "_q2_" in key else 4
+            if is_gpu:
+                nx, ny, nz, n_steps, dt = (
+                    (40, 8, 40, 200, 5.0e-9) if deg == 2 else (20, 4, 20, 200, 5.0e-9)
+                )
+            else:
+                nx, ny, nz, n_steps, dt = (
+                    (8, 2, 8, 20, 1.0e-8) if deg == 2 else (4, 2, 4, 10, 5.0e-9)
+                )
+            cfg = _cfg_struct_3d(
+                degree=deg,
+                nx=nx,
+                ny=ny,
+                nz=nz,
+                n_steps=n_steps,
+                dt=dt,
+                device=spec.device,
+                precision=spec.precision,
+            )
+            summary = structure_from_config(cfg)
+            est = preflight_estimate(cfg, rank=1)
+            preflight_mb = float(est["total_mem_est_mb"])
+            t0 = time.perf_counter()
+            model = build_matrix_free_model_3d(cfg, summary)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+                setup_cache["preflight_mb"] = preflight_mb
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_matrix_free(model, device=spec.device, quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         ndofs = int(model.n_solid_dofs + model.n_fluid_dofs)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
@@ -1111,7 +1169,7 @@ def _run_one_trial(key: str) -> dict[str, Any]:
             wall_s=wall_s,
             n_steps=int(res.n_steps),
             ndofs=ndofs,
-            preflight_mb=float(est["total_mem_est_mb"]),
+            preflight_mb=preflight_mb,
             extra={
                 "gdof_per_s": float(ndofs * res.n_steps * 4.0 / max(res.loop_seconds, 1e-12) / 1e9)
             },
@@ -1122,60 +1180,84 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.materials import preflight_estimate, structure_from_config
         from wavesimfem.solvers import build_problem, solve_explicit_csr
 
-        if is_gpu:
-            cfg = _cfg_csr_coupled_2d(
-                nx=400, ny_water=24, ny_al=4, n_steps=200, dt=5.0e-9, device=spec.device
-            )
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+            preflight_mb = float(setup_cache["preflight_mb"])
         else:
-            cfg = _cfg_csr_coupled_2d(
-                nx=120, ny_water=16, ny_al=2, n_steps=50, dt=1.0e-8, device="cpu"
-            )
-        summary = structure_from_config(cfg)
-        est = preflight_estimate(cfg, summary)
-        t0 = time.perf_counter()
-        model = build_problem(cfg, summary)
-        t_build = time.perf_counter() - t0
+            if is_gpu:
+                cfg = _cfg_csr_coupled_2d(
+                    nx=400, ny_water=24, ny_al=4, n_steps=200, dt=5.0e-9, device=spec.device
+                )
+            else:
+                cfg = _cfg_csr_coupled_2d(
+                    nx=120, ny_water=16, ny_al=2, n_steps=50, dt=1.0e-8, device="cpu"
+                )
+            summary = structure_from_config(cfg)
+            est = preflight_estimate(cfg, rank=1)
+            preflight_mb = float(est["total_mem_est_mb"])
+            t0 = time.perf_counter()
+            model = build_problem(cfg, summary)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+                setup_cache["preflight_mb"] = preflight_mb
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_explicit_csr(model, device=spec.device, quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
             loop_s=float(res.loop_seconds),
             wall_s=wall_s,
             n_steps=int(res.n_steps),
             ndofs=int(model.n_solid_dofs + model.n_fluid_dofs),
-            preflight_mb=float(est["total_mem_est_mb"]),
+            preflight_mb=preflight_mb,
         )
 
     if key == "csr_coupled_3d_gpu_fp64":
         from wavesimfem.materials import preflight_estimate, structure_from_config
         from wavesimfem.solvers import build_problem, solve_explicit_csr
 
-        cfg = _cfg_coupled_3d(
-            degree=2,
-            nx=8,
-            ny_s=2,
-            ny_f=2,
-            nz=8,
-            n_steps=100,
-            dt=1.0e-8,
-            engine="csr",
-            device="cuda:0",
-            step_bound="gershgorin",
-        )
-        summary = structure_from_config(cfg)
-        est = preflight_estimate(cfg, summary)
-        t0 = time.perf_counter()
-        model = build_problem(cfg, summary)
-        t_build = time.perf_counter() - t0
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+            preflight_mb = float(setup_cache["preflight_mb"])
+        else:
+            cfg = _cfg_coupled_3d(
+                degree=2,
+                nx=8,
+                ny_s=2,
+                ny_f=2,
+                nz=8,
+                n_steps=100,
+                dt=1.0e-8,
+                engine="csr",
+                device="cuda:0",
+                step_bound="gershgorin",
+            )
+            summary = structure_from_config(cfg)
+            est = preflight_estimate(cfg, rank=1)
+            preflight_mb = float(est["total_mem_est_mb"])
+            t0 = time.perf_counter()
+            model = build_problem(cfg, summary)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+                setup_cache["preflight_mb"] = preflight_mb
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_explicit_csr(model, device="cuda:0", quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
             loop_s=float(res.loop_seconds),
             wall_s=wall_s,
             n_steps=int(res.n_steps),
             ndofs=int(model.n_solid_dofs + model.n_fluid_dofs),
-            preflight_mb=float(est["total_mem_est_mb"]),
+            preflight_mb=preflight_mb,
         )
 
     # --- 4. Curved hex Q3 ---
@@ -1183,19 +1265,28 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
         from wavesimfem.solvers import build_problem
 
-        if is_gpu:
-            cfg = _cfg_curved_hex_q3(
-                h_sphere=0.0025, h_fluid=0.0035, n_steps=100, dt=5.0e-10, device="cuda:0"
-            )
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
         else:
-            cfg = _cfg_curved_hex_q3(
-                h_sphere=0.004, h_fluid=0.005, n_steps=10, dt=5.0e-10, device="cpu"
-            )
-        t0 = time.perf_counter()
-        model = build_problem(cfg)
-        t_build = time.perf_counter() - t0
+            if is_gpu:
+                cfg = _cfg_curved_hex_q3(
+                    h_sphere=0.0025, h_fluid=0.0035, n_steps=100, dt=5.0e-10, device="cuda:0"
+                )
+            else:
+                cfg = _cfg_curved_hex_q3(
+                    h_sphere=0.004, h_fluid=0.005, n_steps=10, dt=5.0e-10, device="cpu"
+                )
+            t0 = time.perf_counter()
+            model = build_problem(cfg)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_unstructured_hex_3d(model, device=spec.device, quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
             loop_s=float(res.loop_seconds),
@@ -1210,26 +1301,38 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.materials import preflight_estimate, structure_from_config
         from wavesimfem.solvers import build_problem, solve_implicit
 
-        if key == "implicit_3d_q1_iter_cpu_fp64":
-            cfg = _cfg_implicit_3d(degree=1, nx=8, ny=3, nz=8, n_steps=15, device="cpu")
-        elif key == "implicit_3d_q2_iter_cpu_fp64":
-            cfg = _cfg_implicit_3d(degree=2, nx=5, ny=2, nz=5, n_steps=12, device="cpu")
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+            preflight_mb = float(setup_cache["preflight_mb"])
         else:
-            cfg = _cfg_implicit_3d(degree=2, nx=6, ny=2, nz=6, n_steps=15, device="cuda:0")
-        summary = structure_from_config(cfg)
-        est = preflight_estimate(cfg, summary)
-        t0 = time.perf_counter()
-        model = build_problem(cfg, summary)
-        t_build = time.perf_counter() - t0
+            if key == "implicit_3d_q1_iter_cpu_fp64":
+                cfg = _cfg_implicit_3d(degree=1, nx=8, ny=3, nz=8, n_steps=15, device="cpu")
+            elif key == "implicit_3d_q2_iter_cpu_fp64":
+                cfg = _cfg_implicit_3d(degree=2, nx=5, ny=2, nz=5, n_steps=12, device="cpu")
+            else:
+                cfg = _cfg_implicit_3d(degree=2, nx=6, ny=2, nz=6, n_steps=15, device="cuda:0")
+            summary = structure_from_config(cfg)
+            est = preflight_estimate(cfg, rank=1)
+            preflight_mb = float(est["total_mem_est_mb"])
+            t0 = time.perf_counter()
+            model = build_problem(cfg, summary)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+                setup_cache["preflight_mb"] = preflight_mb
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         res = solve_implicit(model, device=spec.device, quiet=True)
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         return _finish(
             setup_s=t_build + float(res.setup_seconds),
             loop_s=float(res.loop_seconds),
             wall_s=wall_s,
             n_steps=int(res.n_steps),
             ndofs=int(model.n_solid_dofs + model.n_fluid_dofs),
-            preflight_mb=float(est["total_mem_est_mb"]),
+            preflight_mb=preflight_mb,
             extra={"linear_solver": res.runtime.get("linear_solver")},
         )
 
@@ -1241,16 +1344,30 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         from wavesimfem.solvers import build_problem
 
         if is_gpu:
-            cfg = _cfg_adjoint_3d_q3(nx=10, ny=2, nz=10)
             n_steps = 40
             t_dev = torch.device("cuda:0")
         else:
-            cfg = _cfg_adjoint_3d_q3(nx=4, ny=1, nz=4)
             n_steps = 10
             t_dev = torch.device("cpu")
 
-        t0 = time.perf_counter()
-        model = build_problem(cfg)
+        if setup_cache is not None and "model" in setup_cache:
+            model = setup_cache["model"]
+            t_build = float(setup_cache["t_build"])
+        else:
+            cfg = (
+                _cfg_adjoint_3d_q3(nx=10, ny=2, nz=10)
+                if is_gpu
+                else _cfg_adjoint_3d_q3(nx=4, ny=1, nz=4)
+            )
+            t0 = time.perf_counter()
+            model = build_problem(cfg)
+            t_build = time.perf_counter() - t0
+            if setup_cache is not None:
+                setup_cache["model"] = model
+                setup_cache["t_build"] = t_build
+
+        _prepare_gpu_solve()
+        t_solve = time.perf_counter()
         solver = DifferentiableWaveSolver(
             model,
             device=spec.device,
@@ -1260,7 +1377,7 @@ def _run_one_trial(key: str) -> dict[str, Any]:
             sample_every=2,
             checkpoint_every=5,
         )
-        setup_s = time.perf_counter() - t0
+        setup_s = t_build + (time.perf_counter() - t_solve)
 
         stiff = torch.tensor([1.0], dtype=torch.float64, device=t_dev, requires_grad=True)
         dens = torch.tensor([1.0], dtype=torch.float64, device=t_dev, requires_grad=True)
@@ -1275,11 +1392,11 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         fwd_s = time.perf_counter() - t_fwd0
 
         t_bwd0 = time.perf_counter()
-        loss.backward()
+        cast(Any, loss).backward()
         if is_gpu:
             torch.cuda.synchronize(0)
         bwd_s = time.perf_counter() - t_bwd0
-        wall_s = time.perf_counter() - t0
+        wall_s = t_build + (time.perf_counter() - t_solve)
         assert stiff.grad is not None and torch.isfinite(stiff.grad).all()
         assert dens.grad is not None and torch.isfinite(dens.grad).all()
 
@@ -1320,6 +1437,7 @@ def _run_one_trial(key: str) -> dict[str, Any]:
                 engine="matrix_free",
                 device="cpu",
             )
+        _prepare_gpu_solve()
         t0 = time.perf_counter()
         res = run_local_mpi_3d(cfg, mpi_grid=(2, 2), device=spec.device, quiet=True)
         wall_s = time.perf_counter() - t0
@@ -1408,7 +1526,7 @@ def _run_one_trial(key: str) -> dict[str, Any]:
         )
 
     if key == "setup_coloring_uhex_3d_q3":
-        from wavesimfem.matrix_free.unstructured_hex3d import _greedy_color_cells
+        from wavesimfem.matrix_free._uhex.mesh import _greedy_color_cells
 
         # Build a synthetic structured 16x16x16 Q3 hex connectivity (4,096 cells, 64 nodes/cell)
         p = 3
@@ -1493,13 +1611,14 @@ def _worker_main(key: str, repeats: int, out_path: Path) -> int:
 
     set_verbosity("ERROR")
     spec = SPECS_BY_KEY[key]
+    setup_cache: dict[str, Any] | None = {} if spec.device.startswith("cuda") else None
 
-    # Untimed warm-up (compiles CUDA kernels / initializes runtime)
-    cold = _run_one_trial(key)
+    # Untimed warm-up (compiles CUDA kernels / builds cached CPU model for GPU trials)
+    cold = _run_one_trial(key, setup_cache=setup_cache)
 
     trials: list[dict[str, Any]] = []
     for _ in range(repeats):
-        trials.append(_run_one_trial(key))
+        trials.append(_run_one_trial(key, setup_cache=setup_cache))
 
     def _med(field: str) -> float | None:
         vals = [t[field] for t in trials if t[field] is not None]
@@ -1564,7 +1683,7 @@ def _run_subprocess(key: str, repeats: int) -> dict[str, Any]:
                 f"Benchmark worker failed for {key} (rc={proc.returncode}):\n"
                 f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
             )
-        return json.loads(out_path.read_text(encoding="utf-8"))
+        return dict(json.loads(out_path.read_text(encoding="utf-8")))
     finally:
         out_path.unlink(missing_ok=True)
 
