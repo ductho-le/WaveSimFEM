@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible performance and memory baseline suite for WaveSimFEM (WS0 / Gates G8 & G9).
 
-Measures the median of 3 warm runs (after 1 untimed warm-up) in an isolated
+Measures the median of 5 warm runs (after 1 untimed warm-up) in an isolated
 subprocess per benchmark case, recording:
 
 - ``ms_per_step`` (time-integration loop milliseconds per step; ``null`` for pure setup benchmarks)
@@ -43,7 +43,7 @@ import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "benchmarks" / "baseline.json"
-DEFAULT_REPEATS = 3
+DEFAULT_REPEATS = 5
 
 
 @dataclass(frozen=True)
