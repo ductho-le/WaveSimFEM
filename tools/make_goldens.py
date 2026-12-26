@@ -6,7 +6,7 @@ Runs every shipped ``configs/*.yaml`` (with deterministic CPU speed overrides) p
 in fresh isolated subprocesses to verify cross-process bit-identity:
 
 - Bit-identical cases are recorded with ``determinism: "bit_identical"`` and asserted
-  with ``np.array_equal`` in ``tests/test_golden.py``.
+  with ``np.array_equal`` in ``tests/verification/test_golden.py``.
 - Any unstructured Gmsh case exhibiting cross-process mesh jitter freezes its ``.msh``
   file under ``tests/golden/meshes/`` and re-verifies bit-identity from the frozen mesh.
 - Any case that still shows sub-``1e-12`` floating-point drift is recorded with

@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   validate:
-    name: Validate release metadata & Gate G15 evidence
+    name: Validate release metadata & tool pins
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

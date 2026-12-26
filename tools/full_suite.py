@@ -20,7 +20,7 @@ Usage::
     # With optional-dependency environments:
     python tools/full_suite.py \\
         --extra-env pyamg="conda run -n pyamg pytest -p no:cacheprovider -k amg" \\
-        --extra-env oldest_torch="conda run -n ws_oldest pytest -p no:cacheprovider tests/gradients"
+        --extra-env oldest_torch="conda run -n ws_oldest pytest -p no:cacheprovider tests/verification/gradients"
 
     # Fast self-test (no heavy GPU suite):
     python tools/full_suite.py --quick-selftest --out /tmp/full_suite_selftest.json

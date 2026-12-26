@@ -40,7 +40,7 @@ jobs:
         run: ruff format --check --diff src tests tools
       - name: Verify synchronized tool version pins
         run: python tools/check_release.py --check-pins
-      - name: Mypy static type check (Gate G7)
+      - name: Mypy static type check
         run: mypy src/wavesimfem
 
   core:
@@ -71,7 +71,7 @@ jobs:
           sudo apt-get install -y libglu1-mesa
           python -m pip install -e ".[dev,gmsh]"
         timeout-minutes: 5
-      - name: Install minimal core + dev dependencies (Gate G12)
+      - name: Install minimal core + dev dependencies
         if: runner.os != 'Linux'
         run: python -m pip install -e ".[dev]"
         timeout-minutes: 5
@@ -115,7 +115,7 @@ jobs:
           python -m pip install -e ".[dev,mpi]"
         timeout-minutes: 5
       - name: Run 2-rank real MPI parity + clean-abort smoke test
-        run: mpiexec --oversubscribe -n 2 python tests/mpi_smoke/test_real_mpi_smoke.py
+        run: mpiexec --oversubscribe -n 2 python tests/solvers/test_mpi_smoke.py
 
   build:
     name: Build & smoke (${{ matrix.os }})
@@ -206,7 +206,7 @@ jobs:
       - name: Install package with dev and gmsh extras
         run: python -m pip install -e ".[dev,gmsh]"
         timeout-minutes: 5
-      - name: Run full CPU suite and emit Gate G15 report
+      - name: Run full CPU test suite
         run: >-
           python tools/full_suite.py
           --pytest-args "-m 'not gpu'"
