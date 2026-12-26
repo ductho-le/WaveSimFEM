@@ -129,7 +129,7 @@ def robust_limit(values: np.ndarray) -> float:
     return max(float(np.percentile(np.abs(values), 99)), 0.05 * peak) if peak else 1.0
 
 
-def rc_style(usetex: bool = False) -> dict[str, object]:
+def rc_style(usetex: bool = False) -> dict[Any, Any]:
     """Return scoped Matplotlib rcParams for external LaTeX or built-in serif mode."""
     return {
         **BASE_RC,

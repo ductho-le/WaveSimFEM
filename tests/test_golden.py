@@ -13,11 +13,13 @@ import hashlib
 import importlib.util
 import json
 import math
+import platform
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
+import scipy
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GOLDEN_DIR = REPO_ROOT / "tests" / "golden"
@@ -192,9 +194,20 @@ def test_golden_manifest_integrity() -> None:
             assert _sha256_file(mesh_path) == entry["frozen_mesh_sha256"]
 
 
+def _is_reference_platform(manifest: dict[str, Any]) -> bool:
+    """True only on the exact OS/Python/NumPy/SciPy environment that froze the golden archives."""
+    return (
+        platform.platform() == manifest.get("platform")
+        and platform.python_version() == manifest.get("python")
+        and np.__version__ == manifest.get("numpy")
+        and scipy.__version__ == manifest.get("scipy")
+    )
+
+
 @pytest.mark.parametrize("entry", _build_params())
 def test_golden_regression(entry: dict[str, Any]) -> None:
-    """Re-run one CPU FP64 golden case and verify exact (or documented rtol) agreement."""
+    """Re-run one CPU FP64 golden case and verify exact (or cross-platform <=1e-12) agreement."""
+    manifest = _load_manifest()
     npz_path = GOLDEN_DIR / entry["npz_file"]
     with np.load(npz_path, allow_pickle=False) as z:
         expected = {k: z[k] for k in z.files if k != "resolved_config_yaml"}
@@ -217,16 +230,21 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
 
     det = entry["determinism"]
     assert det in ("bit_identical", "rtol"), f"{entry['id']}: invalid determinism mode {det!r}"
-    if det == "bit_identical":
+    if det == "bit_identical" and _is_reference_platform(manifest):
         for k in sorted(expected):
             assert np.array_equal(got[k], expected[k]), (
                 f"{entry['id']}: '{k}' is not bit-identical to golden archive "
                 f"(max abs diff={float(np.max(np.abs(got[k] - expected[k]))):.3e})"
             )
     else:
-        rtol = float(entry["rtol"])
-        assert 0.0 < rtol <= 1e-12, f"{entry['id']}: invalid rtol={rtol}"
-        assert entry.get("tolerance_reason"), f"{entry['id']}: missing tolerance_reason"
+        if det == "rtol":
+            rtol = float(entry["rtol"])
+            assert 0.0 < rtol <= 1e-12, f"{entry['id']}: invalid rtol={rtol}"
+            assert entry.get("tolerance_reason"), f"{entry['id']}: missing tolerance_reason"
+        else:
+            # Cross-OS / cross-BLAS / cross-libm FP64 builds can differ by a few ULPs
+            # (1e-16..1e-14); enforce exact integer metadata and Gate G1 <= 1e-12 rel L-inf.
+            rtol = 1e-12
         for k in ("n_steps", "n_samples_raw", "decimate_indices"):
             assert np.array_equal(got[k], expected[k]), (
                 f"{entry['id']}: integer field '{k}' differs"

@@ -36,6 +36,8 @@ _CUDA_DLL_DIR_HANDLES: list[Any] = []
 
 
 def _get_win32_path() -> str:
+    if sys.platform != "win32":
+        return ""
     k32 = ctypes.windll.kernel32
     n = int(k32.GetEnvironmentVariableW("PATH", None, 0))
     if n <= 0:
