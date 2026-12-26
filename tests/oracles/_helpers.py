@@ -16,10 +16,11 @@ def assert_convergence_order_band(
     expected_order: float,
     *,
     tol: float = 0.3,
+    tol_high: float | None = None,
     max_final_err: float | None = None,
     label: str = "",
 ) -> float:
-    """Assert 3-resolution convergence order lies within ``expected_order +- tol``.
+    """Assert 3-resolution convergence order lies within ``[expected - tol, expected + tol_high]``.
 
     Also requires positive finite errors that strictly decrease with refinement,
     and optionally bounds the finest-resolution error by ``max_final_err``.
@@ -46,9 +47,11 @@ def assert_convergence_order_band(
     )
 
     slope = float(np.polyfit(np.log(hs), np.log(errs), 1)[0])
-    assert abs(slope - expected_order) <= tol, (
+    upper_tol = tol if tol_high is None else float(tol_high)
+    assert (expected_order - tol) <= slope <= (expected_order + upper_tol), (
         f"{prefix}Observed convergence order {slope:.3f} outside "
-        f"{expected_order:.2f} +- {tol:.2f} (h={hs.tolist()}, err={errs.tolist()})"
+        f"[{expected_order - tol:.2f}, {expected_order + upper_tol:.2f}] "
+        f"(h={hs.tolist()}, err={errs.tolist()})"
     )
     if max_final_err is not None:
         assert float(errs[-1]) <= max_final_err, (

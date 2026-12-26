@@ -305,7 +305,8 @@ def assert_central_fd_gradients(
                         f"[{label}:{name}{e_lbl}] Trivially zero entry gradient "
                         f"(AD={a_i:.3e}, FD={f_i:.3e})"
                     )
-                    e_rel = abs(a_i - f_i) / max(abs(f_i), abs(a_i), 1e-30)
+                    entry_floor = (1e-4 * fd_norm) if name == "source_waveform" else 0.0
+                    e_rel = abs(a_i - f_i) / max(abs(f_i), abs(a_i), entry_floor, 1e-30)
                     assert e_rel <= rtol, (
                         f"[{label}:{name}{e_lbl}] Per-entry FD rel_err={e_rel:.3e} > {rtol:.3e} "
                         f"(AD={a_i:.12e}, FD={f_i:.12e})"

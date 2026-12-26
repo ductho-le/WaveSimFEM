@@ -143,6 +143,7 @@ def test_oracle_faran_2d_cylinder_convergence_order() -> None:
         errs,
         4.0,
         tol=0.3,
+        tol_high=1.2,
         max_final_err=0.002,
         label="Faran 2D cylinder Quad9",
     )

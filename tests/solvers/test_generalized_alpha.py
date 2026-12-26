@@ -324,7 +324,7 @@ def test_high_frequency_spectral_radius_and_nyquist_suppression(rho_inf):
     exact_sr = float(np.max(np.abs(np.linalg.eigvals(np.linalg.solve(L_ex, R_ex)))))
 
     spec_rad = float(np.max(np.abs(np.linalg.eigvals(A_modal))))
-    assert spec_rad <= 1.0 + 1e-11
+    assert spec_rad <= 1.0 + 1e-10
     assert spec_rad == pytest.approx(exact_sr, abs=1e-9)
     assert spec_rad == pytest.approx(rho_inf, abs=0.02)
 

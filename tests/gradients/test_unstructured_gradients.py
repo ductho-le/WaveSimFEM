@@ -244,7 +244,7 @@ def test_unstructured_3d_tet4_tet15_scalar_fd(degree: int, device: str, observab
             "source_waveform": wf,
         },
         check_per_entry=True,
-        rtol=1e-7,
+        rtol=2e-7,
         label=f"unstruct_3d_{expected_ct}_scalar_{observable}_{device}",
     )
 

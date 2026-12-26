@@ -3314,6 +3314,14 @@ def main(argv: list[str] | None = None) -> int:
 
     import wavesimfem
 
+    gmsh_ver: str | None = None
+    try:
+        import gmsh
+
+        gmsh_ver = str(getattr(gmsh, "__version__", getattr(gmsh, "GMSH_API_VERSION", ""))) or None
+    except ImportError:
+        gmsh_ver = None
+
     manifest = {
         "schema_version": 1,
         "baseline_version": getattr(wavesimfem, "__version__", "1.5.0"),
@@ -3321,6 +3329,7 @@ def main(argv: list[str] | None = None) -> int:
         "python": platform.python_version(),
         "numpy": np.__version__,
         "scipy": scipy.__version__,
+        "gmsh": gmsh_ver,
         "n_cases": len(merged),
         "total_data_bytes": sum(e["npz_bytes"] for e in merged),
         "cases": merged,

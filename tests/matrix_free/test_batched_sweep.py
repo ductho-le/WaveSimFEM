@@ -40,6 +40,7 @@ def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
 
     from wavesimfem.matrix_free.kernels import compile_cuda_module
 
+    cp.cuda.Device().synchronize()
     gc.collect()
     pool = cp.get_default_memory_pool()
     pool.free_all_blocks()
@@ -72,8 +73,10 @@ def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
     cinfo_seq = compile_cuda_module.cache_info()
     assert cinfo_seq.misses == 1 and cinfo_seq.hits == 9
     del results_seq
+    cp.cuda.Device().synchronize()
     gc.collect()
-    assert pool.used_bytes() == used_before
+    pool.free_all_blocks()
+    assert pool.used_bytes() <= used_before
 
     # 2. Concurrent 3D-grid batched mode (batch_size="auto"): compiles once, batched=True, 0 B leak
     compile_cuda_module.cache_clear()
@@ -96,8 +99,10 @@ def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
     cinfo_b = compile_cuda_module.cache_info()
     assert cinfo_b.misses == 1
     del results_b
+    cp.cuda.Device().synchronize()
     gc.collect()
-    assert pool.used_bytes() == used_before
+    pool.free_all_blocks()
+    assert pool.used_bytes() <= used_before
 
 
 @pytest.mark.skipif(

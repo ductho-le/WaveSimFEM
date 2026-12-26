@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
@@ -762,6 +763,7 @@ def test_3d_mpi_ucx_tls_local_rank_zero_dof_subcycling_and_vtk_warn(
     cfg_sl["output"]["vtk_mode"] = "slices"
     r_sl = parse_and_resolve_config(custom_cfg=cfg_sl)
     bundle_sl = build_local_submodel_3d(r_sl, CartesianDecomp3D.build(0, 1, 2, 2, 1), comm0)
+    monkeypatch.setattr(logging.getLogger("wavesimfem"), "propagate", True)
     with caplog.at_level("WARNING", logger="wavesimfem"):
         ParallelStructuredVTKWriter(tmp_path / "vtk_warn", bundle_sl, comm0)
     assert any("vtk_mode='slices'" in rec.message for rec in caplog.records)
@@ -806,7 +808,7 @@ def test_3d_mpi_ucx_tls_local_rank_zero_dof_subcycling_and_vtk_warn(
 
 
 def test_config_cli_and_solver_routing_regressions(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     """[P0-06], [P0-07], [P0-17], [P0-18], [P1-05], [P1-07], [P1-09], [P1-10], [P1-11], [P2-01]."""
     from wavesimfem.cli import main as cli_main
@@ -1004,6 +1006,7 @@ def test_config_cli_and_solver_routing_regressions(
     c12 = load_config(repo_root / "configs" / "12_plate_3d_cfrp_anisotropic.yaml")
     c12["solid_boundaries"] = {"back": "roller_z"}
     caplog.clear()
+    monkeypatch.setattr(logging.getLogger("wavesimfem"), "propagate", True)
     with caplog.at_level("WARNING", logger="wavesimfem"):
         parse_and_resolve_config(custom_cfg=c12)
     assert any("z-mirror symmetry" in rec.message for rec in caplog.records)
