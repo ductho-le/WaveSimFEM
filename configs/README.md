@@ -8,32 +8,32 @@ The bundled examples cover all supported layered structure modes, irregular doma
 
 | Configuration | Model and application | Excitation | Sizing upper frequency |
 | :-- | :-- | :-- | :-- |
-| [`template.yaml`](template.yaml) | Complete parameter reference for a 1 mm free aluminium plate | Ricker, 500 kHz | 1 MHz |
-| [`01_plate_aluminum_lamb.yaml`](01_plate_aluminum_lamb.yaml) | 3 mm aluminium plate for Lamb-wave inspection | Ricker, 1 MHz | 2 MHz |
+| [`template.yaml`](template.yaml) | Complete parameter reference for a 1 mm free aluminum plate | Ricker, 500 kHz | 1 MHz |
+| [`01_plate_aluminum_lamb.yaml`](01_plate_aluminum_lamb.yaml) | 3 mm aluminum plate for Lamb-wave inspection | Ricker, 1 MHz | 2 MHz |
 | [`02_plate_cfrp.yaml`](02_plate_cfrp.yaml) | 1 mm eight-ply T300/914 CFRP cross-ply laminate `[0/90/0/90]_s` | Ricker, 1 MHz | 2 MHz |
 | [`03_halfspace_steel_rayleigh.yaml`](03_halfspace_steel_rayleigh.yaml) | Truncated steel halfspace for Rayleigh surface waves | Ricker, 1 MHz | 2 MHz |
 | [`04_plate_on_halfspace_soil_bedrock.yaml`](04_plate_on_halfspace_soil_bedrock.yaml) | 10 m soil layer over bedrock for seismic surface waves | Ricker, 15 Hz | 30 Hz |
 | [`05_layers_bone_qus.yaml`](05_layers_bone_qus.yaml) | Marrow, cortical bone, and soft tissue for axial-transmission ultrasound | Ricker, 500 kHz | 1 MHz |
-| [`06_plate_in_halfspaces_immersed_water.yaml`](06_plate_in_halfspaces_immersed_water.yaml) | 1.5 mm aluminium plate immersed between water halfspaces | Ricker, 1 MHz | 2 MHz |
+| [`06_plate_in_halfspaces_immersed_water.yaml`](06_plate_in_halfspaces_immersed_water.yaml) | 1.5 mm aluminum plate immersed between water halfspaces | Ricker, 1 MHz | 2 MHz |
 | [`07_fluid_acoustic.yaml`](07_fluid_acoustic.yaml) | Pure water channel with scalar pressure and outgoing radiation | Ricker, 1 MHz | 2 MHz |
-| [`08_fluid_solid_acoustic.yaml`](08_fluid_solid_acoustic.yaml) | Aluminium on a water halfspace with an 801-receiver pressure array | Ricker, 1 MHz | 2 MHz |
-| [`10_cylinder_faran_scattering.yaml`](10_cylinder_faran_scattering.yaml) | 2D curved Q2 aluminium cylinder in water with radial sponge; requires `gmsh` | Ricker, 250 kHz | Set by explicit mesh sizes |
-| [`11_plate_3d_aluminum_lamb_sh.yaml`](11_plate_3d_aluminum_lamb_sh.yaml) | 3D 2 mm aluminium plate with simultaneous Lamb and SH0 waves on Q3 GLL | Ricker, 500 kHz | 1 MHz |
+| [`08_fluid_solid_acoustic.yaml`](08_fluid_solid_acoustic.yaml) | Aluminum on a water halfspace with an 801-receiver pressure array | Ricker, 1 MHz | 2 MHz |
+| [`10_cylinder_faran_scattering.yaml`](10_cylinder_faran_scattering.yaml) | 2D curved Q2 aluminum cylinder in water with radial sponge; requires `gmsh` | Ricker, 250 kHz | Set by explicit mesh sizes |
+| [`11_plate_3d_aluminum_lamb_sh.yaml`](11_plate_3d_aluminum_lamb_sh.yaml) | 3D 2 mm aluminum plate with simultaneous Lamb and SH0 waves on Q3 GLL | Ricker, 500 kHz | 1 MHz |
 | [`12_plate_3d_cfrp_anisotropic.yaml`](12_plate_3d_cfrp_anisotropic.yaml) | 3D eight-ply `[0/45/-45/90]_s` Bond-rotated CFRP laminate with 2D planar array | Ricker, 400 kHz | 800 kHz |
-| [`13_immersed_plate_3d_water.yaml`](13_immersed_plate_3d_water.yaml) | 3D immersed aluminium plate in water with six-face radiation and 3D sponges | Ricker, 500 kHz | 1 MHz |
-| [`14_sphere_3d_faran_scattering.yaml`](14_sphere_3d_faran_scattering.yaml) | 3D curved Tet15-CJT aluminium sphere in water with Fibonacci array; requires `gmsh` | Ricker, 200 kHz | Set by explicit mesh sizes |
+| [`13_immersed_plate_3d_water.yaml`](13_immersed_plate_3d_water.yaml) | 3D immersed aluminum plate in water with six-face radiation and 3D sponges | Ricker, 500 kHz | 1 MHz |
+| [`14_sphere_3d_faran_scattering.yaml`](14_sphere_3d_faran_scattering.yaml) | 3D curved Tet15-CJT aluminum sphere in water with Fibonacci array; requires `gmsh` | Ricker, 200 kHz | Set by explicit mesh sizes |
 | [`15_plate_3d_penny_crack.yaml`](15_plate_3d_penny_crack.yaml) | 3D plate with embedded zero-thickness penny crack and `LTS-RK4`; requires `gmsh` | Ricker, 400 kHz | Set by explicit mesh sizes |
 
 ### Irregular-domain workflow
 
-The layered benchmark suite uses structured grids, while Examples 10, 14, and 15 use standalone unstructured meshes generated with Gmsh. Install the optional meshing dependency with `python -m pip install "wavesimfem[gmsh]"`, or install `python -m pip install -e ".[cuda,gmsh,torch,dev]"` for a full GPU development environment. Custom models set `structure.mode: custom_mesh` and select `mesh.source`. Choose `parametric_defect` for built-in shapes, `msh` for a conforming tagged Gmsh mesh, or `cad` for a STEP, IGES, or BREP file. Run `wavesim --inspect-mesh FILE` first to list Physical Groups or CAD entity tags. In CAD configurations, `mesh.region_surfaces` and `mesh.boundary_curves` map 2D entity tags, while `mesh.region_volumes` and `mesh.boundary_surfaces` map 3D entity tags; by contrast, `physical_tag` always refers to a Gmsh Physical Group identifier.
+The layered benchmark suite uses structured grids, while Examples 10, 14, and 15 use standalone unstructured meshes generated with Gmsh. Install the meshing extra with `python -m pip install "wavesimfem[gmsh]"`, or install `python -m pip install "wavesimfem[cuda,gmsh]"` to enable NVIDIA GPU acceleration as well. Custom models set `structure.mode: custom_mesh` and select `mesh.source`. Choose `parametric_defect` for built-in shapes, `msh` for a conforming tagged Gmsh mesh, or `cad` for a STEP, IGES, or BREP file. Run `wavesim --inspect-mesh FILE` first to list Physical Groups or CAD entity tags. In CAD configurations, `mesh.region_surfaces` and `mesh.boundary_curves` map 2D entity tags, while `mesh.region_volumes` and `mesh.boundary_surfaces` map 3D entity tags; by contrast, `physical_tag` always refers to a Gmsh Physical Group identifier.
 
 ```sh
 wavesim -c configs/10_cylinder_faran_scattering.yaml --device cpu --write-vtk
 wavesim -c configs/14_sphere_3d_faran_scattering.yaml --device cuda --write-vtk
 ```
 
-Unstructured explicit runs use CPU or CuPy CSR RK4 with fused sparse CUDA Graphs, optional Proposition 2 `rkl2_split` for stiff damping, and optional two-level `LTS-RK4` subcycling via `solver.subcycling` when using `rk4`. In 3D, curved unstructured hexahedral meshes from degree 1 to degree 4 also run on the curved matrix-free Gauss-Lobatto-Legendre (GLL) engine on CPU and CUDA Graphs. Unstructured implicit runs support linear and quadratic elements using Newmark-beta or Chung-Hulbert Generalized-α. Two-dimensional implicit solves use direct factorizations, while 3D implicit solves adapt automatically among direct LU, PCG, Schur MINRES, SPILU-GMRES, and optional AMG on CPU or GPU. Avoid row-sum mass lumping on `Tri6` or `Tet10`; instead, set `lumping: cjt` with `degree: 2` to form bubble-enriched `Tri7` or `Tet15` elements with strictly positive third-order diagonal mass lumping.
+Unstructured explicit runs use CPU or CuPy sparse RK4 with CUDA Graphs. They also support split damped `rkl2_split` integration for strongly damped materials and two-level `LTS-RK4` subcycling via `solver.subcycling` when using `rk4`. In 3D, curved unstructured hexahedral meshes from degree 1 to degree 4 also run on the curved matrix-free Gauss-Lobatto-Legendre (GLL) engine on CPU and CUDA Graphs. Unstructured implicit runs support linear and quadratic elements using Newmark-beta or Chung-Hulbert Generalized-α. Two-dimensional implicit solves use direct factorizations, while 3D implicit solves choose automatically between direct LU and preconditioned iterative solvers on CPU or GPU. Avoid row-sum mass lumping on `Tri6` or `Tet10`; instead, set `lumping: cjt` with `degree: 2` to form bubble-enriched `Tri7` or `Tet15` elements with strictly positive diagonal mass lumping.
 
 Place receivers with `sensors.points` or `sensors.layout` and inspect the saved `.npz` histories in Python. Supported custom layouts are `line`, `circle`, and `arc` in both dimensions, plus `grid` and `sphere` in 3D. Layered 1D dispersion and Lamb-mode plots are skipped for irregular meshes, and wavefield snapshots use `.vtu` and `.pvd` files rather than `.vtr`. Examples 10 and 14 produce transient scattered-plus-incident histories without automatically subtracting a background run; analytical cylinder and sphere Faran helpers live in `wavesimfem.scattering` as separate analysis calls. See the root [README](../README.md#irregular-domains-cad-and-cracks) for a full cracked-plate example and CAD tagging rules.
 
@@ -89,7 +89,7 @@ Every YAML configuration organizes parameters into clear top-level sections. All
 
 ## Physical model
 
-The first nine examples (`01`–`08`, `10`) model linear 2D plane-strain elasticity coupled with inviscid scalar-pressure acoustics. The five 3D examples (`11`–`15`) model full linear 3D elasticity coupled with 3D acoustics. Layered stacks are always ordered from bottom to top. Solid-solid interfaces enforce continuous displacement, and solid-fluid interfaces transfer normal traction and normal acceleration while allowing free tangential slip. Solid excitations apply distributed traction or body forces, and fluid excitations apply prescribed pressure, normal acceleration, or volume injection without modeling transducer electronics.
+Examples `01` through `08` and Example `10` model linear 2D plane-strain elasticity coupled with inviscid scalar-pressure acoustics. Examples `11` through `15` extend the same model to full 3D linear elasticity and 3D acoustics. Layered stacks are always ordered from bottom to top. Solid-solid interfaces enforce continuous displacement, and solid-fluid interfaces transfer normal traction and normal acceleration while allowing free tangential slip. Solid excitations apply distributed traction or body forces, and fluid excitations apply prescribed pressure, normal acceleration, or volume injection without modeling transducer electronics.
 
 ### Geometry and absorbing regions
 
@@ -158,7 +158,7 @@ wavesim -c configs/01_plate_aluminum_lamb.yaml \
     --postprocess results_01_plate_aluminum_lamb/sensor_data.npz
 ```
 
-### Spatial discretisation
+### Spatial discretization
 
 Structured 2D examples default to quadratic `Q2` elements, whereas the structured 3D examples use cubic `Q3` collocated GLL spectral elements for lower dispersion at fewer degrees of freedom. Structured layered grids support polynomial degrees 1 through 5 (`Q1`–`Q5`) via `mesh.degree` or `--degree`, and `mesh.quadrature` accepts `auto`, `exact`, or `gll`. Under `auto`, 2D `Q1` and `Q2` use exact Gauss-Legendre quadrature while 2D `Q3`–`Q5` and all 3D structured grids use collocated GLL quadrature. Element counts `nx`, `nz`, and `ny_per_region` always cover the full domain including sponges and halfspace truncations, listed bottom to top.
 
@@ -181,9 +181,9 @@ A practical starting resolution for `Q2` is six to ten elements per shortest ret
 
 ### Time integration
 
-Explicit examples use lumped-mass RK4 with a CFL factor of 0.7 to 0.8 applied to the assembled stiffness and damping stability certificate rather than a simple wave-speed ratio. Halve `CFL` or `dt` to verify temporal convergence. When stiff Kelvin-Voigt viscoelasticity or large `absorbing_boundaries.beta` damping restricts the RK4 step, switch to `solver.integrator: rkl2_split` or pass `--integrator rkl2_split`. This Proposition 2 splitting scheme brackets an undamped wave-RK4 core with RKL2 damping half-steps so the run advances at the undamped wave-speed limit. Note that `rkl2_split` cannot be combined with `solver.subcycling`.
+Explicit examples use lumped-mass RK4 with a CFL factor of 0.7 to 0.8 applied to the assembled stiffness and damping stability limit rather than a simple wave-speed ratio. Halve `CFL` or `dt` to verify temporal convergence. When strong Kelvin-Voigt viscoelasticity or large `absorbing_boundaries.beta` damping restricts the RK4 step, switch to `solver.integrator: rkl2_split` or pass `--integrator rkl2_split`. This split scheme brackets an undamped RK4 wave step with stabilized RKL2 damping half-steps so the run advances near the undamped wave-speed limit. Note that `rkl2_split` cannot be combined with `solver.subcycling`.
 
-Implicit integration uses consistent-mass Newmark-beta with average-acceleration defaults `beta: 0.25` and `gamma: 0.5`, or Chung-Hulbert Generalized-α when `solver.rho_inf` is set between 0 and 1 with `beta` and `gamma` left `null`. In 3D, implicit solves support polynomial degrees 1 and 2 and select automatically among direct, `PCG`, block-balanced `Schur MINRES`, `SPILU-GMRES`, and optional `AMG` solvers on CPU or GPU. Always compare 40 and 80 steps per period in implicit runs because unconditional stability does not guarantee phase accuracy.
+Implicit integration uses consistent-mass Newmark-beta with average-acceleration defaults `beta: 0.25` and `gamma: 0.5`, or Chung-Hulbert Generalized-α when `solver.rho_inf` is set between 0 and 1 with `beta` and `gamma` left `null`. In 3D, implicit solves support polynomial degrees 1 and 2 and choose automatically between direct factorizations and preconditioned Krylov solvers on CPU or GPU. Always compare 40 and 80 steps per period in implicit runs because unconditional stability does not guarantee phase accuracy.
 
 ### Frequency band and duration
 
@@ -211,7 +211,7 @@ wavesim --postprocess results_03_halfspace_steel_rayleigh/sensor_data.npz \
 
 ### Wave-characterisation reports
 
-Examples 01 through 08 enable `postprocess.structure_analysis: true`, writing two four-panel reports under `wave_physics/` tailored to the archived structure along with supporting CSV, JSON, and NPZ files. Examples 03 through 06 also enable `wave_characterisation` packet measurements, whereas Example 01 uses the dedicated Lamb-mode report and Example 02 uses dispersion reports. You can toggle `structure_analysis` and `wave_characterisation.enabled` independently, and in 3D waveguides `wave_characterisation` also supports `component: z` and geometric spreading compensation (`spreading_model`: `none`, `2d_body`, `3d_guided`, or `3d_body`).
+Examples 01 through 08 enable `postprocess.structure_analysis: true`, writing two four-panel reports under `wave_physics/` tailored to the archived structure along with supporting CSV, JSON, and NPZ files. Examples 03 through 06 also enable `wave_characterisation` packet measurements, whereas Example 01 uses the dedicated Lamb-mode report and Example 02 uses dispersion reports. You can toggle `structure_analysis` and `wave_characterisation.enabled` independently. In 3D waveguides, `wave_characterisation` also supports `component: z` and geometric spreading compensation through `spreading_model`, which accepts `none`, `2d_body`, `3d_guided`, or `3d_body`.
 
 ```yaml
 postprocess:
@@ -226,30 +226,28 @@ postprocess:
 | Configuration | Default characterisation frequency band |
 | :-- | :-- |
 | Template | 0.3–0.8 MHz |
-| 01 aluminium plate (disabled) | 0–2 MHz |
+| 01 aluminum plate (disabled) | 0–2 MHz |
 | 02 CFRP plate (disabled) | 0–2 MHz |
 | 03 steel halfspace | 0.5–1.5 MHz |
 | 04 soil over bedrock | 8–25 Hz |
 | 05 cortical bone | 0.3–0.8 MHz |
 | 06 immersed plate | 0.5–1.5 MHz |
 
-These starting frequency bands aid quick inspection rather than isolating a single guided mode automatically. Report filtering leaves the simulation archive and standard dispersion plots unchanged: setting the band to `null` skips filtering, a zero lower bound applies a low-pass filter, and a positive lower bound applies a band-pass filter strictly below the stored Nyquist frequency. The mean of each record is removed before filtering, and optional `time_window` gating runs after filtering. Re-run the report on an existing archive with `wavesim -c my_case.yaml --postprocess results_case/sensor_data.npz`.
+These starting frequency bands aid quick inspection rather than isolating a single guided mode automatically. Report filtering leaves the simulation archive and standard dispersion plots unchanged. Setting the band to `null` skips filtering, a zero lower bound applies a low-pass filter, and a positive lower bound applies a band-pass filter strictly below the stored Nyquist frequency. The mean of each record is removed before filtering, and optional `time_window` gating runs after filtering. Re-run the report on an existing archive with `wavesim -c my_case.yaml --postprocess results_case/sensor_data.npz`.
 
-The `characterisation/` folder stores four figure sets (`arrival_velocity`, `pulse_evolution`, `particle_motion`, and `time_frequency`), per-receiver measurements in `receivers.csv`, and fit summaries in `metrics.json`. Arrival times are interpolated from the Hilbert-envelope peak inside the gate, excluding weak, truncated, or split packets. Group velocity is fit by ordinary least squares when at least three valid receivers achieve R-squared of at least 0.9 across a span of at least two stored samples. Apparent attenuation fits log peak amplitude along the propagation direction and reflects interference and geometric spreading unless corrected, not pure material loss. Reports require at least 32 uniform time samples, at least three increasing receiver positions, and gates of at least 16 samples; failed fits are stored as JSON `null`, and full material inversion or confidence intervals belong in dedicated analysis scripts.
+The `characterisation/` folder stores four figure sets covering arrival velocity, pulse evolution, particle motion, and time-frequency behavior, along with per-receiver measurements in `receivers.csv` and fit summaries in `metrics.json`. Arrival times are interpolated from the Hilbert-envelope peak inside the gate, excluding weak, truncated, or split packets. Group velocity is fit by ordinary least squares when at least three valid receivers achieve R-squared of at least 0.9 across a span of at least two stored samples. Apparent attenuation fits log peak amplitude along the propagation direction and reflects interference and geometric spreading unless corrected, not pure material loss. Reports require at least 32 uniform time samples, at least three increasing receiver positions, and gates of at least 16 samples. Failed fits are stored as JSON `null`, and full material inversion or confidence intervals belong in dedicated analysis scripts.
 
 ## Resource planning
 
-Run `--dry-run` whenever you change geometry, frequency, mesh counts, or receiver settings. Preflight prints element spacing, estimated degrees of freedom, duration, step counts, history size, and memory based on a conservative element-level certificate, while the assembled operator sets the exact final step limit. Treat preflight memory as a planning guide rather than a strict ceiling because sparse fill-in, runtime buffers, and FFT arrays also consume RAM. Measure actual wall time and peak memory on your target hardware using the benchmark scripts:
+Run `--dry-run` whenever you change geometry, frequency, mesh counts, or receiver settings. Preflight estimates element spacing, degrees of freedom, duration, step counts, history size, and memory before mesh assembly. Treat preflight memory as a planning guide rather than a strict ceiling because sparse fill-in, runtime buffers, and FFT arrays also use RAM. Measure actual wall time and peak memory on your target hardware using the benchmark scripts below, always pointing them at a fresh output folder and separating initial compilation from warm timings.
 
 ```sh
 python tools/benchmark.py \
     -c configs/template.yaml --output results_template_benchmark
 
-# Tier 3 3D GPU kernel audit, leak check, and throughput gate
+# Measure 3D GPU throughput on your hardware
 python tools/benchmark_3d.py
 ```
-
-Always point benchmarks at a fresh output folder and separate cold JIT compilation from warm-cache timings.
 
 ## Verification workflow
 
@@ -266,4 +264,4 @@ python tools/compare_resolution.py \
 
 ## Compatibility
 
-Structured meshes require explicit `mesh.nx`, `mesh.ny_per_region`, and, in 3D, `mesh.nz`; legacy automatic-count keys (`elems_per_wavelength`, `min_elems_x`, and `min_elems_y`) are rejected. Explicit runs always require `solver.CFL` even when `solver.dt` is provided. Use canonical postprocessing limits with unit strings instead of legacy MHz or rad/mm keys. See [`template.yaml`](template.yaml) for supported compatibility aliases.
+Structured meshes require explicit `mesh.nx`, `mesh.ny_per_region`, and, in 3D, `mesh.nz`. Legacy automatic-count keys including `elems_per_wavelength`, `min_elems_x`, and `min_elems_y` are rejected. Explicit runs always require `solver.CFL` even when `solver.dt` is provided. Use canonical postprocessing limits with unit strings instead of legacy MHz or rad/mm keys, and see [`template.yaml`](template.yaml) for supported compatibility aliases.

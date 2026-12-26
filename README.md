@@ -14,7 +14,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg?style=plastic)](https://github.com/ductho-le/WaveSimFEM/blob/main/LICENSE)
 [![DOI](https://img.shields.io/badge/DOI-10.5281%2Fzenodo.24423592-008080.svg?style=plastic)](https://doi.org/10.5281/zenodo.24423592)
 
-[Install](#installation) · [First simulation](#your-first-simulation) · [Examples](#example-configurations) · [Irregular domains](#irregular-domains-cad-and-cracks) · [Results](#reading-and-visualizing-results) · [Maturity & support](#feature-maturity-and-platform-support) · [Troubleshooting](#troubleshooting)
+[Install](#installation) · [First simulation](#your-first-simulation) · [Examples](#example-configurations) · [Irregular domains](#irregular-domains-cad-and-cracks) · [Results](#reading-and-visualizing-results) · [Platform support](#platform-support-and-feature-status) · [Troubleshooting](#troubleshooting)
 
 </div>
 
@@ -92,7 +92,7 @@ cd WaveSimFEM
 <details>
 <summary><b>Optional: install directly from the source repository</b></summary>
 
-After cloning the repository, run `pip` from the repository root to install the local source tree. Use `python -m pip install .` for CPU-only layered simulations, `python -m pip install ".[gmsh]"` to add irregular meshing on CPU, or `python -m pip install ".[cuda,gmsh]"` to add both NVIDIA GPU acceleration and irregular meshing.
+After cloning the repository, run `pip` from the repository root to install the local source tree. Run `python -m pip install .` for CPU layered simulations, or add the `[gmsh]` extra for irregular meshing. Include both extras with `python -m pip install ".[cuda,gmsh]"` when you have an NVIDIA GPU.
 
 ```sh
 # CPU with CAD and irregular meshing
@@ -188,7 +188,7 @@ Irregular geometries require the optional `gmsh` extra. Set `structure.mode: cus
 | `msh` | Path in `mesh.file` to a conforming Gmsh mesh with named Physical Groups |
 | `cad` | Path in `mesh.file` to a STEP, IGES, or BREP model mapped via `region_surfaces` or `region_volumes` |
 
-Irregular 2D meshes support triangular elements `Tri3`, `Tri6`, and `Tri7`, as well as quadrilateral elements `Quad4` and `Quad9`, at polynomial degree 1 or 2. Irregular 3D meshes support tetrahedral elements `Tet4`, `Tet10`, and `Tet15`, and hexahedral elements `Hex8`, `Hex27`, `Hex64`, and `Hex125`. Hexahedral meshes in 3D accept degrees 1 through 4 and run on the curved matrix-free Gauss-Lobatto-Legendre (GLL) engine with exact VTK type 72 export. Setting `lumping: cjt` with `degree: 2` on triangles or tetrahedra adds interior bubble nodes to form curved `Tri7` or `Tet15` elements with strictly positive third-order diagonal mass lumping, exported as VTK cell type 34 (`Tri7`) and type 24 (`Tet15` 10-node curved quadratic trace). For custom meshes, `--dry-run` validates the configuration without running Gmsh, so exact degree-of-freedom counts and certified time steps are computed during mesh assembly.
+Irregular 2D meshes support linear and quadratic triangles (`Tri3`, `Tri6`, and `Tri7`) as well as quadrilaterals (`Quad4` and `Quad9`). Irregular 3D meshes support tetrahedral elements (`Tet4`, `Tet10`, and `Tet15`) and hexahedral elements (`Hex8`, `Hex27`, `Hex64`, and `Hex125`). Curved 3D hexahedra from degree 1 through 4 run on the matrix-free Gauss-Lobatto-Legendre (GLL) engine and export directly as high-order VTK cell type 72. Setting `lumping: cjt` with `degree: 2` adds interior bubble nodes to form curved `Tri7` or `Tet15` elements with strictly positive diagonal mass matrices. Those bubble-enriched meshes export as VTK cell type 34 in 2D and curved 10-node VTK cell type 24 in 3D. For custom meshes, `--dry-run` checks the YAML settings without invoking Gmsh, so exact degree-of-freedom counts and stable time steps are computed during mesh assembly.
 
 <details>
 <summary><b>Complete example: a plate with an internal crack</b></summary>
@@ -274,7 +274,7 @@ wavesim --inspect-mesh specimen.msh
 wavesim --inspect-mesh specimen.step
 ```
 
-For Gmsh `.msh` files, assign named Physical Groups to every material subdomain and every loaded or constrained boundary: 2D surfaces and 1D curves for 2D models, or 3D volumes and 2D surfaces for 3D models. Match each region's Physical Group name in `structure.regions[].name`, or specify its numeric `physical_tag` explicitly. For CAD files, map entity tags in the `mesh` section using `region_surfaces` and `boundary_curves` in 2D, or `region_volumes` and `boundary_surfaces` in 3D. The snippet below shows a 2D CAD mapping using placeholder entity tags that you should replace with values from `--inspect-mesh`.
+For Gmsh `.msh` files, assign named Physical Groups to every material subdomain and every loaded or constrained boundary. Two-dimensional models use surface groups for materials and curve groups for boundaries, while 3D models use volume groups for materials and surface groups for boundaries. Match each region's Physical Group name in `structure.regions[].name`, or specify its numeric `physical_tag` explicitly. For CAD files, map entity tags in the `mesh` section using `region_surfaces` and `boundary_curves` in 2D, or `region_volumes` and `boundary_surfaces` in 3D. The snippet below shows a 2D CAD mapping using placeholder entity tags that you should replace with values from `--inspect-mesh`.
 
 ```yaml
 mesh:
@@ -340,7 +340,7 @@ wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --degree 4 --step-b
 # Coupled fluid-solid GPU run in single precision with local time stepping
 wavesim -c configs/08_fluid_solid_acoustic.yaml --device cuda --precision single --step-bound certified --subcycling auto
 
-# Stiff viscoelastic damping with Proposition 2 RKL2-split time integration
+# Strongly damped viscoelastic media with split RKL2 time integration
 wavesim -c configs/05_layers_bone_qus.yaml --device cuda --integrator rkl2_split --step-bound certified
 
 # Matrix-free central-difference leapfrog
@@ -402,7 +402,7 @@ print(times.shape, coordinates.shape, waveforms.shape)
 
 ### ParaView animation
 
-To inspect full wavefields in [ParaView](https://www.paraview.org/), enable `output.write_vtk: true` in YAML or pass `--write-vtk` on the command line. After the run finishes, open `solid_wavefield.pvd` or `fluid_pressure.pvd` in ParaView, click **Apply**, select the displacement, velocity, or pressure field, and press **Play**. You can export a video from **File → Save Animation**. Adjust `output.target_snapshots` to control how many frames are written, and in 3D layered runs select `output.vtk_mode` (`slices`, `surface`, or `volume`) to keep snapshot disk usage manageable.
+To inspect full wavefields in [ParaView](https://www.paraview.org/), enable `output.write_vtk: true` in YAML or pass `--write-vtk` on the command line. After the run finishes, open `solid_wavefield.pvd` or `fluid_pressure.pvd` in ParaView and click **Apply**. Choose the displacement, velocity, or pressure field, press **Play** to view the wave motion, and export a video from **File → Save Animation** if needed. Adjust `output.target_snapshots` to control how many frames are saved. In 3D layered runs, set `output.vtk_mode` to `slices`, `surface`, or `volume` to keep snapshot file sizes manageable.
 
 ### Replot a layered run without solving again
 
@@ -414,7 +414,7 @@ wavesim --postprocess results_01_plate_aluminum_lamb/sensor_data.npz --f-max "2 
 
 ### Python API
 
-WaveSimFEM exposes a lazy top-level Python API so you can run simulations, sweep parameters, and generate plots directly from scripts or notebooks. The `run_simulation` entry point handles both layered and custom-mesh configurations, and `ws.run_batched_sweep` executes compatible 2D structured configurations concurrently on a single GPU. For distributed 3D runs from Python, `ws.solve_matrix_free_mpi_3d` accepts an `mpi4py` communicator directly.
+WaveSimFEM provides a top-level Python API so you can run simulations, sweep parameters, load saved archives, and generate plots directly from scripts or notebooks. The `run_simulation` entry point handles both layered and custom-mesh configurations, and `ws.read_archive` returns a typed record for both 2D and 3D `sensor_data.npz` files. You can also run compatible 2D structured parameter sweeps concurrently on one GPU with `ws.run_batched_sweep`, or launch distributed 3D runs from Python with `ws.solve_matrix_free_mpi_3d`.
 
 ```python
 import wavesimfem as ws
@@ -427,7 +427,7 @@ ws.plot_full_analysis(archive_path, output_dir=output_dir, usetex=False)
 
 ### Differentiable waveform inversion with PyTorch
 
-When the optional `torch` extra is installed with `pip install "wavesimfem[torch]"`, `ws.DifferentiableWaveSolver` computes exact checkpointed discrete-RK4 gradients through the forward solver. You can differentiate with respect to scalar, isotropic, or full 21-component Voigt solid stiffness, solid density, Kelvin-Voigt damping, fluid bulk modulus, fluid density, and source waveforms. CUDA runs exchange tensors with PyTorch via zero-copy DLPack, and every trial step checks Proposition 1 stability automatically. For structured 3D Q3–Q5 models, `backend="auto"` engages the zero-CSR matrix-free 3D GLL adjoint automatically, and `backend="matrix_free"` also works across Q1–Q5.
+When the optional `torch` extra is installed with `pip install "wavesimfem[torch]"`, `ws.DifferentiableWaveSolver` computes exact checkpointed gradients through the explicit RK4 solver. You can differentiate with respect to scalar, isotropic, or full 21-component Voigt solid stiffness, solid density, Kelvin-Voigt damping, fluid bulk modulus, fluid density, and source waveforms. CUDA runs share tensors with PyTorch without copying across host memory, and every trial step enforces explicit stability limits automatically. For structured 3D cubic through quintic grids, `backend="auto"` selects the low-memory matrix-free 3D adjoint automatically, and `backend="matrix_free"` works across all polynomial degrees from 1 through 5.
 
 ```python
 import torch
@@ -442,26 +442,18 @@ pred = solver(stiffness_scale=scale)
 pred.pow(2).mean().backward()
 ```
 
-## Feature maturity and platform support
+## Platform support and feature status
 
-WaveSimFEM targets Python 3.11+ across **Linux**, **Windows**, and **macOS** on CPU, and **Linux** and **Windows** with NVIDIA CUDA 12.x GPUs (`wavesimfem[cuda]`). On macOS, execution is CPU-only because Apple Metal and AMD GPUs are not supported. Multi-GPU / CUDA-aware MPI execution targets Linux HPC clusters with `mpi4py` and is validated on target hardware with `tools/hpc_validate.py` (see [`tools/hpc/README.md`](tools/hpc/README.md)). Run `wavesim --version --verbose` at any time to display the table below together with the optional backends detected in your environment.
+WaveSimFEM requires Python 3.11 or newer and runs on Linux, Windows, and macOS for CPU simulations. Single-GPU CUDA acceleration runs on Linux and Windows with NVIDIA CUDA 12.x drivers through the `wavesimfem[cuda]` extra, while macOS runs on CPU only because Apple Metal and AMD GPUs are not supported. Multi-GPU distributed runs target Linux clusters with `mpi4py` and CUDA-aware MPI, and sample Slurm batch scripts live in [tools/hpc/README.md](tools/hpc/README.md). Run `wavesim --version --verbose` at any time to print the current status table together with the optional packages installed in your environment.
 
-| Capability | Maturity |
+| Capability | Status |
 | :-- | :-- |
-| 2D/3D structured layered explicit (`Q1`–`Q5` matrix-free & CSR, CPU/CUDA) | **Stable** |
-| 2D/3D unstructured irregular/CAD (Gmsh, CSR & curved-hex `Q1`–`Q4` matrix-free) | **Stable** |
-| Implicit Newmark / Generalized-α (SuperLU, PCG/MINRES, SPILU, optional AMG) | **Stable** |
-| Differentiable inverse / adjoint wave solvers (2D CSR & 3D matrix-free) | **Stable** |
-| `LTS-RK4` subcycling & Strang `RKL2`-split damped explicit | **Stable** |
-| Multi-GPU 3D domain-decomposed MPI (`--mpi` / CUDA-aware MPI) | **Experimental (HPC)** |
-
-### Verified quality and performance highlights
-
-Metrics below were measured on Windows 10 x86_64 (Python 3.11.15, NVIDIA GeForce RTX 3060 Ti 8 GB) via `python tools/full_suite.py` and `python tools/roofline_3d.py`:
-
-- **Automated verification & coverage:** **3,308 / 3,312 tests passed** (4 expected platform/TeX skips, 0 failures, 0 xfails), **93.39% line coverage** (`32,101 / 34,374`) and **84.94% branch coverage** (`10,652 / 12,540`) across all 132 `src/wavesimfem/` modules, with **0 `mypy` errors** (`py.typed` PEP 561 package), 55 bit-identical CPU FP64 golden regression archives, and runnable documentation/notebook verification.
-- **Benchmark suite vs unmodified `v1.5.0`:** **34 / 34 benchmarks passed** (0 regressions, max delta `+4.90% <= 5.0%`), including **13.1× faster** 3D `Q4` CPU FP64 (`16.527 -> 1.264 ms/step`, `-92.35%`), **4.3× faster** 3D `Q2` CPU FP64 (`7.269 -> 1.689 ms/step`, `-76.77%`), **3.8× faster** curved 3D hex coloring (`0.0210 -> 0.0055 s`, `-73.64%`), **24.92% faster** 3D `Q3` CPU adjoint (`20.955 -> 15.733 ms/step`), and **19.12% faster** 2×2 MPI 3D GPU `Q3` (`73.562 -> 59.497 ms/step`).
-- **3D `Q1`–`Q5` CUDA roofline:** **0 B local register spills** across all 20 solid and fluid FP64/FP32 kernels, sustaining **51.7%–65.9%** of RTX 3060 Ti FP64 compute roof on Solid `Q1`–`Q5` (`130.9–166.7 GFLOP/s`) and **98%–100%** occupancy on FP32 (`366.6–1,156.4 GFLOP/s`).
+| 2D and 3D structured layered explicit solvers on CPU and CUDA | Stable |
+| 2D and 3D irregular meshes, CAD import, cracks, and curved 3D hexahedra | Stable |
+| Implicit Newmark and Generalized-α solvers on CPU and CUDA | Stable |
+| Differentiable inverse and adjoint wave solvers with PyTorch | Stable |
+| Local time stepping (`LTS-RK4`) and split damped explicit (`rkl2_split`) | Stable |
+| Multi-GPU 3D domain-decomposed MPI (`--mpi` and CUDA-aware MPI) | Experimental (HPC) |
 
 ## Troubleshooting
 
@@ -480,11 +472,7 @@ Use the table below to diagnose the most frequent setup, meshing, and plotting i
 
 ## Documentation and support
 
-Additional guides and validation kits live inside the repository:
-
-- **User guides & configuration:** [configuration guide](configs/README.md), [annotated YAML template](configs/template.yaml), and the [interactive quickstart notebook](notebooks/quickstart.ipynb).
-- **HPC validation:** [multi-GPU / MPI HPC validation kit](tools/hpc/README.md).
-- **Releases & community:** [Changelog](CHANGELOG.md), [contributing guide](.github/CONTRIBUTING.md), [security policy](.github/SECURITY.md), [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions), and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
+Additional user guides live directly in the repository. Read the [configuration guide](configs/README.md) and the [annotated YAML template](configs/template.yaml) for detailed material, boundary, and solver options, or step through the [interactive quickstart notebook](notebooks/quickstart.ipynb) in JupyterLab. Users running distributed 3D models on Slurm clusters can start from the batch scripts in [tools/hpc/README.md](tools/hpc/README.md). Release history is documented in the [Changelog](CHANGELOG.md), contributor instructions live in the [contributing guide](.github/CONTRIBUTING.md), security reports follow the [security policy](.github/SECURITY.md), and questions or bug reports are welcome in [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions) and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
 
 ## Citation and license
 

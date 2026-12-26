@@ -29,24 +29,26 @@ Conda users may run `conda create -n wavesim python=3.11 pip -y` and `conda acti
 
 ### Verify Installation
 
-Confirm that the command-line entry point works, a dry run validates cleanly, fast tests pass, and Ruff reports zero warnings before starting edits.
+Confirm that the command-line entry point works, a dry run validates cleanly, fast CI tests pass, and both Ruff and Mypy report zero warnings before starting edits.
 
 ```bash
 wavesim --version
 wavesim -c configs/01_plate_aluminum_lamb.yaml --dry-run
-python -m pytest -m "not slow"
+python -m pytest -m ci -q
 ruff check src tests tools
 ruff format --check src tests tools
+mypy src/wavesimfem
 ```
 
 ## Code Quality
 
-WaveSimFEM uses Ruff `0.16.9` for linting and formatting, enforced locally by pre-commit hooks and remotely in continuous integration. Once `pre-commit install` has run, every commit checks style, import sorting, bugbear and simplify rules, YAML and JSON syntax, LF line endings, and junk files.
+WaveSimFEM uses Ruff `0.16.9` for linting and formatting and Mypy `2.5.0` for static type checking, enforced locally by pre-commit hooks and remotely in continuous integration. Once `pre-commit install` has run, every commit checks Python style, import sorting, lint rules, type annotations, file syntax, LF line endings, and stray cache files.
 
 | Check | Purpose |
 | :-- | :-- |
 | `forbid-junk` | Blocks committing caches, build outputs, `.DS_Store`, or coverage files |
 | Ruff linter and formatter | Enforces PEP 8 style, import order, lint rules, and 100-character line width |
+| Mypy type checker | Enforces zero type errors across `src/wavesimfem/` |
 | File and syntax hygiene | Validates YAML, TOML, JSON, and Python AST syntax, LF endings, and file size caps |
 
 An optional manual `clean-junk` hook removes regenerable cache folders without touching tracked files, `results_*` directories, or `manuscript/`. Run all hooks across the tree before pushing, or invoke the manual cleanup hook when needed.
@@ -58,7 +60,7 @@ pre-commit run clean-junk --hook-stage manual
 
 ### Code Style Guidelines
 
-Follow PEP 8 with a 100-character line limit targeting Python 3.11 and newer, and include type annotations on all public functions and classes since `py.typed` is shipped with the package. Keep top-level exports in `src/wavesimfem/__init__.py` lazy so lightweight modules such as `config`, `units`, `sources`, `analysis`, `lamb`, and `characterisation` load quickly without importing GPU or heavy solver backends. Whenever Ruff is upgraded, keep the pinned version `ruff==0.16.9` synchronized across `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`.
+Follow PEP 8 with a 100-character line limit targeting Python 3.11 and newer, and keep type annotations clean on all public and internal modules since `py.typed` is shipped with the package. Keep top-level exports in `src/wavesimfem/__init__.py` lazy so lightweight utility and postprocessing modules load quickly without importing GPU or heavy solver backends. Whenever Ruff or Mypy is upgraded, keep the pinned versions synchronized across `pyproject.toml`, `.pre-commit-config.yaml`, and `.github/workflows/tests.yml`, and confirm with `python tools/check_release.py --check-pins`.
 
 ## Running Tests and Verification
 
@@ -96,7 +98,7 @@ rm -rf "$SMOKE_DIR"
 
 ### Continuous Integration
 
-Every push to `main`, pull request, weekly schedule, and release tag runs the pure-`pip` workflow in [`tests.yml`](workflows/tests.yml). That job checks Ruff lint and formatting, then runs the CPU pytest suite with coverage and Gmsh on Python 3.11 and 3.12. It also runs `--dry-run` on bundled examples, builds and verifies the wheel and source archive with `twine check --strict`, and executes `tools/smoke_installed.py` from an isolated directory outside the repository.
+Every push to `main`, pull request, and release tag runs the fast workflow in [`tests.yml`](workflows/tests.yml). The lint job checks Ruff formatting, lint rules, tool version pins, and Mypy on Linux. Core test jobs then run the curated `-m ci` suite across Linux, Windows, and macOS on Python 3.11 and 3.13, with Gmsh installed on Linux and minimal core installs on Windows and macOS. Separate jobs run a two-rank OpenMPI smoke test on Linux, verify `--dry-run` on all bundled examples, build and check the wheel and source archive with `twine check --strict`, and execute `tools/smoke_installed.py` outside the repository checkout. A manual `full-cpu` job is also available through workflow dispatch to run the full non-GPU test suite across all three operating systems.
 
 ## Pull Request Process
 
@@ -108,9 +110,9 @@ Any new example configuration added under [`configs/`](../configs/) should follo
 
 ## Releasing
 
-Releases are automated by [`.github/workflows/release.yml`](workflows/release.yml). Pushing a semantic version tag `vX.Y.Z` checks metadata, runs linting, and tests Python 3.11 and 3.12. After verifying isolated wheel and source-archive installs, the job publishes to PyPI via OIDC Trusted Publishing and creates a GitHub Release from `CHANGELOG.md`.
+Releases are automated by [`.github/workflows/release.yml`](workflows/release.yml). Pushing a semantic version tag `vX.Y.Z` validates release metadata and tool pins, then runs the full CI workflow across Linux, Windows, and macOS on Python 3.11 and 3.13 with isolated wheel and source-archive smoke checks. Once all checks pass, the workflow publishes to PyPI through OIDC Trusted Publishing and creates a GitHub Release from `CHANGELOG.md` with an attached CycloneDX software bill of materials.
 
-Before pushing a release tag, move finished entries from `## [Unreleased]` into a dated `## [X.Y.Z]` section in [`CHANGELOG.md`](../CHANGELOG.md). Update the version string in [`pyproject.toml`](../pyproject.toml) and [`CITATION.cff`](../CITATION.cff) along with `date-released`. Validate the release metadata locally with `tools/check_release.py`, then commit, tag, and push so GitHub Actions executes the full release pipeline.
+Before pushing a release tag, move finished entries from `## [Unreleased]` into a dated `## [X.Y.Z]` section in [`CHANGELOG.md`](../CHANGELOG.md). Update the version string in [`pyproject.toml`](../pyproject.toml) and [`CITATION.cff`](../CITATION.cff) along with `date-released`. Validate the release metadata locally with `tools/check_release.py --tag vX.Y.Z --check-pins`, then commit, tag, and push so GitHub Actions executes the full release pipeline.
 
 ```bash
 python tools/check_release.py --tag vX.Y.Z --notes-file /tmp/wavesimfem-notes.md
