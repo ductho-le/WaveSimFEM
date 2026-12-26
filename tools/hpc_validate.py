@@ -1041,11 +1041,12 @@ _MPI_ENV_PREFIXES = (
     "PMIX_",
     "PMI_",
     "OMPI_",
+    "OPAL_",
     "MV2_",
     "HYDRA_",
-    "SLURM_STEP_",
-    "SLURM_MPI_",
-    "SLURM_SRUN_",
+    "I_MPI_",
+    "MPIR_",
+    "SLURM_",
 )
 _MPI_ENV_EXACT = frozenset(
     {

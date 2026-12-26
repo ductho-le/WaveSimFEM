@@ -838,8 +838,8 @@ def _compile_uhex_3d_module(
     sfx = "f" if dtype_name == "float32" else ""
     d_vals = ", ".join(f"{float(v):.17e}{sfx}" for v in D_gll.ravel())
     w_vals = ", ".join(f"{float(v):.17e}{sfx}" for v in w_gll.ravel())
-    # Launch bounds prevent register spills across Q1-Q4 FP64 on SM 8.x
-    lb_op = f"__launch_bounds__({blk}, 2)" if dtype_name == "float64" else ""
+    # min_blks=1 prevents hard 128-reg spills across Q1-Q4 FP64 on SM 8.x & SM 9.0
+    lb_op = f"__launch_bounds__({blk}, 1)" if dtype_name == "float64" else ""
     src = (
         f"#define DEG {int(degree)}\n"
         f"#define P1 {p1}\n"

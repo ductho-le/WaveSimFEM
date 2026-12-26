@@ -449,7 +449,9 @@ def _compile_mf_adj_3d_module(
     w_entries = ", ".join(f"{float(v):.17e}{sfx}" for v in weights)
     d_rows = ["    {" + ", ".join(f"{float(v):.17e}{sfx}" for v in row) + "}" for row in d1]
     d_body = ",\n".join(d_rows)
-    lb = f"__launch_bounds__({blk}, 2)" if dtype_name == "float64" else ""
+    # min_blks=1 avoids hard 128-reg spills on Hopper SM 9.0 / CUDA 13.x while
+    # allowing 2 blocks/SM dynamically whenever the compiler fits within 128 regs.
+    lb = f"__launch_bounds__({blk}, 1)" if dtype_name == "float64" else ""
     src = (
         f"#define DEG {int(degree)}\n"
         f"#define P1 {p1}\n"

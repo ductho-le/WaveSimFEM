@@ -5,9 +5,9 @@ Architecture (verified live on RTX 3060 Ti CC 8.6)
 * **Pure 8-color deterministic node-per-thread batched-cell scatter:**
   ``KC_MAP_3D = {1: 32, 2: 8, 3: 4, 4: 2, 5: 1}`` giving ``256, 216, 256, 250, 216``
   threads/block with **3 shared-memory arrays** (``<= 6.00 KB`` FP64 / ``<= 3.00 KB`` FP32).
-* ``__launch_bounds__(BLOCK_SIZE, min_blks)`` on FP64 (``min_blks=3`` for Q4 and
-  256-thread ``cell_hetero`` Q1/Q3, ``4`` otherwise) achieves **0 B local spills**
-  across ``Q1-Q5`` for global-memory Voigt and heterogeneous isotropic operators.
+* ``__launch_bounds__(BLOCK_SIZE, min_blks)`` on FP64 (``min_blks=2`` for heavy
+  ``Q4-Q5`` variants and ``3`` otherwise) achieves **0 B local spills** across
+  ``Q1-Q5`` on Ampere (SM 8.6) and Hopper (SM 9.0, CUDA 13.x).
 * ``__constant__`` region Voigt tables capped at ``MAX_CONST_REGIONS = 64``
   (``21.5 KB`` FP64, safely inside CUDA's 64 KB constant limit) with automatic
   global-memory fallback when ``n_solid_regions > 64``.
@@ -97,9 +97,12 @@ def get_sem_gll_3d_cuda_source(
         raise ValueError(f"Unsupported CUDA dtype_name={dtype_name!r}")
     real = "float" if dtype_name == "float32" else "double"
     p1 = int(degree) + 1
-    # Verified on RTX 3060 Ti CC 8.6: min_blks=3 for Q4 (and 256-thread cell_hetero Q1/Q3) -> 0 B FP64 spills
+    # Verified on SM 8.6 (RTX 3060 Ti) & SM 9.0 (H100, CUDA 13.2): min_blks=3 (80-96 regs)
+    # and min_blks=2 for heavy Q4/Q5 variants guarantee 0 B FP64 spills across Q1-Q5.
     if dtype_name == "float64":
-        min_blks = 3 if (int(degree) == 4 or (cell_hetero and blk == 256)) else 4
+        min_blks = (
+            2 if (int(degree) >= 4 and (cell_hetero or not use_const_reg or has_s_dir)) else 3
+        )
         lb_op = f"__launch_bounds__({blk}, {min_blks})"
     else:
         lb_op = ""
