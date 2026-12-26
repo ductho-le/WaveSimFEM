@@ -1,4 +1,4 @@
-"""Generate or verify the frozen public API surface snapshot (`docs/api_surface.txt`).
+"""Generate or verify the frozen public API surface snapshot (`tests/fixtures/api_surface.txt`).
 
 Introspects ``wavesimfem.__all__``, ``wavesimfem.matrix_free.__all__``, and every
 public dataclass (exported or referenced by exported APIs), emitting deterministic
@@ -6,7 +6,7 @@ sorted text covering names, signatures, exception bases, public methods, and
 positional dataclass field order.
 
 Usage:
-    python tools/gen_api_surface.py            # write docs/api_surface.txt
+    python tools/gen_api_surface.py            # write tests/fixtures/api_surface.txt
     python tools/gen_api_surface.py --check    # exit non-zero on drift
 """
 
@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_OUTPUT = REPO_ROOT / "docs" / "api_surface.txt"
+DEFAULT_OUTPUT = REPO_ROOT / "tests" / "fixtures" / "api_surface.txt"
 
 # Nested / submodule public dataclasses used by exported functions & models whose
 # positional field order is part of the backward-compatibility contract (WS8.1/8.5).
@@ -179,12 +179,14 @@ def render_api_surface() -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Generate or verify docs/api_surface.txt.")
+    parser = argparse.ArgumentParser(
+        description="Generate or verify tests/fixtures/api_surface.txt."
+    )
     parser.add_argument(
         "--output",
         type=Path,
         default=DEFAULT_OUTPUT,
-        help="Path to the frozen API surface file (default: docs/api_surface.txt).",
+        help="Path to the frozen API surface file (default: tests/fixtures/api_surface.txt).",
     )
     parser.add_argument(
         "--check",

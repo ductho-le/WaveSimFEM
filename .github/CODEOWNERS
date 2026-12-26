@@ -7,10 +7,8 @@
 # Verification, goldens, compatibility fixtures, and release tooling
 /tests/ @ductho-le
 /tools/ @ductho-le
-/benchmarks/ @ductho-le
 
-# Public API contract, documentation, configs, and CI/CD
-/docs/ @ductho-le
+# Configs, packaging, and CI/CD
 /configs/ @ductho-le
 /.github/ @ductho-le
 /pyproject.toml @ductho-le

@@ -14,7 +14,7 @@ import wavesimfem
 import wavesimfem.matrix_free as mf
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-API_SURFACE_PATH = REPO_ROOT / "docs" / "api_surface.txt"
+API_SURFACE_PATH = REPO_ROOT / "tests" / "fixtures" / "api_surface.txt"
 
 _DC_LINE_RE = re.compile(
     r"^(?P<qname>[A-Za-z0-9_.]+): positional=\((?P<pos>[^)]*)\)(?: \| kw_only=\((?P<kw>[^)]*)\))?$"
@@ -36,7 +36,7 @@ def _load_gen_module():
 
 @pytest.mark.ci
 def test_api_surface_matches_frozen_snapshot() -> None:
-    """Regenerated public API surface matches ``docs/api_surface.txt`` byte-for-byte."""
+    """Regenerated public API surface matches ``tests/fixtures/api_surface.txt`` byte-for-byte."""
     assert API_SURFACE_PATH.is_file(), (
         f"Missing {API_SURFACE_PATH}; run `python tools/gen_api_surface.py`."
     )
@@ -48,14 +48,14 @@ def test_api_surface_matches_frozen_snapshot() -> None:
             difflib.unified_diff(
                 expected.splitlines(keepends=True),
                 actual.splitlines(keepends=True),
-                fromfile="docs/api_surface.txt (frozen)",
+                fromfile="tests/fixtures/api_surface.txt (frozen)",
                 tofile="rendered (live)",
                 n=2,
             )
         )
         pytest.fail(
-            "Public API surface drifted from docs/api_surface.txt! "
-            "If intentional, update docs/api_surface.txt via `python tools/gen_api_surface.py`.\n"
+            "Public API surface drifted from tests/fixtures/api_surface.txt! "
+            "If intentional, update tests/fixtures/api_surface.txt via `python tools/gen_api_surface.py`.\n"
             + diff[:4000]
         )
 
@@ -76,7 +76,7 @@ def test_all_exports_resolvable_and_complete() -> None:
 
 @pytest.mark.ci
 def test_public_dataclass_positional_field_order_frozen() -> None:
-    """Every public dataclass preserves its frozen positional field order from ``docs/api_surface.txt``."""
+    """Every public dataclass preserves its frozen positional field order from ``tests/fixtures/api_surface.txt``."""
     lines = API_SURFACE_PATH.read_text(encoding="utf-8").splitlines()
     in_section = False
     frozen_dcs: dict[str, tuple[list[str], list[str]]] = {}

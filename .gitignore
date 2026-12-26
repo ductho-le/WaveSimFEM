@@ -75,3 +75,8 @@ htmlcov/
 
 # Local FEniCSx / DOLFINx / PETSc reference archive (not shipped in standalone repo)
 benchmarks_fenicsx/
+
+# Local-only benchmarks, docs, and verification reports (kept private / not published)
+/benchmarks/
+/docs/
+/reports/

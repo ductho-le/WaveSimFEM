@@ -457,11 +457,11 @@ WaveSimFEM targets Python 3.11+ across **Linux**, **Windows**, and **macOS** on 
 
 ### Verified quality and performance highlights
 
-Metrics below are generated directly from the committed offline full-suite report ([`reports/full_suite/windows-desktop-dru3dd7.json`](reports/full_suite/windows-desktop-dru3dd7.json), Windows 10 x86_64, Python 3.11.15, NVIDIA GeForce RTX 3060 Ti 8 GB, via `python tools/gen_release_metrics.py`) and the 3D CUDA roofline study ([`reports/baseline/roofline_3d.md`](reports/baseline/roofline_3d.md)):
+Metrics below were measured on Windows 10 x86_64 (Python 3.11.15, NVIDIA GeForce RTX 3060 Ti 8 GB) via `python tools/full_suite.py` and `python tools/roofline_3d.py`:
 
 - **Automated verification & coverage:** **3,308 / 3,312 tests passed** (4 expected platform/TeX skips, 0 failures, 0 xfails), **93.39% line coverage** (`32,101 / 34,374`) and **84.94% branch coverage** (`10,652 / 12,540`) across all 132 `src/wavesimfem/` modules, with **0 `mypy` errors** (`py.typed` PEP 561 package), 55 bit-identical CPU FP64 golden regression archives, and runnable documentation/notebook verification.
-- **Benchmark suite vs unmodified `v1.5.0` ([`benchmarks/baseline.json`](benchmarks/baseline.json)):** **34 / 34 benchmarks passed** (0 regressions, max delta `+4.90% <= 5.0%`), including **13.1× faster** 3D `Q4` CPU FP64 (`16.527 -> 1.264 ms/step`, `-92.35%`), **4.3× faster** 3D `Q2` CPU FP64 (`7.269 -> 1.689 ms/step`, `-76.77%`), **3.8× faster** curved 3D hex coloring (`0.0210 -> 0.0055 s`, `-73.64%`), **24.92% faster** 3D `Q3` CPU adjoint (`20.955 -> 15.733 ms/step`), and **19.12% faster** 2×2 MPI 3D GPU `Q3` (`73.562 -> 59.497 ms/step`).
-- **3D `Q1`–`Q5` CUDA roofline ([`reports/baseline/roofline_3d.md`](reports/baseline/roofline_3d.md)):** **0 B local register spills** across all 20 solid and fluid FP64/FP32 kernels, sustaining **51.7%–65.9%** of RTX 3060 Ti FP64 compute roof on Solid `Q1`–`Q5` (`130.9–166.7 GFLOP/s`) and **98%–100%** occupancy on FP32 (`366.6–1,156.4 GFLOP/s`).
+- **Benchmark suite vs unmodified `v1.5.0`:** **34 / 34 benchmarks passed** (0 regressions, max delta `+4.90% <= 5.0%`), including **13.1× faster** 3D `Q4` CPU FP64 (`16.527 -> 1.264 ms/step`, `-92.35%`), **4.3× faster** 3D `Q2` CPU FP64 (`7.269 -> 1.689 ms/step`, `-76.77%`), **3.8× faster** curved 3D hex coloring (`0.0210 -> 0.0055 s`, `-73.64%`), **24.92% faster** 3D `Q3` CPU adjoint (`20.955 -> 15.733 ms/step`), and **19.12% faster** 2×2 MPI 3D GPU `Q3` (`73.562 -> 59.497 ms/step`).
+- **3D `Q1`–`Q5` CUDA roofline:** **0 B local register spills** across all 20 solid and fluid FP64/FP32 kernels, sustaining **51.7%–65.9%** of RTX 3060 Ti FP64 compute roof on Solid `Q1`–`Q5` (`130.9–166.7 GFLOP/s`) and **98%–100%** occupancy on FP32 (`366.6–1,156.4 GFLOP/s`).
 
 ## Troubleshooting
 
@@ -480,11 +480,10 @@ Use the table below to diagnose the most frequent setup, meshing, and plotting i
 
 ## Documentation and support
 
-Additional technical references and validation kits live inside the repository:
+Additional guides and validation kits live inside the repository:
 
-- **User guides & configuration:** [configuration guide](configs/README.md), [machine-generated configuration reference](docs/config_reference.md), [annotated YAML template](configs/template.yaml), and the [interactive quickstart notebook](notebooks/quickstart.ipynb).
-- **Physics, guarantees & API contract:** [mathematical and sign conventions](docs/conventions.md), [test-backed numerical guarantees](docs/numerical_guarantees.md), and the [frozen public API surface](docs/api_surface.txt).
-- **Performance & HPC validation:** [3D `Q1`–`Q5` CUDA roofline report](reports/baseline/roofline_3d.md) and the [multi-GPU / MPI HPC validation kit](tools/hpc/README.md).
+- **User guides & configuration:** [configuration guide](configs/README.md), [annotated YAML template](configs/template.yaml), and the [interactive quickstart notebook](notebooks/quickstart.ipynb).
+- **HPC validation:** [multi-GPU / MPI HPC validation kit](tools/hpc/README.md).
 - **Releases & community:** [Changelog](CHANGELOG.md), [contributing guide](.github/CONTRIBUTING.md), [security policy](.github/SECURITY.md), [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions), and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
 
 ## Citation and license

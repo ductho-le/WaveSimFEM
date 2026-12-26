@@ -356,7 +356,6 @@ def test_github_workflows_yaml_valid_and_meet_ws9_contract() -> None:
     rel_jobs = release_wf["jobs"]
     assert {"validate", "checks", "publish", "release"} <= set(rel_jobs)
     validate_text = json.dumps(rel_jobs["validate"])
-    assert "--require-reports" in validate_text
     assert "--check-pins" in validate_text
     release_text = json.dumps(rel_jobs["release"])
     assert "CycloneDX" in release_text

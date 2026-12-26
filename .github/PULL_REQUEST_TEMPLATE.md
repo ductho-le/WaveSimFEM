@@ -20,9 +20,9 @@
 
 ### Regression & contract safety
 - [ ] Golden archives (`tests/test_golden.py`) pass bit-identically on CPU FP64 (or any intentional update is justified and documented)
-- [ ] Public API surface check (`python tools/gen_api_surface.py --check`) passes (and `docs/api_surface.txt` updated if exports intentionally changed)
+- [ ] Public API surface check (`python tools/gen_api_surface.py --check`) passes (and `tests/fixtures/api_surface.txt` updated if exports intentionally changed)
 - [ ] Backwards compatibility (`tests/test_compat.py`) against v1.4.0/v1.5.0 fixtures passes
 
 ### Changelog & documentation
 - [ ] Updated `CHANGELOG.md` under `## [Unreleased]` (if user-visible)
-- [ ] Updated docs (`README.md`, `docs/conventions.md`, `docs/numerical_guarantees.md`, `configs/template.yaml`) if conventions, guarantees, schema, or CLI changed
+- [ ] Updated `README.md` and `configs/template.yaml` if conventions, guarantees, schema, or CLI changed
