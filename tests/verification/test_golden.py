@@ -283,21 +283,24 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
     assert peak > 0.0, f"{entry['id']}: all sensor waveforms are identically zero"
 
     # Live-meshed unstructured Gmsh cases (frozen_mesh=None) cannot match node-for-node
-    # across different Gmsh versions because Delaunay/recombine triangulations differ;
+    # across different Gmsh versions or OS/compiler builds because Delaunay/OCC meshes differ;
     # the live mesh + solve above still verifies finite non-zero waveforms and key schema,
     # then skips explicitly so CI/audit output never records an unverified golden as PASS.
     manifest_gmsh = manifest.get("gmsh")
-    if (
-        entry.get("requires_gmsh")
-        and entry.get("frozen_mesh") is None
-        and manifest_gmsh is not None
-        and _installed_gmsh_version() != manifest_gmsh
-    ):
-        assert float(got["dt"]) > 0.0 and int(got["n_steps"]) > 0
-        pytest.skip(
-            f"{entry['id']}: live-meshed Gmsh version {_installed_gmsh_version()!r} != "
-            f"manifest {manifest_gmsh!r} (smoke solve passed; exact golden comparison skipped)"
-        )
+    manifest_os = str(manifest.get("platform") or "").split("-", 1)[0]
+    if entry.get("requires_gmsh") and entry.get("frozen_mesh") is None:
+        if manifest_gmsh is not None and _installed_gmsh_version() != manifest_gmsh:
+            assert float(got["dt"]) > 0.0 and int(got["n_steps"]) > 0
+            pytest.skip(
+                f"{entry['id']}: live-meshed Gmsh version {_installed_gmsh_version()!r} != "
+                f"manifest {manifest_gmsh!r} (smoke solve passed; exact golden comparison skipped)"
+            )
+        if manifest_os and manifest_os != platform.system():
+            assert float(got["dt"]) > 0.0 and int(got["n_steps"]) > 0
+            pytest.skip(
+                f"{entry['id']}: live-meshed Gmsh OS {platform.system()!r} != "
+                f"manifest {manifest_os!r} (smoke solve passed; exact golden comparison skipped)"
+            )
 
     det = entry["determinism"]
     assert det in ("bit_identical", "rtol"), f"{entry['id']}: invalid determinism mode {det!r}"
@@ -376,6 +379,13 @@ def test_gmsh_version_mismatch_skips_explicitly_not_silent_pass(
     monkeypatch.setattr(mod, "_installed_gmsh_version", lambda: "4.99.0")
 
     with pytest.raises(pytest.skip.Exception, match="live-meshed Gmsh version"):
+        test_golden_regression(entry)
+
+    # Same Gmsh version on a different OS must also skip explicitly for live-meshed cases
+    monkeypatch.setattr(mod, "_installed_gmsh_version", lambda: "4.15.2")
+    other_os = "Windows-10" if platform.system() != "Windows" else "Linux-6.0"
+    monkeypatch.setattr(mod, "_load_manifest", lambda: {**manifest, "platform": other_os})
+    with pytest.raises(pytest.skip.Exception, match="live-meshed Gmsh OS"):
         test_golden_regression(entry)
 
 

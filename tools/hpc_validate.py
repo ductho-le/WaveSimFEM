@@ -1187,14 +1187,14 @@ _MPI_ENV_PREFIXES = (
 )
 # Strip OpenMPI runtime/job variables while preserving cluster fabric MCA config (btl/mtl/pml/coll).
 _OMPI_RUNTIME_MCA_PREFIXES = (
-    "OMPI_MCA_orte_",
-    "OMPI_MCA_ess",
-    "OMPI_MCA_pmix",
-    "OMPI_MCA_prte_",
-    "OMPI_MCA_rmaps_",
-    "OMPI_MCA_shmem_",
-    "OMPI_MCA_initial_wdir",
-    "OMPI_MCA_mpi_oversubscribe",
+    "OMPI_MCA_ORTE_",
+    "OMPI_MCA_ESS",
+    "OMPI_MCA_PMIX",
+    "OMPI_MCA_PRTE_",
+    "OMPI_MCA_RMAPS_",
+    "OMPI_MCA_SHMEM_",
+    "OMPI_MCA_INITIAL_WDIR",
+    "OMPI_MCA_MPI_OVERSUBSCRIBE",
 )
 _MPI_ENV_EXACT = frozenset(
     {
@@ -1214,10 +1214,11 @@ def _sanitized_mpi_subprocess_env() -> dict[str, str]:
     """Strip parent MPI/Slurm step variables while preserving cluster OMPI_MCA_* transport config."""
     env: dict[str, str] = {}
     for k, v in os.environ.items():
-        if k in _MPI_ENV_EXACT or any(k.startswith(p) for p in _MPI_ENV_PREFIXES):
+        ku = k.upper()
+        if ku in _MPI_ENV_EXACT or ku.startswith(_MPI_ENV_PREFIXES):
             continue
-        if k.startswith("OMPI_") and (
-            not k.startswith("OMPI_MCA_") or k.startswith(_OMPI_RUNTIME_MCA_PREFIXES)
+        if ku.startswith("OMPI_") and (
+            not ku.startswith("OMPI_MCA_") or ku.startswith(_OMPI_RUNTIME_MCA_PREFIXES)
         ):
             continue
         env[k] = v

@@ -43,14 +43,14 @@ INJECTED_ABORT_MARKER = "injected_mpi_smoke_abort_rank1"
 MPI_ENV_STRIP_PREFIXES = ("PMIX_", "PMI_", "OPAL_", "SLURM_", "I_MPI_", "MPIR_", "HYDRA_")
 # Strip OpenMPI runtime/job variables while preserving cluster fabric MCA config (btl/mtl/pml/coll).
 OMPI_RUNTIME_MCA_PREFIXES = (
-    "OMPI_MCA_orte_",
-    "OMPI_MCA_ess",
-    "OMPI_MCA_pmix",
-    "OMPI_MCA_prte_",
-    "OMPI_MCA_rmaps_",
-    "OMPI_MCA_shmem_",
-    "OMPI_MCA_initial_wdir",
-    "OMPI_MCA_mpi_oversubscribe",
+    "OMPI_MCA_ORTE_",
+    "OMPI_MCA_ESS",
+    "OMPI_MCA_PMIX",
+    "OMPI_MCA_PRTE_",
+    "OMPI_MCA_RMAPS_",
+    "OMPI_MCA_SHMEM_",
+    "OMPI_MCA_INITIAL_WDIR",
+    "OMPI_MCA_MPI_OVERSUBSCRIBE",
 )
 
 
@@ -239,10 +239,11 @@ def sanitize_mpi_subprocess_env(env: dict[str, str] | None = None) -> dict[str, 
     src = os.environ if env is None else env
     cleaned: dict[str, str] = {}
     for k, v in src.items():
-        if k.startswith(MPI_ENV_STRIP_PREFIXES):
+        ku = k.upper()
+        if ku.startswith(MPI_ENV_STRIP_PREFIXES):
             continue
-        if k.startswith("OMPI_") and (
-            not k.startswith("OMPI_MCA_") or k.startswith(OMPI_RUNTIME_MCA_PREFIXES)
+        if ku.startswith("OMPI_") and (
+            not ku.startswith("OMPI_MCA_") or ku.startswith(OMPI_RUNTIME_MCA_PREFIXES)
         ):
             continue
         cleaned[k] = v
@@ -413,6 +414,7 @@ def test_mpi_smoke_env_sanitization() -> None:
         "PMIX_RANK": "0",
         "OMPI_COMM_WORLD_SIZE": "2",
         "OMPI_MCA_orte_hnp_uri": "tcp://127.0.0.1:1234",
+        "OMPI_MCA_ORTE_JOBID": "9",
         "OMPI_MCA_ess_base_vpid": "0",
         "OMPI_MCA_btl": "^openib,ofi",
         "OMPI_MCA_mtl": "^ofi",

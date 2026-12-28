@@ -371,9 +371,9 @@ def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
         return True
     if "cuda" in os.environ.get("UCX_MODULE_DIR", "").strip().lower():
         return True
-    # Query loaded OpenMPI library directly when mpi4py is already active in-process
-    if "mpi4py" in sys.modules:
-        with contextlib.suppress(OSError, AttributeError):
+    # Query loaded OpenMPI library when mpi4py is active in-process (POSIX dlopen(NULL))
+    if "mpi4py" in sys.modules and os.name != "nt":
+        with contextlib.suppress(OSError, AttributeError, TypeError):
             query = getattr(ctypes.CDLL(None), "MPIX_Query_cuda_support", None)
             if query is not None:
                 query.restype = ctypes.c_int

@@ -158,6 +158,7 @@ def test_hpc_abort_env_sanitization_and_marker_guard(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("PMIX_RANK", "0")
     monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
     monkeypatch.setenv("OMPI_MCA_orte_hnp_uri", "tcp://127.0.0.1:1234")
+    monkeypatch.setenv("OMPI_MCA_ORTE_JOBID", "9")
     monkeypatch.setenv("OMPI_MCA_ess_base_vpid", "0")
     monkeypatch.setenv("OMPI_MCA_btl", "^openib,ofi")
     monkeypatch.setenv("OMPI_MCA_mtl", "^ofi")
@@ -165,20 +166,23 @@ def test_hpc_abort_env_sanitization_and_marker_guard(monkeypatch: pytest.MonkeyP
     monkeypatch.setenv("SLURM_LOCALID", "1")
     monkeypatch.setenv("KEEP_CUSTOM_HPC_VAR", "yes")
     cleaned = sanitize()
+    # Windows os.environ uppercases keys; verify stripping/preservation case-insensitively.
+    cleaned_upper = {k.upper(): v for k, v in cleaned.items()}
     for stripped in (
         "PMIX_RANK",
         "OMPI_COMM_WORLD_SIZE",
         "OMPI_MCA_orte_hnp_uri",
+        "OMPI_MCA_ORTE_JOBID",
         "OMPI_MCA_ess_base_vpid",
         "SLURM_STEP_ID",
         "SLURM_LOCALID",
     ):
-        assert stripped not in cleaned
-    assert cleaned["OMPI_MCA_btl"] == "^openib,ofi"
-    assert cleaned["OMPI_MCA_mtl"] == "^ofi"
-    assert cleaned["UCX_VFS_ENABLE"] == "n"
-    assert cleaned["KEEP_CUSTOM_HPC_VAR"] == "yes"
-    assert cleaned["PYTHONDONTWRITEBYTECODE"] == "1"
+        assert stripped.upper() not in cleaned_upper
+    assert cleaned_upper["OMPI_MCA_BTL"] == "^openib,ofi"
+    assert cleaned_upper["OMPI_MCA_MTL"] == "^ofi"
+    assert cleaned_upper["UCX_VFS_ENABLE"] == "n"
+    assert cleaned_upper["KEEP_CUSTOM_HPC_VAR"] == "yes"
+    assert cleaned_upper["PYTHONDONTWRITEBYTECODE"] == "1"
 
 
 def test_hpc_validate_local_test_end_to_end(tmp_path: Path) -> None:

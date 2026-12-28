@@ -7,8 +7,9 @@ in fresh isolated subprocesses to verify cross-process bit-identity:
 
 - Bit-identical cases are recorded with ``determinism: "bit_identical"`` and asserted
   with ``np.array_equal`` in ``tests/verification/test_golden.py``.
-- Any unstructured Gmsh case exhibiting cross-process mesh jitter freezes its ``.msh``
-  file under ``tests/golden/meshes/`` and re-verifies bit-identity from the frozen mesh.
+- Every unstructured Gmsh case freezes its ``.msh`` file under
+  ``tests/golden/meshes/`` and verifies bit-identity from the frozen mesh so
+  golden replay is deterministic across Linux, macOS, Windows, and Gmsh versions.
 - Any case that still shows sub-``1e-12`` floating-point drift is recorded with
   ``determinism: "rtol"`` (``rtol: 1e-12``) and an explicit ``tolerance_reason``.
 
@@ -3164,10 +3165,11 @@ def main(argv: list[str] | None = None) -> int:
         return _validate_only(cases)
 
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    old_manifest: dict[str, Any] = {}
     existing_entries: dict[str, dict[str, Any]] = {}
     if args.only and MANIFEST_PATH.is_file():
-        old = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-        for entry in old.get("cases", []):
+        old_manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+        for entry in old_manifest.get("cases", []):
             existing_entries[entry["id"]] = entry
 
     work_dir = Path(tempfile.mkdtemp(prefix="wavesim_make_goldens_"))
@@ -3180,84 +3182,84 @@ def main(argv: list[str] | None = None) -> int:
             npz2 = work_dir / f"{spec.case_id}_r2.npz"
             meta2_p = work_dir / f"{spec.case_id}_r2.json"
 
-            mesh_candidate = work_dir / f"{spec.case_id}.msh"
-            meta1 = _run_subprocess_case(
-                spec.case_id,
-                out_npz=npz1,
-                out_meta=meta1_p,
-                save_mesh_path=mesh_candidate if spec.requires_gmsh else None,
-            )
-            meta2 = _run_subprocess_case(spec.case_id, out_npz=npz2, out_meta=meta2_p)
-
-            arr1 = _load_npz_dict(npz1)
-            arr2 = _load_npz_dict(npz2)
-            same, max_rel, diff_keys = _compare_runs(arr1, arr2)
-
             frozen_mesh_rel: str | None = None
             determinism = "bit_identical"
             rtol = 0.0
             tolerance_reason: str | None = None
-            final_npz_src = npz1
-            final_meta = meta1
 
-            if not same and spec.requires_gmsh and mesh_candidate.is_file():
+            if spec.requires_gmsh:
+                # Always freeze Gmsh .msh files so golden replay is reproducible across
+                # Linux/macOS/Windows and Gmsh versions (live 3D Delaunay/OCC meshes differ).
                 MESH_DIR.mkdir(parents=True, exist_ok=True)
                 frozen_mesh_path = MESH_DIR / f"{spec.case_id}.msh"
-                shutil.copy2(mesh_candidate, frozen_mesh_path)
+                if not frozen_mesh_path.is_file():
+                    mesh_tmp_npz = work_dir / f"{spec.case_id}_gen.npz"
+                    mesh_tmp_meta = work_dir / f"{spec.case_id}_gen.json"
+                    _run_subprocess_case(
+                        spec.case_id,
+                        out_npz=mesh_tmp_npz,
+                        out_meta=mesh_tmp_meta,
+                        save_mesh_path=frozen_mesh_path,
+                    )
+                if not frozen_mesh_path.is_file():
+                    raise RuntimeError(f"{spec.case_id}: failed to save frozen Gmsh mesh")
                 frozen_mesh_rel = frozen_mesh_path.relative_to(REPO_ROOT).as_posix()
-                print(
-                    f"    -> Gmsh jitter (max_rel={max_rel:.2e} on {diff_keys}); "
-                    f"re-verifying with frozen mesh {frozen_mesh_rel}",
-                    flush=True,
-                )
-                npz1_f = work_dir / f"{spec.case_id}_fr1.npz"
-                meta1_fp = work_dir / f"{spec.case_id}_fr1.json"
-                npz2_f = work_dir / f"{spec.case_id}_fr2.npz"
-                meta2_fp = work_dir / f"{spec.case_id}_fr2.json"
-                final_meta = _run_subprocess_case(
+                meta1 = _run_subprocess_case(
                     spec.case_id,
-                    out_npz=npz1_f,
-                    out_meta=meta1_fp,
+                    out_npz=npz1,
+                    out_meta=meta1_p,
                     frozen_mesh_relpath=frozen_mesh_rel,
                 )
-                _run_subprocess_case(
+                meta2 = _run_subprocess_case(
                     spec.case_id,
-                    out_npz=npz2_f,
-                    out_meta=meta2_fp,
+                    out_npz=npz2,
+                    out_meta=meta2_p,
                     frozen_mesh_relpath=frozen_mesh_rel,
                 )
-                arr1_f = _load_npz_dict(npz1_f)
-                arr2_f = _load_npz_dict(npz2_f)
-                same_f, max_rel_f, diff_keys_f = _compare_runs(arr1_f, arr2_f)
-                final_npz_src = npz1_f
-                if same_f:
+                arr1 = _load_npz_dict(npz1)
+                arr2 = _load_npz_dict(npz2)
+                same, max_rel, diff_keys = _compare_runs(arr1, arr2)
+                final_npz_src = npz1
+                final_meta = meta1
+                if same:
                     determinism = "bit_identical"
                     rtol = 0.0
                     tolerance_reason = (
-                        f"Gmsh cross-process mesh jitter (initial max_rel={max_rel:.2e}); "
-                        "froze .msh mesh file for bit-identical replay"
+                        "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay"
                     )
-                elif max_rel_f <= 1e-12:
-                    determinism = "rtol"
-                    rtol = 1e-12
-                    tolerance_reason = f"Frozen .msh plus cross-process FP jitter (max_rel={max_rel_f:.2e} on {diff_keys_f})"
-                else:
-                    raise RuntimeError(
-                        f"{spec.case_id}: even with frozen mesh, max_rel={max_rel_f:.2e} > 1e-12 ({diff_keys_f})"
-                    )
-            elif not same:
-                if max_rel <= 1e-12:
+                elif max_rel <= 1e-12:
                     determinism = "rtol"
                     rtol = 1e-12
                     tolerance_reason = (
-                        f"Cross-process floating-point reduction jitter "
+                        f"Frozen .msh plus cross-process FP jitter "
                         f"(max_rel={max_rel:.2e} on {diff_keys})"
                     )
                 else:
                     raise RuntimeError(
-                        f"{spec.case_id}: non-deterministic beyond 1e-12 "
-                        f"(max_rel={max_rel:.2e} on {diff_keys})"
+                        f"{spec.case_id}: even with frozen mesh, "
+                        f"max_rel={max_rel:.2e} > 1e-12 ({diff_keys})"
                     )
+            else:
+                meta1 = _run_subprocess_case(spec.case_id, out_npz=npz1, out_meta=meta1_p)
+                meta2 = _run_subprocess_case(spec.case_id, out_npz=npz2, out_meta=meta2_p)
+                arr1 = _load_npz_dict(npz1)
+                arr2 = _load_npz_dict(npz2)
+                same, max_rel, diff_keys = _compare_runs(arr1, arr2)
+                final_npz_src = npz1
+                final_meta = meta1
+                if not same:
+                    if max_rel <= 1e-12:
+                        determinism = "rtol"
+                        rtol = 1e-12
+                        tolerance_reason = (
+                            f"Cross-process floating-point reduction jitter "
+                            f"(max_rel={max_rel:.2e} on {diff_keys})"
+                        )
+                    else:
+                        raise RuntimeError(
+                            f"{spec.case_id}: non-deterministic beyond 1e-12 "
+                            f"(max_rel={max_rel:.2e} on {diff_keys})"
+                        )
 
             dest_npz = DATA_DIR / f"{spec.case_id}.npz"
             shutil.copy2(final_npz_src, dest_npz)
@@ -3334,20 +3336,28 @@ def main(argv: list[str] | None = None) -> int:
     except ImportError:
         gmsh_ver = None
 
-    manifest = {
-        "schema_version": 1,
-        "baseline_version": getattr(wavesimfem, "__version__", "1.5.5"),
-        "platform": platform.platform(),
-        "python": platform.python_version(),
-        "numpy": np.__version__,
-        "scipy": scipy.__version__,
-        "gmsh": gmsh_ver,
-        "blas_threads": GOLDEN_BLAS_THREADS,
-        "thread_env": dict(GOLDEN_THREAD_ENV),
-        "n_cases": len(merged),
-        "total_data_bytes": sum(e["npz_bytes"] for e in merged),
-        "cases": merged,
-    }
+    if args.only and old_manifest:
+        manifest = {
+            **old_manifest,
+            "n_cases": len(merged),
+            "total_data_bytes": sum(e["npz_bytes"] for e in merged),
+            "cases": merged,
+        }
+    else:
+        manifest = {
+            "schema_version": 1,
+            "baseline_version": getattr(wavesimfem, "__version__", "1.5.5"),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "gmsh": gmsh_ver,
+            "blas_threads": GOLDEN_BLAS_THREADS,
+            "thread_env": dict(GOLDEN_THREAD_ENV),
+            "n_cases": len(merged),
+            "total_data_bytes": sum(e["npz_bytes"] for e in merged),
+            "cases": merged,
+        }
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     total_with_manifest = sum(p.stat().st_size for p in GOLDEN_DIR.rglob("*") if p.is_file())
     print(

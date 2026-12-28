@@ -7,7 +7,7 @@
   "scipy": "1.17.1",
   "gmsh": "4.15.2",
   "n_cases": 55,
-  "total_data_bytes": 504803,
+  "total_data_bytes": 505072,
   "cases": [
     {
       "id": "cfg_01_plate_aluminum_lamb",
@@ -346,14 +346,14 @@
         "duration": 7e-06
       },
       "config": null,
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/cfg_10_cylinder_faran_scattering.msh",
+      "frozen_mesh_sha256": "594d0ef7f9b4ad0b174e24d648ee2924c5ecc7031e24adeaf2286fa2b5413344",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/cfg_10_cylinder_faran_scattering.npz",
-      "npz_sha256": "54da71eb7587d37380dde3f218166d42a7aa3c41a5c477a65f922a1f9d17e6e2",
-      "npz_bytes": 14983,
-      "config_sha256": "cb6812b3522b6675f3fc8318556129e700b1324d0bfc63d3a5679461c741292f",
+      "npz_sha256": "5ed7a65be1ffebfc85e608515071d79d8bb2497add6910d72ef1f4398513a278",
+      "npz_bytes": 14951,
+      "config_sha256": "b12f482d848311653b434ec32fa67c680154fd3b9817ba4a0d37e9d806754a15",
       "dt": 1.5555555555555554e-08,
       "n_steps": 450,
       "n_samples_raw": 76,
@@ -364,9 +364,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.635
+      "baseline_wall_s": 0.571
     },
     {
       "id": "cfg_11_plate_3d_aluminum_lamb_sh",
@@ -570,14 +570,14 @@
         "duration": 2.5e-06
       },
       "config": null,
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/cfg_15_plate_3d_penny_crack.msh",
+      "frozen_mesh_sha256": "3177001ee3137fee7a1318ed83cf72e379c597d1a0f550d337164a624ceaf0d7",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/cfg_15_plate_3d_penny_crack.npz",
-      "npz_sha256": "182283ccff7aab8061147e517db6a802e46a8f178a6e13f8f719b47f6de10f6a",
-      "npz_bytes": 30395,
-      "config_sha256": "a65fbf6c473852539dc60b20f51295c3a36c4ec7b18367c5605e922ff79b5357",
+      "npz_sha256": "4aa5e1d44cb63d4f0825599250e27bf0b6e1c57ebdb17c8d86390d6b7a6f5106",
+      "npz_bytes": 30326,
+      "config_sha256": "47399f9d9738fff08ae858c6f34f7f08bd762d9e4da9bad3df984b1e7262fa0a",
       "dt": 2.604166666666667e-08,
       "n_steps": 96,
       "n_samples_raw": 33,
@@ -590,11 +590,11 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [
         "slow"
       ],
-      "baseline_wall_s": 2.312
+      "baseline_wall_s": 2.294
     },
     {
       "id": "cfg_template",
@@ -2148,14 +2148,14 @@
           "duration": 2.5e-06
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_2d_unstruct_tri7_body_force.msh",
+      "frozen_mesh_sha256": "aa83a614d108297ebc4e3e4f159532e984a9064594d23154488b126b0f44f268",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_2d_unstruct_tri7_body_force.npz",
-      "npz_sha256": "01c73e9c1a1b4bed7ad93e23e437baad4554e35d800eef6ab24d71c6b2ad7d80",
-      "npz_bytes": 5264,
-      "config_sha256": "80f44e75f3ba5e424cec15d4c9e127d66d36f121211caec142a720efde062c88",
+      "npz_sha256": "07f2a5368562e5b49c170ed262af5940e9b78dbb7ae8311e669c639e30304a0a",
+      "npz_bytes": 5202,
+      "config_sha256": "4d0c0ba1822d12389334e719dda016a0b39c60910dc6d00783524e1c33ad7c38",
       "dt": 1.7361111111111113e-08,
       "n_steps": 144,
       "n_samples_raw": 73,
@@ -2167,9 +2167,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.046
+      "baseline_wall_s": 0.082
     },
     {
       "id": "feat_2d_unstruct_quad9_cavity_acoustic",
@@ -2258,14 +2258,14 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_2d_unstruct_quad9_cavity_acoustic.msh",
+      "frozen_mesh_sha256": "1e651964552b44702db6dc23c429a23f6b672af80d04b24ec113fbb194a5ed4b",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_2d_unstruct_quad9_cavity_acoustic.npz",
-      "npz_sha256": "15d615ed96967ca13f0445b0648f590d0b26eb56aa6fb34a2e1891022c7f1093",
-      "npz_bytes": 7369,
-      "config_sha256": "4cda1f1d5c4c240e72b235608112c1a0c450c90588fd2850a4763ab371c973a6",
+      "npz_sha256": "acd544eee72ecca20363b5f7267f129d045e4ab2833528fb3732070e46c23857",
+      "npz_bytes": 7348,
+      "config_sha256": "46647d445b83742c7b29b595377532b8227f62da67d8954a4f7530e1b51e23e1",
       "dt": 1.8018018018018017e-08,
       "n_steps": 222,
       "n_samples_raw": 112,
@@ -2277,9 +2277,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.129
+      "baseline_wall_s": 0.158
     },
     {
       "id": "feat_3d_solid_q2_csr_rk4",
@@ -4350,14 +4350,14 @@
           "duration": 2.5e-06
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_tet4_body_force.msh",
+      "frozen_mesh_sha256": "7e3747a5fed540a9533327f64ea060204d0baef10619067b71ddddb30c451ed0",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_tet4_body_force.npz",
-      "npz_sha256": "72a04f7cc69815a7f9a1065c14524a4f833eb0eef6de08cc1ab7f5a65f3569ab",
-      "npz_bytes": 5290,
-      "config_sha256": "c64c090f5fe0f369cf85f235d1594ccf369c6710e207907fc7cff2ad56196143",
+      "npz_sha256": "21727580de4955b410f94836fe72362f8bb4d4c6bf75054c6cf06114ee5f72f0",
+      "npz_bytes": 5263,
+      "config_sha256": "bdea8237061bdda705d04178a6cea7dab5e51fd71b10418d08124502efdf8a53",
       "dt": 1.1904761904761906e-07,
       "n_steps": 21,
       "n_samples_raw": 22,
@@ -4370,9 +4370,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.087
+      "baseline_wall_s": 0.107
     },
     {
       "id": "feat_3d_unstruct_tet15_cavity_rkl2",
@@ -4562,14 +4562,14 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_tet15_cavity_rkl2.msh",
+      "frozen_mesh_sha256": "a488ae2ebffb85f805275e3b018ec4ec604190e4775b3cb40864d2556b0cc4a5",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_tet15_cavity_rkl2.npz",
-      "npz_sha256": "12f654763cae9973063e63cbbc0d89d4950ea636febe8106a198b23be4ab6349",
-      "npz_bytes": 5266,
-      "config_sha256": "10d2fcd8827ca0adb4838cfe1bbe17949d4fc937d96132ec152a41edfc30f0cb",
+      "npz_sha256": "61cf0b5e8804c725f2e62242774571e1b71c2d66ef5588178c6bf9eb6519517c",
+      "npz_bytes": 5235,
+      "config_sha256": "d901c4866155873089e7983a464d64c9a6e345b84ae14007406adcffa20ae098",
       "dt": 1.3020833333333335e-08,
       "n_steps": 192,
       "n_samples_raw": 65,
@@ -4580,11 +4580,11 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [
         "slow"
       ],
-      "baseline_wall_s": 3.053
+      "baseline_wall_s": 3.314
     },
     {
       "id": "feat_3d_unstruct_tet15_lts",
@@ -4677,27 +4677,27 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_tet15_lts.msh",
+      "frozen_mesh_sha256": "fb6ecd466339227b5ad9893c6b35fbc9eb86fcd7f65fe51c53ff4de9021a8324",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_tet15_lts.npz",
-      "npz_sha256": "154d53d5f0a73dc5ebcc8f6729449987f39f498932fe6dc31c04e10c8c559894",
-      "npz_bytes": 5254,
-      "config_sha256": "c8d4fe0130b69e543f4d911318ffed7052c337a21971152489c7da7b0f2a0620",
-      "dt": 4.705882352941176e-08,
-      "n_steps": 85,
-      "n_samples_raw": 86,
-      "n_samples_stored": 44,
+      "npz_sha256": "5d66bc6ddfd7865aa0271f0a66da3b06f6128d9d5b993a76b6624d02a32b0fb9",
+      "npz_bytes": 5835,
+      "config_sha256": "9b5f79e3cfbc3a2e688762fd8d94dcfed1ca999004ed6d90237bc50b20cfbc71",
+      "dt": 3.571428571428571e-08,
+      "n_steps": 112,
+      "n_samples_raw": 113,
+      "n_samples_stored": 57,
       "history_keys": [
         "sensor_data_pressure"
       ],
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.422
+      "baseline_wall_s": 0.43
     },
     {
       "id": "feat_3d_unstruct_hex8_csr",
@@ -4783,14 +4783,14 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_hex8_csr.msh",
+      "frozen_mesh_sha256": "6c9772e78fe9fe17c7f53b37cd9956abe53482e0a5bfd7dbd56156f32ca2c5ed",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_hex8_csr.npz",
-      "npz_sha256": "f84b12a4c992a568ca796a5f07e31585128a2deed6c38e198ab00c0a04549277",
-      "npz_bytes": 3663,
-      "config_sha256": "63b88241e9588fb01385f6eead7971f0cb511d0315403ac62cbea10b626b855b",
+      "npz_sha256": "9d9433a809601edb99c8c6bc63a072d1e394aa85a4124da43e20bff5a1f6df56",
+      "npz_bytes": 3625,
+      "config_sha256": "dace07159711f7d64788b1d83da23cd08508f5ae67fd81931840457fd040170e",
       "dt": 1.1666666666666666e-06,
       "n_steps": 3,
       "n_samples_raw": 4,
@@ -4803,9 +4803,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.027
+      "baseline_wall_s": 0.073
     },
     {
       "id": "feat_3d_unstruct_hex27_mf_coupled",
@@ -5116,14 +5116,14 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_hex64_mf_q3_rkl2.msh",
+      "frozen_mesh_sha256": "00908f41b85791a7f75900581688e0243d55f6715713e6d906761503a5c76dd6",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_hex64_mf_q3_rkl2.npz",
-      "npz_sha256": "e5a539bc763ad70ce36bb9cea464693f3409fcba946e424e34f6a4c950eeae2f",
-      "npz_bytes": 4304,
-      "config_sha256": "d98c2d38c5c7c7fae17b5cb2c6fbf13476df17dc49a30ada4749b1b8a73c3131",
+      "npz_sha256": "baebd414ff02a08427fc3646c49e668f023bfb50cf3f8150e48b9003b7eac1b4",
+      "npz_bytes": 4301,
+      "config_sha256": "6a797c292bc6661204991e896492650e419522c6efac1d3e54ce3acec9e23271",
       "dt": 1.282051282051282e-08,
       "n_steps": 39,
       "n_samples_raw": 14,
@@ -5134,11 +5134,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
-      "markers": [
-        "slow"
-      ],
-      "baseline_wall_s": 3.406
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
+      "markers": [],
+      "baseline_wall_s": 1.884
     },
     {
       "id": "feat_3d_unstruct_hex125_mf_q4",
@@ -5222,14 +5220,14 @@
           "record_energy": true
         }
       },
-      "frozen_mesh": null,
-      "frozen_mesh_sha256": null,
+      "frozen_mesh": "tests/golden/meshes/feat_3d_unstruct_hex125_mf_q4.msh",
+      "frozen_mesh_sha256": "13f8e4f622dfce5644c1540fec3256931d47e81513dbf45e45a395eff32d14ab",
       "requires_gmsh": true,
       "decimate_max_samples": 64,
       "npz_file": "data/feat_3d_unstruct_hex125_mf_q4.npz",
-      "npz_sha256": "cd0a83c54ce940555db6f9704502ec85262a5fe585a31f58d785f2f48731cea1",
-      "npz_bytes": 3534,
-      "config_sha256": "1f7d013148cfb5f3399dcf8ae102b151ceedb48619316720a7633c7bee637195",
+      "npz_sha256": "b5e9e76080f6e2a2f6943fecb839e39c0794dd028658ddb6d62460fbc877cba0",
+      "npz_bytes": 3505,
+      "config_sha256": "39dc920e2e9ed74b2a26931bdc6b5efd228f45b00a8422571181bdc43f25c7b5",
       "dt": 2e-07,
       "n_steps": 10,
       "n_samples_raw": 11,
@@ -5240,9 +5238,9 @@
       "has_fluid_energy": true,
       "determinism": "bit_identical",
       "rtol": 0.0,
-      "tolerance_reason": null,
+      "tolerance_reason": "Froze .msh mesh file for cross-OS and cross-Gmsh-version replay",
       "markers": [],
-      "baseline_wall_s": 0.101
+      "baseline_wall_s": 0.11
     }
   ]
 }

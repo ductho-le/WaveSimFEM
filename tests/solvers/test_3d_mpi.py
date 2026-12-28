@@ -738,6 +738,12 @@ def test_3d_mpi_ucx_tls_local_rank_zero_dof_subcycling_and_vtk_warn(
     monkeypatch.delenv("UCX_TLS", raising=False)
     assert _resolve_cuda_aware("auto") is True
     monkeypatch.delenv("UCX_MODULE_DIR", raising=False)
+    import sys
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "mpi4py", object())
+        mp.setattr("ctypes.CDLL", lambda _name: (_ for _ in ()).throw(TypeError("win32")))
+        assert _resolve_cuda_aware("auto") is False
 
     # [P2-15] _detect_local_rank prefers node-local env vars
     comm0 = LocalMPIComm.create_group(1)[0]
