@@ -157,12 +157,26 @@ def test_hpc_abort_env_sanitization_and_marker_guard(monkeypatch: pytest.MonkeyP
     sanitize = _hpc_mod["_sanitized_mpi_subprocess_env"]
     monkeypatch.setenv("PMIX_RANK", "0")
     monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
+    monkeypatch.setenv("OMPI_MCA_orte_hnp_uri", "tcp://127.0.0.1:1234")
+    monkeypatch.setenv("OMPI_MCA_ess_base_vpid", "0")
+    monkeypatch.setenv("OMPI_MCA_btl", "^openib,ofi")
+    monkeypatch.setenv("OMPI_MCA_mtl", "^ofi")
     monkeypatch.setenv("SLURM_STEP_ID", "12")
     monkeypatch.setenv("SLURM_LOCALID", "1")
     monkeypatch.setenv("KEEP_CUSTOM_HPC_VAR", "yes")
     cleaned = sanitize()
-    for stripped in ("PMIX_RANK", "OMPI_COMM_WORLD_SIZE", "SLURM_STEP_ID", "SLURM_LOCALID"):
+    for stripped in (
+        "PMIX_RANK",
+        "OMPI_COMM_WORLD_SIZE",
+        "OMPI_MCA_orte_hnp_uri",
+        "OMPI_MCA_ess_base_vpid",
+        "SLURM_STEP_ID",
+        "SLURM_LOCALID",
+    ):
         assert stripped not in cleaned
+    assert cleaned["OMPI_MCA_btl"] == "^openib,ofi"
+    assert cleaned["OMPI_MCA_mtl"] == "^ofi"
+    assert cleaned["UCX_VFS_ENABLE"] == "n"
     assert cleaned["KEEP_CUSTOM_HPC_VAR"] == "yes"
     assert cleaned["PYTHONDONTWRITEBYTECODE"] == "1"
 

@@ -322,10 +322,10 @@ def _coupled_3d_cfg(
 ) -> dict[str, Any]:
     from wavesimfem.config import parse_and_resolve_config
 
-    L_sens = 8.0e-3
-    W_sens = 8.0e-3
-    L_abs = 0.0 if periodic else 2.0e-3
-    W_abs = 0.0 if periodic else 2.0e-3
+    L_sens = 8.0e-3 if nx <= 32 else 0.5e-3 * float(nx)
+    W_sens = 8.0e-3 if nz <= 32 else 0.5e-3 * float(nz)
+    L_abs = 0.0 if periodic else (2.0e-3 if nx <= 32 else 0.125e-3 * float(nx))
+    W_abs = 0.0 if periodic else (2.0e-3 if nz <= 32 else 0.125e-3 * float(nz))
     L_tot = L_sens + 2.0 * L_abs
     W_tot = W_sens + 2.0 * W_abs
 
@@ -873,14 +873,30 @@ def _run_scaling_and_memory_checks(
     px, pz = mpi_grid
     size = px * pz
 
-    # Strong scaling: fixed global grid
-    base_nx = max(4, 2 * px * (2 if local_test else 4))
-    base_nz = max(4, 2 * pz * (2 if local_test else 4))
-    steps = 8 if local_test else 30
+    # Strong scaling: fixed global grid sized to saturate real GPUs/CPUs
+    is_real_gpu = (not local_test) and device.startswith("cuda")
+    if local_test:
+        base_nx = max(4, 2 * px * 2)
+        base_nz = max(4, 2 * pz * 2)
+        ny_s = ny_f = 2
+        steps = 8
+    elif is_real_gpu:
+        # ~3.4M DOFs strong / up to ~13.7M DOFs weak (4 GPUs) so compute outweighs launch latency
+        base_nx = max(128, 32 * px)
+        base_nz = max(128, 32 * pz)
+        ny_s = ny_f = 6
+        steps = 20
+    else:
+        base_nx = max(8, 2 * px * 4)
+        base_nz = max(8, 2 * pz * 4)
+        ny_s = ny_f = 2
+        steps = 20
 
     cfg_strong = _coupled_3d_cfg(
         nx=base_nx,
         nz=base_nz,
+        ny_s=ny_s,
+        ny_f=ny_f,
         degree=2,
         integrator="rk4",
         precision="double",
@@ -990,7 +1006,24 @@ def _run_scaling_and_memory_checks(
         }
         return scaling, memory
 
-    # Real MPI path
+    # Real MPI path: warm up 2 steps before timing so JIT / UCX init / pool growth aren't counted
+    cfg_strong_w = _coupled_3d_cfg(
+        nx=base_nx,
+        nz=base_nz,
+        ny_s=ny_s,
+        ny_f=ny_f,
+        degree=2,
+        integrator="rk4",
+        precision="double",
+        n_steps=2,
+        dt=5.0e-9,
+        device=device,
+        cuda_aware_mpi="auto",
+    )
+    solve_matrix_free_mpi_3d(
+        cfg_strong_w, comm=comm, mpi_grid=mpi_grid, cuda_aware="auto", device=device, quiet=True
+    )
+    comm.Barrier()
     rp = solve_matrix_free_mpi_3d(
         cfg_strong, comm=comm, mpi_grid=mpi_grid, cuda_aware="auto", device=device, quiet=True
     )
@@ -999,6 +1032,7 @@ def _run_scaling_and_memory_checks(
     global_dofs = int(meta_strong.ndofs_global) if meta_strong is not None else 0
 
     if rank == 0:
+        solve_matrix_free(build_matrix_free_model_3d(cfg_strong_w), device=device, quiet=True)
         m1 = build_matrix_free_model_3d(cfg_strong)
         r1 = solve_matrix_free(m1, device=device, quiet=True)
         strong_1_ms = 1000.0 * float(r1.loop_seconds) / max(1, r1.n_steps)
@@ -1007,9 +1041,24 @@ def _run_scaling_and_memory_checks(
 
     weak_nx = base_nx * px
     weak_nz = base_nz * pz
+    cfg_weak_w = _coupled_3d_cfg(
+        nx=weak_nx,
+        nz=weak_nz,
+        ny_s=ny_s,
+        ny_f=ny_f,
+        degree=2,
+        integrator="rk4",
+        precision="double",
+        n_steps=2,
+        dt=5.0e-9,
+        device=device,
+        cuda_aware_mpi="auto",
+    )
     cfg_weak = _coupled_3d_cfg(
         nx=weak_nx,
         nz=weak_nz,
+        ny_s=ny_s,
+        ny_f=ny_f,
         degree=2,
         integrator="rk4",
         precision="double",
@@ -1018,6 +1067,10 @@ def _run_scaling_and_memory_checks(
         device=device,
         cuda_aware_mpi="auto",
     )
+    solve_matrix_free_mpi_3d(
+        cfg_weak_w, comm=comm, mpi_grid=mpi_grid, cuda_aware="auto", device=device, quiet=True
+    )
+    comm.Barrier()
     rw = solve_matrix_free_mpi_3d(
         cfg_weak, comm=comm, mpi_grid=mpi_grid, cuda_aware="auto", device=device, quiet=True
     )
@@ -1125,13 +1178,23 @@ _INJECTED_ABORT_MARKER = "injected rank-1 abort failure"
 _MPI_ENV_PREFIXES = (
     "PMIX_",
     "PMI_",
-    "OMPI_",
     "OPAL_",
     "MV2_",
     "HYDRA_",
     "I_MPI_",
     "MPIR_",
     "SLURM_",
+)
+# Strip OpenMPI runtime/job variables while preserving cluster fabric MCA config (btl/mtl/pml/coll).
+_OMPI_RUNTIME_MCA_PREFIXES = (
+    "OMPI_MCA_orte_",
+    "OMPI_MCA_ess",
+    "OMPI_MCA_pmix",
+    "OMPI_MCA_prte_",
+    "OMPI_MCA_rmaps_",
+    "OMPI_MCA_shmem_",
+    "OMPI_MCA_initial_wdir",
+    "OMPI_MCA_mpi_oversubscribe",
 )
 _MPI_ENV_EXACT = frozenset(
     {
@@ -1148,13 +1211,18 @@ _MPI_ENV_EXACT = frozenset(
 
 
 def _sanitized_mpi_subprocess_env() -> dict[str, str]:
-    """Strip parent MPI/Slurm step variables before launching a standalone abort probe."""
+    """Strip parent MPI/Slurm step variables while preserving cluster OMPI_MCA_* transport config."""
     env: dict[str, str] = {}
     for k, v in os.environ.items():
         if k in _MPI_ENV_EXACT or any(k.startswith(p) for p in _MPI_ENV_PREFIXES):
             continue
+        if k.startswith("OMPI_") and (
+            not k.startswith("OMPI_MCA_") or k.startswith(_OMPI_RUNTIME_MCA_PREFIXES)
+        ):
+            continue
         env[k] = v
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env.setdefault("UCX_VFS_ENABLE", "n")
     return env
 
 
@@ -1266,7 +1334,7 @@ def _build_mpi_abort_command(script: str) -> tuple[list[str], dict[str, str]] | 
             [launcher, "--version"], capture_output=True, text=True, timeout=5.0, check=False
         )
         ver_txt = f"{ver.stdout}\n{ver.stderr}".lower()
-        if "open mpi" in ver_txt or "open-rte" in ver_txt:
+        if any(tok in ver_txt for tok in ("open mpi", "open-mpi", "open-rte", "openrte")):
             cmd.append("--oversubscribe")
     except (OSError, subprocess.SubprocessError):
         pass

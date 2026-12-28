@@ -19,6 +19,8 @@ export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export PYTHONDONTWRITEBYTECODE=1
+# Avoid UCX 1.14.x FUSE VFS background thread racing with post-MPI_Init env updates
+export UCX_VFS_ENABLE=n
 
 mkdir -p reports/hpc
 

@@ -724,16 +724,20 @@ def test_3d_mpi_ucx_tls_local_rank_zero_dof_subcycling_and_vtk_warn(
         solve_matrix_free_mpi_3d,
     )
 
-    # [P1-33] UCX_TLS token parsing with ^cuda exclusions
+    # [P1-33] UCX_TLS token parsing with ^cuda exclusions + UCX_MODULE_DIR ucx-cuda detection
     monkeypatch.delenv("MPICH_GPU_SUPPORT_ENABLED", raising=False)
     monkeypatch.delenv("OMPI_MCA_opal_cuda_support", raising=False)
     monkeypatch.delenv("OMPI_MCA_OPAL_CUDA_SUPPORT", raising=False)
+    monkeypatch.setenv("UCX_MODULE_DIR", "/cvmfs/soft/ucx-cuda/1.14.1/ucx")
     monkeypatch.setenv("UCX_TLS", "rc,sm,^cuda")
     assert _resolve_cuda_aware("auto") is False
     monkeypatch.setenv("UCX_TLS", "all,^cuda_copy,^cuda_ipc")
     assert _resolve_cuda_aware("auto") is False
     monkeypatch.setenv("UCX_TLS", "rc,sm,cuda_copy,cuda_ipc")
     assert _resolve_cuda_aware("auto") is True
+    monkeypatch.delenv("UCX_TLS", raising=False)
+    assert _resolve_cuda_aware("auto") is True
+    monkeypatch.delenv("UCX_MODULE_DIR", raising=False)
 
     # [P2-15] _detect_local_rank prefers node-local env vars
     comm0 = LocalMPIComm.create_group(1)[0]
@@ -1508,3 +1512,85 @@ def test_parallel_vtk_and_mpi_solver_abort_on_unexpected_real_mpi_error(
     with pytest.raises(OSError, match="simulated disk full"):
         writer.write_step(0, 0.0, p=p_ok)
     assert abort_codes == [1]
+
+
+@pytest.mark.ci
+def test_packed_halo_exchange_matches_single_field_on_2x2_corners() -> None:
+    """Packed multi-field 2-pass halo exchange matches per-field exchange on 4-way corner edges."""
+    import threading
+
+    from wavesimfem.matrix_free._mpi.halo import (
+        _halo_exchange_add_host,
+        _halo_exchange_add_host_many,
+    )
+
+    rng = np.random.default_rng(12345)
+    decomps = [CartesianDecomp3D.build(r, 4, 4, 4, 2, mpi_grid=(2, 2)) for r in range(4)]
+    orig = [
+        (
+            rng.standard_normal((5, d.Nz_loc, d.Nx_loc)),
+            rng.standard_normal((5, d.Nz_loc, d.Nx_loc)),
+            rng.standard_normal((5, d.Nz_loc, d.Nx_loc)),
+            rng.standard_normal((3, d.Nz_loc, d.Nx_loc)),
+        )
+        for d in decomps
+    ]
+    ref_arrs = [tuple(a.copy() for a in tup) for tup in orig]
+    packed_arrs = [tuple(a.copy() for a in tup) for tup in orig]
+
+    comms_ref = LocalMPIComm.create_group(4)
+    comms_pack = LocalMPIComm.create_group(4)
+
+    def _run_ref(r: int) -> None:
+        for a in ref_arrs[r]:
+            _halo_exchange_add_host(a, decomps[r], comms_ref[r])
+
+    def _run_pack(r: int) -> None:
+        _halo_exchange_add_host_many(packed_arrs[r], decomps[r], comms_pack[r])
+
+    for fn in (_run_ref, _run_pack):
+        ts = [threading.Thread(target=fn, args=(r,)) for r in range(4)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=10.0)
+            assert not t.is_alive()
+
+    for r in range(4):
+        for a_ref, a_pack in zip(ref_arrs[r], packed_arrs[r], strict=True):
+            np.testing.assert_array_equal(a_pack, a_ref)
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda:0"])
+def test_3d_mpi_rkl2_beta_sponge_4x1_interior_ranks_no_deadlock(device: str) -> None:
+    """4x1 RKL2-split with beta_sp > 0 and no visco must sync interior ranks without deadlock."""
+    if device.startswith("cuda") and not _HAS_GPU:
+        pytest.skip("CuPy CUDA GPU not available")
+    cfg = _coupled_3d_cfg(
+        nx=8,
+        nz=4,
+        degree=2,
+        observable="pressure",
+        visco=False,
+        sponge=True,
+        radiation=True,
+        integrator="rkl2_split",
+    )
+    # Thin x-only sponge on outer ranks (0 and 3) so interior ranks 1 and 2 have zero local sponge.
+    cfg["geometry"]["sensing_length"] = 8.0e-3
+    cfg["geometry"]["absorb_length"] = 1.0e-3
+    cfg["geometry"]["sensing_width"] = 6.0e-3
+    cfg["geometry"]["absorb_width"] = 0.0
+    cfg["absorbing_boundaries"] = {"alpha": 2.0e5, "beta": 2.0e-8}
+    cfg["sensors"]["points"] = [
+        [1.5e-3, 1.6e-3, 3.0e-3],
+        [2.5e-3, 1.6e-3, 3.0e-3],
+        [5.0e-3, 1.6e-3, 3.0e-3],
+        [8.5e-3, 1.6e-3, 3.0e-3],
+    ]
+    cfg["solver"]["duration"] = 1.6e-7
+
+    resolved = parse_and_resolve_config(custom_cfg=cfg)
+    ref = solve_matrix_free(build_matrix_free_model_3d(resolved), device=device, quiet=True)
+    mpi_res = run_local_mpi_3d(resolved, mpi_grid=(4, 1), device=device, quiet=True)
+    _assert_parity(ref, mpi_res, tol=1e-12)

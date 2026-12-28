@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import os
+import sys
 import threading
 from typing import Any
 
@@ -359,13 +361,25 @@ def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
             return False
         if any(t.startswith("cuda") for t in tokens):
             return True
-    # Auto-detect common CUDA-aware MPI environments (MPICH/OpenMPI/Cray)
+    # Auto-detect common CUDA-aware MPI environments (MPICH/OpenMPI/Cray/UCX-CUDA)
     if os.environ.get("MPICH_GPU_SUPPORT_ENABLED") == "1":
         return True
-    return (
+    if (
         os.environ.get("OMPI_MCA_opal_cuda_support") == "1"  # noqa: SIM112
         or os.environ.get("OMPI_MCA_OPAL_CUDA_SUPPORT") == "1"
-    )
+    ):
+        return True
+    if "cuda" in os.environ.get("UCX_MODULE_DIR", "").strip().lower():
+        return True
+    # Query loaded OpenMPI library directly when mpi4py is already active in-process
+    if "mpi4py" in sys.modules:
+        with contextlib.suppress(OSError, AttributeError):
+            query = getattr(ctypes.CDLL(None), "MPIX_Query_cuda_support", None)
+            if query is not None:
+                query.restype = ctypes.c_int
+                if int(query()) == 1:
+                    return True
+    return False
 
 
 def _probe_cuda_aware_mpi(comm: Any, dev_id: int, *, fallbacks: list[str] | None = None) -> bool:

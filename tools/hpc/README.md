@@ -12,7 +12,7 @@ This folder provides starter Slurm batch scripts for checking distributed 3D Wav
 
 ## Running on a Slurm cluster
 
-Before submitting a job, open the `.sbatch` file that matches your cluster allocation and replace its three placeholders. Set `<ACCOUNT>` to your Slurm account, `<PARTITION>` to your GPU partition, and `<ENV>` to the command that activates your Python or Conda environment with `wavesimfem[cuda,mpi]` installed. Submit the updated script from the repository root with `sbatch`. When the job completes, inspect the JSON report written under `reports/hpc/` and confirm that `"passed"` is `true` along with the reported parity error, memory per rank, and scaling timings.
+Before submitting a job, open the `.sbatch` file that matches your cluster allocation and replace its three placeholders. Set `<ACCOUNT>` to your Slurm account, `<PARTITION>` to your GPU partition, and `<ENV>` to the command that activates your Python or Conda environment with `wavesimfem[cuda,mpi]` installed. On full-node GPU clusters (such as Alliance Trillium, which requires 1 GPU or multiples of 4 GPUs per node), request 4 GPUs per node (`--gpus-per-node=4` / `--gpu-grid 2x2` for 1 node or `run_2n4g.sbatch` for 2 nodes). Each script also sets `UCX_VFS_ENABLE=n` to avoid a known UCX 1.14.x VFS thread race with post-`MPI_Init` environment changes. Submit the updated script from the repository root with `sbatch`. When the job completes, inspect the JSON report written under `reports/hpc/` and confirm that `"passed"` is `true` along with the reported parity error, memory per rank, and scaling timings.
 
 ```sh
 sbatch tools/hpc/run_1n2g.sbatch

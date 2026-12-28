@@ -40,7 +40,18 @@ from wavesimfem.matrix_free import (
 from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper
 
 INJECTED_ABORT_MARKER = "injected_mpi_smoke_abort_rank1"
-MPI_ENV_STRIP_PREFIXES = ("PMIX_", "PMI_", "OMPI_", "OPAL_", "SLURM_", "I_MPI_", "MPIR_", "HYDRA_")
+MPI_ENV_STRIP_PREFIXES = ("PMIX_", "PMI_", "OPAL_", "SLURM_", "I_MPI_", "MPIR_", "HYDRA_")
+# Strip OpenMPI runtime/job variables while preserving cluster fabric MCA config (btl/mtl/pml/coll).
+OMPI_RUNTIME_MCA_PREFIXES = (
+    "OMPI_MCA_orte_",
+    "OMPI_MCA_ess",
+    "OMPI_MCA_pmix",
+    "OMPI_MCA_prte_",
+    "OMPI_MCA_rmaps_",
+    "OMPI_MCA_shmem_",
+    "OMPI_MCA_initial_wdir",
+    "OMPI_MCA_mpi_oversubscribe",
+)
 
 
 def build_smoke_configs() -> dict[str, dict[str, Any]]:
@@ -224,9 +235,19 @@ def compare_mpi_against_reference(mpi_res: Any, ref_res: Any) -> tuple[float, fl
 
 
 def sanitize_mpi_subprocess_env(env: dict[str, str] | None = None) -> dict[str, str]:
-    """Strip inherited MPI/Slurm launcher variables before spawning a nested mpiexec."""
+    """Strip inherited MPI/Slurm job variables while preserving cluster OMPI_MCA_* transport config."""
     src = os.environ if env is None else env
-    return {k: v for k, v in src.items() if not k.startswith(MPI_ENV_STRIP_PREFIXES)}
+    cleaned: dict[str, str] = {}
+    for k, v in src.items():
+        if k.startswith(MPI_ENV_STRIP_PREFIXES):
+            continue
+        if k.startswith("OMPI_") and (
+            not k.startswith("OMPI_MCA_") or k.startswith(OMPI_RUNTIME_MCA_PREFIXES)
+        ):
+            continue
+        cleaned[k] = v
+    cleaned.setdefault("UCX_VFS_ENABLE", "n")
+    return cleaned
 
 
 class _FaultingMPI4PyWrapper(_MPI4PyWrapper):
@@ -317,29 +338,38 @@ def _run_real_mpi_suite() -> int:
                 "--inject-abort",
             ]
             t0 = time.perf_counter()
-            proc = subprocess.run(
-                cmd,
-                env=sanitize_mpi_subprocess_env(),
-                capture_output=True,
-                text=True,
-                timeout=60,
-                check=False,
-            )
-            elapsed = time.perf_counter() - t0
-            combined = f"{proc.stdout}\n{proc.stderr}"
-            abort_ok = proc.returncode != 0 and INJECTED_ABORT_MARKER in combined
-            print(
-                f"[mpi-smoke] clean-abort: rc={proc.returncode}, elapsed={elapsed:.2f}s, "
-                f"marker={INJECTED_ABORT_MARKER in combined}",
-                flush=True,
-            )
-            if not abort_ok:
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    env=sanitize_mpi_subprocess_env(),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
                 print(
-                    f"[mpi-smoke] FAIL clean-abort: rc={proc.returncode}\n{combined}",
+                    "[mpi-smoke] FAIL clean-abort: timed out after 60s",
                     file=sys.stderr,
                     flush=True,
                 )
                 ok = False
+            else:
+                elapsed = time.perf_counter() - t0
+                combined = f"{proc.stdout}\n{proc.stderr}"
+                abort_ok = proc.returncode != 0 and INJECTED_ABORT_MARKER in combined
+                print(
+                    f"[mpi-smoke] clean-abort: rc={proc.returncode}, elapsed={elapsed:.2f}s, "
+                    f"marker={INJECTED_ABORT_MARKER in combined}",
+                    flush=True,
+                )
+                if not abort_ok:
+                    print(
+                        f"[mpi-smoke] FAIL clean-abort: rc={proc.returncode}\n{combined}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    ok = False
 
     all_ok = bool(comm.bcast(ok, root=0))
     comm.Barrier()
@@ -376,17 +406,27 @@ def test_mpi_smoke_configs_match_single_rank_via_local_mpi(case_name: str) -> No
 
 @pytest.mark.ci
 def test_mpi_smoke_env_sanitization() -> None:
-    """Nested mpiexec env sanitization strips MPI/Slurm vars while preserving PATH/PYTHONPATH."""
+    """Nested mpiexec env sanitization strips MPI/Slurm job vars while keeping OMPI_MCA transport config."""
     raw = {
         "PATH": "/usr/bin",
         "PYTHONPATH": "/repo/src",
         "PMIX_RANK": "0",
         "OMPI_COMM_WORLD_SIZE": "2",
+        "OMPI_MCA_orte_hnp_uri": "tcp://127.0.0.1:1234",
+        "OMPI_MCA_ess_base_vpid": "0",
+        "OMPI_MCA_btl": "^openib,ofi",
+        "OMPI_MCA_mtl": "^ofi",
         "SLURM_STEP_ID": "42",
         "PMI_RANK": "1",
     }
     clean = sanitize_mpi_subprocess_env(raw)
-    assert clean == {"PATH": "/usr/bin", "PYTHONPATH": "/repo/src"}
+    assert clean == {
+        "PATH": "/usr/bin",
+        "PYTHONPATH": "/repo/src",
+        "OMPI_MCA_btl": "^openib,ofi",
+        "OMPI_MCA_mtl": "^ofi",
+        "UCX_VFS_ENABLE": "n",
+    }
 
 
 @pytest.mark.ci
