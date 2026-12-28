@@ -3315,7 +3315,6 @@ def main(argv: list[str] | None = None) -> int:
                 "tolerance_reason": tolerance_reason,
                 "markers": markers,
                 **({"local_only": True} if spec.case_id in LOCAL_ONLY_CASE_IDS else {}),
-                **({"local_only": True} if spec.case_id in LOCAL_ONLY_CASE_IDS else {}),
                 "baseline_wall_s": wall_s,
             }
             entries.append(entry)

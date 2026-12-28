@@ -1278,10 +1278,10 @@ def test_poroelastic_3d_mpi_cpu_parity() -> None:
         },
         "postprocess": {"run_postprocess": False},
     }
-    for obs, key in (
-        ("pressure", "sensor_data_pressure"),
-        ("displacement", "sensor_data_y"),
-        ("darcy_velocity", "sensor_data_qx"),
+    for obs, keys in (
+        ("pressure", ("sensor_data_pressure",)),
+        ("displacement", ("sensor_data_x", "sensor_data_y", "sensor_data_z")),
+        ("darcy_velocity", ("sensor_data_qx", "sensor_data_qy", "sensor_data_qz")),
     ):
         cfg = {
             **base_cfg,
@@ -1292,11 +1292,12 @@ def test_poroelastic_3d_mpi_cpu_parity() -> None:
                 "points": [[0.004, 0.0025, 0.008], [0.008, 0.0025, 0.008], [0.012, 0.0025, 0.004]],
             },
         }
-        ref = solve_matrix_free(build_problem(cfg), device="cpu", quiet=True).histories[key]
+        ref_h = solve_matrix_free(build_problem(cfg), device="cpu", quiet=True).histories
+        ref = np.stack([ref_h[k] for k in keys], axis=-1)
         assert float(np.max(np.abs(ref))) > 0.0
         for grid in ((2, 1), (1, 2), (2, 2)):
-            mpi_res = run_local_mpi_3d(cfg, mpi_grid=grid, device="cpu", quiet=True)
-            arr = mpi_res.histories[key]
+            mpi_h = run_local_mpi_3d(cfg, mpi_grid=grid, device="cpu", quiet=True).histories
+            arr = np.stack([mpi_h[k] for k in keys], axis=-1)
             rel = float(np.linalg.norm(arr - ref) / np.linalg.norm(ref))
             assert rel < 1e-13, f"3D MPI {grid} {obs} mismatch: rel={rel}"
 
