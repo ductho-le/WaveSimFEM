@@ -254,6 +254,27 @@ def solve_matrix_free_mpi_3d(
         else:
             dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
 
+    if summary.get("has_poroelastic", False):
+        from wavesimfem._poro.mpi_3d import solve_poro_mpi_3d
+
+        fallbacks_p: list[str] = []
+        ca_p = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
+        ca_auto = ca_opt is None or (isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto")
+        if ca_p and ca_auto:
+            dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
+            ca_p = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks_p)
+        return solve_poro_mpi_3d(
+            cfg_dict,
+            summary,
+            decomp,
+            wcomm,
+            dev=dev,
+            cuda_aware=ca_p,
+            fallbacks=fallbacks_p,
+            history_store=history_store,
+            quiet=quiet,
+        )
+
     t_setup = pytime.perf_counter()
     try:
         bundle = build_local_submodel_3d(cfg_dict, decomp, wcomm, summary)

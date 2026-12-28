@@ -93,6 +93,8 @@ _AMPLITUDE_LABELS = {
     "velocity_z": "Velocity $v_3$",
     "particle_velocity": "Particle velocity $v_2$",
     "particle_velocity_z": "Particle velocity $v_3$",
+    "darcy_velocity": "Darcy velocity $q_2$",
+    "darcy_velocity_z": "Darcy velocity $q_3$",
 }
 
 

@@ -315,7 +315,14 @@ def validate_mesh_source(value: Any) -> str:
     return src
 
 
-_VALID_OBSERVABLES = ("auto", "displacement", "velocity", "pressure", "particle_velocity")
+_VALID_OBSERVABLES = (
+    "auto",
+    "displacement",
+    "velocity",
+    "pressure",
+    "particle_velocity",
+    "darcy_velocity",
+)
 
 
 def _require_keys(data: Mapping[str, Any], section: str, *keys: str) -> None:

@@ -6,8 +6,8 @@
   "numpy": "2.4.4",
   "scipy": "1.17.1",
   "gmsh": "4.15.2",
-  "n_cases": 55,
-  "total_data_bytes": 505072,
+  "n_cases": 56,
+  "total_data_bytes": 529091,
   "cases": [
     {
       "id": "cfg_01_plate_aluminum_lamb",
@@ -331,6 +331,46 @@
       "tolerance_reason": null,
       "markers": [],
       "baseline_wall_s": 0.192
+    },
+    {
+      "id": "cfg_09_plate_poroelastic_bone",
+      "group": "shipped_config",
+      "description": "Shipped 09_plate_poroelastic_bone.yaml: 2D Biot-JKD cancellous bone plate",
+      "config_file": "configs/09_plate_poroelastic_bone.yaml",
+      "overrides": {
+        "nx": 60,
+        "ny_per_region": [
+          4
+        ],
+        "n_sensors": 21,
+        "sensor_offset": 0.006,
+        "sensor_pitch": 0.002,
+        "duration": 1e-05
+      },
+      "config": null,
+      "frozen_mesh": null,
+      "frozen_mesh_sha256": null,
+      "requires_gmsh": false,
+      "decimate_max_samples": 64,
+      "npz_file": "data/cfg_09_plate_poroelastic_bone.npz",
+      "npz_sha256": "ae4c4aaf34170fbb6ac3e5284e3b2e3aae849b6c8d011e355f6c69348632704e",
+      "npz_bytes": 24019,
+      "config_sha256": "b14104de6532eea0938894a2bf11ff49cdf95013e370d7adebd179d146aaf818",
+      "dt": 1.5873015873015874e-07,
+      "n_steps": 63,
+      "n_samples_raw": 64,
+      "n_samples_stored": 64,
+      "history_keys": [
+        "sensor_data_x",
+        "sensor_data_y"
+      ],
+      "has_fluid_energy": false,
+      "determinism": "bit_identical",
+      "rtol": 0.0,
+      "tolerance_reason": null,
+      "markers": [],
+      "local_only": true,
+      "baseline_wall_s": 0.113
     },
     {
       "id": "cfg_10_cylinder_faran_scattering",

@@ -25,6 +25,7 @@ SMOKE_GRIDS = {
     "06_plate_in_halfspaces_immersed_water": (379, [17, 6, 17]),
     "07_fluid_acoustic": (50, [4]),
     "08_fluid_solid_acoustic": (80, [8, 2]),
+    "09_plate_poroelastic_bone": (80, [4]),
 }
 SMOKE_PARAMETRIC_2D = {
     "10_cylinder_faran_scattering": {
@@ -120,6 +121,7 @@ def test_shipped_example_runs_end_to_end(tmp_path, config):
             "velocity": ("sensor_data_vy", "m/s"),
             "pressure": ("sensor_data_pressure", "Pa"),
             "particle_velocity": ("sensor_data_vy", "m/s"),
+            "darcy_velocity": ("sensor_data_qy", "m/s"),
         }[observable]
         assert np.isfinite(data[key]).all()
         assert np.abs(data[key]).max() > 0
@@ -187,6 +189,7 @@ def test_shipped_3d_example_runs_end_to_end(tmp_path, config):
             "velocity": "sensor_data_vy",
             "pressure": "sensor_data_pressure",
             "particle_velocity": "sensor_data_vy",
+            "darcy_velocity": "sensor_data_qy",
         }[observable]
         assert np.isfinite(data[key]).all()
         assert np.abs(data[key]).max() > 0.0

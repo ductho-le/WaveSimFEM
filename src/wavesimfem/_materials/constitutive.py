@@ -8,6 +8,11 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem._poro.physics import (
+    PORO_MODEL_FIELDS,
+    PORO_REGION_KEYS,
+    normalize_poroelastic_region,
+)
 from wavesimfem.constitutive_3d import (
     bunge_zxz_rotation_matrix,
     christoffel_speed_bounds_3d,
@@ -34,7 +39,7 @@ STRUCTURE_MODES = (
     "plate_in_halfspaces",
     "custom_mesh",
 )
-MATERIAL_MODELS = ("isotropic", "anisotropic", "viscoelastic", "fluid")
+MATERIAL_MODELS = ("isotropic", "anisotropic", "viscoelastic", "fluid", "poroelastic")
 FLUID_SHEAR_RATIO = 0.01
 
 _FLUID_SPEED_KEYS = ("c", "c_sound", "c_fluid", "speed")
@@ -57,6 +62,7 @@ REGION_KEYS = frozenset(
         "physical_tag",
         *_FLUID_SPEED_KEYS,
         *_FLUID_BULK_KEYS,
+        *PORO_REGION_KEYS,
     }
 )
 
@@ -69,6 +75,7 @@ _MODEL_FIELDS: dict[str, frozenset[str]] = {
     "fluid": frozenset(
         {"E", "nu", "fluid_formulation", "fluid_shear_reg", *_FLUID_SPEED_KEYS, *_FLUID_BULK_KEYS}
     ),
+    "poroelastic": PORO_MODEL_FIELDS,
 }
 _CONSTITUTIVE_FIELDS = frozenset().union(*_MODEL_FIELDS.values())
 
@@ -220,6 +227,8 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
 
 def _infer_model(item: Mapping[str, Any]) -> str:
     """Infer the constitutive model when ``material_model`` is omitted."""
+    if "phi" in item or "graded" in item:
+        return "poroelastic"
     if "Cv" in item:
         return "viscoelastic"
     if "C" in item:
@@ -273,11 +282,6 @@ def _normalize_region(
             raise ValueError(f"Region '{name}' thickness must be positive, got {h}")
     else:
         h = 0.0
-    rho = _region_float(item, "rho", name)
-    if rho <= 0 or not np.isfinite(1.0 / rho):
-        raise ConfigError(
-            f"Region '{name}' density rho must be positive and non-underflowing, got {rho}"
-        )
     if not np.isfinite(y_bot + h):
         raise ConfigError(
             f"Region '{name}' vertical extent overflowed (y_bot={y_bot}, thickness={h})"
@@ -290,6 +294,8 @@ def _normalize_region(
         raise ValueError(f"Region '{name}': {exc}") from None
     if model in ("acoustic_fluid", "water", "acoustic"):
         model = "fluid"
+    if model in ("biot", "porous", "biot_poroelastic"):
+        model = "poroelastic"
     if model not in MATERIAL_MODELS:
         raise ValueError(
             f"Region '{name}' has unknown material_model '{raw_model}'. "
@@ -301,6 +307,22 @@ def _normalize_region(
             f"Region '{name}': field(s) {ignored} are not used by material_model '{model}'"
             + ("; use 'viscoelastic' for Kelvin-Voigt damping (C + Cv)" if "Cv" in ignored else "")
         )
+
+    if model == "poroelastic":
+        if "rho" in item and item["rho"] is not None:
+            raise ValueError(
+                f"Region '{name}': poroelastic regions use 'rho_s' (or 'rho_1') and 'rho_f'; "
+                "bulk density 'rho' is computed automatically."
+            )
+        poro_fields = normalize_poroelastic_region(item, name, y_bot=y_bot, h=h, dim=dim_int)
+        rho = float(poro_fields["rho"])
+    else:
+        rho = _region_float(item, "rho", name)
+        if rho <= 0 or not np.isfinite(1.0 / rho):
+            raise ConfigError(
+                f"Region '{name}' density rho must be positive and non-underflowing, got {rho}"
+            )
+        poro_fields = {}
 
     entry: dict[str, Any] = {
         "name": name,
@@ -315,6 +337,7 @@ def _normalize_region(
         "is_fluid": model == "fluid",
         "is_acoustic": False,
         "is_legacy_fluid": False,
+        "is_poroelastic": model == "poroelastic",
     }
     if item.get("physical_tag") is not None:
         raw_tag = item["physical_tag"]
@@ -327,7 +350,9 @@ def _normalize_region(
             )
         entry["physical_tag"] = tag_int
 
-    if model == "fluid":
+    if model == "poroelastic":
+        entry.update(poro_fields)
+    elif model == "fluid":
         speed_keys = [k for k in _FLUID_SPEED_KEYS if k in item]
         bulk_keys = [k for k in _FLUID_BULK_KEYS if k in item]
         elastic_keys = [k for k in ("E", "nu") if k in item]
@@ -703,6 +728,7 @@ def normalize_structure(
             "has_fluid": any(r["is_fluid"] for r in norm_regions),
             "has_acoustic": any(r["is_acoustic"] for r in norm_regions),
             "has_legacy_fluid": any(r["is_legacy_fluid"] for r in norm_regions),
+            "has_poroelastic": any(r.get("is_poroelastic", False) for r in norm_regions),
             "c_fluid_min": min((r["c_fluid"] for r in norm_regions if r["is_fluid"]), default=None),
             **_speed_summary(norm_regions, "plate_"),
             "c_L_plate_top": first["c_L"],
@@ -752,6 +778,7 @@ def normalize_structure(
             "has_fluid": norm_hs["is_fluid"],
             "has_acoustic": norm_hs["is_acoustic"],
             "has_legacy_fluid": norm_hs["is_legacy_fluid"],
+            "has_poroelastic": bool(norm_hs.get("is_poroelastic", False)),
             "c_fluid_min": norm_hs.get("c_fluid"),
             "c_R": c_R,
             "c_T_plate_min": norm_hs.get("c_T"),
@@ -867,6 +894,7 @@ def normalize_structure(
         "has_fluid": any(r["is_fluid"] for r in all_regions),
         "has_acoustic": any(r["is_acoustic"] for r in all_regions),
         "has_legacy_fluid": any(r["is_legacy_fluid"] for r in all_regions),
+        "has_poroelastic": any(r.get("is_poroelastic", False) for r in all_regions),
         "c_fluid_min": min((r["c_fluid"] for r in all_regions if r["is_fluid"]), default=None),
         **_speed_summary(norm_plate_layers, "plate_"),
         "c_L_plate_top": top_plate["c_L"],

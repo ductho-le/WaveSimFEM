@@ -93,7 +93,7 @@ def observable_unit(magnitude: float, observable: str = "displacement") -> Unit:
                 Unit("mPa", "mPa", 1e-3),
             ),
         )
-    if observable in ("velocity", "particle_velocity"):
+    if observable in ("velocity", "particle_velocity", "darcy_velocity"):
         return _pick(
             magnitude,
             (

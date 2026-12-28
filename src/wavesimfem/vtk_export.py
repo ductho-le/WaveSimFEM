@@ -412,9 +412,15 @@ class StructuredVTKWriter(_VTKCollectionWriter):
         self.dim = int(getattr(model, "dim", 2))
         self.z_coords: np.ndarray | None
         if self.dim == 3:
-            from wavesimfem.matrix_free.model_3d import node_coordinates_3d
+            if getattr(model, "is_poroelastic", False):
+                x_c = model.x_coords
+                self.y_solid = model.y_solid
+                self.y_fluid = model.y_fluid
+                z_c = model.z_coords
+            else:
+                from wavesimfem.matrix_free.model_3d import node_coordinates_3d
 
-            x_c, self.y_solid, self.y_fluid, z_c = node_coordinates_3d(model)
+                x_c, self.y_solid, self.y_fluid, z_c = node_coordinates_3d(model)
             self._periodic_x = bool(getattr(model, "periodic_x", False))
             self._periodic_z = bool(getattr(model, "periodic_z", False))
             # Append closing plane coordinate for periodic axes so ParaView renders a closed box
@@ -445,9 +451,14 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                     f"got {self.vtk_slices!r}"
                 )
         else:
-            from wavesimfem.sparse_ops import node_coordinates
+            if getattr(model, "is_poroelastic", False):
+                self.x_coords = model.x_coords
+                self.y_solid = model.y_solid
+                self.y_fluid = model.y_fluid
+            else:
+                from wavesimfem.sparse_ops import node_coordinates
 
-            self.x_coords, self.y_solid, self.y_fluid = node_coordinates(model)
+                self.x_coords, self.y_solid, self.y_fluid = node_coordinates(model)
             self.z_coords = None
             self._periodic_x = False
             self._periodic_z = False
@@ -846,9 +857,12 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
         self._f_tags: np.ndarray | None
         self._f_keep: np.ndarray | None
         if len(model.fluid_cells) > 0:
+            f_conn_raw = getattr(model, "fluid_cell_conn", None)
+            if f_conn_raw is None:
+                f_conn_raw = model.global_to_fluid[mesh.cells[model.fluid_cells]]
             self._f_pts, self._f_conn, self._f_keep = _prepare_phase(
                 mesh.nodes[model.fluid_node_ids],
-                model.global_to_fluid[mesh.cells[model.fluid_cells]],
+                f_conn_raw,
             )
             self._f_tags = mesh.cell_tags[model.fluid_cells].astype("<i4")
         else:

@@ -99,10 +99,14 @@ def build_problem(cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = No
     )
     mesh_source = str(cfg_dict.get("mesh_source", "layered")).strip().lower()
     if mesh_source != "layered":
+        resolved_summary = summary if summary is not None else structure_from_config(cfg_dict)
+        if resolved_summary.get("has_poroelastic", False):
+            from wavesimfem._poro.model import build_poro_model
+
+            return build_poro_model(cfg_dict, resolved_summary)
         from wavesimfem.geometry_spec import parse_irregular_spec
         from wavesimfem.meshing import build_mesh_from_spec
 
-        resolved_summary = summary if summary is not None else structure_from_config(cfg_dict)
         spec = parse_irregular_spec(cfg_dict, list(resolved_summary["all_regions"]))
         mesh = build_mesh_from_spec(spec, output_dir=cfg_dict.get("output_dir"))
         if spec.dim == 3:
@@ -127,6 +131,11 @@ def build_problem(cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = No
         from wavesimfem.unstructured_ops import build_unstructured_model
 
         return build_unstructured_model(cfg_dict, resolved_summary, spec, mesh)
+    resolved_summary = summary if summary is not None else structure_from_config(cfg_dict)
+    if resolved_summary.get("has_poroelastic", False):
+        from wavesimfem._poro.model import build_poro_model
+
+        return build_poro_model(cfg_dict, resolved_summary)
     if int(cfg_dict.get("dimension", 2)) == 3:
         return build_matrix_free_model_3d(cfg_dict, summary)
     return build_matrix_free_model(cfg_dict, summary)
@@ -277,6 +286,15 @@ def solve_implicit(
                 else StructuredVTKWriter
             )
             active_vtk = stack.enter_context(writer_cls(out_dir, problem))
+        if getattr(problem, "is_poroelastic", False):
+            from wavesimfem._poro.implicit import solve_poro_implicit
+
+            return solve_poro_implicit(
+                problem,
+                history_store=history_store,
+                quiet=quiet,
+                vtk_writer=active_vtk,
+            )
         return _solve_implicit_native(
             problem,
             ops,
@@ -297,6 +315,17 @@ def solve_explicit_csr(
     vtk_writer: Any | None = None,
 ) -> SolveResult | AcousticSolveResult:
     """Solve a structured or unstructured model using pure-SciPy/CuPy explicit CSR RK4."""
+    if getattr(model, "is_poroelastic", False):
+        from wavesimfem._poro.explicit import solve_poro_explicit
+
+        return solve_poro_explicit(
+            model,
+            device=device,
+            engine="csr",
+            history_store=history_store,
+            quiet=quiet,
+            vtk_writer=vtk_writer,
+        )
     cfg = model.cfg
     is_unstruct = bool(getattr(model, "is_unstructured", False))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
@@ -695,6 +724,17 @@ def solve_explicit(
     vtk_writer: Any | None = None,
 ) -> SolveResult | AcousticSolveResult:
     """Solve a :class:`StructuredWaveModel` explicitly (matrix-free or pure-SciPy/CuPy CSR)."""
+    if getattr(problem, "is_poroelastic", False):
+        from wavesimfem._poro.explicit import solve_poro_explicit
+
+        return solve_poro_explicit(
+            problem,  # type: ignore[arg-type]
+            device=device,
+            engine=engine,
+            history_store=history_store,
+            quiet=quiet,
+            vtk_writer=vtk_writer,
+        )
     cfg = problem.cfg
     cfg_eff = cfg if engine is None else {**cfg, "engine": engine}
     dev = (

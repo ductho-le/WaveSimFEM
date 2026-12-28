@@ -76,6 +76,12 @@ acoustic_boundaries:  # Exterior fluid BCs: rigid | pressure_release | radiation
   left: rigid
   right: rigid
 
+# Optional exterior poroelastic pore boundaries (sealed | open | radiation | periodic):
+# pore_boundaries: {top: open, bottom: open}
+
+# Optional Deresiewicz-Skalak pore interfaces (open | sealed | {mode: imperfect, kappa_s: 1e-6}):
+# pore_interfaces: open
+
 excitation:
   source_kind: traction           # Physical excitation kind applied to solid or fluid phase.
   source_amplitude: null          # SI amplitude for acoustic sources (Pa, m/s^2, s^-2, or m^d/s^2).
@@ -122,7 +128,7 @@ mesh:
   # boundary_surfaces: null       # Map of boundary names to 3D CAD surface entity tag lists.
 
 sensors:
-  observable: auto                # Recorded observable (auto = displacement in solid, pressure in fluid).
+  observable: auto                # Recorded observable (auto = displacement in solid/poro, pressure in fluid).
   region: null                    # Material region name for receiver sampling.
   n_sensors: 241                  # Receiver count in linear array (null fills sensing_length, max 1001).
   sensor_offset: 0.01             # Signed x-offset [m] from source_x to first receiver (null = auto).

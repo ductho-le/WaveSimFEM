@@ -1,0 +1,105 @@
+# Water-saturated cancellous bone plate (Biot-JKD poroelastic guided waves)
+# Demonstrates mixed (u, p) + element-local Darcy velocity (q) with passive
+# positive-pole Johnson-Koplik-Dashen (JKD) dynamic tortuosity and open-pore
+# drainage boundaries on both top and bottom plate faces.
+#
+# Application
+#   Porous cancellous bone quantitative ultrasound (QUS) axial transmission,
+#   resolving coupled Biot fast (P1), slow (P2), and shear guided modes.
+# Model and numerical scope
+#   2D plane-strain homogeneous Biot-JKD cancellous bone plate (10 mm thick)
+#   matching the PoroSCM cancellous-bone guided-wave benchmark.
+#   Open-pore exterior surfaces enforce p = 0 on top and bottom; lateral ALID
+#   absorbing sponges truncate horizontal end reflections.
+# Usage
+#   wavesim -c configs/09_plate_poroelastic_bone.yaml
+#   Add --device cuda for NVIDIA GPU execution, or switch solver.type to implicit.
+#
+# References
+#   - M. A. Biot (1956), "Theory of propagation of elastic waves in a
+#     fluid-saturated porous solid", J. Acoust. Soc. Am. 28, 168-191.
+#   - D. L. Johnson, J. Koplik, R. Dashen (1987), "Theory of dynamic
+#     permeability and tortuosity in fluid-saturated porous media",
+#     J. Fluid Mech. 176, 379-402.
+#   - J. Zhang et al. (2024), "Guided waves in poroelastic plates".
+
+solver:
+  type: "explicit"
+  CFL: 0.8                     # Fraction of the damped leapfrog stability limit
+  device: cpu
+  precision: double
+  dt: null
+  duration: 120.0e-6           # [s]
+
+geometry:
+  sensing_length: 0.14          # [m]
+  absorb_length: 0.02           # [m]
+
+structure:
+  mode: "1_layer"
+  single_layer:
+    name: "Cancellous bone"
+    thickness: 10.0e-3          # [m]
+    material_model: "poroelastic"
+    phi: 0.83                   # Porosity
+    alpha: 1.05                 # High-frequency tortuosity
+    Rf: 10000.0                 # [Pa*s/m^2] Flow resistivity (eta / k0)
+    Lv: 10.0e-6                 # [m] Viscous characteristic length (JKD)
+    eta: 1.0e-3                 # [Pa*s] Pore fluid dynamic viscosity
+    rho_s: 1960.0               # [kg/m^3] Solid skeletal grain density
+    rho_f: 1000.0               # [kg/m^3] Pore fluid density
+    Kf: 2.28e9                  # [Pa] Pore fluid bulk modulus
+    Kb: 3.3e9                   # [Pa] Drained frame bulk modulus
+    Ns: 2.6e9                   # [Pa] Drained frame shear modulus
+
+pore_boundaries:
+  top: "open"                   # Free drainage (p = 0) at plate surfaces
+  bottom: "open"
+  left: "sealed"
+  right: "sealed"
+
+absorbing_boundaries:
+  alpha: null                   # Frequency-scaled lateral ALID sponge
+  beta: null
+
+excitation:
+  source_kind: "traction"
+  source_boundary: "top"
+  traction_max: 1.0e6           # [Pa]
+  source_fx: 0.0
+  source_fy: 1.0
+  source_type: "ricker"
+  f_center: 180.0e3             # [Hz]
+  excitation_width: 2.0e-3      # [m]
+  source_x: null
+
+mesh:
+  nx: 220                       # Full 180 mm domain (dx = 0.82 mm, Q2 GLL)
+  ny_per_region: [12]           # 12 vertical Q2 elements across 10 mm plate
+  degree: 2
+  max_frequency: 400.0e3        # [Hz]
+
+sensors:
+  observable: "displacement"
+  n_sensors: 241
+  sensor_offset: 0.01           # [m]
+  sensor_pitch: 0.5e-3          # [m]; 120 mm receiver aperture
+  sensor_y: null                # Top surface, y = 10 mm
+  sample_rate: "5 MHz"
+
+postprocess:
+  structure_analysis: true
+  run_postprocess: true
+  f_min: 0.0
+  f_max: "400 kHz"
+  k_min: 0.0
+  k_max: "2.5 rad/mm"
+
+output:
+  output_dir: "results_09_plate_poroelastic_bone"
+  write_vtk: false
+  quick_plot: true
+  compress_output: false
+  history_storage: memory
+  figure_formats: [png]
+  usetex: false

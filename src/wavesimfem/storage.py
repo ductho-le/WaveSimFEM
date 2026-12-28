@@ -24,6 +24,7 @@ _ARCHIVE_OBSERVABLE_SPEC: dict[str, tuple[str | None, str, str]] = {
     "pressure": (None, "sensor_data_pressure", "Pa"),
     "velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
     "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "m/s"),
+    "darcy_velocity": ("sensor_data_qx", "sensor_data_qy", "m/s"),
 }
 
 _ARCHIVE_OBSERVABLE_Z_KEY: dict[str, str | None] = {
@@ -31,6 +32,7 @@ _ARCHIVE_OBSERVABLE_Z_KEY: dict[str, str | None] = {
     "pressure": None,
     "velocity": "sensor_data_vz",
     "particle_velocity": "sensor_data_vz",
+    "darcy_velocity": "sensor_data_qz",
 }
 
 

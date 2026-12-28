@@ -19,6 +19,7 @@ from typing import Any
 
 import numpy as np
 
+from wavesimfem._poro.physics import validate_observable_compatibility, validate_poro_config
 from wavesimfem.config_schema import (
     _IMPLICIT_PRECONDS as _IMPLICIT_PRECONDS,
 )
@@ -201,8 +202,14 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             elif cfg["source_fx"] == 0 and cfg["source_fy"] == 0:
                 raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
     else:
-        if not summary["has_acoustic"]:
-            raise ValueError(f"source_kind '{kind}' requires an acoustic fluid region")
+        req = (
+            summary.get("has_poroelastic", False)
+            if kind in ("pore_pressure", "pore_flux", "pore_volume")
+            else summary["has_acoustic"]
+        )
+        if not req:
+            phase = "poroelastic" if kind.startswith("pore_") else "acoustic fluid"
+            raise ValueError(f"source_kind '{kind}' requires a {phase} region")
         if cfg.get("source_amplitude") is None:
             raise ValueError(
                 f"source_kind '{kind}' requires excitation.source_amplitude in SI {kinds[kind]}"
@@ -255,20 +262,19 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                     f"source_region {name!r} [{reg['y_bot']:g}, {reg['y_top']:g}] m"
                 )
     observable = str(cfg["sensor_observable"]).strip().lower()
-    observables = ("auto", "displacement", "velocity", "pressure", "particle_velocity")
+    observables = (
+        "auto",
+        "displacement",
+        "velocity",
+        "pressure",
+        "particle_velocity",
+        "darcy_velocity",
+    )
     if observable not in observables:
         raise ValueError(f"sensor_observable must be one of {observables}, got {observable!r}")
     cfg["sensor_observable"] = observable
-    if observable in ("pressure", "particle_velocity") and not summary["has_acoustic"]:
-        raise ValueError(f"sensor_observable '{observable}' requires an acoustic fluid region")
-    if cfg.get("sensor_region") is not None:
-        region = names[cfg["sensor_region"]]
-        if observable in ("pressure", "particle_velocity") and not region["is_acoustic"]:
-            raise ValueError(f"sensor_observable '{observable}' requires an acoustic sensor_region")
-        if observable in ("displacement", "velocity") and region["is_acoustic"]:
-            raise ValueError(
-                f"sensor_observable '{observable}' requires a solid/legacy sensor_region"
-            )
+    validate_observable_compatibility(observable, summary, names, cfg.get("sensor_region"))
+    validate_poro_config(cfg, summary)
     boundaries = cfg["acoustic_boundaries"]
     sides = _SIDES_3D if dim == 3 else _SIDES_2D
     if not isinstance(boundaries, Mapping):
@@ -395,7 +401,7 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
         if boundary == "auto" and kind == "traction" and summary["has_top_halfspace"]
         else ("top" if boundary == "auto" else boundary)
     )
-    if kind != "acoustic_volume":
+    if kind not in ("acoustic_volume", "pore_volume"):
         source_y = cfg.get("source_y")
         if source_face == "interface":
             source_y = summary["H_plate"] if source_y is None else source_y
@@ -495,6 +501,18 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
                         f"Traction source on '{source_face}' has nonzero force along constrained "
                         f"DOF of solid_boundaries['{source_face}']='{sb}'"
                     )
+        elif kind in ("pore_pressure", "pore_flux"):
+            eligible = [
+                r
+                for r in target
+                if bool(r.get("is_poroelastic"))
+                and (
+                    source_face in ("left", "right", "back", "front")
+                    or r["y_bot"] - tol <= source_y <= r["y_top"] + tol
+                )
+            ]
+            if not eligible:
+                raise ValueError(f"source_kind '{kind}' does not touch a poroelastic region")
         elif kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
             eligible = touching(fluid=True)
             if not eligible:
@@ -840,7 +858,7 @@ def _validate_unstructured_simulation(
     if cfg.get("spatial_profile") not in valid_profiles:
         raise ValueError(f"spatial_profile must be one of {valid_profiles}")
     if cfg.get("spatial_profile") == "piston":
-        if kind in ("acoustic_volume", "body_force"):
+        if kind in ("acoustic_volume", "body_force", "pore_volume"):
             raise ValueError(
                 f"spatial_profile='piston' is a 2D face profile and does not apply to "
                 f"source_kind={kind!r}; use 'gaussian' or 'uniform'"
@@ -864,7 +882,14 @@ def _validate_unstructured_simulation(
         raise ValueError(f"source_orientation must be one of {valid_orients}")
     if kind != "traction" and cfg.get("source_orientation") != "global":
         raise ValueError("source_orientation applies only to boundary traction")
-    if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
+    if kind in (
+        "acoustic_pressure",
+        "acoustic_normal_acceleration",
+        "acoustic_volume",
+        "pore_pressure",
+        "pore_flux",
+        "pore_volume",
+    ):
         if cfg.get("source_amplitude") is None:
             raise ValueError(f"source_kind '{kind}' requires excitation.source_amplitude")
         _float(cfg, "source_amplitude")
@@ -896,10 +921,14 @@ def _validate_unstructured_simulation(
 
     has_solid = any(not r["is_acoustic"] for r in summary["all_regions"])
     has_acoustic = bool(summary["has_acoustic"])
+    has_poro = bool(summary.get("has_poroelastic", False))
     region_by_name = {str(r["name"]): r for r in summary["all_regions"]}
     if kind in ("acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume"):
         if not has_acoustic:
             raise ValueError(f"source_kind '{kind}' requires an acoustic fluid region")
+    elif kind in ("pore_pressure", "pore_flux", "pore_volume"):
+        if not has_poro:
+            raise ValueError(f"source_kind '{kind}' requires a poroelastic region")
     elif not has_solid:
         raise ValueError(f"source_kind '{kind}' requires a solid region")
 
@@ -914,6 +943,11 @@ def _validate_unstructured_simulation(
             if not reg_obj["is_acoustic"]:
                 raise ValueError(
                     f"source_kind '{kind}' requires an acoustic fluid source_region, got {src_reg!r}"
+                )
+        elif kind in ("pore_pressure", "pore_flux", "pore_volume"):
+            if not reg_obj.get("is_poroelastic", False):
+                raise ValueError(
+                    f"source_kind '{kind}' requires a poroelastic source_region, got {src_reg!r}"
                 )
         elif reg_obj["is_acoustic"]:
             raise ValueError(
@@ -933,21 +967,8 @@ def _validate_unstructured_simulation(
         cfg["acoustic_boundaries"] = {}
 
     spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
-    obs = spec.sensors.observable
-    if obs in ("pressure", "particle_velocity") and not has_acoustic:
-        raise ValueError(f"sensors.observable='{obs}' requires an acoustic fluid region")
-    if obs in ("displacement", "velocity") and not has_solid:
-        raise ValueError(f"sensors.observable='{obs}' requires a solid region")
-    if sens_reg is not None and obs != "auto":
-        s_is_fluid = bool(region_by_name[str(sens_reg)]["is_acoustic"])
-        if s_is_fluid and obs in ("displacement", "velocity"):
-            raise ValueError(
-                f"sensors.observable='{obs}' is incompatible with fluid region {sens_reg!r}"
-            )
-        if not s_is_fluid and obs in ("pressure", "particle_velocity"):
-            raise ValueError(
-                f"sensors.observable='{obs}' is incompatible with solid region {sens_reg!r}"
-            )
+    validate_observable_compatibility(spec.sensors.observable, summary, region_by_name, sens_reg)
+    validate_poro_config(cfg, summary)
 
     _validate_solver_options(
         cfg,

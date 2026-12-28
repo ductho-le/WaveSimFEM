@@ -132,6 +132,11 @@ def _region(region: Mapping[str, Any]) -> dict[str, Any]:
         # The artificial shear branch is not an acoustic propagation reference.
         if region.get("fluid_formulation") == "regularized_elastic":
             result["numerical_shear_speed_m_s"] = float(region["c_T"])
+    elif model == "poroelastic":
+        result["porosity"] = float(region["phi"])
+        result["c_fast_m_s"] = float(region["c_fast"])
+        result["c_slow_m_s"] = float(region["c_slow"])
+        result["c_shear_m_s"] = float(region["c_T"])
     else:
         # In the solver these are Kelvin-tensor sizing bounds, not P/S speeds.
         result["sizing_c_L_m_s"] = float(region["c_L"])
@@ -265,6 +270,12 @@ def _identity(
         return "unknown", "Structure not established by archive", ["Unclassified measured waves"]
     models = {r["material_model"] for r in regions}
     fluids = any(r["is_fluid"] for r in regions)
+    if "poroelastic" in models:
+        return (
+            "poroelastic_waveguide",
+            "Biot poroelastic waveguide · fast, slow & shear waves",
+            ["Biot P1 (fast)", "Biot P2 (slow)", "Shear / guided waves"],
+        )
     if models == {"fluid"}:
         if mode == "halfspace":
             return "fluid_halfspace", "Acoustic halfspace", ["Acoustic P waves"]
@@ -531,6 +542,19 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
                     "Constituent Rayleigh" + suffix,
                     "constituent_rayleigh",
                     "Rayleigh speed of this material in isolation, not a layered-system branch.",
+                )
+        elif region["material_model"] == "poroelastic":
+            for key, label in (
+                ("c_fast_m_s", "Biot fast P1"),
+                ("c_shear_m_s", "Biot shear S"),
+                ("c_slow_m_s", "Biot slow P2"),
+            ):
+                reference(
+                    region,
+                    key,
+                    label + suffix,
+                    "bulk",
+                    "High-frequency Biot bulk wave speed, not a guided-mode dispersion curve.",
                 )
         else:
             q_pairs = (

@@ -66,6 +66,7 @@ CI_CASE_IDS = frozenset(
         "feat_3d_solid_q1_mf_rk4",
     }
 )
+LOCAL_ONLY_CASE_IDS = frozenset({"cfg_09_plate_poroelastic_bone"})
 
 
 @dataclass(frozen=True)
@@ -212,6 +213,18 @@ def _shipped_config_cases() -> list[GoldenCaseSpec]:
             },
             False,
             "Shipped 08_fluid_solid_acoustic.yaml: 2D Al plate on water halfspace",
+        ),
+        "09_plate_poroelastic_bone.yaml": (
+            {
+                "nx": 60,
+                "ny_per_region": [4],
+                "n_sensors": 21,
+                "sensor_offset": 0.006,
+                "sensor_pitch": 0.002,
+                "duration": 10.0e-6,
+            },
+            False,
+            "Shipped 09_plate_poroelastic_bone.yaml: 2D Biot-JKD cancellous bone plate",
         ),
         "10_cylinder_faran_scattering.yaml": (
             {
@@ -3301,6 +3314,8 @@ def main(argv: list[str] | None = None) -> int:
                 "rtol": rtol,
                 "tolerance_reason": tolerance_reason,
                 "markers": markers,
+                **({"local_only": True} if spec.case_id in LOCAL_ONLY_CASE_IDS else {}),
+                **({"local_only": True} if spec.case_id in LOCAL_ONLY_CASE_IDS else {}),
                 "baseline_wall_s": wall_s,
             }
             entries.append(entry)

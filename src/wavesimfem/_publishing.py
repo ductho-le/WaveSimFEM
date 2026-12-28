@@ -41,6 +41,7 @@ OBSERVABLE_HISTORY_KEYS: dict[str, tuple[str, ...]] = {
     "displacement": ("sensor_data_x", "sensor_data_y"),
     "velocity": ("sensor_data_vx", "sensor_data_vy"),
     "particle_velocity": ("sensor_data_vx", "sensor_data_vy"),
+    "darcy_velocity": ("sensor_data_qx", "sensor_data_qy"),
 }
 
 OBSERVABLE_HISTORY_KEYS_3D: dict[str, tuple[str, ...]] = {
@@ -48,6 +49,7 @@ OBSERVABLE_HISTORY_KEYS_3D: dict[str, tuple[str, ...]] = {
     "displacement": ("sensor_data_x", "sensor_data_y", "sensor_data_z"),
     "velocity": ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"),
     "particle_velocity": ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"),
+    "darcy_velocity": ("sensor_data_qx", "sensor_data_qy", "sensor_data_qz"),
 }
 
 
@@ -169,6 +171,19 @@ def _material_fields(region: Mapping[str, Any]) -> dict[str, Any]:
         return {"E": region["E"], "nu": region["nu"]}
     if model == "fluid":
         return {"c_fluid": region["c_fluid"], "K": region["K"]}
+    if model == "poroelastic":
+        out: dict[str, Any] = {
+            "phi": region["phi"],
+            "alpha": region["alpha"],
+            "rho_s": region["rho_s"],
+            "rho_f": region["rho_f"],
+            "Kf": region["Kf"],
+            "Rf": region["Rf"],
+            "C_ij": region["C_mat"],
+        }
+        if region.get("Cv_mat") is not None:
+            out["Cv_ij"] = region["Cv_mat"]
+        return out
     fields: dict[str, Any] = {"C_ij": region["C_mat"]}
     if model == "viscoelastic":
         fields["Cv_ij"] = region["Cv_mat"]
@@ -203,6 +218,7 @@ def archive_fields(model: Any) -> dict[str, Any]:
             "plate_length": model.layout.plate_length,
             "has_fluid": s.get("has_fluid", False),
             "has_acoustic": s.get("has_acoustic", False),
+            "has_poroelastic": s.get("has_poroelastic", False),
             "structure_mode": s["structure_mode"],
             "all_regions_names": np.array([r["name"] for r in regions], dtype="U"),
             "all_regions_models": np.array([r["material_model"] for r in regions], dtype="U"),

@@ -1,0 +1,722 @@
+"""Pure-SciPy symmetric implicit Newmark-beta time integrator for Biot poroelasticity.
+
+Eliminates element-local Darcy velocity ``q`` and high-frequency JKD diffusive
+memory variables ``zeta_k`` algebraically at each quadrature/nodal point into an
+exact symmetric block matrix on the free ``(u, p)`` DOFs:
+
+.. math::
+    \\begin{bmatrix}
+      D_s K_{\\text{eff},uu} D_s & -D_s B_{\\text{eff}} D_p \\\\
+      -D_p B_{\\text{eff}}^T D_s & -\\frac{1}{a_1} D_p K_{\\text{eff},pp} D_p
+    \\end{bmatrix}
+
+Because ``m_eff = m + gamma * dt * b_eff``, the formulation is unconditionally
+stable and cancellation-free across all permeability decades (from impermeable
+undrained rock/cortical bone ``k0 = 1e-17 m^2`` to inviscid Biot ``b = 0``),
+works identically in 2D and 3D on both layered and unstructured meshes, and
+converges to the exact same semi-discrete PDE as :mod:`wavesimfem._poro.explicit`.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import time as pytime
+from typing import Any
+
+import numpy as np
+import scipy.sparse as sp
+
+from wavesimfem._poro.model import PoroWaveModel
+from wavesimfem._publishing import (
+    MatrixFreeAcousticResult,
+    MatrixFreeSolveResult,
+    package_solve_result,
+)
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.implicit import _factor_or_iterative
+from wavesimfem.materials import DEFAULT_STEPS_PER_PERIOD, implicit_time_step, sampled_time_grid
+from wavesimfem.reporting import log
+from wavesimfem.sources import compile_source
+from wavesimfem.storage import HistoryStore, all_finite_history
+from wavesimfem.units import fmt_time
+
+
+def _build_implicit_source_tables(
+    model: PoroWaveModel, dt: float, n_steps: int
+) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+    """Precompute ``(s_u[n], s_p[n], s_pdir[n])`` evaluated at integer steps ``t_n = n * dt``."""
+    cfg = model.cfg
+    src_type = str(cfg.get("source_type", "ricker"))
+    f_center = float(cfg["f_center"])
+    n_cycles = cfg.get("n_cycles")
+    t_int = np.arange(n_steps + 1, dtype=np.float64) * dt
+
+    s_u: np.ndarray | None = None
+    s_p: np.ndarray | None = None
+    s_pdir: np.ndarray | None = None
+
+    if model.F_u_vec is not None and np.any(model.F_u_vec != 0.0):
+        fn = compile_source(src_type, f_center, float(cfg.get("traction_max", 1.0e6)), n_cycles)
+        s_u = np.array([fn(float(tv)) for tv in t_int], dtype=np.float64)
+
+    if model.F_p_vec is not None and np.any(model.F_p_vec != 0.0):
+        fn = compile_source(src_type, f_center, float(cfg.get("source_amplitude", 1.0)), n_cycles)
+        raw = np.array([fn(float(tv)) for tv in t_int], dtype=np.float64)
+        if model.p_source_integrate:
+            cum = np.zeros_like(raw)
+            if n_steps > 0:
+                cum[1:] = np.cumsum(0.5 * dt * (raw[:-1] + raw[1:]))
+            s_p = cum
+        else:
+            s_p = raw
+
+    if model.pres_dir_idx is not None and len(model.pres_dir_idx) > 0:
+        fn = compile_source(src_type, f_center, float(cfg.get("source_amplitude", 1.0)), n_cycles)
+        s_pdir = np.array([fn(float(tv)) for tv in t_int], dtype=np.float64)
+
+    return s_u, s_p, s_pdir
+
+
+def _build_s_map_matrices(
+    n_q_pts: int, n_u_all: int, q_s_node: np.ndarray, dim: int
+) -> tuple[sp.csr_matrix, ...]:
+    """Build ``dim`` sparse matrices ``S_map[d]`` of shape ``(n_q_pts, n_u_all)`` for poro points."""
+    poro_pts = np.flatnonzero(q_s_node >= 0).astype(np.int64)
+    if len(poro_pts) == 0 or n_u_all == 0:
+        empty = sp.csr_matrix((n_q_pts, n_u_all), dtype=np.float64)
+        return tuple(empty.copy() for _ in range(dim))
+    s_nodes = q_s_node[poro_pts]
+    ones = np.ones(len(poro_pts), dtype=np.float64)
+    return tuple(
+        sp.csr_matrix(
+            (ones, (poro_pts, s_nodes * dim + d)), shape=(n_q_pts, n_u_all), dtype=np.float64
+        )
+        for d in range(dim)
+    )
+
+
+def _record_implicit_sample(
+    model: PoroWaveModel,
+    idx: int,
+    u: np.ndarray,
+    v: np.ndarray,
+    p: np.ndarray,
+    q: np.ndarray,
+    histories: list[np.ndarray],
+) -> None:
+    obs = model.observable
+    dim = model.dim
+    if obs == "displacement":
+        assert model.S_u is not None
+        vals = (model.S_u @ u).reshape(-1, dim)
+        for d in range(dim):
+            histories[d][idx, :] = vals[:, d]
+    elif obs == "velocity":
+        assert model.S_u is not None
+        vals = (model.S_u @ v).reshape(-1, dim)
+        for d in range(dim):
+            histories[d][idx, :] = vals[:, d]
+    elif obs == "pressure":
+        assert model.S_p is not None
+        histories[0][idx, :] = model.S_p @ p
+    elif obs == "darcy_velocity":
+        assert model.S_q_pts is not None
+        for d in range(dim):
+            histories[d][idx, :] = model.S_q_pts @ q[:, d]
+    elif obs == "particle_velocity":
+        assert model.S_q_pts is not None
+        q_s = np.column_stack([model.S_q_pts @ q[:, d] for d in range(dim)])
+        if model.sensor_is_poro is not None and np.any(model.sensor_is_poro):
+            assert model.S_u is not None and model.sensor_phi is not None
+            v_s = (model.S_u @ v).reshape(-1, dim)
+            mask = model.sensor_is_poro[:, None]
+            phi = model.sensor_phi[:, None]
+            out = np.where(mask, v_s + q_s / phi, q_s)
+            for d in range(dim):
+                histories[d][idx, :] = out[:, d]
+        else:
+            for d in range(dim):
+                histories[d][idx, :] = q_s[:, d]
+
+
+def _write_implicit_vtk(
+    model: PoroWaveModel,
+    vtk_writer: Any,
+    step: int,
+    t_val: float,
+    u: np.ndarray,
+    v: np.ndarray,
+    p: np.ndarray,
+) -> None:
+    dim = model.dim
+    if model.is_unstructured:
+        u_n = u.reshape(-1, dim) if len(u) > 0 else None
+        v_n = v.reshape(-1, dim) if len(v) > 0 else None
+        vtk_writer.write_step(
+            step,
+            t_val,
+            u1=u_n[:, 0] if u_n is not None else None,
+            u2=u_n[:, 1] if u_n is not None else None,
+            u3=u_n[:, 2] if (u_n is not None and dim == 3) else None,
+            v1=v_n[:, 0] if v_n is not None else None,
+            v2=v_n[:, 1] if v_n is not None else None,
+            v3=v_n[:, 2] if (v_n is not None and dim == 3) else None,
+            p=p if len(p) > 0 else None,
+        )
+        return
+    mf = model.mf_data
+    assert mf is not None
+    if dim == 2:
+        u_g = u.reshape(mf.Ny_s, mf.Nx, 2) if mf.Ny_s > 0 else None
+        v_g = v.reshape(mf.Ny_s, mf.Nx, 2) if mf.Ny_s > 0 else None
+        p_g = p.reshape(mf.Ny_f, mf.Nx) if mf.Ny_f > 0 else None
+        vtk_writer.write_step(
+            step,
+            t_val,
+            u1=u_g[..., 0] if u_g is not None else None,
+            u2=u_g[..., 1] if u_g is not None else None,
+            v1=v_g[..., 0] if v_g is not None else None,
+            v2=v_g[..., 1] if v_g is not None else None,
+            p=p_g,
+        )
+    else:
+        u_g3 = u.reshape(mf.Ny_s, mf.Nz, mf.Nx, 3) if mf.Ny_s > 0 else None
+        v_g3 = v.reshape(mf.Ny_s, mf.Nz, mf.Nx, 3) if mf.Ny_s > 0 else None
+        p_g3 = p.reshape(mf.Ny_f, mf.Nz, mf.Nx) if mf.Ny_f > 0 else None
+        vtk_writer.write_step(
+            step,
+            t_val,
+            u1=u_g3[..., 0] if u_g3 is not None else None,
+            u2=u_g3[..., 1] if u_g3 is not None else None,
+            u3=u_g3[..., 2] if u_g3 is not None else None,
+            v1=v_g3[..., 0] if v_g3 is not None else None,
+            v2=v_g3[..., 1] if v_g3 is not None else None,
+            v3=v_g3[..., 2] if v_g3 is not None else None,
+            p=p_g3,
+        )
+
+
+def solve_poro_implicit(
+    model: PoroWaveModel,
+    *,
+    history_store: HistoryStore | None = None,
+    quiet: bool = False,
+    vtk_writer: Any | None = None,
+) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
+    """Solve a 2D/3D layered or unstructured :class:`PoroWaveModel` via implicit Newmark."""
+    cfg = model.cfg
+    dim = model.dim
+    beta = float(cfg.get("beta_val", 0.25))
+    gamma = float(cfg.get("gamma_val", 0.5))
+    steps_per_period = float(cfg.get("steps_per_period") or DEFAULT_STEPS_PER_PERIOD)
+    requested_dt = (
+        float(cfg["dt"])
+        if cfg.get("dt") is not None
+        else implicit_time_step(model.layout.mesh_frequency, steps_per_period)
+    )
+    layout_any: Any = model.layout
+    dt_val, n_steps, stride = sampled_time_grid(cfg, layout_any, requested_dt)
+
+    t_setup = pytime.perf_counter()
+    ops = model.ensure_sparse_operators()
+    N_u = model.n_solid_all_dofs
+    N_p = model.n_fluid_all_dofs
+    free_s = model.free_s_idx
+    free_p = model.free_p_idx
+    ns_f = len(free_s)
+    np_f = len(free_p)
+
+    a0 = 1.0 / (beta * dt_val * dt_val)
+    a1 = gamma / (beta * dt_val)
+    c1 = 1.0 / (gamma * dt_val)
+    gdt = gamma * dt_val
+
+    n_q = len(ops.q_vol)
+    max_poles = max((len(g.poles) for g in model.jkd_groups), default=0)
+    aniso_p = (
+        bool(model.has_anisotropic_pores)
+        and ops.q_m_vec is not None
+        and ops.q_b_vec is not None
+        and ops.q_jkd_idx_vec is not None
+        and ops.q_pore_R is not None
+    )
+    w_tab: np.ndarray | None
+    th_tab: np.ndarray | None
+    if max_poles > 0 and n_q > 0:
+        n_grp = len(model.jkd_groups) + 1
+        w_tab = np.zeros((n_grp, max_poles), dtype=np.float64)
+        th_tab = np.zeros((n_grp, max_poles), dtype=np.float64)
+        for gi, grp in enumerate(model.jkd_groups, start=1):
+            L = len(grp.poles)
+            w_tab[gi, :L] = grp.weights
+            th_tab[gi, :L] = grp.poles
+    else:
+        w_tab = th_tab = None
+
+    poro_pts = np.flatnonzero(ops.q_s_node >= 0)
+    poro_s_nodes = ops.q_s_node[poro_pts]
+
+    if aniso_p and n_q > 0:
+        assert (
+            ops.q_m_vec is not None
+            and ops.q_b_vec is not None
+            and ops.q_jkd_idx_vec is not None
+            and ops.q_pore_R is not None
+        )
+        if max_poles > 0 and w_tab is not None and th_tab is not None:
+            w_p = w_tab[ops.q_jkd_idx_vec]  # (n_q, dim, L)
+            th_p = th_tab[ops.q_jkd_idx_vec]  # (n_q, dim, L)
+            c_k = 1.0 / (1.0 + gdt * th_p)
+            b_ac = ops.q_b_vec[:, :, None] * w_p * c_k
+            b_eff_loc = ops.q_b_vec + np.sum(b_ac, axis=-1)
+        else:
+            b_eff_loc = ops.q_b_vec
+            th_p = c_k = b_ac = None
+        d_q_loc = b_eff_loc + ops.q_alpha_sp[:, None] * ops.q_m_vec
+        w_eff_loc = 1.0 / (ops.q_m_vec + gdt * d_q_loc)  # (n_q, dim)
+        W_eff_glob = np.einsum("nia,na,nja->nij", ops.q_pore_R, w_eff_loc, ops.q_pore_R)
+
+        # Assemble exact symmetric block-diagonal M_hat_eff (n_s_nodes blocks of dim x dim)
+        M_hat_blocks = np.zeros((model.n_solid_nodes, dim, dim), dtype=np.float64)
+        if N_u > 0:
+            m_u_node = ops.M_u_lump.reshape(model.n_solid_nodes, dim)[:, 0]
+            for d_i in range(dim):
+                M_hat_blocks[:, d_i, d_i] = m_u_node
+            if len(poro_pts) > 0:
+                sub_m = (ops.q_vol * (ops.q_rho_f * ops.q_rho_f))[
+                    poro_pts, None, None
+                ] * W_eff_glob[poro_pts]
+                for i_d in range(dim):
+                    for j_d in range(dim):
+                        np.add.at(M_hat_blocks[:, i_d, j_d], poro_s_nodes, -sub_m[:, i_d, j_d])
+        s_ids = np.arange(model.n_solid_nodes, dtype=np.int64)
+        rr_m = np.repeat(s_ids[:, None] * dim + np.arange(dim)[None, :], dim, axis=1).ravel()
+        cc_m = np.tile(s_ids[:, None] * dim + np.arange(dim)[None, :], (1, dim)).ravel()
+        M_hat_mat_csr = sp.csr_matrix(
+            (M_hat_blocks.ravel(), (rr_m, cc_m)), shape=(N_u, N_u), dtype=np.float64
+        )
+        D_u_tot = (ops.D_u_visc + sp.diags(ops.M_u_sp_diag, format="csr")).tocsr()
+        K_eff_uu_full = (a0 * M_hat_mat_csr + a1 * D_u_tot + ops.K_u).tocsr()
+        M_hat_eff = None
+        d_q = w_eff = None
+    else:
+        if max_poles > 0 and n_q > 0 and w_tab is not None and th_tab is not None:
+            w_p = w_tab[ops.q_jkd_idx]  # (n_q, L)
+            th_p = th_tab[ops.q_jkd_idx]  # (n_q, L)
+            c_k = 1.0 / (1.0 + gdt * th_p)  # (n_q, L)
+            b_ac = ops.q_b[:, None] * w_p * c_k  # (n_q, L)
+            b_eff = ops.q_b + np.sum(b_ac, axis=-1)
+        else:
+            b_eff = ops.q_b
+            th_p = c_k = b_ac = None
+
+        d_q = b_eff + ops.q_alpha_sp * ops.q_m
+        m_eff = ops.q_m + gdt * d_q
+        w_eff = (1.0 / m_eff) if n_q > 0 else np.empty(0, dtype=np.float64)
+
+        M_hat_eff = ops.M_u_lump.copy()
+        if N_u > 0 and len(poro_pts) > 0:
+            sub = (ops.q_vol * (ops.q_rho_f * ops.q_rho_f) * w_eff)[poro_pts]
+            for d in range(dim):
+                np.add.at(M_hat_eff, poro_s_nodes * dim + d, -sub)
+
+        D_u_tot = (ops.D_u_visc + sp.diags(ops.M_u_sp_diag, format="csr")).tocsr()
+        K_eff_uu_full = (sp.diags(a0 * M_hat_eff, format="csr") + a1 * D_u_tot + ops.K_u).tocsr()
+        M_hat_mat_csr = None
+        d_q_loc = w_eff_loc = W_eff_glob = None
+
+    # Build S_map and effective coupling B_eff
+    S_maps = _build_s_map_matrices(n_q, N_u, ops.q_s_node, dim)
+    B_eff_full = ops.B_tot.copy().tocsr()
+    if N_u > 0 and N_p > 0 and len(poro_pts) > 0:
+        if aniso_p and W_eff_glob is not None:
+            for i_d in range(dim):
+                for j_d in range(dim):
+                    wt_ij = ops.q_vol * ops.q_rho_f * W_eff_glob[:, i_d, j_d]
+                    if np.any(wt_ij != 0.0):
+                        B_eff_full = (
+                            B_eff_full
+                            + S_maps[i_d].T @ (sp.diags(wt_ij, format="csr") @ ops.G_p[j_d])
+                        ).tocsr()
+        elif w_eff is not None:
+            wt_rf = sp.diags(ops.q_vol * ops.q_rho_f * w_eff, format="csr")
+            for d in range(dim):
+                B_eff_full = (B_eff_full + S_maps[d].T @ (wt_rf @ ops.G_p[d])).tocsr()
+
+    # Gas-saturated JCA thermal relaxation implicit diagonal & pole state setup
+    has_thermal = bool(model.thermal_groups) and ops.M_p_th_by_grp is not None
+    D_th_imp = np.zeros(N_p, dtype=np.float64)
+    th_groups_imp: list[tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+    if has_thermal and ops.M_p_th_by_grp is not None:
+        for g_idx, th_grp in enumerate(model.thermal_groups):
+            m_g = ops.M_p_th_by_grp[g_idx]
+            w_g = th_grp.weights
+            th_g = th_grp.poles
+            c_th_k = 1.0 / (1.0 + gdt * th_g)
+            wt_c = w_g * th_g * c_th_k
+            D_th_imp += m_g * float(np.sum(wt_c))
+            th_groups_imp.append((m_g, wt_c, c_th_k, th_g))
+
+    # Imperfect membrane symmetric Laplacian L_kappa
+    L_kappa = sp.csr_matrix((N_p, N_p), dtype=np.float64)
+    if len(ops.imp_idx_a) > 0:
+        ia, ib, wk = ops.imp_idx_a, ops.imp_idx_b, ops.imp_w_kappa
+        rr = np.concatenate([ia, ib, ia, ib])
+        cc = np.concatenate([ia, ib, ib, ia])
+        vv = np.concatenate([wk, wk, -wk, -wk])
+        L_kappa = sp.csr_matrix((vv, (rr, cc)), shape=(N_p, N_p), dtype=np.float64)
+
+    K_eff_pp_full = (
+        sp.diags(c1 * ops.M_p_lump + ops.D_p_diag + D_th_imp, format="csr") + L_kappa
+    ).tocsr()
+    if N_p > 0 and n_q > 0:
+        if aniso_p and W_eff_glob is not None:
+            for i_d in range(dim):
+                for j_d in range(dim):
+                    wt_ij = gdt * ops.q_vol * W_eff_glob[:, i_d, j_d]
+                    if np.any(wt_ij != 0.0):
+                        K_eff_pp_full = (
+                            K_eff_pp_full
+                            + ops.G_p[i_d].T @ (sp.diags(wt_ij, format="csr") @ ops.G_p[j_d])
+                        ).tocsr()
+        elif w_eff is not None:
+            wt_p = sp.diags(gdt * ops.q_vol * w_eff, format="csr")
+            for d in range(dim):
+                K_eff_pp_full = (K_eff_pp_full + ops.G_p[d].T @ (wt_p @ ops.G_p[d])).tocsr()
+
+    # Slice to free DOFs and assemble equilibrated symmetric coupled block system
+    K_uu = K_eff_uu_full[free_s][:, free_s].tocsr() if ns_f > 0 else sp.csr_matrix((0, 0))
+    K_pp = K_eff_pp_full[free_p][:, free_p].tocsr() if np_f > 0 else sp.csr_matrix((0, 0))
+    B_ff = (
+        B_eff_full[free_s][:, free_p].tocsr()
+        if (ns_f > 0 and np_f > 0)
+        else sp.csr_matrix((ns_f, np_f))
+    )
+
+    if ns_f > 0 and np_f > 0:
+        inv_a1 = 1.0 / a1
+        d_s = 1.0 / np.sqrt(np.maximum(np.abs(K_uu.diagonal()), 1e-30))
+        d_p = 1.0 / np.sqrt(np.maximum(np.abs(inv_a1 * K_pp.diagonal()), 1e-30))
+        Ds = sp.diags(d_s, format="csr")
+        Dp = sp.diags(d_p, format="csr")
+        A_sys = sp.bmat(
+            [[Ds @ K_uu @ Ds, -Ds @ B_ff @ Dp], [-Dp @ B_ff.T @ Ds, -inv_a1 * (Dp @ K_pp @ Dp)]],
+            format="csc",
+        )
+        scale_vec = np.concatenate([d_s, d_p])
+    elif ns_f > 0:
+        d_s = 1.0 / np.sqrt(np.maximum(np.abs(K_uu.diagonal()), 1e-30))
+        Ds = sp.diags(d_s, format="csr")
+        A_sys = (Ds @ K_uu @ Ds).tocsc()
+        scale_vec = d_s
+    else:
+        d_p = 1.0 / np.sqrt(np.maximum(np.abs(K_pp.diagonal()), 1e-30))
+        Dp = sp.diags(d_p, format="csr")
+        A_sys = (Dp @ K_pp @ Dp).tocsc()
+        scale_vec = d_p
+
+    solve_fn, solver_desc = _factor_or_iterative(A_sys, label_prefix="poroelastic")
+    s_u, s_p, s_pdir = _build_implicit_source_tables(model, dt_val, n_steps)
+    setup_seconds = pytime.perf_counter() - t_setup
+
+    if not quiet:
+        log(
+            f"  Poroelastic implicit Newmark ({solver_desc}): "
+            f"Δt={fmt_time(dt_val)} ({n_steps} steps), {len(model.jkd_groups)} JKD pole group(s)"
+        )
+
+    # Pre-slice Dirichlet lifting operators if Dirichlet pressure source is present
+    has_pdir = model.pres_dir_idx is not None and len(model.pres_dir_idx) > 0 and s_pdir is not None
+    if has_pdir:
+        assert model.pres_dir_idx is not None and model.pres_dir_vals is not None
+        p_dir_unit = np.zeros(N_p, dtype=np.float64)
+        p_dir_unit[model.pres_dir_idx] = model.pres_dir_vals
+        lift_u_unit = (B_eff_full[free_s, :] @ p_dir_unit) if ns_f > 0 else None
+        lift_p_unit = (-K_eff_pp_full[free_p, :] @ p_dir_unit) if np_f > 0 else None
+    else:
+        lift_u_unit = lift_p_unit = None
+
+    # Pre-transpose operators for fast per-step RHS assembly
+    B_eff_T = B_eff_full.T.tocsr()
+    B_tot_T = ops.B_tot.T.tocsr()
+    G_p_T = tuple(g.T.tocsr() for g in ops.G_p)
+
+    n_samples = n_steps // stride + 1
+    n_sens = len(model.sensor_coords)
+    n_comp = 1 if model.observable == "pressure" else dim
+    if history_store is not None:
+        histories = [
+            history_store.zeros((n_samples, n_sens), dtype=np.float64) for _ in range(n_comp)
+        ]
+    else:
+        histories = [np.zeros((n_samples, n_sens), dtype=np.float64) for _ in range(n_comp)]
+
+    # State arrays on full nodal spaces
+    u = np.zeros(N_u, dtype=np.float64)
+    v = np.zeros(N_u, dtype=np.float64)
+    a = np.zeros(N_u, dtype=np.float64)
+    p = np.zeros(N_p, dtype=np.float64)
+    dp = np.zeros(N_p, dtype=np.float64)
+    q = np.zeros((n_q, dim), dtype=np.float64)
+    dq = np.zeros((n_q, dim), dtype=np.float64)
+    zeta = np.zeros((n_q, dim, max_poles), dtype=np.float64) if max_poles > 0 else None
+    dzeta = np.zeros((n_q, dim, max_poles), dtype=np.float64) if max_poles > 0 else None
+    xi_th = [np.zeros((len(th_g), N_p), dtype=np.float64) for _, _, _, th_g in th_groups_imp]
+    dxi_th = [np.zeros((len(th_g), N_p), dtype=np.float64) for _, _, _, th_g in th_groups_imp]
+
+    if (
+        has_pdir
+        and model.pres_dir_idx is not None
+        and model.pres_dir_vals is not None
+        and s_pdir is not None
+    ):
+        p[model.pres_dir_idx] = model.pres_dir_vals * float(s_pdir[0])
+    _record_implicit_sample(model, 0, u, v, p, q, histories)
+    target_snaps = int(cfg.get("target_snapshots", 200))
+    want_vtk = bool(cfg.get("write_vtk", False) or cfg.get("write_vtx", False))
+    with contextlib.ExitStack() as vstack:
+        active_vtk = vtk_writer
+        if active_vtk is None and want_vtk:
+            from wavesimfem.vtk_export import StructuredVTKWriter, UnstructuredVTKWriter
+
+            out_dir = cfg.get("output_dir") or "results_wavesim_implicit"
+            writer_cls = UnstructuredVTKWriter if model.is_unstructured else StructuredVTKWriter
+            active_vtk = vstack.enter_context(writer_cls(out_dir, model))
+        snap_every = max(1, n_steps // max(1, target_snaps)) if active_vtk is not None else 0
+        if active_vtk is not None:
+            _write_implicit_vtk(model, active_vtk, 0, 0.0, u, v, p)
+
+        c_u_a = (0.5 - beta) * dt_val * dt_val
+        c_v_a = (1.0 - gamma) * dt_val
+        inv_a1 = 1.0 / a1
+        w_rf_poro = (ops.q_vol * ops.q_rho_f)[poro_pts] if len(poro_pts) > 0 else None
+
+        t0 = pytime.perf_counter()
+        sample_idx = 1
+        for step in range(n_steps):
+            next_step = step + 1
+            # 1. Predictors
+            u_pred = u + dt_val * v + c_u_a * a
+            v_pred = v + c_v_a * a
+            p_pred = p + c_v_a * dp
+            q_pred = q + c_v_a * dq
+            if zeta is not None and dzeta is not None and b_ac is not None:
+                zeta_pred = zeta + c_v_a * dzeta
+                h_mem = (
+                    np.sum(b_ac * zeta_pred, axis=-1)
+                    if aniso_p
+                    else np.einsum("nl,ndl->nd", b_ac, zeta_pred)
+                )
+            else:
+                zeta_pred = None
+                h_mem = None
+
+            # 2. Local history contributions (cancellation-free)
+            q_hist0_loc: np.ndarray | None = None
+            if n_q > 0:
+                if (
+                    aniso_p
+                    and ops.q_pore_R is not None
+                    and ops.q_m_vec is not None
+                    and w_eff_loc is not None
+                    and d_q_loc is not None
+                ):
+                    q_pred_loc = np.einsum("nia,ni->na", ops.q_pore_R, q_pred)
+                    if h_mem is not None:
+                        q_hist0_loc = w_eff_loc * (ops.q_m_vec * q_pred_loc + gdt * h_mem)
+                        dq_hist0_loc = w_eff_loc * (-d_q_loc * q_pred_loc + h_mem)
+                    else:
+                        q_hist0_loc = w_eff_loc * (ops.q_m_vec * q_pred_loc)
+                        dq_hist0_loc = w_eff_loc * (-d_q_loc * q_pred_loc)
+                    q_hist0 = np.einsum("nia,na->ni", ops.q_pore_R, q_hist0_loc)
+                    dq_hist0 = np.einsum("nia,na->ni", ops.q_pore_R, dq_hist0_loc)
+                else:
+                    assert w_eff is not None and d_q is not None
+                    if h_mem is not None:
+                        q_hist0 = w_eff[:, None] * (ops.q_m[:, None] * q_pred + gdt * h_mem)
+                        dq_hist0 = w_eff[:, None] * (-d_q[:, None] * q_pred + h_mem)
+                    else:
+                        q_hist0 = w_eff[:, None] * (ops.q_m[:, None] * q_pred)
+                        dq_hist0 = w_eff[:, None] * (-d_q[:, None] * q_pred)
+            else:
+                q_hist0 = dq_hist0 = np.empty((0, dim), dtype=np.float64)
+
+            # 3. Assemble RHS
+            if ns_f > 0:
+                if aniso_p and M_hat_mat_csr is not None:
+                    Ru_full = a0 * (M_hat_mat_csr @ u_pred) + D_u_tot @ (a1 * u_pred - v_pred)
+                else:
+                    assert M_hat_eff is not None
+                    Ru_full = a0 * M_hat_eff * u_pred + D_u_tot @ (a1 * u_pred - v_pred)
+                if model.F_u_vec is not None and s_u is not None:
+                    su_n = float(s_u[next_step])
+                    if su_n != 0.0:
+                        Ru_full += su_n * model.F_u_vec
+                if w_rf_poro is not None:
+                    for d in range(dim):
+                        np.add.at(
+                            Ru_full, poro_s_nodes * dim + d, -w_rf_poro * dq_hist0[poro_pts, d]
+                        )
+                Ru = Ru_full[free_s]
+                if has_pdir and lift_u_unit is not None and s_pdir is not None:
+                    Ru = Ru + float(s_pdir[next_step]) * lift_u_unit
+            else:
+                Ru = np.empty(0, dtype=np.float64)
+
+            xi_pred_list: list[np.ndarray] = []
+            if np_f > 0:
+                Rp_full = c1 * ops.M_p_lump * p_pred
+                if N_u > 0:
+                    Rp_full += a1 * (B_eff_T @ u_pred) - (B_tot_T @ v_pred)
+                for d in range(dim):
+                    Rp_full += G_p_T[d] @ (ops.q_vol * q_hist0[:, d])
+                if has_thermal:
+                    for gi, (m_g, wt_c, _, _) in enumerate(th_groups_imp):
+                        xi_pr = xi_th[gi] + c_v_a * dxi_th[gi]
+                        xi_pred_list.append(xi_pr)
+                        Rp_full += m_g * np.sum(wt_c[:, None] * xi_pr, axis=0)
+                if model.F_p_vec is not None and s_p is not None:
+                    sp_n = float(s_p[next_step])
+                    if sp_n != 0.0:
+                        Rp_full += sp_n * model.F_p_vec
+                Rp = Rp_full[free_p]
+                if has_pdir and lift_p_unit is not None and s_pdir is not None:
+                    Rp = Rp + float(s_pdir[next_step]) * lift_p_unit
+            else:
+                Rp = np.empty(0, dtype=np.float64)
+
+            # 4. Solve equilibrated symmetric system
+            if ns_f > 0 and np_f > 0:
+                rhs = np.concatenate([Ru, -inv_a1 * Rp])
+                sol = scale_vec * solve_fn(scale_vec * rhs)
+                u_new = np.zeros(N_u, dtype=np.float64)
+                u_new[free_s] = sol[:ns_f]
+                p_new = np.zeros(N_p, dtype=np.float64)
+                p_new[free_p] = sol[ns_f:]
+            elif ns_f > 0:
+                sol = scale_vec * solve_fn(scale_vec * Ru)
+                u_new = np.zeros(N_u, dtype=np.float64)
+                u_new[free_s] = sol
+                p_new = np.zeros(N_p, dtype=np.float64)
+            else:
+                sol = scale_vec * solve_fn(scale_vec * Rp)
+                u_new = np.zeros(N_u, dtype=np.float64)
+                p_new = np.zeros(N_p, dtype=np.float64)
+                p_new[free_p] = sol
+
+            if (
+                has_pdir
+                and model.pres_dir_idx is not None
+                and model.pres_dir_vals is not None
+                and s_pdir is not None
+            ):
+                p_new[model.pres_dir_idx] = model.pres_dir_vals * float(s_pdir[next_step])
+
+            # 5. Exact Newmark / gamma-rule state updates
+            a = a0 * (u_new - u_pred)
+            v = v_pred + gdt * a
+            u = u_new
+
+            dp_new = np.zeros(N_p, dtype=np.float64)
+            if np_f > 0:
+                dp_new[free_p] = c1 * (p_new[free_p] - p_pred[free_p])
+            dp = dp_new
+            p = p_new
+
+            if has_thermal and xi_pred_list:
+                for gi, (_, _, c_th_k, th_g) in enumerate(th_groups_imp):
+                    xi_pr = xi_pred_list[gi]
+                    xi_new = c_th_k[:, None] * (xi_pr + (gdt * th_g)[:, None] * p[None, :])
+                    dxi_th[gi] = c1 * (xi_new - xi_pr)
+                    xi_th[gi] = xi_new
+
+            if n_q > 0:
+                if (
+                    aniso_p
+                    and ops.q_pore_R is not None
+                    and w_eff_loc is not None
+                    and q_hist0_loc is not None
+                ):
+                    gp_all = np.column_stack([ops.G_p[d] @ p for d in range(dim)])
+                    gp_loc = np.einsum("nia,ni->na", ops.q_pore_R, gp_all)
+                    q_new_loc = q_hist0_loc - (gdt * w_eff_loc) * gp_loc
+                    if len(poro_pts) > 0:
+                        a_poro = a.reshape(model.n_solid_nodes, dim)[poro_s_nodes]
+                        a_loc = np.einsum("nia,ni->na", ops.q_pore_R[poro_pts], a_poro)
+                        q_new_loc[poro_pts] -= (
+                            gdt * ops.q_rho_f[poro_pts, None] * w_eff_loc[poro_pts]
+                        ) * a_loc
+                    q_new = np.einsum("nia,na->ni", ops.q_pore_R, q_new_loc)
+                    dq = c1 * (q_new - q_pred)
+                    q = q_new
+                    if (
+                        zeta is not None
+                        and zeta_pred is not None
+                        and c_k is not None
+                        and th_p is not None
+                    ):
+                        zeta_new = c_k * (zeta_pred + (gdt * th_p) * q_new_loc[:, :, None])
+                        dzeta = c1 * (zeta_new - zeta_pred)
+                        zeta = zeta_new
+                else:
+                    assert w_eff is not None
+                    q_new = q_hist0.copy()
+                    for d in range(dim):
+                        q_new[:, d] -= (gdt * w_eff) * (ops.G_p[d] @ p)
+                        if len(poro_pts) > 0:
+                            q_new[poro_pts, d] -= (
+                                gdt * ops.q_rho_f[poro_pts] * w_eff[poro_pts]
+                            ) * a[poro_s_nodes * dim + d]
+                    dq = c1 * (q_new - q_pred)
+                    q = q_new
+                    if (
+                        zeta is not None
+                        and zeta_pred is not None
+                        and c_k is not None
+                        and th_p is not None
+                    ):
+                        zeta_new = c_k[:, None, :] * (
+                            zeta_pred + (gdt * th_p)[:, None, :] * q[:, :, None]
+                        )
+                        dzeta = c1 * (zeta_new - zeta_pred)
+                        zeta = zeta_new
+
+            if next_step % stride == 0:
+                _record_implicit_sample(model, sample_idx, u, v, p, q, histories)
+                sample_idx += 1
+            if (
+                active_vtk is not None
+                and snap_every > 0
+                and (next_step % snap_every == 0 or next_step == n_steps)
+            ):
+                _write_implicit_vtk(model, active_vtk, next_step, next_step * dt_val, u, v, p)
+
+        loop_seconds = pytime.perf_counter() - t0
+    if not all(all_finite_history(h) for h in histories):
+        raise NonFiniteStateError("Poroelastic implicit solver produced non-finite sensor history")
+    times = np.arange(n_samples, dtype=np.float64) * (stride * dt_val)
+    runtime = {
+        "solver": "implicit",
+        "engine": "poro_implicit_newmark",
+        "integrator": "newmark_gamma",
+        "linear_solver": solver_desc,
+        "device": "cpu",
+        "precision": "double",
+        "dt": dt_val,
+        "beta": beta,
+        "gamma": gamma,
+        "n_steps": n_steps,
+        "sample_stride": stride,
+        "jkd_pole_groups": len(model.jkd_groups),
+        "poroelastic": True,
+    }
+    return package_solve_result(
+        model,
+        times=times,
+        histories=histories,
+        dt=dt_val,
+        n_steps=n_steps,
+        setup_seconds=setup_seconds,
+        loop_seconds=loop_seconds,
+        runtime=runtime,
+    )

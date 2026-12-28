@@ -258,7 +258,7 @@ def preflight_estimate(
             if integrator == "central_diff"
             else ("rkl2_split element bound" if integrator == "rkl2_split" else "element bound")
         )
-        if summary["has_acoustic"]:
+        if summary["has_acoustic"] or summary.get("has_poroelastic", False):
             dt_status = "advisory_uncoupled_requires_assembled_check"
             dt_est = requested_dt or conservative_dt
             dt_note = (

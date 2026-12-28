@@ -357,6 +357,45 @@ def resolve_structured_source(
             direction=(0.0, 0.0, 0.0),
         )
 
+    if source_kind == "pore_volume":
+        if dim == 3 and profile == "piston":
+            raise ValueError(
+                "spatial_profile='piston' is a 2D face profile and does not apply to "
+                "source_kind='pore_volume'; use 'gaussian', 'line_z', or 'uniform'"
+            )
+        poro_targets = [
+            rs for rs in target_regions if bool(_reg_dict(rs).get("is_poroelastic", False))
+        ]
+        if not poro_targets:
+            raise ValueError("source_kind 'pore_volume' requires a poroelastic source_region")
+        if source_region_name is None and len(poro_targets) > 1:
+            raise ValueError(
+                "source_kind 'pore_volume' with multiple poroelastic regions requires excitation.source_region"
+            )
+        rs = poro_targets[0]
+        y_bot, y_top = _reg_y_bounds(rs)
+        load_y = float(source_y_cfg) if source_y_cfg is not None else 0.5 * (y_bot + y_top)
+        if not (y_bot - tol <= load_y <= y_top + tol):
+            raise ValueError(
+                f"pore_volume source_y={load_y:g} m lies outside source_region "
+                f"'{_reg_name(rs)}' [{y_bot:g}, {y_top:g}] m"
+            )
+        return SourceSpec(
+            dim=dim,
+            kind=source_kind,
+            face=source_face,
+            profile=profile,
+            region_name=_reg_name(rs),
+            eligible_region_names=(_reg_name(rs),),
+            load_y=float(load_y),
+            source_x=source_x,
+            source_z=source_z,
+            sigma=sigma,
+            piston_radius=piston_r,
+            orientation="global",
+            direction=(0.0, 0.0, 0.0),
+        )
+
     if source_face == "interface":
         load_y = float(summary["H_plate"] if source_y_cfg is None else source_y_cfg)
         if not any(np.isclose(load_y, _reg_y_bounds(r)[1], atol=tol, rtol=0) for r in regions[:-1]):
@@ -457,6 +496,36 @@ def resolve_structured_source(
             piston_radius=piston_r,
             orientation=orient,
             direction=direction,
+        )
+
+    if source_kind in ("pore_pressure", "pore_flux"):
+        eligible = [
+            rs
+            for rs in target_regions
+            if bool(_reg_dict(rs).get("is_poroelastic", False))
+            and (
+                source_face in lateral_faces
+                or (_reg_y_bounds(rs)[0] - tol <= load_y <= _reg_y_bounds(rs)[1] + tol)
+            )
+        ]
+        if not eligible:
+            raise ValueError(f"source_kind '{source_kind}' does not touch a poroelastic region")
+        if dim == 3 and source_face in lateral_faces:
+            load_y = _lateral_load_y(eligible)
+        return SourceSpec(
+            dim=dim,
+            kind=source_kind,
+            face=source_face,
+            profile=profile,
+            region_name=str(source_region_name) if source_region_name is not None else None,
+            eligible_region_names=tuple(_reg_name(r) for r in eligible),
+            load_y=float(load_y),
+            source_x=source_x,
+            source_z=source_z,
+            sigma=sigma,
+            piston_radius=piston_r,
+            orientation="global",
+            direction=(0.0, 0.0, 0.0),
         )
 
     if source_kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
@@ -664,20 +733,30 @@ def resolve_structured_sensors(
 
     if n_sensors > 0:
         want_fluid = observable in ("pressure", "particle_velocity")
+        want_darcy = observable == "darcy_velocity"
         pref_reg_name = cfg.get("sensor_region")
+
+        def _compat_region(rs: Any) -> bool:
+            is_po = bool(_reg_dict(rs).get("is_poroelastic", False))
+            if want_darcy:
+                return is_po
+            if want_fluid:
+                return _reg_is_fluid(rs) or is_po
+            return not _reg_is_fluid(rs)
+
         for k in range(n_sensors):
             yk = float(sensor_y_arr[k])
             cands = [
                 (idx, rs)
                 for idx, rs in enumerate(regions)
-                if _reg_is_fluid(rs) == want_fluid
+                if _compat_region(rs)
                 and _reg_y_bounds(rs)[0] - tol <= yk <= _reg_y_bounds(rs)[1] + tol
                 and (pref_reg_name is None or _reg_name(rs) == pref_reg_name)
             ]
             if not cands:
                 raise ValueError(
                     f"3D sensor[{k}] at y={yk:g} m does not lie inside any compatible "
-                    f"{'acoustic' if want_fluid else 'solid'} region"
+                    f"{'poroelastic' if want_darcy else ('acoustic/poroelastic' if want_fluid else 'solid')} region"
                 )
             r_idx, rs_k = cands[0]
             y_bot, _ = _reg_y_bounds(rs_k)

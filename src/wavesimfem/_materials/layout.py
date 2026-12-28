@@ -298,11 +298,14 @@ def resolve_sensor_region(
         observable = (
             "pressure" if all(r.get("is_acoustic", False) for r in candidates) else "displacement"
         )
-    compatible = [
-        r
-        for r in candidates
-        if r.get("is_acoustic", False) == (observable in ("pressure", "particle_velocity"))
-    ]
+    if observable == "darcy_velocity":
+        compatible = [r for r in candidates if r.get("is_poroelastic", False)]
+    elif observable in ("pressure", "particle_velocity"):
+        compatible = [
+            r for r in candidates if r.get("is_acoustic", False) or r.get("is_poroelastic", False)
+        ]
+    else:
+        compatible = [r for r in candidates if not r.get("is_acoustic", False)]
     if not compatible:
         raise ValueError(f"No region at sensor_y={y:g} supports sensor_observable {observable!r}")
     if (
@@ -804,11 +807,17 @@ def restricted_field_dof_counts(
     their own rows, without unused degrees of freedom in other material cells.
     """
     row_counts = {"displacement": 0, "pressure": 0}
-    previous_field = None
+    prev_solid = False
+    prev_pres = False
     for region, ny in zip(summary["all_regions"], layout.ny_per_region, strict=True):
-        field = "pressure" if region.get("is_acoustic", False) else "displacement"
-        row_counts[field] += degree * ny + int(field != previous_field)
-        previous_field = field
+        has_s = not region.get("is_acoustic", False)
+        has_p = bool(region.get("is_acoustic", False) or region.get("is_poroelastic", False))
+        if has_s:
+            row_counts["displacement"] += degree * ny + int(not prev_solid)
+        if has_p:
+            row_counts["pressure"] += degree * ny + int(not prev_pres)
+        prev_solid = has_s
+        prev_pres = has_p
     if layout.dim == 3:
         has_solid = row_counts["displacement"] > 0
         has_acoustic = row_counts["pressure"] > 0

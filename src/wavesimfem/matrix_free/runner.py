@@ -86,6 +86,17 @@ def solve_matrix_free(
     _precomputed_bounds: Mapping[str, float] | None = None,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Solve a 2D or 3D structured (or 3D curved hex) wave model via explicit matrix-free integration."""
+    if getattr(model, "is_poroelastic", False):
+        from wavesimfem._poro.explicit import solve_poro_explicit
+
+        return solve_poro_explicit(
+            model,  # type: ignore[arg-type]
+            device=device,
+            engine="matrix_free",
+            history_store=history_store,
+            quiet=quiet,
+            vtk_writer=vtk_writer,
+        )
     if getattr(model, "is_unstructured", False):
         if hasattr(model, "s_color_cells"):
             from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d

@@ -120,6 +120,61 @@ class DifferentiableWaveSolver:
             raise ValueError(
                 f"DifferentiableWaveSolver requires solver.type='explicit', got {solver_type!r}"
             )
+        mpi_grid = self.cfg.get("mpi_grid")
+        if mpi_grid not in (None, "auto", [1, 1], (1, 1), "1x1"):
+            raise ValueError(
+                f"DifferentiableWaveSolver is single-process only; MPI domain decomposition "
+                f"(mpi_grid={mpi_grid!r}) is not supported."
+            )
+
+        if getattr(model, "is_poroelastic", False):
+            from wavesimfem._poro.autograd import PoroDifferentiableDelegate
+
+            poro_d = PoroDifferentiableDelegate(
+                model,
+                device=device,
+                precision=precision,
+                max_stiffness_scale=max_stiffness_scale,
+                min_density_scale=min_density_scale,
+                max_damping_scale=max_damping_scale,
+                max_fluid_bulk_scale=max_fluid_bulk_scale,
+                min_fluid_density_scale=min_fluid_density_scale,
+                cfl=cfl,
+                dt=dt,
+                n_steps=n_steps,
+                sample_every=sample_every,
+                checkpoint_every=checkpoint_every,
+                out_of_box_mode=out_of_box_mode,
+                parameterization=parameterization,
+            )
+            self._poro: Any = poro_d
+            self._mf: Any = None
+            self.engine = poro_d.engine
+            self.parameterization = poro_d.parameterization
+            self.precision = poro_d.precision
+            self.out_of_box_mode = poro_d.out_of_box_mode
+            self.step_bound = step_bound
+            self.device_info = poro_d.device_info
+            self.is_cuda = poro_d.is_cuda
+            self.device_id = poro_d.device_id
+            self.n_solid_regions = poro_d.n_solid_regions
+            self.n_fluid_regions = poro_d.n_fluid_regions
+            self.observable = poro_d.observable
+            self.n_sensors = poro_d.n_sensors
+            self.need_p_int = poro_d.need_p_int
+            self.box_bounds = poro_d.box_bounds
+            self.dt = poro_d.dt
+            self.n_steps = poro_d.n_steps
+            self.sample_every = poro_d.sample_every
+            self.n_samples = poro_d.n_samples
+            self.times = poro_d.times
+            self.checkpoint_every = poro_d.checkpoint_every
+            self._default_src_table = poro_d._default_src_table
+            self._out_shape = poro_d._out_shape
+            self._has_pres_field = poro_d._has_pres_field
+            return
+        self._poro = None
+
         integrator = str(self.cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
         if integrator != "rk4":
             raise ValueError(
@@ -136,12 +191,6 @@ class DifferentiableWaveSolver:
             raise ValueError(
                 "DifferentiableWaveSolver does not support matrix-free UnstructuredHexModel3D; "
                 "rebuild the 3D hex model with engine='csr' (supported for degree <= 2)."
-            )
-        mpi_grid = self.cfg.get("mpi_grid")
-        if mpi_grid not in (None, "auto", [1, 1], (1, 1), "1x1"):
-            raise ValueError(
-                f"DifferentiableWaveSolver is single-process only; MPI domain decomposition "
-                f"(mpi_grid={mpi_grid!r}) is not supported."
             )
 
         from wavesimfem.matrix_free.model_3d import StructuredWaveModel3D
@@ -186,7 +235,7 @@ class DifferentiableWaveSolver:
                 parameterization=parameterization,
             )
             self.engine = "matrix_free"
-            self._mf: Any = mf
+            self._mf = mf
             self.parameterization = mf.parameterization
             self._n_voigt = mf._n_voigt
             self._n_k_basis = mf._n_k_basis
@@ -1031,6 +1080,19 @@ class DifferentiableWaveSolver:
         source_waveform: Any | None = None,
     ) -> Any:
         """Evaluate differentiable sensor histories with exact checkpointed RK4 adjoint."""
+        if getattr(self, "_poro", None) is not None:
+            return self._poro.forward(
+                stiffness_scale=stiffness_scale,
+                lame_scale=lame_scale,
+                lame_params=lame_params,
+                voigt_scale=voigt_scale,
+                voigt_C=voigt_C,
+                density_scale=density_scale,
+                damping_scale=damping_scale,
+                fluid_bulk_scale=fluid_bulk_scale,
+                fluid_density_scale=fluid_density_scale,
+                source_waveform=source_waveform,
+            )
         return forward_differentiable(
             self,
             stiffness_scale=stiffness_scale,

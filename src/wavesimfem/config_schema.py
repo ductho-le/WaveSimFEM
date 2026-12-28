@@ -68,6 +68,8 @@ SECTION_ORDER: tuple[str, ...] = (
     "absorbing_boundaries",
     "solid_boundaries",
     "acoustic_boundaries",
+    "pore_boundaries",
+    "pore_interfaces",
     "excitation",
     "mesh",
     "sensors",
@@ -146,7 +148,16 @@ _IM = ("implicit",)
 _LAY = ("layered",)
 _UNS = ("unstructured",)
 _MODES = ("1_layer", "N_layers", "halfspace", "plate_on_halfspace", "plate_in_halfspaces", "custom_mesh")
-_SRCS = ("traction", "body_force", "acoustic_pressure", "acoustic_normal_acceleration", "acoustic_volume")
+_SRCS = (
+    "traction",
+    "body_force",
+    "acoustic_pressure",
+    "acoustic_normal_acceleration",
+    "acoustic_volume",
+    "pore_pressure",
+    "pore_flux",
+    "pore_volume",
+)
 _FACES = ("auto", "top", "bottom", "left", "right", "back", "front", "interface")
 
 _SECTION_ROWS: dict[str, tuple[tuple[Any, ...], ...]] = {
@@ -206,6 +217,8 @@ _SECTION_ROWS: dict[str, tuple[tuple[Any, ...], ...]] = {
     "": (
         ("solid_boundaries", "mapping | null", None, "Exterior solid BCs per face (3D layered) or Physical Group.", {"ch": ("free", "fixed", "roller_x", "roller_y", "roller_z", "periodic"), "sm": "commented", "rm": "commented"}),
         ("acoustic_boundaries", "mapping", _DEFAULT_ACOUSTIC_BCS, "Exterior fluid BCs per face or Physical Group.", {"ch": ("rigid", "pressure_release", "radiation", "periodic")}),
+        ("pore_boundaries", "mapping | null", None, "Exterior poroelastic pore BCs per face or Physical Group (default: sealed).", {"ch": ("sealed", "open", "radiation", "periodic"), "sm": "commented", "rm": "commented"}),
+        ("pore_interfaces", "str | mapping | list | null", None, "Deresiewicz-Skalak pore interface BCs: open | sealed | {mode: imperfect, kappa_s}.", {"sm": "commented", "rm": "commented"}),
     ),
     "excitation": (
         ("source_kind", "str", "traction", "Physical excitation kind applied to solid or fluid phase.", {"ch": _SRCS}),
@@ -253,7 +266,7 @@ _SECTION_ROWS: dict[str, tuple[tuple[Any, ...], ...]] = {
         ("boundary_surfaces", "mapping | null", None, "Map of boundary names to 3D CAD surface entity tag lists.", {"dims": (3,), "meshes": _UNS, "sm": "omit", "rm": "commented"}),
     ),
     "sensors": (
-        ("observable", "str", "auto", "Recorded observable (auto = displacement in solid, pressure in fluid).", {"flat": "sensor_observable", "ch": ("auto", "displacement", "velocity", "pressure", "particle_velocity")}),
+        ("observable", "str", "auto", "Recorded observable (auto = displacement in solid/poro, pressure in fluid).", {"flat": "sensor_observable", "ch": ("auto", "displacement", "velocity", "pressure", "particle_velocity", "darcy_velocity")}),
         ("region", "str | null", None, "Material region name for receiver sampling.", {"flat": "sensor_region"}),
         ("n_sensors", "int | null", None, "Receiver count in linear array (null fills sensing_length, max 1001).", {"rng": ">= 2", "meshes": _LAY, "rv": 241}),
         ("sensor_offset", "float | null", None, "Signed x-offset [m] from source_x to first receiver (null = auto).", {"meshes": _LAY, "rv": 0.01}),
@@ -356,7 +369,7 @@ SECTION_KEYS: dict[str, dict[str, str]] = _build_section_keys()
 FLAT_KEYS: frozenset[str] = (
     frozenset({flat for section in SECTION_KEYS.values() for flat in section.values()})
     | PROVENANCE_KEYS
-    | {"acoustic_boundaries", "solid_boundaries"}
+    | {"acoustic_boundaries", "solid_boundaries", "pore_boundaries", "pore_interfaces"}
 )
 DEFAULTS: dict[str, Any] = _build_defaults()
 SCHEMA_BY_SECTION_KEY: dict[tuple[str, str], ConfigKeySpec] = {
@@ -458,6 +471,20 @@ def _render_template(*, variant: str) -> str:
             )
             for side, bc in _DEFAULT_ACOUSTIC_BCS:
                 lines.append(f"  {side}: {bc}")
+            lines.append("")
+            continue
+        if sec == "pore_boundaries":
+            lines.append(
+                "# Optional exterior poroelastic pore boundaries (sealed | open | radiation | periodic):"
+            )
+            lines.append("# pore_boundaries: {top: open, bottom: open}")
+            lines.append("")
+            continue
+        if sec == "pore_interfaces":
+            lines.append(
+                "# Optional Deresiewicz-Skalak pore interfaces (open | sealed | {mode: imperfect, kappa_s: 1e-6}):"
+            )
+            lines.append("# pore_interfaces: open")
             lines.append("")
             continue
 
@@ -1127,6 +1154,9 @@ _SOURCE_UNITS: dict[str, str] = {
     "acoustic_pressure": "Pa",
     "acoustic_normal_acceleration": "m/s^2",
     "acoustic_volume": "s^-2",
+    "pore_pressure": "Pa",
+    "pore_flux": "m/s",
+    "pore_volume": "1/s",
 }
 
 
