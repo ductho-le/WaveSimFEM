@@ -37,7 +37,6 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
-@pytest.mark.ci
 def test_conventions_doc_covers_required_topics() -> None:
     if not CONVENTIONS_DOC.is_file():
         pytest.skip("Local-only docs/conventions.md not present in checkout")
@@ -76,7 +75,6 @@ def _ast_has_test_node(file_path: Path, node_parts: list[str]) -> bool:
     return False
 
 
-@pytest.mark.ci
 def test_numerical_guarantees_citations_exist() -> None:
     if not GUARANTEES_DOC.is_file():
         pytest.skip("Local-only docs/numerical_guarantees.md not present in checkout")
@@ -172,6 +170,42 @@ def test_docs_python_snippets_syntax_and_api_symbols() -> None:
 
 
 @pytest.mark.ci
+def test_tracked_readme_and_changelog_cover_core_topics() -> None:
+    """Tracked README.md, configs/README.md, and CHANGELOG.md are always present on clean checkouts."""
+    readme = README_DOC.read_text(encoding="utf-8")
+    for topic in (
+        "wavesim",
+        "Resource limits, crash recovery, and rollback",
+        "history_storage: disk",
+        "rollback",
+    ):
+        assert topic in readme, f"README.md missing expected topic: {topic!r}"
+    configs_readme = REPO / "configs" / "README.md"
+    assert configs_readme.is_file()
+    assert "10_cylinder_faran_scattering.yaml" in configs_readme.read_text(encoding="utf-8")
+    changelog = (REPO / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "## [" in changelog
+
+
+@pytest.mark.ci
+def test_gitattributes_normalizes_text_sources_to_lf() -> None:
+    """REL-F003 regression: .gitattributes normalizes text files to LF and protects binary assets."""
+    gitattrs = REPO / ".gitattributes"
+    assert gitattrs.is_file()
+    ga_text = gitattrs.read_text(encoding="utf-8")
+    for required in (
+        "* text=auto eol=lf",
+        "*.sbatch text eol=lf",
+        "*.sh text eol=lf",
+        "*.msh text eol=lf",
+        "*.npz binary",
+        "*.png binary",
+        "*.pdf binary",
+    ):
+        assert required in ga_text, f".gitattributes missing required rule: {required!r}"
+
+
+@pytest.mark.ci
 def test_github_templates_and_gitattributes() -> None:
     pr_tpl = REPO / ".github" / "PULL_REQUEST_TEMPLATE.md"
     assert pr_tpl.is_file()
@@ -182,6 +216,7 @@ def test_github_templates_and_gitattributes() -> None:
     gitattrs = REPO / ".gitattributes"
     assert gitattrs.is_file()
     ga_text = gitattrs.read_text(encoding="utf-8")
+    assert "* text=auto eol=lf" in ga_text
     assert "*.sbatch text eol=lf" in ga_text
     assert "*.msh text eol=lf" in ga_text
     assert "*.npz binary" in ga_text

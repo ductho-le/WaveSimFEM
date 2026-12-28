@@ -1348,3 +1348,163 @@ def test_3d_mpi_runtime_fallbacks_presence_and_cuda_aware_probe(
     assert isinstance(res_fb.runtime["fallbacks"], list)
     assert len(res_fb.runtime["fallbacks"]) == 1
     assert "host-staged" in res_fb.runtime["fallbacks"][0]
+
+
+def test_mpi_rejects_engine_csr_and_implicit_solver_type() -> None:
+    """MPI entry points reject engine='csr' and solver.type='implicit' (FAULT-F003)."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.matrix_free.mpi_3d import solve_matrix_free_mpi_3d
+    from wavesimfem.solvers import run_simulation
+
+    cfg_csr = _coupled_3d_cfg(
+        nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    cfg_csr["solver"]["engine"] = "csr"
+    cfg_csr["solver"]["step_bound"] = "gershgorin"
+    cfg_csr["solver"]["duration"] = 0.4e-7
+    comm0 = LocalMPIComm.create_group(1)[0]
+    with pytest.raises(ConfigError, match="engine='matrix_free'"):
+        solve_matrix_free_mpi_3d(cfg_csr, comm=comm0, mpi_grid=(1, 1), device="cpu", quiet=True)
+    with pytest.raises(ValueError, match="engine='matrix_free'"):
+        run_simulation(cfg=cfg_csr, mpi=True)
+
+    cfg_imp = _coupled_3d_cfg(
+        nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    cfg_imp["solver"] = {"type": "implicit", "dt": 1.0e-8, "duration": 0.4e-7, "device": "cpu"}
+    with pytest.raises(ConfigError, match="explicit"):
+        solve_matrix_free_mpi_3d(cfg_imp, comm=comm0, mpi_grid=(1, 1), device="cpu", quiet=True)
+
+
+def test_wrap_comm_honors_explicit_cuda_aware_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_wrap_comm honors an explicit cuda_aware override on an existing _MPI4PyWrapper (MPI-F003)."""
+    import sys
+    import types
+
+    from wavesimfem.matrix_free._mpi.comm import _MPI4PyWrapper, _wrap_comm
+
+    fake_mpi = types.SimpleNamespace(SUM=1, MIN=2, MAX=3, Request=types.SimpleNamespace())
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+
+    raw_comm = types.SimpleNamespace(Get_rank=lambda: 0, Get_size=lambda: 2)
+    wrapped_on = _MPI4PyWrapper(raw_comm, cuda_aware=True)
+    assert wrapped_on.cuda_aware is True
+    # Explicit override cuda_aware=False must take effect
+    overridden = _wrap_comm(wrapped_on, cuda_aware=False)
+    assert isinstance(overridden, _MPI4PyWrapper)
+    assert overridden.cuda_aware is False
+    # Passing "auto" keeps existing wrapper untouched
+    kept = _wrap_comm(wrapped_on, cuda_aware="auto")
+    assert kept is wrapped_on
+
+
+def test_parallel_vtk_rejects_nonfinite_and_preserves_prior_pvd_on_error(tmp_path: Path) -> None:
+    """ParallelStructuredVTKWriter checks finiteness before writing and preserves .pvd on error (IO-F003/FAULT-F002)."""
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.matrix_free.mpi_3d import (
+        CartesianDecomp3D,
+        ParallelStructuredVTKWriter,
+        build_local_submodel_3d,
+    )
+
+    cfg = parse_and_resolve_config(
+        custom_cfg=_coupled_3d_cfg(
+            nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+        )
+    )
+    comm0 = LocalMPIComm.create_group(1)[0]
+    decomp = CartesianDecomp3D.build(0, 1, 2, 2, 1, mpi_grid=(1, 1))
+    bundle = build_local_submodel_3d(cfg, decomp, comm0, structure_from_config(cfg))
+    m = bundle.model
+
+    p_ok = np.ones((m.Ny_f, m.Nz, m.Nx), dtype=np.float64)
+    p_nan = p_ok.copy()
+    p_nan[0, 0, 0] = np.nan
+
+    out_dir = tmp_path / "pvtk_fault"
+    with (
+        pytest.raises(NonFiniteStateError, match="Non-finite wavefield"),
+        ParallelStructuredVTKWriter(out_dir, bundle, comm0) as writer,
+    ):
+        writer.write_step(0, 0.0, p=p_ok)
+        pvd_good = (out_dir / "fluid_pressure.pvd").read_text(encoding="utf-8")
+        assert "fluid_step0000000" in pvd_good
+        writer.write_step(1, 1e-8, p=p_nan)
+
+    # Prior valid .pvd is intact and no corrupt step-1 .vtr/.pvtr was written
+    assert (out_dir / "fluid_pressure.pvd").read_text(encoding="utf-8") == pvd_good
+    assert not list((out_dir / "vtk_snapshots").glob("fluid_step0000001*"))
+
+
+def test_parallel_vtk_and_mpi_solver_abort_on_unexpected_real_mpi_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unexpected rank-local OSError in real multi-rank _MPI4PyWrapper invokes comm.Abort(1) (MPI-F001)."""
+    import sys
+    import types
+
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.matrix_free._mpi.comm import _MPI4PyWrapper
+    from wavesimfem.matrix_free.mpi_3d import (
+        CartesianDecomp3D,
+        ParallelStructuredVTKWriter,
+        build_local_submodel_3d,
+    )
+
+    abort_codes: list[int] = []
+
+    class _MockRealComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Get_size(self) -> int:
+            return 2
+
+        def Barrier(self) -> None:
+            pass
+
+        def allreduce(self, val: Any, op: Any = None) -> Any:
+            return val
+
+        def gather(self, val: Any, root: int = 0) -> list[Any]:
+            return [val, val]
+
+        def Isend(self, _buf: Any, dest: int = 0, tag: int = 0) -> Any:
+            return None
+
+        def Irecv(self, _buf: Any, source: int = 0, tag: int = 0) -> Any:
+            return None
+
+        def Abort(self, code: int = 1) -> None:
+            abort_codes.append(int(code))
+
+    fake_mpi = types.SimpleNamespace(
+        SUM=1, MIN=2, MAX=3, Request=types.SimpleNamespace(Waitall=lambda _r: None)
+    )
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+
+    wcomm = _MPI4PyWrapper(_MockRealComm(), cuda_aware=False)
+    cfg = parse_and_resolve_config(
+        custom_cfg=_coupled_3d_cfg(
+            nx=2, nz=2, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+        )
+    )
+    decomp = CartesianDecomp3D.build(0, 2, 2, 2, 1, mpi_grid=(2, 1))
+    bundle = build_local_submodel_3d(cfg, decomp, wcomm, structure_from_config(cfg))
+    m = bundle.model
+    p_ok = np.ones((m.Ny_f, m.Nz, m.Nx), dtype=np.float64)
+
+    writer = ParallelStructuredVTKWriter(tmp_path / "pvtk_abort", bundle, wcomm)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr("wavesimfem.vtk_export._write_vtr_file", _boom)
+    with pytest.raises(OSError, match="simulated disk full"):
+        writer.write_step(0, 0.0, p=p_ok)
+    assert abort_codes == [1]

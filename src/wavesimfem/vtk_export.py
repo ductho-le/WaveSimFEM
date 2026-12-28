@@ -14,6 +14,7 @@ slab per snapshot, referenced with ``part="k"`` in ``solid_wavefield.pvd`` and
 from __future__ import annotations
 
 import base64
+import contextlib
 import math
 import os
 import struct
@@ -24,6 +25,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.storage import atomic_output
 
 __all__ = [
     "StructuredVTKWriter",
@@ -258,7 +262,8 @@ def _write_vtr_file(
         "</VTKFile>",
         "",
     ]
-    path.write_text("\n".join(lines), encoding="utf-8")
+    with atomic_output(path) as stream:
+        stream.write("\n".join(lines))
 
 
 def _decode_zlib_base64(stream: str, offset: int, np_dtype: np.dtype) -> np.ndarray:
@@ -316,7 +321,22 @@ def _write_pvd_file(path: Path, entries: list[tuple[float, int, str]]) -> None:
             f'    <DataSet timestep="{timestep:.12g}" group="" part="{part}" file="{rel_file}"/>'
         )
     lines.extend(["  </Collection>", "</VTKFile>", ""])
-    path.write_text("\n".join(lines), encoding="utf-8")
+    with atomic_output(path) as stream:
+        stream.write("\n".join(lines))
+
+
+def _assert_finite_vtk_fields(step: int, **fields: np.ndarray | None) -> None:
+    """Validate finiteness in O(1) extra memory before writing any VTK snapshot."""
+    for name, arr in fields.items():
+        if arr is None:
+            continue
+        np_arr = np.asarray(arr)
+        if np_arr.size == 0:
+            continue
+        if not (math.isfinite(float(np_arr.min())) and math.isfinite(float(np_arr.max()))):
+            raise NonFiniteStateError(
+                f"Non-finite VTK field '{name}' at step {step}; aborting snapshot write"
+            )
 
 
 class _VTKCollectionWriter:
@@ -337,8 +357,18 @@ class _VTKCollectionWriter:
         self.compression_level = int(compression_level)
         self._solid_entries: list[tuple[float, int, str]] = []
         self._fluid_entries: list[tuple[float, int, str]] = []
+        self._created_files: list[Path] = []
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.snap_dir.mkdir(parents=True, exist_ok=True)
+
+    def _track_snapshot_target(self, target: Path) -> Path:
+        created = getattr(self, "_created_files", None)
+        if created is None:
+            created = []
+            self._created_files = created
+        if not target.exists():
+            created.append(target)
+        return target
 
     def flush_pvd(self) -> None:
         """Update master ``.pvd`` collection files on disk."""
@@ -353,8 +383,16 @@ class _VTKCollectionWriter:
     def __enter__(self) -> Any:
         return self
 
-    def __exit__(self, *_exc: Any) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        if exc_type is None:
+            self.close()
+        else:
+            created = getattr(self, "_created_files", None)
+            if created:
+                for path in created:
+                    with contextlib.suppress(OSError):
+                        path.unlink()
+                created.clear()
 
 
 class StructuredVTKWriter(_VTKCollectionWriter):
@@ -485,7 +523,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
             vtr_arrays = self._slice_to_vtr(raw_fields, r0, r1, full, full, full)
             fname = f"{prefix}_step{step:07d}_slab{slab_id}.vtr"
             _write_vtr_file(
-                self.snap_dir / fname,
+                self._track_snapshot_target(self.snap_dir / fname),
                 xc,
                 yc,
                 vtr_arrays,
@@ -509,7 +547,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                 sub_arrs = self._slice_to_vtr(raw_fields, r0, r1, sz, sy, sx)
                 fname = f"{prefix}_step{step:07d}_slab{slab_id}_{flabel}.vtr"
                 _write_vtr_file(
-                    self.snap_dir / fname,
+                    self._track_snapshot_target(self.snap_dir / fname),
                     xc[sx],
                     yc[sy],
                     sub_arrs,
@@ -545,7 +583,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                 sub_arrs = self._slice_to_vtr(raw_fields, r0, r1, sz, sy, sx)
                 fname = f"{prefix}_step{step:07d}_slab{slab_id}_slice_{axis}{p_off}.vtr"
                 _write_vtr_file(
-                    self.snap_dir / fname,
+                    self._track_snapshot_target(self.snap_dir / fname),
                     xc[sx],
                     yc[sy],
                     sub_arrs,
@@ -571,6 +609,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
         p: np.ndarray | None = None,
     ) -> None:
         """Write one time snapshot for every active solid and fluid slab."""
+        _assert_finite_vtk_fields(step, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p)
         m = self.model
         dt = self.field_dtype
         if self.dim == 3:
@@ -609,7 +648,6 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                         entries=self._fluid_entries,
                         part_start=f_part,
                     )
-            self.flush_pvd()
             return
 
         if m.Ny_s > 0 and u1 is not None and u2 is not None:
@@ -627,7 +665,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                     arrays.append(("velocity", vel, 3))
                 fname = f"solid_step{step:07d}_slab{slab.slab_id}.vtr"
                 _write_vtr_file(
-                    self.snap_dir / fname,
+                    self._track_snapshot_target(self.snap_dir / fname),
                     self.x_coords,
                     self.y_solid[r0:r1],
                     arrays,
@@ -643,7 +681,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                 pres = np.asarray(p[r0:r1], dtype=dt)
                 fname = f"fluid_step{step:07d}_slab{slab.slab_id}.vtr"
                 _write_vtr_file(
-                    self.snap_dir / fname,
+                    self._track_snapshot_target(self.snap_dir / fname),
                     self.x_coords,
                     self.y_fluid[r0:r1],
                     [("pressure", pres, 1)],
@@ -652,8 +690,6 @@ class StructuredVTKWriter(_VTKCollectionWriter):
                 self._fluid_entries.append(
                     (float(time_val), slab.slab_id, f"vtk_snapshots/{fname}")
                 )
-
-        self.flush_pvd()
 
 
 # ---------------------------------------------------------------------------
@@ -720,7 +756,8 @@ def _write_vtu_file(
         "</VTKFile>",
         "",
     ]
-    path.write_text("\n".join(lines), encoding="utf-8")
+    with atomic_output(path) as stream:
+        stream.write("\n".join(lines))
 
 
 def read_vtu_file(path: str | os.PathLike[str]) -> dict[str, Any]:
@@ -831,6 +868,7 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
         p: np.ndarray | None = None,
     ) -> None:
         """Write one unstructured ``.vtu`` snapshot for active solid and/or fluid domains."""
+        _assert_finite_vtk_fields(step, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p)
         dt = self.field_dtype
 
         def _take(arr: np.ndarray, keep: np.ndarray | None) -> np.ndarray:
@@ -855,7 +893,7 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
                 arrays.append(("velocity", vel, 3))
             fname = f"solid_step{step:07d}.vtu"
             _write_vtu_file(
-                self.snap_dir / fname,
+                self._track_snapshot_target(self.snap_dir / fname),
                 self._s_pts,
                 self._s_conn,
                 self.vtk_cell_code,
@@ -870,7 +908,7 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
             pres = _take(p, self._f_keep)
             fname = f"fluid_step{step:07d}.vtu"
             _write_vtu_file(
-                self.snap_dir / fname,
+                self._track_snapshot_target(self.snap_dir / fname),
                 self._f_pts,
                 self._f_conn,
                 self.vtk_cell_code,
@@ -879,5 +917,3 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
                 compression_level=self.compression_level,
             )
             self._fluid_entries.append((float(time_val), 0, f"vtk_snapshots/{fname}"))
-
-        self.flush_pvd()

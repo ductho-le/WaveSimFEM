@@ -400,3 +400,91 @@ def test_cli_write_vtk_and_engine_flags():
     with pytest.warns(DeprecationWarning, match="write_vtx"):
         resolved = parse_and_resolve_config(args=ns_legacy)
     assert resolved["write_vtk"] is True
+
+
+def test_cli_non_finite_state_error_exits_cleanly(monkeypatch, capsys):
+    from wavesimfem import cli
+    from wavesimfem.errors import NonFiniteStateError
+
+    def _fail_nan(**_kwargs):
+        raise NonFiniteStateError("Non-finite state at step 3/10")
+
+    monkeypatch.setattr(cli, "run_simulation", _fail_nan, raising=False)
+    with pytest.raises(SystemExit) as exc_info:
+        main(["-c", str(CONFIG_01)])
+    assert exc_info.value.code == cli.EXIT_USAGE
+    err = capsys.readouterr().err
+    assert "Non-finite state at step 3/10" in err and "Traceback" not in err
+
+
+def test_cli_solver_flag_normalizes_case_and_mpi_rejects_csr(tmp_path, capsys):
+    from wavesimfem import cli
+
+    parser = cli.build_parser()
+    ns = parser.parse_args(["-c", str(CONFIG_01), "--solver", "EXPLICIT"])
+    assert ns.solver == "explicit"
+
+    cfg_3d = Path(__file__).resolve().parents[2] / "configs" / "11_plate_3d_aluminum_lamb_sh.yaml"
+    with pytest.raises(SystemExit) as exc_info:
+        main(
+            [
+                "-c",
+                str(cfg_3d),
+                "--mpi",
+                "--engine",
+                "csr",
+                "--step-bound",
+                "gershgorin",
+                "--dry-run",
+            ]
+        )
+    assert exc_info.value.code == cli.EXIT_USAGE
+    assert "not 'csr'" in capsys.readouterr().err
+
+
+def test_print_structure_table_custom_mesh_no_truncation_and_scoped_verbosity(capsys):
+    from wavesimfem.reporting import _scoped_verbosity, logger, print_structure_table
+
+    summary = {
+        "structure_mode": "custom_mesh",
+        "dimension": 2,
+        "c_L_min": 6100.0,
+        "c_L_max": 6100.0,
+        "c_T_min": 3100.0,
+        "c_T_max": 3100.0,
+        "all_regions": [
+            {
+                "name": "plate",
+                "thickness": 0.0,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "c_L": 6100.0,
+                "c_T": 3100.0,
+                "role": "Custom Region",
+                "is_fluid": False,
+                "is_acoustic": False,
+                "is_legacy_fluid": False,
+            }
+        ],
+        "plate_layers": [],
+    }
+    before = logger.level
+    with _scoped_verbosity("INFO"):
+        print_structure_table(summary, rank=0)
+    out = capsys.readouterr().out
+    assert "Custom Region" in out
+    assert "Custom Regio " not in out
+    assert "│ — " in out
+    assert logger.level == before
+
+    # Even when global verbosity was silenced to ERROR, default CLI / scoped INFO still logs & restores
+    from wavesimfem.reporting import set_verbosity
+
+    set_verbosity("ERROR")
+    try:
+        with _scoped_verbosity("INFO"):
+            print_structure_table(summary, rank=0)
+        assert "Custom Region" in capsys.readouterr().out
+        assert logger.level == 40  # logging.ERROR restored
+    finally:
+        set_verbosity(before)

@@ -282,12 +282,16 @@ def _run_independent_uhex_rk4(m: Any, dt: float, n_steps: int) -> SimpleNamespac
 
     obs = m.observable
     keys = (
-        ["p"]
+        ["sensor_data_pressure"]
         if obs == "pressure"
         else (
-            ["ux", "uy", "uz"]
+            ["sensor_data_x", "sensor_data_y", "sensor_data_z"]
             if obs == "displacement"
-            else (["vx", "vy", "vz"] if obs in ("velocity", "particle_velocity") else [])
+            else (
+                ["sensor_data_vx", "sensor_data_vy", "sensor_data_vz"]
+                if obs in ("velocity", "particle_velocity")
+                else []
+            )
         )
     )
     hists = {k: np.zeros((n_steps + 1, len(m.sensor_coords)), dtype=np.float64) for k in keys}
@@ -305,14 +309,14 @@ def _run_independent_uhex_rk4(m: Any, dt: float, n_steps: int) -> SimpleNamespac
             val = np.sum(m.sens_w * (p[sn] * f_inv[sn]), axis=1)
             if m.sens_pres_val is not None and gk != 0.0:
                 val = val + gk * m.sens_pres_val
-            hists["p"][row] = val
+            hists["sensor_data_pressure"][row] = val
         else:
             assert p_int is not None
             pv = p_int[sn] * f_inv[sn]
             for k, dw, pg in (
-                ("vx", m.sens_dwx, m.sens_pres_grad_x),
-                ("vy", m.sens_dwy, m.sens_pres_grad_y),
-                ("vz", m.sens_dwz, m.sens_pres_grad_z),
+                ("sensor_data_vx", m.sens_dwx, m.sens_pres_grad_x),
+                ("sensor_data_vy", m.sens_dwy, m.sens_pres_grad_y),
+                ("sensor_data_vz", m.sens_dwz, m.sens_pres_grad_z),
             ):
                 val = np.sum(dw * pv, axis=1)
                 if pg is not None and ik != 0.0:

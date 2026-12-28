@@ -35,6 +35,8 @@ try:
 except ImportError:
     HAS_GMSH = False
 
+_HAS_CUDA = select_device("auto", log_func=None).is_gpu
+
 # Standard aluminium sphere in water properties
 _RHO_S = 2700.0
 _E_S = 70.0e9
@@ -252,7 +254,8 @@ def test_p1_41_p2_17_near_surface_convergence_and_bessel_correction() -> None:
 # Gate V2.5: Zero-Free-Parameter 3D Faran Elastic Sphere Transient Benchmark
 # ---------------------------------------------------------------------------
 @pytest.mark.slow
-@pytest.mark.skipif(not HAS_GMSH, reason="gmsh is not installed")
+@pytest.mark.gpu
+@pytest.mark.skipif(not (HAS_GMSH and _HAS_CUDA), reason="gmsh and CUDA GPU are required")
 @pytest.mark.parametrize(("elem_type", "lumping"), [("tet", "cjt"), ("hex", "gll")])
 def test_v25_3d_faran_elastic_sphere_transient_zero_free_params(
     elem_type: str, lumping: str
@@ -339,14 +342,14 @@ def test_v25_3d_faran_elastic_sphere_transient_zero_free_params(
                 "step_bound": "certified",
                 "CFL": 0.75,
                 "duration": duration,
-                "device": "auto",
+                "device": "cuda:0",
             },
             "postprocess": {"run_postprocess": False},
         }
     )
 
     model = build_problem(cfg)
-    dev = select_device("auto", log_func=None)
+    dev = select_device("cuda:0", log_func=None)
     res = solve_explicit_csr(model, device=dev, quiet=True)
     p_sim = res.histories["sensor_data_pressure"]
 

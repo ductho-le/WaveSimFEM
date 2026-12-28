@@ -335,3 +335,111 @@ def test_explicit_prescribed_pressure_and_release_spatial_convergence():
         assert h1_errors[0] > h1_errors[1] > h1_errors[2], h1_errors
         assert np.log2(l2_errors[-2] / l2_errors[-1]) > min_l2_order, l2_errors
         assert np.log2(h1_errors[-2] / h1_errors[-1]) > min_h1_order, h1_errors
+
+
+def test_contract4_volume_and_body_force_unit_consistency():
+    """[MAT-F001] 3D structured uniform acoustic_volume uses volumetric density s^-2 and rejects piston."""
+    from wavesimfem.config import source_amplitude_units
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+
+    vol = 0.02 * 0.02 * 0.02
+    base_3d = {
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.02,
+            "absorb_length": 0.0,
+            "sensing_width": 0.02,
+            "absorb_width": 0.0,
+        },
+        "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "water",
+                "thickness": 0.02,
+                "rho": 1000.0,
+                "c": 1500.0,
+                "material_model": "fluid",
+            },
+        },
+        "mesh": {"degree": 1, "nx": 4, "nz": 4, "ny_per_region": [4]},
+        "sensors": {
+            "observable": "pressure",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_y": 0.01,
+            "sensor_z": 0.01,
+        },
+        "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6, "device": "cpu"},
+        "postprocess": {"run_postprocess": False},
+    }
+
+    # Uniform 3D acoustic_volume -> volumetric density s^-2, integrated load == Vol
+    cfg_unif = parse_and_resolve_config(
+        custom_cfg={
+            **base_3d,
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "uniform",
+                "source_type": "ricker",
+                "f_center": 1e5,
+                "source_amplitude": 1.0,
+                "source_region": "water",
+                "source_x": 0.01,
+                "source_y": 0.01,
+                "source_z": 0.01,
+            },
+        }
+    )
+    m_unif = build_matrix_free_model_3d(cfg_unif)
+    assert m_unif.load_p0 is not None
+    # load_p0 is stored scaled by inv_sqrt_M_p; multiply back by sqrt(M_p) to recover integrated F_p
+    m_p = (
+        (1.0 / m_unif.inv_sqrt_wy_p[:, None, None]) ** 2
+        * (1.0 / m_unif.inv_sqrt_wz[None, :, None]) ** 2
+        * (1.0 / m_unif.inv_sqrt_wx[None, None, :]) ** 2
+    )
+    f_unif_sum = float(np.sum(m_unif.load_p0 * np.sqrt(m_p)))
+    assert f_unif_sum == pytest.approx(vol, rel=1e-12)
+    assert source_amplitude_units(cfg_unif) == "s^-2"
+
+    # Gaussian 3D acoustic_volume -> normalized monopole m^3/s^2, integrated load ~ 1.0
+    cfg_gauss = parse_and_resolve_config(
+        custom_cfg={
+            **base_3d,
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "gaussian",
+                "source_type": "ricker",
+                "f_center": 1e5,
+                "source_amplitude": 1.0,
+                "source_region": "water",
+                "source_x": 0.01,
+                "source_y": 0.01,
+                "source_z": 0.01,
+                "excitation_width": 0.006,
+            },
+        }
+    )
+    assert source_amplitude_units(cfg_gauss) == "m^3/s^2"
+
+    # Piston profile rejected for acoustic_volume
+    with pytest.raises(ValueError, match="piston"):
+        parse_and_resolve_config(
+            custom_cfg={
+                **base_3d,
+                "excitation": {
+                    "source_kind": "acoustic_volume",
+                    "spatial_profile": "piston",
+                    "source_type": "ricker",
+                    "f_center": 1e5,
+                    "source_amplitude": 1.0,
+                    "source_region": "water",
+                    "source_x": 0.01,
+                    "source_y": 0.01,
+                    "source_z": 0.01,
+                    "piston_radius": 0.004,
+                },
+            }
+        )

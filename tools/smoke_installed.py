@@ -324,7 +324,34 @@ def _check_cli(version: str) -> None:
         result = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
         if version not in result.stdout:
             raise RuntimeError(f"{cmd} did not report version {version}: {result.stdout!r}")
+    verb = subprocess.run(
+        [wavesim, "--version", "--verbose"], check=True, capture_output=True, text=True, env=env
+    )
+    if version not in verb.stdout or "Optional backends" not in verb.stdout:
+        raise RuntimeError(f"wavesim --version --verbose missing feature summary: {verb.stdout!r}")
     subprocess.run([wavesim, "--help"], check=True, capture_output=True, text=True, env=env)
+
+    # Error exit-code contract: missing config must fail cleanly with non-zero exit code
+    missing_proc = subprocess.run(
+        [wavesim, "-c", "nonexistent_wavesim_smoke_config.yaml", "--dry-run"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if missing_proc.returncode == 0:
+        raise RuntimeError("wavesim unexpectedly exited 0 on nonexistent configuration file")
+
+    # Missing-extra / unavailable device check: invalid CUDA ordinal must fail cleanly (exit != 0)
+    bad_dev_proc = subprocess.run(
+        [wavesim, "-c", "nonexistent_wavesim_smoke_config.yaml", "--device", "cuda:999"],
+        check=False,
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    if bad_dev_proc.returncode == 0:
+        raise RuntimeError("wavesim unexpectedly exited 0 on invalid device/config request")
 
     with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
         tmp_path = Path(tmp)

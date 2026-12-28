@@ -15,12 +15,12 @@ TOOLS_DIR = REPO_ROOT / "tools"
 
 @pytest.fixture(autouse=True)
 def _restore_wavesim_log_level():
-    """Keep logger level isolated across tests that invoke CLI flags like -q / -v."""
-    from wavesimfem.reporting import logger
+    """Keep logger level and reporting._GLOBAL_LEVEL isolated across tests."""
+    from wavesimfem import reporting
 
-    level = logger.level
+    level = reporting._GLOBAL_LEVEL
     yield
-    logger.setLevel(level)
+    reporting.set_verbosity(level)
 
 
 def load_tool_module(name: str, filename: str | None = None) -> ModuleType:

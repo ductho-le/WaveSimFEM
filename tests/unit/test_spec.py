@@ -678,3 +678,29 @@ def test_parity_01_ucsr_and_uhex3d_reject_invalid_boundaries_identically(
         build_unstructured_model_3d(cfg, summary, spec, mesh)
     with pytest.raises(ValueError, match=match):
         build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+
+
+@pytest.mark.parametrize("mag", [1.0e200, 1.0e-200])
+def test_3d_source_direction_extreme_magnitudes_use_hypot(mag: float) -> None:
+    """3D traction direction normalization uses math.hypot so extreme finite vectors never overflow/underflow."""
+    cfg = _base_3d_coupled_cfg(
+        excitation={
+            "source_kind": "traction",
+            "source_type": "ricker",
+            "f_center": 400.0e3,
+            "traction_max": 1.0e6,
+            "source_x": 0.008,
+            "source_z": 0.005,
+            "source_fx": mag,
+            "source_fy": 0.0,
+            "source_fz": 0.0,
+            "source_boundary": "bottom",
+        },
+        postprocess={"run_postprocess": False},
+    )
+    summary = structure_from_config(cfg)
+    layout = compute_mesh_layout(cfg, summary)
+    tol = mesh_vertical_tolerance(cfg, summary)
+    bspec = resolve_structured_boundaries(cfg, summary, layout)
+    sspec = resolve_structured_source(cfg, summary, bspec, summary["all_regions"], tol)
+    assert sspec.direction == pytest.approx((1.0, 0.0, 0.0), abs=1e-15)

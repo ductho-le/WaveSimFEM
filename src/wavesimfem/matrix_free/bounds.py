@@ -32,6 +32,14 @@ def _central_diff_dt_limit(bounds: Mapping[str, float], *, coupled: bool) -> flo
     interface coupling norm ``||M_{s,L}^{-1/2} C M_{p,L}^{-1/2}||_2`` when
     ``coupled=True``. This remains strictly stable even when damping and
     coupling act simultaneously.
+
+    Notes
+    -----
+    Explicit lagged-velocity damping preserves this Jury stability certificate
+    through ``CFL <= 1`` but is 2nd-order accurate (``O(dt^2)``) on undamped
+    regions and 1st-order accurate (``O(dt)``) where damping is active. Use
+    ``rk4`` or ``rkl2_split`` when higher-order accuracy is required in damped
+    viscoelastic or sponge regions.
     """
     k_max = float(bounds["stiffness"])
     d_max = float(bounds["damping"])

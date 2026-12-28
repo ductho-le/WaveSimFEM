@@ -541,33 +541,96 @@ def test_mf_adjoint_3d_cell_field_voxel_fwi_cpu_cuda_and_fd_gradcheck() -> None:
     rel_err = abs(adj_dir - fd_dir) / max(abs(fd_dir), 1e-15)
     assert rel_err < 1e-7, f"3D cell_field CPU FD gradcheck failed: rel_err={rel_err:.3e}"
 
-    if HAS_CUDA:
-        s_gpu = DifferentiableWaveSolver(
-            model,
-            device="cuda",
-            backend="matrix_free",
-            n_steps=6,
-            sample_every=2,
-            checkpoint_every=2,
-        )
-        dev = torch.device(f"cuda:{s_gpu.device_id}")
-        lame_g = torch.tensor(lame_np, dtype=torch.float64, device=dev, requires_grad=True)
-        rho_g = torch.tensor(rho_np, dtype=torch.float64, device=dev, requires_grad=True)
-        y_gpu = s_gpu.forward_cell_field(lame_g, rho_g, load_p0=load_p)
-        torch.sum(y_gpu * w.to(dev)).backward()
-        assert s_gpu._mf._k_s_op_hetero.local_size_bytes == 0
-        y_err = float(torch.max(torch.abs(y_gpu.cpu() - y_cpu)).item()) / max(
-            float(torch.max(torch.abs(y_cpu)).item()), 1e-15
-        )
-        gl_err = float(np.linalg.norm(lame_g.grad.cpu().numpy() - g_lame_cpu)) / max(
-            float(np.linalg.norm(g_lame_cpu)), 1e-15
-        )
-        gr_err = float(np.linalg.norm(rho_g.grad.cpu().numpy() - g_rho_cpu)) / max(
-            float(np.linalg.norm(g_rho_cpu)), 1e-15
-        )
-        assert y_err < 1e-12, f"CPU/GPU forward parity failed: {y_err:.3e}"
-        assert gl_err < 1e-12, f"CPU/GPU cell_lame grad parity failed: {gl_err:.3e}"
-        assert gr_err < 1e-12, f"CPU/GPU cell_rho grad parity failed: {gr_err:.3e}"
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_mf_adjoint_3d_cell_field_voxel_fwi_cuda_parity() -> None:
+    """3D per-cell heterogeneous (lambda, mu, rho) voxel adjoint matches CPU/CUDA with 0 B spills."""
+    cfg = _coupled_3d_cfg(
+        degree=3, observable="velocity", visco=False, sponge=True, nx=3, ny_s=2, ny_f=1, nz=2
+    )
+    model = build_problem(cfg)
+    s_cpu = DifferentiableWaveSolver(
+        model, device="cpu", backend="matrix_free", n_steps=6, sample_every=2, checkpoint_every=2
+    )
+    rng = np.random.default_rng(2026)
+    shape_c = (model.ny_s_cells, model.nz, model.nx)
+    base_lam, base_mu, base_rho = 12.0e9, 7.0e9, 2400.0
+    lame_np = np.empty((*shape_c, 2), dtype=np.float64)
+    lame_np[..., 0] = base_lam * (1.0 + 0.12 * rng.standard_normal(shape_c))
+    lame_np[..., 1] = base_mu * (1.0 + 0.12 * rng.standard_normal(shape_c))
+    rho_np = base_rho * (1.0 + 0.08 * rng.standard_normal(shape_c))
+
+    load_p = s_cpu._mf.make_acoustic_point_load(
+        x0=0.5 * model.nx * model.hx,
+        y0=model.regions[1].y_bot + 0.5 * model.regions[1].hy,
+        z0=0.5 * model.nz * model.hz,
+        width=0.5 * model.hx,
+        amplitude=1.0e5,
+    )
+
+    lame_t = torch.tensor(lame_np, dtype=torch.float64, requires_grad=True)
+    rho_t = torch.tensor(rho_np, dtype=torch.float64, requires_grad=True)
+    y_cpu = s_cpu.forward_cell_field(lame_t, rho_t, load_p0=load_p)
+    w = torch.tensor(rng.standard_normal(y_cpu.shape), dtype=torch.float64)
+    torch.sum(y_cpu * w).backward()
+    g_lame_cpu = lame_t.grad.detach().numpy().copy()
+    g_rho_cpu = rho_t.grad.detach().numpy().copy()
+
+    s_gpu = DifferentiableWaveSolver(
+        model,
+        device="cuda",
+        backend="matrix_free",
+        n_steps=6,
+        sample_every=2,
+        checkpoint_every=2,
+    )
+    dev = torch.device(f"cuda:{s_gpu.device_id}")
+    lame_g = torch.tensor(lame_np, dtype=torch.float64, device=dev, requires_grad=True)
+    rho_g = torch.tensor(rho_np, dtype=torch.float64, device=dev, requires_grad=True)
+    y_gpu = s_gpu.forward_cell_field(lame_g, rho_g, load_p0=load_p)
+    torch.sum(y_gpu * w.to(dev)).backward()
+    assert s_gpu._mf._k_s_op_hetero.local_size_bytes == 0
+    y_err = float(torch.max(torch.abs(y_gpu.cpu() - y_cpu)).item()) / max(
+        float(torch.max(torch.abs(y_cpu)).item()), 1e-15
+    )
+    gl_err = float(np.linalg.norm(lame_g.grad.cpu().numpy() - g_lame_cpu)) / max(
+        float(np.linalg.norm(g_lame_cpu)), 1e-15
+    )
+    gr_err = float(np.linalg.norm(rho_g.grad.cpu().numpy() - g_rho_cpu)) / max(
+        float(np.linalg.norm(g_rho_cpu)), 1e-15
+    )
+    assert y_err < 1e-12, f"CPU/GPU forward parity failed: {y_err:.3e}"
+    assert gl_err < 1e-12, f"CPU/GPU cell_lame grad parity failed: {gl_err:.3e}"
+    assert gr_err < 1e-12, f"CPU/GPU cell_rho grad parity failed: {gr_err:.3e}"
+
+
+def test_mf_adjoint_3d_cell_field_nonfinite_state_guards() -> None:
+    """ADJ-F001: forward_cell_field raises NonFiniteStateError on divergent forward and NaN grad_output."""
+    from wavesimfem.errors import NonFiniteStateError
+
+    cfg = _coupled_3d_cfg(degree=2, visco=False, sponge=False, nx=2, ny_s=1, ny_f=1, nz=2)
+    model = build_problem(cfg)
+    solver = DifferentiableWaveSolver(
+        model, device="cpu", backend="matrix_free", n_steps=16, sample_every=2, checkpoint_every=4
+    )
+    shape_c = (model.ny_s_cells, model.nz, model.nx)
+    lame_ok = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, requires_grad=True)
+    y_ok = solver.forward_cell_field(lame_ok)
+    assert bool(torch.isfinite(y_ok).all())
+    y_ok.sum().backward()
+    assert lame_ok.grad is not None and bool(torch.isfinite(lame_ok.grad).all())
+
+    # NaN grad_output must raise NonFiniteStateError in backward
+    lame_b = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, requires_grad=True)
+    y_b = solver.forward_cell_field(lame_b)
+    with pytest.raises(NonFiniteStateError):
+        y_b.backward(torch.full_like(y_b, float("nan")))
+
+    # Extreme unstable stiffness with check_stability=False must raise NonFiniteStateError in forward
+    lame_div = torch.full((*shape_c, 2), 1.0e24, dtype=torch.float64)
+    with pytest.raises(NonFiniteStateError):
+        solver.forward_cell_field(lame_div, check_stability=False)
 
 
 # ---------------------------------------------------------------------------

@@ -350,6 +350,13 @@ def validate_tensor(
     values: Sequence[float] | np.ndarray, name: str, positive: bool = True
 ) -> np.ndarray:
     """Return the symmetric 3×3 Voigt matrix after checking definiteness."""
+    if isinstance(values, np.ndarray):
+        if np.issubdtype(values.dtype, np.bool_) or (
+            values.dtype == object and any(isinstance(v, (bool, np.bool_)) for v in values.flat)
+        ):
+            raise ValueError(f"{name} must contain six numeric (non-boolean) Voigt coefficients")
+    elif any(isinstance(v, (bool, np.bool_)) for v in values):
+        raise ValueError(f"{name} must contain six numeric (non-boolean) Voigt coefficients")
     values_arr = np.asarray(values, dtype=float)
     if values_arr.shape != (6,) or not np.isfinite(values_arr).all():
         raise ValueError(f"{name} must contain six finite Voigt coefficients")
@@ -357,10 +364,10 @@ def validate_tensor(
     matrix = np.array([[a, b, c], [b, d, e], [c, e, f]])
     eig = np.linalg.eigvalsh(matrix)
     if positive:
-        if eig[0] <= 0:
+        if eig[-1] <= 0.0 or eig[0] <= 1e-12 * eig[-1]:
             raise ValueError(f"{name} must be positive definite")
-    elif eig[-1] <= 0:
-        if eig[0] < 0:
+    elif eig[-1] <= 0.0:
+        if eig[0] < 0.0:
             raise ValueError(f"{name} must be positive semidefinite")
     elif eig[0] < -1e-12 * abs(eig[-1]):
         raise ValueError(f"{name} must be positive semidefinite")

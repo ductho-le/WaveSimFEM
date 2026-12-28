@@ -305,6 +305,11 @@ class UnstructuredHexCPUExecutor3D:
     ) -> None:
         if vtk_writer is None:
             return
+        for arr in (u1, u2, u3, v1, v2, v3, p):
+            if arr is not None and not np.isfinite(arr).all():
+                raise NonFiniteStateError(
+                    f"Non-finite 3D uhex state before VTK snapshot at step {step}"
+                )
         m = self.model
         u1_p = (
             m.resample_gll_to_equidistant(u1 * m.inv_sqrt_ms, is_solid=True)
@@ -574,20 +579,21 @@ class UnstructuredHexCPUExecutor3D:
                     histories[c_i][row] = val
                 if record_energy and m.n_fluid_nodes > 0:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                self._emit_vtk(vtk_writer, step, dt, gk_step, u1, u2, u3, v1, v2, v3, p)
-            if step % rep == 0 or step == n_steps:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_steps)
+            if step % rep == 0 or step == n_steps or need_vtk:
                 for arr in (u1, u2, u3, v1, v2, v3, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
                         raise NonFiniteStateError(
                             f"Non-finite 3D uhex state at step {step}/{n_steps}"
                         )
-                if log_func is not None and step % rep == 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    log_func(
-                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
-                        f"elapsed {elapsed:.1f}s"
-                    )
+            if need_vtk:
+                self._emit_vtk(vtk_writer, step, dt, gk_step, u1, u2, u3, v1, v2, v3, p)
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                log_func(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                    f"elapsed {elapsed:.1f}s"
+                )
 
         self._last_state = (u1, u2, u3, v1, v2, v3, p, w, p_int)
         return times, histories, fluid_energy, pytime.perf_counter() - t_loop
@@ -1011,14 +1017,15 @@ class UnstructuredHexCPUExecutor3D:
                     histories[c_i][row] = val
                 if record_energy and m.n_fluid_nodes > 0:
                     fluid_energy[row] = self.fluid_energy(p, z, gk_step, Ik)
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                self._emit_vtk(vtk_writer, step, dt, gk_step, u1, u2, u3, v1, v2, v3, p)
-            if step % rep == 0 or step == n_steps:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_steps)
+            if step % rep == 0 or step == n_steps or need_vtk:
                 for arr in (u1, u2, u3, v1, v2, v3, p, z):
                     if arr is not None and not np.isfinite(arr).all():
                         raise NonFiniteStateError(
                             f"Non-finite 3D uhex RKL2 state at step {step}/{n_steps}"
                         )
+            if need_vtk:
+                self._emit_vtk(vtk_writer, step, dt, gk_step, u1, u2, u3, v1, v2, v3, p)
 
         self._last_state = (u1, u2, u3, v1, v2, v3, p, None, z)
         return times, histories, fluid_energy, pytime.perf_counter() - t_loop

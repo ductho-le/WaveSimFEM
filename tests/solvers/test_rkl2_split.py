@@ -22,7 +22,11 @@ from wavesimfem.solvers import build_problem, run_simulation, solve_explicit_csr
 from wavesimfem.solvers_gpu import integrate_coupled_rkl2_split, make_backend
 from wavesimfem.sparse_ops import assemble_sparse_operators, node_coordinates
 
-HAS_CUDA = any(d.is_gpu for d in detect_available_devices())
+
+def _require_cuda_device():
+    if not any(d.is_gpu for d in detect_available_devices()):
+        pytest.skip("CUDA GPU unavailable")
+    return select_device("cuda")
 
 
 def _eval_rkl2_poly(s: int, x: np.ndarray) -> np.ndarray:
@@ -389,44 +393,85 @@ def test_rkl2_split_four_way_parity_all_sources_and_observables(
     epeak = max(float(np.max(np.abs(e_mf_cpu))), 1e-30)
     np.testing.assert_allclose(res_csr_cpu.fluid_energy, e_mf_cpu, rtol=1e-12, atol=1e-12 * epeak)
 
-    # 3 & 4. Matrix-Free CUDA Graphs + CSR CUDA
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
-        _, h_mf_gpu, e_mf_gpu, _ = ex_gpu.run(
-            dt,
-            n_steps,
-            stride,
-            integrator="rkl2_split",
-            s_solid=s_s,
-            s_fluid=s_p,
-            record_energy=True,
-        )
-        assert ex_gpu.used_cuda_graphs is True
-        for a, b_arr in zip(h_mf_gpu, h_mf_cpu, strict=True):
-            peak = max(float(np.max(np.abs(b_arr))), 1e-20)
-            np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
-        np.testing.assert_allclose(e_mf_gpu, e_mf_cpu, rtol=1e-12, atol=1e-12 * epeak)
 
-        res_csr_gpu = integrate_coupled_rkl2_split(
-            ops,
-            dt,
-            n_steps,
-            make_backend(dev, "double"),
-            s_solid=s_s,
-            s_fluid=s_p,
-            sample_every=stride,
-            record_energy=True,
-            cuda_graphs=True,
-        )
-        if source_kind != "acoustic_pressure":
-            assert res_csr_gpu.used_cuda_graphs is True
-        for a, b_arr in zip(res_csr_gpu.histories, h_mf_cpu, strict=True):
-            peak = max(float(np.max(np.abs(b_arr))), 1e-20)
-            np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
-        np.testing.assert_allclose(
-            res_csr_gpu.fluid_energy, e_mf_cpu, rtol=1e-12, atol=1e-12 * epeak
-        )
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "degree,quadrature,source_kind,observable",
+    [
+        (2, "exact", "traction", "velocity"),
+        (2, "exact", "acoustic_volume", "pressure"),
+        (2, "exact", "acoustic_normal_acceleration", "particle_velocity"),
+        (2, "exact", "acoustic_pressure", "pressure"),
+        (3, "gll", "traction", "displacement"),
+        (3, "gll", "acoustic_pressure", "particle_velocity"),
+        (4, "gll", "acoustic_volume", "pressure"),
+    ],
+)
+def test_rkl2_split_four_way_cuda_parity_all_sources_and_observables(
+    tmp_path, degree, quadrature, source_kind, observable
+):
+    """CUDA parity (< 1e-12): MF CPU == MF CUDA Graph == CSR CUDA across sources/observables."""
+    dev = _require_cuda_device()
+    cfg = _damped_coupled_cfg(
+        tmp_path / f"par_gpu_q{degree}_{source_kind}_{observable}",
+        degree=degree,
+        quadrature=quadrature,
+        source_kind=source_kind,
+        observable=observable,
+        cv_scale=15.0,
+        alpha=2.0e5,
+        beta=5.0e-8,
+        nx=5,
+        ny_per_region=[2, 1, 2],
+    )
+    model = build_matrix_free_model(cfg)
+    ops = assemble_sparse_operators(model)
+    b = matrix_free_gershgorin_bounds(model)
+    dt = 0.7 * strang_split_dt_limit(b["stiffness"], b["coupling"])
+    s_s = rkl2_stage_count(dt, b["damping_solid"])
+    s_p = rkl2_stage_count(dt, b["damping_fluid"])
+    n_steps = 20
+    stride = 2
+
+    ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
+    _, h_mf_cpu, e_mf_cpu, _ = ex_cpu.run(
+        dt, n_steps, stride, integrator="rkl2_split", s_solid=s_s, s_fluid=s_p, record_energy=True
+    )
+    epeak = max(float(np.max(np.abs(e_mf_cpu))), 1e-30)
+
+    ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
+    _, h_mf_gpu, e_mf_gpu, _ = ex_gpu.run(
+        dt,
+        n_steps,
+        stride,
+        integrator="rkl2_split",
+        s_solid=s_s,
+        s_fluid=s_p,
+        record_energy=True,
+    )
+    assert ex_gpu.used_cuda_graphs is True
+    for a, b_arr in zip(h_mf_gpu, h_mf_cpu, strict=True):
+        peak = max(float(np.max(np.abs(b_arr))), 1e-20)
+        np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
+    np.testing.assert_allclose(e_mf_gpu, e_mf_cpu, rtol=1e-12, atol=1e-12 * epeak)
+
+    res_csr_gpu = integrate_coupled_rkl2_split(
+        ops,
+        dt,
+        n_steps,
+        make_backend(dev, "double"),
+        s_solid=s_s,
+        s_fluid=s_p,
+        sample_every=stride,
+        record_energy=True,
+        cuda_graphs=True,
+    )
+    if source_kind != "acoustic_pressure":
+        assert res_csr_gpu.used_cuda_graphs is True
+    for a, b_arr in zip(res_csr_gpu.histories, h_mf_cpu, strict=True):
+        peak = max(float(np.max(np.abs(b_arr))), 1e-20)
+        np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
+    np.testing.assert_allclose(res_csr_gpu.fluid_energy, e_mf_cpu, rtol=1e-12, atol=1e-12 * epeak)
 
 
 @pytest.mark.parametrize(
@@ -627,24 +672,64 @@ def test_rkl2_split_nonzero_initial_p_exact_h0_and_four_way_parity(tmp_path):
     )
     peak = max(float(np.max(np.abs(h_mf_c[0]))), 1e-20)
     np.testing.assert_allclose(res_csr_c.histories[0], h_mf_c[0], rtol=1e-12, atol=1e-12 * peak)
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
-        _, h_mf_g, _, _ = ex_gpu.run(
-            dt_chk, n_base, 2, integrator="rkl2_split", s_solid=s_s, s_fluid=s_p, initial_p=p0_free
-        )
-        np.testing.assert_allclose(h_mf_g[0], h_mf_c[0], rtol=1e-12, atol=1e-12 * peak)
-        res_csr_g = integrate_coupled_rkl2_split(
-            ops,
-            dt_chk,
-            n_base,
-            make_backend(dev, "double"),
-            s_solid=s_s,
-            s_fluid=s_p,
-            sample_every=2,
-            initial_p=p0_free,
-        )
-        np.testing.assert_allclose(res_csr_g.histories[0], h_mf_c[0], rtol=1e-12, atol=1e-12 * peak)
+
+
+@pytest.mark.gpu
+def test_rkl2_split_nonzero_initial_p_cuda_parity(tmp_path):
+    """Nonzero initial pressure H0 = D_p p(0) matches across MF CPU, MF CUDA, and CSR CUDA."""
+    dev = _require_cuda_device()
+    cfg = _damped_coupled_cfg(
+        tmp_path / "h0_gpu",
+        degree=2,
+        quadrature="exact",
+        source_kind="traction",
+        observable="pressure",
+        cv_scale=20.0,
+        alpha=3.0e5,
+        beta=5.0e-8,
+        nx=6,
+        ny_per_region=[2, 2, 2],
+        duration=2.0e-6,
+    )
+    cfg["traction_max"] = 0.0
+    model = build_matrix_free_model(cfg)
+    ops = assemble_sparse_operators(model)
+    b = matrix_free_gershgorin_bounds(model)
+    dt_lim = strang_split_dt_limit(b["stiffness"], b["coupling"])
+    x_coords, _, y_fluid = node_coordinates(model)
+    xg, yg = np.meshgrid(x_coords, y_fluid)
+    x0 = 0.5 * (x_coords[0] + x_coords[-1])
+    y0 = 0.5 * (y_fluid[0] + y_fluid[-1])
+    p0_free = (1e4 * np.exp(-(((xg - x0) / 0.0025) ** 2 + ((yg - y0) / 0.001) ** 2))).ravel()[
+        ops.free_p_idx
+    ]
+
+    n_base = max(4, math.ceil(2.0e-6 / (0.65 * dt_lim)))
+    dt_chk = 2.0e-6 / n_base
+    s_s = rkl2_stage_count(dt_chk, b["damping_solid"])
+    s_p = rkl2_stage_count(dt_chk, b["damping_fluid"])
+
+    ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
+    _, h_mf_c, _, _ = ex_cpu.run(
+        dt_chk, n_base, 2, integrator="rkl2_split", s_solid=s_s, s_fluid=s_p, initial_p=p0_free
+    )
+    peak = max(float(np.max(np.abs(h_mf_c[0]))), 1e-20)
+    ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
+    _, h_mf_g, _, _ = ex_gpu.run(
+        dt_chk, n_base, 2, integrator="rkl2_split", s_solid=s_s, s_fluid=s_p, initial_p=p0_free
+    )
+    np.testing.assert_allclose(h_mf_g[0], h_mf_c[0], rtol=1e-12, atol=1e-12 * peak)
+    res_csr_g = integrate_coupled_rkl2_split(
+        ops,
+        dt_chk,
+        n_base,
+        make_backend(dev, "double"),
+        s_solid=s_s,
+        s_fluid=s_p,
+        sample_every=2,
+        initial_p=p0_free,
+    )
+    np.testing.assert_allclose(res_csr_g.histories[0], h_mf_c[0], rtol=1e-12, atol=1e-12 * peak)
 
 
 def test_rkl2_split_unstructured_csr_and_end_to_end_validation(tmp_path):
@@ -663,12 +748,6 @@ def test_rkl2_split_unstructured_csr_and_end_to_end_validation(tmp_path):
     m_rkl = build_matrix_free_model(base)
     with pytest.raises(ValueError, match="integrator='rk4' only"):
         DifferentiableWaveSolver(m_rkl, device="cpu", n_steps=4)
-
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        b_ex = BatchedMatrixFreeCUDAExecutor([m_rkl, m_rkl], dev)
-        with pytest.raises(ValueError, match="rkl2_split"):
-            b_ex.run(1e-8, 4, 1, integrator="rkl2_split")
 
     # End-to-end run_simulation on both matrix_free and csr engines
     npz_mf, _ = run_simulation(
@@ -755,13 +834,88 @@ def test_rkl2_split_unstructured_csr_and_end_to_end_validation(tmp_path):
     assert res_u_cpu.runtime["integrator"] == "RKL2-split"
     assert res_u_cpu.runtime["rkl2_stages_solid"] >= 3
     assert np.isfinite(res_u_cpu.histories["sensor_data_pressure"]).all()
-    if HAS_CUDA:
-        res_u_gpu = solve_explicit_csr(prob, device="cuda", quiet=True)
-        ref_u = res_u_cpu.histories["sensor_data_pressure"]
-        peak_u = max(float(np.max(np.abs(ref_u))), 1e-20)
-        np.testing.assert_allclose(
-            res_u_gpu.histories["sensor_data_pressure"],
-            ref_u,
-            rtol=1e-11,
-            atol=1e-12 * peak_u,
-        )
+
+
+@pytest.mark.gpu
+def test_rkl2_split_batched_guard_and_unstructured_csr_cuda_parity(tmp_path):
+    """Batched CUDA rejects rkl2_split; unstructured curved CSR rkl2_split matches CPU on CUDA."""
+    dev = _require_cuda_device()
+    base = _damped_coupled_cfg(tmp_path / "val_gpu", degree=2, integrator="rkl2_split")
+    m_rkl = build_matrix_free_model(base)
+    b_ex = BatchedMatrixFreeCUDAExecutor([m_rkl, m_rkl], dev)
+    with pytest.raises(ValueError, match="rkl2_split"):
+        b_ex.run(1e-8, 4, 1, integrator="rkl2_split")
+
+    pytest.importorskip("gmsh")
+    unstruct_cfg = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {
+                "type": "explicit",
+                "integrator": "rkl2_split",
+                "CFL": 0.7,
+                "duration": 2.0e-6,
+                "device": "cpu",
+                "engine": "csr",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "cylinder",
+                        "material_model": "viscoelastic",
+                        "rho": 2700.0,
+                        "C": [1.0e11, 4.9e10, 0.0, 1.0e11, 0.0, 2.6e10],
+                        "Cv": [600.0, 100.0, 0.0, 600.0, 0.0, 150.0],
+                    },
+                    {"name": "fluid", "material_model": "fluid", "rho": 1000.0, "c": 1500.0},
+                ],
+                "parametric": {
+                    "geometry": "cylinder_in_fluid",
+                    "radius_cylinder": 5.0e-3,
+                    "radius_outer": 24.0e-3,
+                    "radius_inner_sponge": 14.0e-3,
+                    "h_cylinder": 2.5e-3,
+                    "h_fluid": 3.0e-3,
+                    "h_outer": 5.0e-3,
+                },
+            },
+            "mesh": {
+                "source": "parametric_defect",
+                "element_type": "quad",
+                "degree": 2,
+                "lumping": "gll",
+                "save_mesh": False,
+            },
+            "absorbing_boundaries": {
+                "type": "radial",
+                "alpha": 2e5,
+                "beta": 2e-8,
+                "radial": {"center": [0.0, 0.0], "r_in": 14.0e-3, "r_out": 24.0e-3},
+            },
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "fluid",
+                "source_center": [-9.0e-3, 0.0],
+                "excitation_width": 3.0e-3,
+                "source_amplitude": 1e5,
+                "f_center": 3e5,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "region": "fluid",
+                "points": [[8.0e-3, 0.0], [0.0, 8.0e-3]],
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    prob = build_problem(unstruct_cfg)
+    res_u_cpu = solve_explicit_csr(prob, device="cpu", quiet=True)
+    res_u_gpu = solve_explicit_csr(prob, device="cuda", quiet=True)
+    ref_u = res_u_cpu.histories["sensor_data_pressure"]
+    peak_u = max(float(np.max(np.abs(ref_u))), 1e-20)
+    np.testing.assert_allclose(
+        res_u_gpu.histories["sensor_data_pressure"],
+        ref_u,
+        rtol=1e-11,
+        atol=1e-12 * peak_u,
+    )

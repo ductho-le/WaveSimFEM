@@ -23,6 +23,7 @@ from wavesimfem.matrix_free import bounds as mf_bounds
 from ._helpers import _base_plate_cfg, _pure_fluid_prescribed_cfg, _trilayer_coupled_cfg
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -56,6 +57,7 @@ def test_cuda_matrix_free_matches_cpu_reference_on_gpu(tmp_path, cuda_graphs, pr
             np.testing.assert_allclose(d_gpu[ekey], d_cpu[ekey], rtol=tol, atol=tol * epeak)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -72,6 +74,7 @@ def test_cuda_auto_engine_and_lanczos_on_gpu(tmp_path):
         assert float(np.max(np.abs(data["sensor_data_vy"]))) > 0.0
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -122,6 +125,7 @@ def test_cuda_graph_strides_tail_steps_and_ring_multiflush_exact(tmp_path, monke
     )
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -143,6 +147,7 @@ def test_cuda_disk_history_and_record_energy_toggle(tmp_path):
     assert not list((tmp_path / "off").glob(".wavesim-history-*"))
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -173,6 +178,7 @@ def test_cuda_fp32_lanczos_runs_on_gpu_and_matches_fp64_bounds(tmp_path, monkeyp
     assert b_32["dt_limit"] == pytest.approx(b_64["dt_limit"], rel=1e-12)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -198,6 +204,7 @@ def test_cuda_cli_matrix_free_fast_path(tmp_path):
     assert (out_dir / "sensor_data.npz").is_file()
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -259,6 +266,7 @@ def test_cuda_compact_row_band_forcing_horizontal_and_vertical(tmp_path):
     np.testing.assert_allclose(e_fg, e_fc, rtol=1e-12, atol=1e-12 * epeak)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -362,6 +370,7 @@ def test_cuda_central_diff_graphs_strides_flush_observables_and_cli(tmp_path, mo
     assert (out_dir / "sensor_data.npz").is_file()
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -459,6 +468,7 @@ def test_cuda_tile_thin_parity_q1_q2_odd_even_and_physics(tmp_path):
         _assert_rel_l2(ex_e, e00, 1e-13)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -485,6 +495,7 @@ def test_cuda_zero_steps_and_batched_invalid_integrator(tmp_path):
         bex.run(1e-8, 2, 1, integrator="invalid_scheme")
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -740,3 +751,193 @@ def test_cuda_vtk_exact_cadence_cd2_velocity_sync_and_odd_stride_small_ring(tmp_
         np.testing.assert_allclose(
             a, b, rtol=1e-12, atol=1e-12 * max(float(np.max(np.abs(b))), 1e-20)
         )
+
+
+def test_cu2_64bit_kernel_source_and_batched_bounds_guards():
+    """CU2-F002/CU2-F004/CU2-F006 (CPU): verify 64-bit offsets, deterministic 2-pass energy kernels, and GLL collar masking."""
+    import inspect
+
+    from wavesimfem.matrix_free import batched as mf_batched
+    from wavesimfem.matrix_free.kernels import get_cuda_source, get_sem_gll_cuda_source
+
+    for batched_flag in (False, True):
+        src = get_cuda_source(
+            2,
+            "float64",
+            has_f_dir=True,
+            batched=batched_flag,
+        )
+        assert "int xsoff" not in src and "int ysoff" not in src
+        assert "size_t xsoff" in src and "size_t ysoff" in src
+        assert "(size_t)ex * (size_t)(P1 * P1)" in src
+        assert "(size_t)ey * (size_t)(P1 * P1)" in src
+        assert "fluid_energy_reduce_kernel" in src
+        # Cross-block atomicAdd removed from fluid_energy_cells_kernel
+        e_start = src.index("fluid_energy_cells_kernel")
+        e_end = src.index("fluid_energy_reduce_kernel")
+        assert "atomicAdd" not in src[e_start:e_end]
+
+    gll_src = get_sem_gll_cuda_source(4, "float64")
+    assert "(size_t)d_step[0]" in gll_src
+    assert "(size_t)ey * 6ULL" in gll_src
+    assert "2ULL * (size_t)n_sensors" in gll_src
+    assert "fluid_energy_reduce_kernel" in gll_src
+    ge_start = gll_src.index("sem_gll_fluid_energy_kernel")
+    ge_end = gll_src.index("fluid_energy_reduce_kernel")
+    assert "atomicAdd" not in gll_src[ge_start:ge_end]
+    # Explicit collar_k_out zeroing in !free_mask[idx] branch of sem_gll_rk4_fluid_update
+    rk4_f_start = gll_src.index("sem_gll_rk4_fluid_update")
+    rk4_f_end = gll_src.index("sem_gll_cd2_solid_update")
+    rk4_f_body = gll_src[rk4_f_start:rk4_f_end]
+    f_dir_start = rk4_f_body.index("if (!free_mask[idx])")
+    f_dir_end = rk4_f_body.index("#endif", f_dir_start)
+    assert (
+        "collar_k_out[((size_t)stage_idx * 2ULL + 0ULL) * ck_stride + ck_idx] = (REAL)0.0;"
+        in (rk4_f_body[f_dir_start:f_dir_end])
+    )
+    assert (
+        "collar_k_out[((size_t)stage_idx * 2ULL + 1ULL) * ck_stride + ck_idx] = (REAL)0.0;"
+        in (rk4_f_body[f_dir_start:f_dir_end])
+    )
+
+    # BatchedMatrixFreeCUDAExecutor.__init__ invokes check_grid_index_bounds
+    init_src = inspect.getsource(mf_batched.BatchedMatrixFreeCUDAExecutor.__init__)
+    assert "check_grid_index_bounds(" in init_src
+
+
+def test_cuda_to_device_checked_nan_raises_non_finite_state_error():
+    """FAULT-F004 (CPU): _to_device_checked raises NonFiniteStateError on NaN/Inf and ValueError on FP32 overflow."""
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.matrix_free._cuda.common import _to_device_checked
+
+    class _FakeCp:
+        @staticmethod
+        def asarray(arr, dtype=None):
+            return np.asarray(arr, dtype=dtype)
+
+    with pytest.raises(NonFiniteStateError, match="non-finite"):
+        _to_device_checked(
+            _FakeCp(), np.array([1.0, np.nan]), np.dtype(np.float32), "single", label="u_nan"
+        )
+
+    with pytest.raises(NonFiniteStateError, match="non-finite"):
+        _to_device_checked(
+            _FakeCp(), np.array([1.0, np.inf]), np.dtype(np.float64), "double", label="u_inf"
+        )
+
+    with pytest.raises(ValueError, match="exceeds requested floating-point precision"):
+        _to_device_checked(
+            _FakeCp(),
+            np.array([1e300], dtype=np.float64),
+            np.dtype(np.float32),
+            "single",
+            label="u_big",
+        )
+
+    ok = _to_device_checked(
+        _FakeCp(), np.array([1.5, -2.5]), np.dtype(np.float32), "single", label="u_ok"
+    )
+    assert ok.dtype == np.dtype(np.float32)
+    np.testing.assert_allclose(ok, [1.5, -2.5])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_quiet_mode_finite_check_cadence_matches_logged_mode(tmp_path, monkeypatch):
+    """CU2-F003: quiet mode (log_func=None) must advance next_report identically to logged mode."""
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import MatrixFreeCUDAExecutor
+    from wavesimfem.matrix_free._cuda import central_diff as cuda_cd
+    from wavesimfem.matrix_free._cuda import exact as cuda_exact
+    from wavesimfem.matrix_free._cuda import rkl2 as cuda_rkl2
+
+    dev = select_device("cuda")
+    m = build_matrix_free_model(_base_plate_cfg(tmp_path / "quiet_cad", degree=2, nx=12, ny=2))
+    dt = 0.6 * mf_bounds._central_diff_dt_limit(matrix_free_gershgorin_bounds(m), coupled=False)
+    ex = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=False)
+
+    for integ, mod in (
+        ("rk4", cuda_exact),
+        ("central_diff", cuda_cd),
+        ("rkl2_split", cuda_rkl2),
+    ):
+        counts: dict[str, int] = {"logged": 0, "quiet": 0}
+        orig_check = mod.check_arrays_finite_gpu
+
+        for label, log_fn in (("logged", lambda _msg: None), ("quiet", None)):
+
+            def _spy(*a, _counts=counts, _label=label, _orig=orig_check, **kw):
+                _counts[_label] += 1
+                return _orig(*a, **kw)
+
+            monkeypatch.setattr(mod, "check_arrays_finite_gpu", _spy)
+            ex.run(
+                dt, 60, 2, integrator=integ, report_every=20, log_func=log_fn, record_energy=False
+            )
+            monkeypatch.setattr(mod, "check_arrays_finite_gpu", orig_check)
+
+        assert counts["quiet"] == counts["logged"], (
+            f"{integ}: quiet mode called check_arrays_finite_gpu {counts['quiet']} times "
+            f"vs {counts['logged']} times when logged"
+        )
+        assert counts["quiet"] <= 6
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_fluid_energy_two_pass_bit_exact_determinism(tmp_path):
+    """CU2-F004: 2-pass deterministic energy reduction produces bit-identical fluid_energy on exact, GLL, and batched CUDA."""
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import (
+        BatchedMatrixFreeCUDAExecutor,
+        MatrixFreeCPUExecutor,
+        MatrixFreeCUDAExecutor,
+    )
+
+    dev = select_device("cuda")
+
+    # 1. Exact-GL coupled single GPU: bit-identical across repeated runs and matches CPU
+    m_ex = build_matrix_free_model(_trilayer_coupled_cfg(tmp_path / "det_ex", degree=2))
+    dt_ex = 0.7 * matrix_free_gershgorin_bounds(m_ex)["dt_limit"]
+    ex_cpu = MatrixFreeCPUExecutor(m_ex, precision="double")
+    _, _, e_cpu, _ = ex_cpu.run(dt_ex, 40, 2, record_energy=True)
+    ex_g1 = MatrixFreeCUDAExecutor(m_ex, dev, precision="double", cuda_graphs=True)
+    ex_g2 = MatrixFreeCUDAExecutor(m_ex, dev, precision="double", cuda_graphs=True)
+    _, _, e_g1, _ = ex_g1.run(dt_ex, 40, 2, record_energy=True)
+    _, _, e_g2, _ = ex_g2.run(dt_ex, 40, 2, record_energy=True)
+    assert float(np.max(np.abs(e_g1))) > 0.0
+    np.testing.assert_array_equal(e_g1, e_g2)
+    epeak = max(float(np.max(np.abs(e_cpu))), 1e-30)
+    np.testing.assert_allclose(e_g1, e_cpu, rtol=1e-12, atol=1e-12 * epeak)
+
+    # 2. GLL coupled single GPU: bit-identical across repeated runs and matches CPU
+    cfg_gll = _trilayer_coupled_cfg(tmp_path / "det_gll", degree=3)
+    cfg_gll["quadrature"] = "gll"
+    m_gll = build_matrix_free_model(cfg_gll)
+    dt_gll = 0.7 * matrix_free_gershgorin_bounds(m_gll)["dt_limit"]
+    _, _, eg_cpu, _ = MatrixFreeCPUExecutor(m_gll, precision="double").run(
+        dt_gll, 30, 2, record_energy=True
+    )
+    _, _, eg_1, _ = MatrixFreeCUDAExecutor(m_gll, dev, precision="double", cuda_graphs=True).run(
+        dt_gll, 30, 2, record_energy=True
+    )
+    _, _, eg_2, _ = MatrixFreeCUDAExecutor(m_gll, dev, precision="double", cuda_graphs=True).run(
+        dt_gll, 30, 2, record_energy=True
+    )
+    assert float(np.max(np.abs(eg_1))) > 0.0
+    np.testing.assert_array_equal(eg_1, eg_2)
+    egpeak = max(float(np.max(np.abs(eg_cpu))), 1e-30)
+    np.testing.assert_allclose(eg_1, eg_cpu, rtol=1e-12, atol=1e-12 * egpeak)
+
+    # 3. Batched coupled GPU (B=3): bit-identical across repeated runs and matches single GPU
+    bex1 = BatchedMatrixFreeCUDAExecutor([m_ex, m_ex, m_ex], dev, precision="double")
+    bex2 = BatchedMatrixFreeCUDAExecutor([m_ex, m_ex, m_ex], dev, precision="double")
+    _, _, eb1, _ = bex1.run(dt_ex, 40, 2, record_energy=True)
+    _, _, eb2, _ = bex2.run(dt_ex, 40, 2, record_energy=True)
+    for idx in range(3):
+        np.testing.assert_array_equal(eb1[idx], eb2[idx])
+        np.testing.assert_array_equal(eb1[idx], e_g1)

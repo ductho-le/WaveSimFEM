@@ -157,11 +157,20 @@ def solve_matrix_free(
     else:
         raise ValueError(f"Unknown step_bound {step_bound!r}; choose 'gershgorin' or 'certified'")
 
+    runner_fallbacks: list[str] = []
     slab_part = (
         build_slab_lts_partition(model, bounds, subcycling, step_bound=step_bound)
         if subcycling != "off"
         else None
     )
+    if subcycling not in ("off", "auto") and slab_part is None:
+        fb_msg = (
+            f"solver.subcycling={subcycling} could not separate coarse/fine slabs on this mesh; "
+            "falling back to single-rate RK4."
+        )
+        runner_fallbacks.append(fb_msg)
+        if not quiet:
+            warn(fb_msg)
     if slab_part is not None:
         dt_limit = float(slab_part.dt_coarse_limit)
     elif integrator == "central_diff":
@@ -243,6 +252,12 @@ def solve_matrix_free(
                 "proportional sponge damping) or viscous Cv, use integrator='rkl2_split', "
                 "or use the implicit solver."
             )
+        if integrator == "central_diff" and damping_bound > 0.0:
+            log(
+                "  Note: central_diff is 2nd-order undamped and 1st-order in damped regions "
+                "(explicit lagged-velocity damping); use rk4 or rkl2_split for higher-order "
+                "damped accuracy."
+            )
         if integrator == "rkl2_split":
             log(f"  Strang(RKL2, Wave-RK4, RKL2): stages s_solid={s_solid}, s_fluid={s_fluid}")
         if slab_part is not None:
@@ -320,7 +335,7 @@ def solve_matrix_free(
         "quadrature": model.quadrature,
         "step_bound": step_bound,
         "cuda_graphs": bool(exec_meta.used_cuda_graphs),
-        "fallbacks": list(getattr(exec_meta, "_last_fallbacks", ())),
+        "fallbacks": [*runner_fallbacks, *list(getattr(exec_meta, "_last_fallbacks", ()))],
         "record_energy": record_energy,
         "stiffness_bound": float(bounds["stiffness"]),
         "damping_bound": float(bounds["damping"]),

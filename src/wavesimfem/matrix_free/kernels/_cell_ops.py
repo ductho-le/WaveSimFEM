@@ -221,7 +221,7 @@ __device__ __forceinline__ void cell_solid_xsp_add(
     const REAL* __restrict__ sx_m,
     const REAL* __restrict__ sx_k,
     const REAL* __restrict__ sx_g,
-    int xsoff,
+    size_t xsoff,
     REAL hx, REAL hy, REAL alpha_mass, REAL beta_sp,
     REAL D11, REAL D12, REAL D16, REAL D22, REAL D26, REAL D66,
     REAL loc_r1[P1][P1], REAL loc_r2[P1][P1]
@@ -331,7 +331,7 @@ __device__ __forceinline__ void cell_solid_ysp_add(
     const REAL* __restrict__ sy_m,
     const REAL* __restrict__ sy_k,
     const REAL* __restrict__ sy_g,
-    int ysoff,
+    size_t ysoff,
     REAL hx, REAL hy, REAL alpha_mass, REAL beta_sp,
     REAL D11, REAL D12, REAL D16, REAL D22, REAL D26, REAL D66,
     REAL loc_r1[P1][P1], REAL loc_r2[P1][P1]
@@ -585,7 +585,7 @@ __device__ __forceinline__ void cell_fluid_ref_set(
 
 __device__ __forceinline__ void cell_fluid_xsp_add(
     const REAL sh[SY][SX], int ly0, int lx0,
-    const REAL* __restrict__ sx_m, const REAL* __restrict__ sx_k, int xsoff,
+    const REAL* __restrict__ sx_m, const REAL* __restrict__ sx_k, size_t xsoff,
     REAL alpha_mass, REAL beta_hy_hx_ir, REAL beta_hx_hy_ir,
     REAL loc_r[P1][P1]
 ) {
@@ -625,7 +625,7 @@ __device__ __forceinline__ void cell_fluid_xsp_add(
 
 __device__ __forceinline__ void cell_fluid_ysp_add(
     const REAL sh[SY][SX], int ly0, int lx0,
-    const REAL* __restrict__ sy_m, const REAL* __restrict__ sy_k, int ysoff,
+    const REAL* __restrict__ sy_m, const REAL* __restrict__ sy_k, size_t ysoff,
     REAL alpha_mass, REAL beta_hy_hx_ir, REAL beta_hx_hy_ir,
     REAL loc_r[P1][P1]
 ) {

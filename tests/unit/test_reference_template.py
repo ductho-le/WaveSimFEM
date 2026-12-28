@@ -86,3 +86,10 @@ def test_generated_template_defaults_to_builtin_text(tmp_path):
     path = tmp_path / "config.yaml"
     generate_template_config(str(path))
     assert load_config(str(path))["output"]["usetex"] is False
+
+
+def test_template_references_only_tracked_docs():
+    text = TEMPLATE.read_text(encoding="utf-8")
+    assert "docs/config_reference.md" not in text
+    assert "configs/README.md" in text
+    assert (TEMPLATE.parent / "README.md").is_file()

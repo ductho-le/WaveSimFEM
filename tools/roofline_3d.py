@@ -19,6 +19,7 @@ import argparse
 import datetime
 import json
 import sys
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -61,10 +62,31 @@ def _query_gpu_specs(cp: Any, device_id: int) -> dict[str, Any]:
     # Theoretical peak DRAM bandwidth: DDR/GDDR6 transfers 2x per memory clock
     peak_bw_gbs = 2.0 * (mem_clock_khz * 1e3) * (bus_width_bits / 8.0) / 1e9
 
-    fp32_per_sm, fp64_per_sm = _CORES_PER_SM.get((major, minor), (128, 2))
+    cc = (major, minor)
+    cores_estimated = cc not in _CORES_PER_SM
+    if cores_estimated:
+        warnings.warn(
+            f"Compute capability {major}.{minor} is not in _CORES_PER_SM; "
+            "estimating theoretical peak FLOP/s using (128 FP32, 2 FP64) cores/SM.",
+            UserWarning,
+            stacklevel=2,
+        )
+        fp32_per_sm, fp64_per_sm = (128, 2)
+    else:
+        fp32_per_sm, fp64_per_sm = _CORES_PER_SM[cc]
     # FMA = 2 FLOPs per clock per core
     peak_fp32_gflops = sm_count * fp32_per_sm * 2.0 * (core_clock_khz * 1e3) / 1e9
     peak_fp64_gflops = sm_count * fp64_per_sm * 2.0 * (core_clock_khz * 1e3) / 1e9
+
+    raw_max_blocks = props.get("maxBlocksPerMultiProcessor")
+    if raw_max_blocks is None:
+        try:
+            # cudaDevAttrMaxBlocksPerMultiprocessor == 106
+            max_blocks_per_sm = int(cp.cuda.runtime.deviceGetAttribute(106, device_id))
+        except (AttributeError, RuntimeError, OSError):
+            max_blocks_per_sm = 16
+    else:
+        max_blocks_per_sm = int(raw_max_blocks)
 
     return {
         "name": name,
@@ -76,9 +98,13 @@ def _query_gpu_specs(cp: Any, device_id: int) -> dict[str, Any]:
         "peak_bw_gbs": peak_bw_gbs,
         "peak_fp32_gflops": peak_fp32_gflops,
         "peak_fp64_gflops": peak_fp64_gflops,
+        "fp32_cores_per_sm": fp32_per_sm,
+        "fp64_cores_per_sm": fp64_per_sm,
+        "cores_per_sm_estimated": cores_estimated,
         "ridge_fp32_flop_per_byte": peak_fp32_gflops / peak_bw_gbs,
         "ridge_fp64_flop_per_byte": peak_fp64_gflops / peak_bw_gbs,
         "max_threads_per_sm": int(props["maxThreadsPerMultiProcessor"]),
+        "max_blocks_per_sm": max_blocks_per_sm,
         "shared_mem_per_sm_bytes": int(props["sharedMemPerMultiprocessor"]),
         "regs_per_sm": int(props["regsPerMultiprocessor"]),
         "l2_cache_mb": int(props["l2CacheSize"]) / (1024.0 * 1024.0),
@@ -192,6 +218,7 @@ def _theoretical_occupancy(
     block_threads: int, num_regs: int, shmem_bytes: int, gpu: dict[str, Any]
 ) -> float:
     max_t_sm = gpu["max_threads_per_sm"]
+    max_blks_sm = int(gpu.get("max_blocks_per_sm", 16))
     regs_sm = gpu["regs_per_sm"]
     shmem_sm = gpu["shared_mem_per_sm_bytes"]
     # Warp-aligned register allocation (256-register granularity per warp on Ampere)
@@ -200,8 +227,16 @@ def _theoretical_occupancy(
     blks_by_threads = max_t_sm // block_threads
     blks_by_regs = regs_sm // max(1, warps_per_blk * regs_per_warp)
     blks_by_shmem = shmem_sm // shmem_bytes if shmem_bytes > 0 else blks_by_threads
-    active_blks = max(1, min(blks_by_threads, blks_by_regs, blks_by_shmem, 16))
+    active_blks = max(1, min(blks_by_threads, blks_by_regs, blks_by_shmem, max_blks_sm))
     return min(1.0, (active_blks * block_threads) / max_t_sm)
+
+
+def _make_nonconstant_field(shape: tuple[int, ...], dtype: Any, *, seed: int) -> Any:
+    """Create a deterministic non-constant wavefield so spatial derivatives are non-zero."""
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    return rng.standard_normal(shape).astype(dtype, copy=False)
 
 
 def _measure_kernel(
@@ -244,9 +279,9 @@ def _measure_kernel(
     with cp.cuda.Device(device_id), stream:
         if phase == "solid":
             shape = (model.Ny_s, model.Nz, model.Nx)
-            u1 = cp.ones(shape, dtype=dt)
-            u2 = cp.ones(shape, dtype=dt)
-            u3 = cp.ones(shape, dtype=dt)
+            u1 = cp.asarray(_make_nonconstant_field(shape, dt, seed=101))
+            u2 = cp.asarray(_make_nonconstant_field(shape, dt, seed=102))
+            u3 = cp.asarray(_make_nonconstant_field(shape, dt, seed=103))
             r1 = cp.zeros(shape, dtype=dt)
             r2 = cp.zeros(shape, dtype=dt)
             r3 = cp.zeros(shape, dtype=dt)
@@ -256,7 +291,7 @@ def _measure_kernel(
                 exe._launch_8color_solid(u1, u2, u3, None, None, None, r1, r2, r3, 0)
         else:
             shape = (model.Ny_f, model.Nz, model.Nx)
-            p_arr = cp.ones(shape, dtype=dt)
+            p_arr = cp.asarray(_make_nonconstant_field(shape, dt, seed=201))
             r_arr = cp.zeros(shape, dtype=dt)
             kernel = ex._k_f_op
 
@@ -267,6 +302,12 @@ def _measure_kernel(
         for _ in range(warmup):
             launch_once()
         stream.synchronize()
+        probe = r1 if phase == "solid" else r_arr
+        probe_norm = float(cp.linalg.norm(probe))
+        if not (probe_norm > 0.0 and probe_norm < float("inf")):
+            raise RuntimeError(
+                f"Non-constant roofline probe produced invalid residual norm {probe_norm!r}"
+            )
 
         # Time direct 8-color launches via CUDA events
         ev0, ev1 = cp.cuda.Event(), cp.cuda.Event()
@@ -367,11 +408,11 @@ def _render_markdown(gpu: dict[str, Any], rows: list[dict[str, Any]]) -> str:
         f"- **Theoretical Peak FP32 FMA:** {gpu['peak_fp32_gflops']:.1f} GFLOP/s "
         f"(ridge point **{gpu['ridge_fp32_flop_per_byte']:.2f} FLOP/B**)",
         f"- **Theoretical Peak FP64 FMA:** {gpu['peak_fp64_gflops']:.1f} GFLOP/s "
-        f"(1:64 FP64:FP32 consumer Ampere ratio -> ridge point **{gpu['ridge_fp64_flop_per_byte']:.2f} FLOP/B**)",
+        f"(ridge point **{gpu['ridge_fp64_flop_per_byte']:.2f} FLOP/B**)",
         "",
         "## 2. Methodology",
         "",
-        "- Kernels benchmarked: `sem_gll_3d_solid_op` and `sem_gll_3d_fluid_op` (`mode=0`, pure stiffness `R += K u` / `R += K p`, 8-color deterministic scatter, zero atomics).",
+        "- Kernels benchmarked: `sem_gll_3d_solid_op` and `sem_gll_3d_fluid_op` (`mode=0`, pure stiffness `R += K u` / `R += K p`, 8-color deterministic scatter, zero atomics) evaluated on deterministic non-constant random wavefields so spatial derivatives and outputs are non-zero.",
         "- Grids: even `(nx, ny, nz)` per degree `Q1-Q5` spanning 275k-358k nodes (824k-1.07M solid DOFs) so all SMs are saturated while staying under 60 MiB VRAM.",
         "- Timing: CUDA events over 40 warm iterations inside a CUDA Graph (`Graph ms`) and direct 8-color launches (`Direct ms`).",
         "- **Minimum RMW DRAM bytes:** `9 * N_nodes * sizeof(REAL)` for 3-component solid `R += K u` (3 reads `U` + 3 reads `R` + 3 writes `R`) and `3 * N_nodes * sizeof(REAL)` for scalar fluid `R += K p`. Using algorithmic minimum bytes guarantees achieved bandwidth is never inflated by shared-node re-reads across colors.",

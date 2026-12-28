@@ -30,6 +30,7 @@ def test_run_batched_sweep_matches_individual_runs(tmp_path):
         np.testing.assert_allclose(res.sensor_data_y, ref.sensor_data_y, rtol=1e-13, atol=0.0)
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -105,6 +106,7 @@ def test_cuda_batched_sweep_reuses_module_without_vram_leak(tmp_path):
     assert pool.used_bytes() <= used_before
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -216,6 +218,7 @@ def test_cuda_batched_sweep_heterogeneous_parity_solid_and_coupled(tmp_path, int
     assert cp.get_default_memory_pool().used_bytes() >= 0
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(
     not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
 )
@@ -498,3 +501,232 @@ def test_batched_heterogeneous_sources_bcs_visco_and_remainder_lanczos(tmp_path)
     )
     assert len(batched_s) == 3
     assert all(np.isfinite(r.sensor_data_y).all() for r in batched_s)
+
+
+def test_batch_compat_key_includes_quadrature_and_runtime_records_quadrature(tmp_path):
+    """CU2-F001/CU2-F006: compat key distinguishes exact vs GLL, runtime records quadrature, mixed 2D+3D works on CPU."""
+    from wavesimfem.matrix_free import _model_batch_compat_key, build_matrix_free_model_3d
+
+    c_exact = _base_plate_cfg(tmp_path / "q2_exact", degree=2, nx=10, ny=2)
+    c_exact["quadrature"] = "exact"
+    c_gll = _base_plate_cfg(tmp_path / "q2_gll", degree=2, nx=10, ny=2)
+    c_gll["quadrature"] = "gll"
+
+    m_exact = build_matrix_free_model(c_exact)
+    m_gll = build_matrix_free_model(c_gll)
+    k_exact = _model_batch_compat_key(m_exact, "double", "rk4", "gershgorin", False, True)
+    k_gll = _model_batch_compat_key(m_gll, "double", "rk4", "gershgorin", False, True)
+    assert k_exact != k_gll
+
+    res = run_batched_sweep([c_exact, c_gll], device="cpu", precision="double", batch_size="auto")
+    assert len(res) == 2
+    assert res[0].runtime["quadrature"] == "exact"
+    assert res[1].runtime["quadrature"] == "gll"
+    ref_exact = solve_matrix_free(m_exact, device="cpu", quiet=True)
+    ref_gll = solve_matrix_free(m_gll, device="cpu", quiet=True)
+    np.testing.assert_allclose(res[0].sensor_data_y, ref_exact.sensor_data_y, rtol=1e-13, atol=0.0)
+    np.testing.assert_allclose(res[1].sensor_data_y, ref_gll.sensor_data_y, rtol=1e-13, atol=0.0)
+
+    # Mixed 2D + 3D sweep on CPU succeeds without error and matches standalone solves
+    cfg_3d = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.012,
+                "absorb_length": 0.0,
+                "sensing_width": 0.012,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 0.004,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70.0e9,
+                    "nu": 0.33,
+                },
+            },
+            "mesh": {"degree": 1, "quadrature": "gll", "nx": 3, "nz": 3, "ny_per_region": [1]},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "source_type": "ricker",
+                "f_center": 400.0e3,
+                "traction_max": 1.0e5,
+                "source_x": 0.006,
+                "source_z": 0.006,
+                "excitation_width": 0.003,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.004,
+                "sensor_z": 0.006,
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "solver": {
+                "type": "explicit",
+                "engine": "matrix_free",
+                "integrator": "rk4",
+                "step_bound": "certified",
+                "CFL": 0.6,
+                "duration": 2.0e-7,
+                "device": "cpu",
+            },
+            "postprocess": {"run_postprocess": False},
+            "output": {
+                "output_dir": str(tmp_path / "m3d"),
+                "write_vtk": False,
+                "quick_plot": False,
+            },
+        }
+    )
+    mixed_cpu = run_batched_sweep([c_exact, cfg_3d], device="cpu", precision="double")
+    assert len(mixed_cpu) == 2
+    ref_3d = solve_matrix_free(build_matrix_free_model_3d(cfg_3d), device="cpu", quiet=True)
+    np.testing.assert_allclose(
+        mixed_cpu[1].histories["sensor_data_y"],
+        ref_3d.histories["sensor_data_y"],
+        rtol=1e-13,
+        atol=0.0,
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_batched_sweep_quadrature_gll_rkl2_and_mixed_2d_3d_fallback(tmp_path):
+    """CU2-F001/CU2-F006: exact+GLL never mix, Q4 GLL and rkl2_split fall back cleanly, 2D still batches in mixed 2D+3D."""
+    from wavesimfem.matrix_free import build_matrix_free_model_3d
+
+    # 1. Mixed exact Q2 + GLL Q2 on GPU must NOT be batched together and must match standalone GLL
+    c_exact = _base_plate_cfg(tmp_path / "g_exact", degree=2, nx=12, ny=2)
+    c_exact["quadrature"] = "exact"
+    c_gll = _base_plate_cfg(tmp_path / "g_gll", degree=2, nx=12, ny=2)
+    c_gll["quadrature"] = "gll"
+    res_qg = run_batched_sweep(
+        [c_exact, c_gll], device="cuda", precision="double", batch_size="auto"
+    )
+    assert res_qg[0].runtime["batched"] is False and res_qg[0].runtime["quadrature"] == "exact"
+    assert res_qg[1].runtime["batched"] is False and res_qg[1].runtime["quadrature"] == "gll"
+    ref_gll = solve_matrix_free(build_matrix_free_model(c_gll), device="cuda", quiet=True)
+    np.testing.assert_allclose(
+        res_qg[1].sensor_data_y,
+        ref_gll.sensor_data_y,
+        rtol=1e-12,
+        atol=1e-12 * max(float(np.max(np.abs(ref_gll.sensor_data_y))), 1e-20),
+    )
+
+    # 2. 2x Q4 GLL on GPU falls back cleanly to sequential GPU without raising ValueError
+    c_q4a = _base_plate_cfg(tmp_path / "q4a", degree=4, nx=8, ny=2)
+    c_q4a["quadrature"] = "gll"
+    c_q4b = _base_plate_cfg(tmp_path / "q4b", degree=4, nx=8, ny=2)
+    c_q4b["quadrature"] = "gll"
+    c_q4b["f_center"] = 5.5e5
+    res_q4 = run_batched_sweep([c_q4a, c_q4b], device="cuda", precision="double", batch_size="auto")
+    assert len(res_q4) == 2
+    assert all(r.runtime["batched"] is False and r.runtime["quadrature"] == "gll" for r in res_q4)
+
+    # 3. 2x rkl2_split on GPU falls back cleanly to sequential GPU without raising ValueError
+    c_rk_a = _base_plate_cfg(tmp_path / "rk_a", degree=2, nx=12, ny=2)
+    c_rk_b = _base_plate_cfg(tmp_path / "rk_b", degree=2, nx=12, ny=2)
+    c_rk_b["f_center"] = 5.5e5
+    res_rkl2 = run_batched_sweep(
+        [c_rk_a, c_rk_b],
+        device="cuda",
+        precision="double",
+        integrator="rkl2_split",
+        batch_size="auto",
+    )
+    assert len(res_rkl2) == 2
+    assert all(
+        r.runtime["batched"] is False and r.runtime["integrator"] == "RKL2-split" for r in res_rkl2
+    )
+
+    # 4. Mixed [2D a, 3D, 2D b] on GPU still batches the two compatible 2D items!
+    c_2da = _base_plate_cfg(tmp_path / "m2da", degree=2, nx=12, ny=2)
+    c_2db = _base_plate_cfg(tmp_path / "m2db", degree=2, nx=12, ny=2)
+    c_2db["f_center"] = 5.5e5
+    cfg_3d = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.012,
+                "absorb_length": 0.0,
+                "sensing_width": 0.012,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 0.004,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70.0e9,
+                    "nu": 0.33,
+                },
+            },
+            "mesh": {"degree": 1, "quadrature": "gll", "nx": 3, "nz": 3, "ny_per_region": [1]},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "source_type": "ricker",
+                "f_center": 400.0e3,
+                "traction_max": 1.0e5,
+                "source_x": 0.006,
+                "source_z": 0.006,
+                "excitation_width": 0.003,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.004,
+                "sensor_z": 0.006,
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "solver": {
+                "type": "explicit",
+                "engine": "matrix_free",
+                "integrator": "rk4",
+                "step_bound": "certified",
+                "CFL": 0.6,
+                "duration": 2.0e-7,
+                "device": "cuda",
+            },
+            "postprocess": {"run_postprocess": False},
+            "output": {
+                "output_dir": str(tmp_path / "m3dg"),
+                "write_vtk": False,
+                "quick_plot": False,
+            },
+        }
+    )
+    res_mix = run_batched_sweep(
+        [c_2da, cfg_3d, c_2db], device="cuda", precision="double", batch_size="auto"
+    )
+    assert len(res_mix) == 3
+    assert res_mix[0].runtime["batched"] is True and res_mix[0].runtime["batch_size"] == 2
+    assert res_mix[2].runtime["batched"] is True and res_mix[2].runtime["batch_size"] == 2
+    assert res_mix[1].runtime["batched"] is False
+    ref_3d = solve_matrix_free(build_matrix_free_model_3d(cfg_3d), device="cuda", quiet=True)
+    ref_y = ref_3d.histories["sensor_data_y"]
+    np.testing.assert_allclose(
+        res_mix[1].histories["sensor_data_y"],
+        ref_y,
+        rtol=1e-12,
+        atol=1e-12 * max(float(np.max(np.abs(ref_y))), 1e-20),
+    )

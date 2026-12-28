@@ -630,7 +630,7 @@ def run_rk4(
             kernels_per_step = (
                 4 * per_field_k * ((1 if m.Ny_s > 0 else 0) + (1 if m.Ny_f > 0 else 0))
             )
-            nodes_per_sample = stride * max(1, kernels_per_step)
+            nodes_per_sample = stride * max(1, kernels_per_step) + 2 + (3 if do_energy else 0)
             if self.cuda_graphs_requested and total_rec_samples > 0:
                 # Target ~256 steps per batch graph launch, bounded by chunk_rows, run length, and node cap
                 target_steps = int(getattr(self, "_rk4_graph_target_steps", 256))
@@ -773,8 +773,8 @@ def run_rk4(
                             f"  [{100.0 * step_now / n_steps:5.1f}%]  "
                             f"step {step_now}/{n_steps}  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                         )
-                        while next_report <= step_now:
-                            next_report += rep
+                    while next_report <= step_now:
+                        next_report += rep
 
             # Handle any tail steps if n_steps is not a multiple of stride (sampled_time_grid rounds, so normally 0)
             tail_base = total_rec_samples * stride

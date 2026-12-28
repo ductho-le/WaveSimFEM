@@ -36,15 +36,19 @@ import math
 import os
 import platform
 import socket
+import statistics
 import subprocess
 import sys
 import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import numpy as np
+from wavesimfem._launcher import THREAD_ENV_VARS, cap_blas_threads
+
+if TYPE_CHECKING:
+    import numpy as np
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -371,6 +375,7 @@ def collect_metadata() -> dict[str, Any]:
         "platform": platform.platform(),
         "python": platform.python_version(),
         "wavesimfem": getattr(wavesimfem, "__version__", "unknown"),
+        "thread_environment": {key: os.environ.get(key) for key in THREAD_ENV_VARS},
         "gpu_name": "CPU-only",
         "compute_capability": None,
         "vram_gb": None,
@@ -445,7 +450,9 @@ def _gpu_vram_snapshot() -> tuple[float, float]:
         return 0.0, 0.0
 
 
-def _run_worker_once(case: BenchmarkCase, mode: BenchmarkMode, *, quick: bool) -> dict[str, Any]:
+def _run_worker_once(
+    case: BenchmarkCase, mode: BenchmarkMode, *, quick: bool, repeats: int = 1
+) -> dict[str, Any]:
     """Execute cold + warm passes of one ``(case, mode)`` inside the worker process."""
     from wavesimfem.reporting import set_verbosity
 
@@ -530,18 +537,61 @@ def _run_worker_once(case: BenchmarkCase, mode: BenchmarkMode, *, quick: bool) -
         cp.cuda.runtime.deviceSynchronize()
         _, dev_base_mb = _gpu_vram_snapshot()
 
-    # Warm timed pass
-    warm = _one_pass()
-    return {
+    # Warm timed pass(es)
+    n_rep = max(1, int(repeats))
+    warm_trials: list[dict[str, Any]] = []
+    for _ in range(n_rep):
+        if is_gpu:
+            import cupy as cp
+
+            gc.collect()
+            cp.get_default_memory_pool().free_all_blocks()
+            cp.cuda.runtime.deviceSynchronize()
+            _, dev_base_mb = _gpu_vram_snapshot()
+        warm_trials.append(_one_pass())
+
+    if n_rep == 1:
+        warm = warm_trials[0]
+    else:
+
+        def _med(field: str) -> float:
+            return float(statistics.median(t[field] for t in warm_trials))
+
+        def _mad(field: str, med: float) -> float:
+            return float(statistics.median(abs(t[field] - med) for t in warm_trials))
+
+        ms_med = _med("ms_per_step")
+        wall_med = _med("wall_s")
+        loop_med = _med("loop_s")
+        warm = {
+            **warm_trials[0],
+            "setup_s": _med("setup_s"),
+            "loop_s": loop_med,
+            "wall_s": wall_med,
+            "ms_per_step": ms_med,
+            "steps_per_s": warm_trials[0]["n_steps"] / max(1e-12, loop_med),
+            "pool_vram_mb": _med("pool_vram_mb"),
+            "dev_vram_mb": _med("dev_vram_mb"),
+            "ms_per_step_mad": _mad("ms_per_step", ms_med),
+            "wall_s_mad": _mad("wall_s", wall_med),
+            "repeats": n_rep,
+        }
+
+    out: dict[str, Any] = {
         "case": case.key,
         "mode": mode.key,
         "cold_setup_s": float(cold["setup_s"]),
         "window_duration": cfg.get("duration"),
         "warm": warm,
     }
+    if n_rep > 1:
+        out["warm_trials"] = warm_trials
+    return out
 
 
-def _run_subprocess_benchmark(case_key: str, mode_key: str, *, quick: bool) -> dict[str, Any]:
+def _run_subprocess_benchmark(
+    case_key: str, mode_key: str, *, quick: bool, repeats: int = 1
+) -> dict[str, Any]:
     """Invoke this script in isolated worker mode and parse its JSON record."""
     with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
         out_json = Path(tf.name)
@@ -555,13 +605,13 @@ def _run_subprocess_benchmark(case_key: str, mode_key: str, *, quick: bool) -> d
             mode_key,
             "--_worker-out",
             str(out_json),
+            "--repeats",
+            str(max(1, int(repeats))),
         ]
         if quick:
             cmd.append("--quick")
         env = dict(os.environ)
-        env.setdefault("OMP_NUM_THREADS", "1")
-        env.setdefault("OPENBLAS_NUM_THREADS", "1")
-        env.setdefault("MKL_NUM_THREADS", "1")
+        cap_blas_threads(env)
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
         if proc.returncode != 0:
             raise RuntimeError(
@@ -578,6 +628,8 @@ def _run_subprocess_benchmark(case_key: str, mode_key: str, *, quick: bool) -> d
 # ---------------------------------------------------------------------------
 def _extract_primary_signal(res: Any) -> np.ndarray:
     """Return the primary 2D ``(n_samples, n_sensors)`` array from a solve result."""
+    import numpy as np
+
     if hasattr(res, "histories"):
         for key in (
             "sensor_data_pressure",
@@ -594,11 +646,15 @@ def _extract_primary_signal(res: Any) -> np.ndarray:
 
 def _fk_spectrum_mag(arr: np.ndarray) -> np.ndarray:
     """2D FFT magnitude spectrum of a ``(nt, nx)`` sensor gather."""
+    import numpy as np
+
     a = arr - np.mean(arr, axis=0, keepdims=True)
     return np.abs(np.fft.rfft2(a))
 
 
 def _relative_l2(a: np.ndarray, b: np.ndarray) -> float:
+    import numpy as np
+
     denom = float(np.linalg.norm(b))
     if denom == 0.0:
         raise ValueError(
@@ -609,6 +665,8 @@ def _relative_l2(a: np.ndarray, b: np.ndarray) -> float:
 
 def _resample_to_ref(t_src: np.ndarray, y_src: np.ndarray, t_ref: np.ndarray) -> np.ndarray:
     """Cubic-spline interpolate each sensor column of ``y_src(t_src)`` onto ``t_ref``."""
+    import numpy as np
+
     if t_src.shape == t_ref.shape and np.allclose(t_src, t_ref, rtol=1e-12, atol=0.0):
         return np.asarray(y_src, dtype=np.float64)
     from scipy.interpolate import CubicSpline
@@ -622,6 +680,8 @@ def run_accuracy_suite(
     case_keys: list[str], *, device: str = "cuda", quick: bool = False
 ) -> dict[str, Any]:
     """Measure ``central_diff`` waveform & f-k relative L2 errors vs RK4 reference FP64."""
+    import numpy as np
+
     from wavesimfem.config import flatten_config, load_config, parse_and_resolve_config
     from wavesimfem.matrix_free import build_matrix_free_model, solve_matrix_free
 
@@ -787,6 +847,13 @@ def build_summary_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
                 else None
             )
             cpu_loop = _cpu_equiv_loop_s(by_key, ckey, rec)
+            stages_per_step = (
+                1
+                if (mkey in BENCHMARK_MODES and BENCHMARK_MODES[mkey].integrator == "central_diff")
+                else 4
+            )
+            step_gdof_per_s = int(w["ndofs"]) * float(w["steps_per_s"]) / 1e9
+            stage_gdof_per_s = step_gdof_per_s * float(stages_per_step)
             rows.append(
                 {
                     "case": ckey,
@@ -800,6 +867,8 @@ def build_summary_rows(data: dict[str, Any]) -> list[dict[str, Any]]:
                     "wall_s": float(w["wall_s"]),
                     "ms_per_step": float(w["ms_per_step"]),
                     "steps_per_s": float(w["steps_per_s"]),
+                    "step_gdof_per_s": step_gdof_per_s,
+                    "stage_gdof_per_s": stage_gdof_per_s,
                     "pool_vram_mb": float(w.get("pool_vram_mb", 0.0)),
                     "dev_vram_mb": float(w.get("dev_vram_mb", 0.0)),
                     "wall_speedup_vs_csr64": _safe_ratio(csr64_wall, w["wall_s"]),
@@ -999,6 +1068,7 @@ def _plot_fig1_speedup(
 ) -> list[Path]:
     """Fig 1: Wall speedup vs GPU CSR FP64 (a) and matched-precision FP32 speedup vs CSR FP32 (b)."""
     import matplotlib.pyplot as plt
+    import numpy as np
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
     try:
@@ -1148,6 +1218,7 @@ def _plot_fig2_vram_and_setup(
 ) -> list[Path]:
     """Fig 2: Peak GPU VRAM scaling vs DOFs (a) and warm setup time comparison (b)."""
     import matplotlib.pyplot as plt
+    import numpy as np
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
     try:
@@ -1308,8 +1379,9 @@ def _plot_fig3_throughput(
     out_dir: Path,
     formats: tuple[str, ...],
 ) -> list[Path]:
-    """Fig 3: Hardware-agnostic DOF throughput (GDOFs/s)."""
+    """Fig 3: Hardware-agnostic time-step DOF throughput (step-GDOFs/s; 1x step rate, distinct from 4x RK4 stage-GDOFs/s)."""
     import matplotlib.pyplot as plt
+    import numpy as np
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
     try:
@@ -1331,7 +1403,7 @@ def _plot_fig3_throughput(
                     ("mf_cpu_fp64", "MF RK4 FP64 (CPU)", _C_ORANGE),
                     ("cd2_cpu_fp64", "MF CD2 FP64 (CPU)", _C_PURPLE),
                 ],
-                "(a) FP64 Throughput (GDOFs/s)",
+                "(a) FP64 Step Throughput (step-GDOFs/s)",
             ),
             (
                 ax2,
@@ -1340,7 +1412,7 @@ def _plot_fig3_throughput(
                     ("mf_gpu_fp32_lanczos_noE", "MF RK4 FP32", _C_TEAL),
                     ("cd2_gpu_fp32_lanczos_noE", "MF CD2 FP32", _C_VERMILION),
                 ],
-                "(b) FP32 Throughput (GDOFs/s)",
+                "(b) FP32 Step Throughput (step-GDOFs/s)",
             ),
         ):
             avail = [g for g in group if any((c, g[0]) in by_key for c in cases)]
@@ -1381,7 +1453,7 @@ def _plot_fig3_throughput(
                 )
             ax.set_xticks(x)
             ax.set_xticklabels(labels)
-            ax.set_ylabel("Throughput (GDOFs / s)")
+            ax.set_ylabel("Step throughput (step-GDOFs / s)")
             ax.set_title(title)
             ax.grid(axis="y", linestyle=":", alpha=0.35)
         if not plotted_any:
@@ -1399,6 +1471,7 @@ def _plot_fig4_accuracy(
 ) -> list[Path]:
     """Fig 4: central_diff accuracy at CFL=0.8 (a) and measured convergence on 01_alum (b)."""
     import matplotlib.pyplot as plt
+    import numpy as np
 
     cases_acc = accuracy.get("cases") or []
     conv = accuracy.get("cfl_convergence") or []
@@ -1606,6 +1679,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run short smoke-test windows (~150-300 steps) for fast verification",
     )
     p.add_argument(
+        "--repeats",
+        type=int,
+        default=1,
+        help="Number of warm timed passes per (case, mode); median/MAD recorded when > 1",
+    )
+    p.add_argument(
         "--include-accuracy",
         action="store_true",
         help="Also run central_diff vs RK4 reference accuracy & CFL convergence check",
@@ -1640,12 +1719,13 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    cap_blas_threads()
 
     # Internal isolated subprocess worker path
     if args._worker_case is not None:
         case = BENCHMARK_CASES[args._worker_case]
         mode = BENCHMARK_MODES[args._worker_mode]
-        rec = _run_worker_once(case, mode, quick=args.quick)
+        rec = _run_worker_once(case, mode, quick=args.quick, repeats=args.repeats)
         args._worker_out.write_text(json.dumps(rec, indent=2), encoding="utf-8")
         return 0
 
@@ -1689,7 +1769,7 @@ def main(argv: list[str] | None = None) -> int:
     for ckey in args.cases:
         for mkey in mode_keys:
             print(f"  Running {ckey} | {mkey} ...", flush=True)
-            rec = _run_subprocess_benchmark(ckey, mkey, quick=args.quick)
+            rec = _run_subprocess_benchmark(ckey, mkey, quick=args.quick, repeats=args.repeats)
             w = rec["warm"]
             print(
                 f"    -> steps={w['n_steps']:,}, setup={w['setup_s']:.3f}s, "

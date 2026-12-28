@@ -48,6 +48,36 @@ def _max_graph_nodes() -> int:
     )
 
 
+def _estimate_uhex_step_graph_nodes(
+    *,
+    ns: int,
+    nf: int,
+    n_s_col: int,
+    n_f_col: int,
+    n_ifaces: int,
+    ph_n_entries: int,
+    is_rkl2: bool,
+    s_s: int,
+    s_p: int,
+    has_s_nondiag_damp: bool,
+    has_f_nondiag_damp: bool,
+) -> int:
+    """Exact CUDA Graph kernel-node count emitted by one ``_emit_step`` call."""
+    n_if_stage = 2 if (n_ifaces > 0 and ns > 0 and nf > 0) else 0
+    step_nodes = 4 * (
+        (n_s_col + 2 if ns > 0 else 0)
+        + (n_f_col + 2 if nf > 0 else 0)
+        + n_if_stage
+        + (1 if (ph_n_entries > 0 and nf > 0) else 0)
+    )
+    if is_rkl2:
+        if s_s >= 3 and ns > 0:
+            step_nodes += 2 * s_s * (1 + (n_s_col if has_s_nondiag_damp else 0))
+        if s_p >= 3 and nf > 0:
+            step_nodes += 2 * s_p * (1 + (n_f_col if has_f_nondiag_damp else 0))
+    return step_nodes
+
+
 class UnstructuredHexCUDAExecutor3D:
     """CuPy CUDA-Graph executor for curved unstructured 3D GLL hexahedra (``Q1-Q4``)."""
 
@@ -75,12 +105,14 @@ class UnstructuredHexCUDAExecutor3D:
         self._kc, self._op_blk = sem_gll_3d_block_size(model.degree)
         self._scalar = np.float32 if self.dtype == np.float32 else np.float64
 
+        self._per_cell_coords = self.dtype == np.float32
         self._mod = _compile_uhex_3d_module(
             model.degree,
             self.dtype.name,
             self.device_id,
             has_s_dir=model.has_s_dir,
             has_f_dir=model.has_f_dir,
+            per_cell_coords=self._per_cell_coords,
         )
         self._k_s_op = self._mod.get_function("uhex_3d_solid_op")
         self._k_f_op = self._mod.get_function("uhex_3d_fluid_op")
@@ -98,12 +130,19 @@ class UnstructuredHexCUDAExecutor3D:
 
         with cp.cuda.Device(self.device_id):
             dt = self.dtype
-            # Center coords in FP64 before casting so FP32 on-the-fly J = dx/dxi avoids loss
-            self._d_s_coords = (
-                cp.asarray(model.s_nodes_gll - model.s_nodes_gll.mean(axis=0), dtype=dt)
-                if model.n_solid_nodes
-                else None
-            )
+            # In FP32, subtract each cell's local corner origin in FP64 before casting so
+            # both far-translated single bodies AND widely separated multi-cluster meshes
+            # avoid Jacobian cancellation; in FP64, global mean-centering suffices at 1/P3 RAM.
+            if model.n_solid_nodes:
+                if self._per_cell_coords:
+                    s_xyz = model.s_nodes_gll[model.s_conn]
+                    self._d_s_coords = cp.asarray(s_xyz - s_xyz[:, :1, :], dtype=dt)
+                else:
+                    self._d_s_coords = cp.asarray(
+                        model.s_nodes_gll - model.s_nodes_gll.mean(axis=0), dtype=dt
+                    )
+            else:
+                self._d_s_coords = None
             self._d_s_conn = (
                 cp.asarray(model.s_conn, dtype=np.int32) if model.n_solid_nodes else None
             )
@@ -135,11 +174,16 @@ class UnstructuredHexCUDAExecutor3D:
             self._d_lu2 = cp.asarray(model.load_u2, dtype=dt) if model.load_u2 is not None else None
             self._d_lu3 = cp.asarray(model.load_u3, dtype=dt) if model.load_u3 is not None else None
 
-            self._d_f_coords = (
-                cp.asarray(model.f_nodes_gll - model.f_nodes_gll.mean(axis=0), dtype=dt)
-                if model.n_fluid_nodes
-                else None
-            )
+            if model.n_fluid_nodes:
+                if self._per_cell_coords:
+                    f_xyz = model.f_nodes_gll[model.f_conn]
+                    self._d_f_coords = cp.asarray(f_xyz - f_xyz[:, :1, :], dtype=dt)
+                else:
+                    self._d_f_coords = cp.asarray(
+                        model.f_nodes_gll - model.f_nodes_gll.mean(axis=0), dtype=dt
+                    )
+            else:
+                self._d_f_coords = None
             self._d_f_conn = (
                 cp.asarray(model.f_conn, dtype=np.int32) if model.n_fluid_nodes else None
             )
@@ -1053,17 +1097,19 @@ class UnstructuredHexCUDAExecutor3D:
             if can_graph:
                 n_s_col = sum(1 for d_c in self._d_s_colors if int(d_c.size) > 0) if ns > 0 else 0
                 n_f_col = sum(1 for d_c in self._d_f_colors if int(d_c.size) > 0) if nf > 0 else 0
-                step_nodes = 4 * (
-                    (n_s_col + 2 if ns > 0 else 0)
-                    + (n_f_col + 2 if nf > 0 else 0)
-                    + (1 if m.n_ifaces > 0 else 0)
-                    + (1 if ph_n_entries > 0 else 0)
+                step_nodes = _estimate_uhex_step_graph_nodes(
+                    ns=ns,
+                    nf=nf,
+                    n_s_col=n_s_col,
+                    n_f_col=n_f_col,
+                    n_ifaces=m.n_ifaces,
+                    ph_n_entries=ph_n_entries,
+                    is_rkl2=is_rkl2,
+                    s_s=s_s if rkl_s is not None else 0,
+                    s_p=s_p if rkl_p is not None else 0,
+                    has_s_nondiag_damp=has_s_nondiag_damp,
+                    has_f_nondiag_damp=has_f_nondiag_damp,
                 )
-                if is_rkl2:
-                    if rkl_s is not None and ns > 0:
-                        step_nodes += 2 * s_s * (1 + (n_s_col if has_s_nondiag_damp else 0))
-                    if rkl_p is not None and nf > 0:
-                        step_nodes += 2 * s_p * (1 + (n_f_col if has_f_nondiag_damp else 0))
 
                 def _emit_run_graph() -> None:
                     for off_s in range(stride):
@@ -1114,7 +1160,17 @@ class UnstructuredHexCUDAExecutor3D:
                         ring_fill += 1
                         if ring_fill == ring_rows:
                             _flush_ring()
-                if cpu_vtk is not None and (step % save_every_use == 0 or step == n_steps):
+                need_vtk = cpu_vtk is not None and (step % save_every_use == 0 or step == n_steps)
+                need_rep = step >= next_rep or step == n_steps
+                if need_rep or need_vtk:
+                    if need_rep:
+                        while next_rep <= step:
+                            next_rep += rep
+                    if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w):
+                        raise NonFiniteStateError(
+                            f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
+                        )
+                if need_vtk and cpu_vtk is not None:
                     gk = float(pres_g_steps[step]) if pres_g_steps is not None else 0.0
                     cpu_vtk._emit_vtk(
                         vtk_writer,
@@ -1129,19 +1185,12 @@ class UnstructuredHexCUDAExecutor3D:
                         cp.asnumpy(v3) if v3 is not None else None,
                         cp.asnumpy(p) if p is not None else None,
                     )
-                if step >= next_rep or step == n_steps:
-                    while next_rep <= step:
-                        next_rep += rep
-                    if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w):
-                        raise NonFiniteStateError(
-                            f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
-                        )
-                    if log_func is not None:
-                        elapsed = pytime.perf_counter() - t_loop
-                        log_func(
-                            f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
-                            f"elapsed {elapsed:.1f}s"
-                        )
+                if need_rep and log_func is not None:
+                    elapsed = pytime.perf_counter() - t_loop
+                    log_func(
+                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                        f"elapsed {elapsed:.1f}s"
+                    )
 
             _flush_ring()
             cp.cuda.get_current_stream().synchronize()

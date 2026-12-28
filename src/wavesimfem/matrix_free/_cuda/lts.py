@@ -825,7 +825,7 @@ def run_lts(
             nodes_per_macro = (3 + 4 * op_mult) * n_cuts + p * 4 * (
                 op_mult * (1 + n_fine_r) + len(unattached_cuts)
             )
-            nodes_per_sample = stride * max(1, nodes_per_macro) + 5
+            nodes_per_sample = stride * max(1, nodes_per_macro) + 6
             if self.cuda_graphs_requested and total_rec_samples > 0:
                 max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
                 target_batch = max(
@@ -965,8 +965,8 @@ def run_lts(
                             f"step {step_now}/{n_coarse} (LTS p={p})  "
                             f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                         )
-                        while next_report <= step_now:
-                            next_report += rep
+                    while next_report <= step_now:
+                        next_report += rep
 
             tail_base = total_rec_samples * stride
             tail_steps = n_coarse - tail_base

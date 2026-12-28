@@ -24,7 +24,6 @@ from wavesimfem.materials import (
     sampled_time_grid,
     structure_from_config,
 )
-from wavesimfem.reporting import logger
 from wavesimfem.solvers_gpu import _NumpyLikeBackend, integrate_explicit_rk4
 from wavesimfem.storage import atomic_output
 from wavesimfem.units import parse_quantity
@@ -37,9 +36,11 @@ FLUID_ACOUSTIC = CONFIG_DIR / "07_fluid_acoustic.yaml"
 
 @pytest.fixture(autouse=True)
 def _restore_log_level():
-    level = logger.level
+    from wavesimfem import reporting
+
+    level = reporting._GLOBAL_LEVEL
     yield
-    logger.setLevel(level)
+    reporting.set_verbosity(level)
 
 
 def _variant(tmp_path: Path, source: Path, **sections) -> Path:

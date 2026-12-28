@@ -1874,3 +1874,372 @@ def test_uhex3d_cuda_ws5_nonfinite_overflow_and_graph_fallback(
         with pytest.raises(NonFiniteStateError) as exc_s3:
             exe_s3.run(res_s3.dt, 2, 1, integrator=integ, initial_p=bad_p3, record_energy=False)
         assert isinstance(exc_s3.value, WaveSimFEMError)
+
+
+def test_folded_curved_hex27_interior_negative_jacobian_rejected() -> None:
+    """HEX-F001: interior-folded hex27 (detJ>0 at all 27 GLL nodes, detJ<0 inside) raises MeshError."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    from wavesimfem.errors import MeshError
+
+    mesh_valid = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["solid"],
+        degree=2,
+        warp=0.05,
+    )
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "fold.msh",
+                "element_type": "hex",
+                "degree": 2,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "solid",
+                        "physical_tag": int(mesh_valid.physical_tag("solid", dim=3)),
+                        "material_model": "isotropic",
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    }
+                ],
+            },
+            "excitation": {
+                "source_kind": "body_force",
+                "source_region": "solid",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e4,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "sensors": {"points": [[1.0e-3, 1.0e-3, 1.0e-3]], "observable": "displacement"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.5, "duration": 2.0e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    # Control: valid mildly warped hex27 builds cleanly
+    m_ok = build_unstructured_hex_model_3d(cfg, summary, spec, mesh_valid)
+    assert m_ok.n_solid_dofs > 0
+
+    # Folded hex27: exact Q2 map with detJ_ref in {0.19, 0.64, 1.0} > 0 at all 27 GLL nodes
+    # and detJ < 0 at 8 interior 4-point Gauss-Legendre points
+    mesh_fold = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["solid"],
+        degree=2,
+        warp=0.0,
+    )
+    half = 1.0e-3
+    xi_n = (mesh_fold.nodes[:, 0] - half) / half
+    et_n = (mesh_fold.nodes[:, 1] - half) / half
+    ze_n = (mesh_fold.nodes[:, 2] - half) / half
+    mesh_fold.nodes = np.column_stack(
+        [
+            half * (1.0 + xi_n + 0.9 * et_n * (1.0 - xi_n * xi_n)),
+            half * (1.0 + et_n + 0.9 * xi_n * (1.0 - et_n * et_n)),
+            half * (1.0 + ze_n),
+        ]
+    )
+    with pytest.raises(MeshError, match="folded curved solid hex"):
+        build_unstructured_hex_model_3d(cfg, summary, spec, mesh_fold)
+
+
+def test_uhex_volume_and_body_force_piston_rejected_and_uniform_normalized() -> None:
+    """HEX-F002: curved hex rejects piston on volume/body_force and preserves uniform contracts."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    mesh = build_box_hex_mesh(
+        nx=2,
+        ny_per_region=[2, 2],
+        nz=2,
+        lx=4.0e-3,
+        thicknesses=[2.0e-3, 2.0e-3],
+        lz=4.0e-3,
+        region_names=["solid", "fluid"],
+        degree=2,
+        warp=0.0,
+    )
+    vol_reg = 4.0e-3 * 2.0e-3 * 4.0e-3
+    for skind, sreg, obs in (
+        ("acoustic_volume", "fluid", "pressure"),
+        ("body_force", "solid", "displacement"),
+    ):
+        exc: dict[str, Any] = {
+            "source_kind": skind,
+            "source_region": sreg,
+            "spatial_profile": "uniform",
+            "f_center": 4.0e5,
+            "source_center": [2.0e-3, 3.0e-3 if sreg == "fluid" else 1.0e-3, 2.0e-3],
+        }
+        if skind == "acoustic_volume":
+            exc["source_amplitude"] = 1.0
+        else:
+            exc["traction_max"] = 1.0
+            exc["source_fx"] = 0.0
+            exc["source_fy"] = -1.0
+            exc["source_fz"] = 0.0
+        cfg = parse_and_resolve_config(
+            custom_cfg={
+                "geometry": {"dimension": 3},
+                "mesh": {
+                    "source": "msh",
+                    "file": "u.msh",
+                    "element_type": "hex",
+                    "degree": 2,
+                    "lumping": "gll",
+                },
+                "structure": {
+                    "mode": "custom_mesh",
+                    "regions": [
+                        {
+                            "name": "solid",
+                            "physical_tag": int(mesh.physical_tag("solid", dim=3)),
+                            "material_model": "isotropic",
+                            "E": 70.0e9,
+                            "nu": 0.33,
+                            "rho": 2700.0,
+                        },
+                        {
+                            "name": "fluid",
+                            "physical_tag": int(mesh.physical_tag("fluid", dim=3)),
+                            "material_model": "fluid",
+                            "rho": 1000.0,
+                            "c_fluid": 1480.0,
+                        },
+                    ],
+                },
+                "excitation": exc,
+                "sensors": {
+                    "points": [[2.0e-3, 3.0e-3 if sreg == "fluid" else 1.0e-3, 2.0e-3]],
+                    "observable": obs,
+                },
+                "solver": {
+                    "type": "explicit",
+                    "engine": "matrix_free",
+                    "CFL": 0.5,
+                    "duration": 2.0e-7,
+                },
+                "postprocess": {"run_postprocess": False},
+            }
+        )
+        summary = structure_from_config(cfg)
+        spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+        m = build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+        if skind == "acoustic_volume":
+            assert m.load_p0 is not None
+            assert float(np.sum(m.load_p0 / m.inv_sqrt_mp)) == pytest.approx(vol_reg, rel=1e-12)
+        else:
+            assert m.load_u2 is not None
+            assert float(np.sum(np.abs(m.load_u2) / m.inv_sqrt_ms)) == pytest.approx(1.0, rel=1e-12)
+
+        # Direct model-builder guard rejects spatial_profile='piston'
+        cfg_p = dict(cfg)
+        cfg_p["spatial_profile"] = "piston"
+        cfg_p["piston_radius"] = 0.8e-3
+        with pytest.raises(ValueError, match="piston"):
+            build_unstructured_hex_model_3d(cfg_p, summary, spec, mesh)
+
+
+def test_direct_solve_unstructured_hex_rejects_subcycling_and_nan_vtk() -> None:
+    """HEX-F003 & FAULT-F002: direct solve_unstructured_hex_3d rejects subcycling and guards NaN VTK."""
+    from wavesimfem.errors import NonFiniteStateError
+
+    raw = _flat_box_cfg(
+        degree=2, with_fluid=False, with_bcs=False, observable="displacement", engine="matrix_free"
+    )
+    cfg = parse_and_resolve_config(custom_cfg=raw)
+    m = build_problem(cfg)
+
+    # Control: subcycling='off' succeeds
+    m.cfg["subcycling"] = "off"
+    res_ok = solve_unstructured_hex_3d(m, device="cpu", quiet=True)
+    assert res_ok.runtime["integrator"] == "RK4"
+
+    # subcycling=2 raises ValueError directly
+    m.cfg["subcycling"] = 2
+    with pytest.raises(ValueError, match="subcycling"):
+        solve_unstructured_hex_3d(m, device="cpu", quiet=True)
+    m.cfg["subcycling"] = "off"
+
+    # FAULT-F002: non-finite state aborts before VTK writer receives NaN
+    class _SpyVTK:
+        def __init__(self) -> None:
+            self.steps: list[int] = []
+
+        def write_step(self, step_idx: int, t_now: float, **kw: Any) -> None:
+            for arr in kw.values():
+                if arr is not None:
+                    assert np.isfinite(arr).all()
+            self.steps.append(step_idx)
+
+    spy = _SpyVTK()
+    with np.errstate(over="ignore", invalid="ignore"), pytest.raises(NonFiniteStateError):
+        UnstructuredHexCPUExecutor3D(m, "double").run(
+            1.0e100, 4, 2, integrator="rk4", vtk_writer=spy, save_every=1, report_every=10
+        )
+    assert 0 in spy.steps and len(spy.steps) < 5
+
+
+def test_uhex_cuda_graph_step_node_budget_bounds_actual_nodes() -> None:
+    """HEX-F004: pre-capture step_nodes counts both coupled interface kernels per RK4 stage."""
+    from wavesimfem.matrix_free._uhex.cuda import _estimate_uhex_step_graph_nodes
+
+    # Coupled RK4 with 4 solid colors, 4 fluid colors, interface faces, and phased source:
+    # Per RK4 stage: (4+2) solid + (4+2) fluid + 2 interface (_k_if_s + _k_if_f) + 1 phased = 15
+    assert (
+        _estimate_uhex_step_graph_nodes(
+            ns=100,
+            nf=80,
+            n_s_col=4,
+            n_f_col=4,
+            n_ifaces=12,
+            ph_n_entries=10,
+            is_rkl2=False,
+            s_s=0,
+            s_p=0,
+            has_s_nondiag_damp=False,
+            has_f_nondiag_damp=False,
+        )
+        == 4 * 15
+    )
+    # Without interface faces (uncoupled), interface contribution drops by 2*4 = 8 nodes/step
+    assert (
+        _estimate_uhex_step_graph_nodes(
+            ns=100,
+            nf=80,
+            n_s_col=4,
+            n_f_col=4,
+            n_ifaces=0,
+            ph_n_entries=0,
+            is_rkl2=False,
+            s_s=0,
+            s_p=0,
+            has_s_nondiag_damp=False,
+            has_f_nondiag_damp=False,
+        )
+        == 4 * 12
+    )
+    # Coupled RKL2-split with non-diagonal damping (s_s=5, s_p=3):
+    # RK4 part = 4 * (6 + 6 + 2) = 56; RKL2 solid = 2*5*(1+4) = 50; RKL2 fluid = 2*3*(1+4) = 30
+    assert (
+        _estimate_uhex_step_graph_nodes(
+            ns=100,
+            nf=80,
+            n_s_col=4,
+            n_f_col=4,
+            n_ifaces=12,
+            ph_n_entries=0,
+            is_rkl2=True,
+            s_s=5,
+            s_p=3,
+            has_s_nondiag_damp=True,
+            has_f_nondiag_damp=True,
+        )
+        == 56 + 50 + 30
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex_fp32_separated_clusters_per_cell_origin_accuracy() -> None:
+    """HEX-F005 & HEX-F004: FP32 per-cell local origin prevents 8% error on 1000 m separated clusters."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    mesh0 = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["solid"],
+        degree=3,
+        warp=0.04,
+    )
+    # Two identical 2 mm Q3 warped cubes separated by 1000 m along x; fix bottom & apply top traction
+    # so elasticity stiffness K_s (and hence FP32 Jacobian J) actively governs the wave response!
+    mesh2 = copy.deepcopy(mesh0)
+    n0 = len(mesh0.nodes)
+    mesh2.nodes = np.vstack([mesh0.nodes, mesh0.nodes + np.array([1000.0, 0.0, 0.0])])
+    mesh2.cells = np.vstack([mesh0.cells, mesh0.cells + n0])
+    mesh2.cell_tags = np.concatenate([mesh0.cell_tags, mesh0.cell_tags])
+    mesh2.facets = np.vstack([mesh0.facets, mesh0.facets + n0])
+    mesh2.facet_tags = np.concatenate([mesh0.facet_tags, mesh0.facet_tags])
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "sep.msh",
+                "element_type": "hex",
+                "degree": 3,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "solid",
+                        "physical_tag": int(mesh2.physical_tag("solid", dim=3)),
+                        "material_model": "isotropic",
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    }
+                ],
+            },
+            "solid_boundaries": {"bottom": "fixed"},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e5,
+                "source_fx": 0.2,
+                "source_fy": -1.0,
+                "source_fz": 0.3,
+            },
+            "sensors": {"points": [[1.0e-3, 1.5e-3, 1.0e-3]], "observable": "displacement"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 3.0e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    m2 = build_unstructured_hex_model_3d(cfg, summary, spec, mesh2)
+    dt = 0.4 * float(unstructured_hex3d_bounds(m2)["dt_limit"])
+    dev = select_device("cuda:0", log_func=None)
+
+    _, h_cpu64, _, _ = UnstructuredHexCPUExecutor3D(m2, "double").run(
+        dt, 24, 4, record_energy=False
+    )
+    ex_gpu32 = UnstructuredHexCUDAExecutor3D(m2, dev, precision="single", cuda_graphs=True)
+    assert ex_gpu32._per_cell_coords is True
+    assert ex_gpu32._k_s_op.attributes["local_size_bytes"] == 0
+    _, h_gpu32, _, _ = ex_gpu32.run(dt, 24, 4, record_energy=False)
+    peak = float(np.max(np.abs(h_cpu64[1])))
+    assert peak > 0.0
+    rel = float(np.max(np.abs(h_gpu32[1] - h_cpu64[1])) / peak)
+    assert rel < 1e-4, f"Separated-cluster FP32 CUDA error too large: {rel:.3e}"

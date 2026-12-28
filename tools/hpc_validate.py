@@ -32,6 +32,7 @@ import datetime
 import gc
 import importlib.metadata
 import json
+import math
 import os
 import platform
 import shutil
@@ -98,15 +99,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Skip spawning the clean-abort subprocess check",
     )
+    parser.add_argument(
+        "--min-scaling-efficiency",
+        type=float,
+        default=0.25,
+        help="Minimum strong/weak scaling efficiency enforced in real MPI mode (default: 0.25)",
+    )
     parser.add_argument("--_inject-abort", action="store_true", help=argparse.SUPPRESS)
     return parser
 
 
-def parse_grid(spec: str, size: int) -> tuple[int, int]:
+def parse_grid(spec: str, size: int | None = None) -> tuple[int, int]:
     """Parse ``PXxPZ`` or ``auto`` into a valid ``(Px, Pz)`` factorization of ``size``."""
     raw = spec.strip().lower()
     if raw == "auto":
-        if size < 1:
+        if size is None or size < 1:
             raise ValueError(f"MPI size must be >= 1, got {size}")
         best = (size, 1)
         for pz in range(1, int(size**0.5) + 1):
@@ -120,7 +127,7 @@ def parse_grid(spec: str, size: int) -> tuple[int, int]:
     px, pz = int(parts[0]), int(parts[1])
     if px <= 0 or pz <= 0:
         raise ValueError(f"Grid dimensions must be positive, got ({px}, {pz})")
-    if px * pz != size:
+    if size is not None and px * pz != size:
         raise ValueError(f"--gpu-grid {px}x{pz} requires {px * pz} ranks, but size={size}")
     return (px, pz)
 
@@ -311,6 +318,7 @@ def _coupled_3d_cfg(
     dt: float = 1.0e-8,
     device: str = "cpu",
     cuda_aware_mpi: str | bool = "auto",
+    observable: str = "pressure",
 ) -> dict[str, Any]:
     from wavesimfem.config import parse_and_resolve_config
 
@@ -355,10 +363,12 @@ def _coupled_3d_cfg(
         "front": "periodic" if periodic else "radiation",
     }
 
+    sens_y = 0.0032 if observable in ("pressure", "particle_velocity") else 0.0010
+    sens_region = "water" if observable in ("pressure", "particle_velocity") else "plate"
     sensor_pts = [
-        [0.25 * L_tot, 0.0032, 0.25 * W_tot],
-        [0.50 * L_tot, 0.0032, 0.50 * W_tot],
-        [0.75 * L_tot, 0.0032, 0.75 * W_tot],
+        [0.25 * L_tot, sens_y, 0.25 * W_tot],
+        [0.50 * L_tot, sens_y, 0.50 * W_tot],
+        [0.75 * L_tot, sens_y, 0.75 * W_tot],
     ]
     return parse_and_resolve_config(
         custom_cfg={
@@ -405,8 +415,8 @@ def _coupled_3d_cfg(
                 "source_fz": 0.2,
             },
             "sensors": {
-                "observable": "pressure",
-                "region": "water",
+                "observable": observable,
+                "region": sens_region,
                 "points": sensor_pts,
                 "sample_rate": "50 MHz",
             },
@@ -434,13 +444,55 @@ def _coupled_3d_cfg(
 
 def _extract_primary(res: Any) -> np.ndarray:
     if hasattr(res, "histories"):
-        return np.asarray(res.histories["sensor_data_pressure"], dtype=np.float64)
+        if "sensor_data_pressure" in res.histories:
+            return np.asarray(res.histories["sensor_data_pressure"], dtype=np.float64)
+        first_key = sorted(res.histories)[0]
+        return np.asarray(res.histories[first_key], dtype=np.float64)
     return np.asarray(res.sensor_data_y, dtype=np.float64)
 
 
 def _rel_linf(a: np.ndarray, b: np.ndarray) -> float:
     denom = max(float(np.max(np.abs(a))), float(np.max(np.abs(b))), 1e-30)
     return float(np.max(np.abs(a - b)) / denom)
+
+
+def _compare_results(ref: Any, mpi: Any) -> tuple[float, dict[str, float], float]:
+    """Compare all receiver history channels, time vector, and fluid_energy."""
+    channel_errs: dict[str, float] = {}
+    if hasattr(ref, "histories") and hasattr(mpi, "histories"):
+        ref_keys = sorted(ref.histories)
+        mpi_keys = sorted(mpi.histories)
+        if ref_keys != mpi_keys:
+            return float("inf"), {"key_mismatch": float("inf")}, float("inf")
+        for key in ref_keys:
+            ra = np.asarray(ref.histories[key], dtype=np.float64)
+            ma = np.asarray(mpi.histories[key], dtype=np.float64)
+            if ra.shape != ma.shape or not (np.isfinite(ra).all() and np.isfinite(ma).all()):
+                channel_errs[key] = float("inf")
+            else:
+                channel_errs[key] = _rel_linf(ra, ma)
+    else:
+        channel_errs["primary"] = _rel_linf(_extract_primary(ref), _extract_primary(mpi))
+
+    energy_err = 0.0
+    ref_e = getattr(ref, "fluid_energy", None)
+    mpi_e = getattr(mpi, "fluid_energy", None)
+    if ref_e is not None and mpi_e is not None:
+        re_arr = np.asarray(ref_e, dtype=np.float64)
+        me_arr = np.asarray(mpi_e, dtype=np.float64)
+        if re_arr.shape != me_arr.shape or not (
+            np.isfinite(re_arr).all() and np.isfinite(me_arr).all()
+        ):
+            energy_err = float("inf")
+        else:
+            energy_err = _rel_linf(re_arr, me_arr)
+
+    time_err = _rel_linf(
+        np.asarray(ref.times, dtype=np.float64),
+        np.asarray(mpi.times, dtype=np.float64),
+    )
+    overall = max([*channel_errs.values(), energy_err, time_err])
+    return float(overall), channel_errs, float(energy_err)
 
 
 # ---------------------------------------------------------------------------
@@ -464,11 +516,12 @@ def _run_parity_checks(
     nz = max(4, 2 * pz * 2)
 
     cases = [
-        ("q2_rk4_nonperiodic_fp64", 2, "rk4", "double", False, 1e-12),
-        ("q2_rk4_periodic_fp64", 2, "rk4", "double", True, 1e-12),
-        ("q3_rk4_nonperiodic_fp64", 3, "rk4", "double", False, 1e-12),
-        ("q2_rkl2_nonperiodic_fp64", 2, "rkl2_split", "double", False, 1e-12),
-        ("q2_rk4_nonperiodic_fp32", 2, "rk4", "single", False, 1e-5),
+        ("q2_rk4_nonperiodic_fp64", 2, "rk4", "double", False, 1e-12, "pressure"),
+        ("q2_rk4_periodic_fp64", 2, "rk4", "double", True, 1e-12, "pressure"),
+        ("q3_rk4_nonperiodic_fp64", 3, "rk4", "double", False, 1e-12, "pressure"),
+        ("q2_rkl2_nonperiodic_fp64", 2, "rkl2_split", "double", False, 1e-12, "pressure"),
+        ("q2_rk4_nonperiodic_fp32", 2, "rk4", "single", False, 1e-5, "pressure"),
+        ("q2_rk4_displacement_fp64", 2, "rk4", "double", False, 1e-12, "displacement"),
     ]
 
     ca_modes = modes if device.startswith("cuda") else ["off"]
@@ -476,7 +529,7 @@ def _run_parity_checks(
     all_ok = True
 
     for ca_mode in ca_modes:
-        for name, deg, integ, prec, periodic, tol in cases:
+        for name, deg, integ, prec, periodic, tol, obs in cases:
             cfg = _coupled_3d_cfg(
                 nx=nx,
                 nz=nz,
@@ -488,12 +541,15 @@ def _run_parity_checks(
                 dt=5.0e-9,
                 device=device,
                 cuda_aware_mpi=ca_mode,
+                observable=obs,
             )
+            ch_errs: dict[str, float] = {}
+            e_err = 0.0
             if local_test:
                 ref_model = build_matrix_free_model_3d(cfg)
                 ref_res = solve_matrix_free(ref_model, device=device, quiet=True)
                 mpi_res = run_local_mpi_3d(cfg, mpi_grid=mpi_grid, device=device, quiet=True)
-                rel = _rel_linf(_extract_primary(ref_res), _extract_primary(mpi_res))
+                rel, ch_errs, e_err = _compare_results(ref_res, mpi_res)
                 ok = bool(np.isfinite(rel) and rel <= tol)
             else:
                 mpi_res = solve_matrix_free_mpi_3d(
@@ -502,7 +558,7 @@ def _run_parity_checks(
                 if rank == 0:
                     ref_model = build_matrix_free_model_3d(cfg)
                     ref_res = solve_matrix_free(ref_model, device=device, quiet=True)
-                    rel = _rel_linf(_extract_primary(ref_res), _extract_primary(mpi_res))
+                    rel, ch_errs, e_err = _compare_results(ref_res, mpi_res)
                     ok = bool(np.isfinite(rel) and rel <= tol)
                 else:
                     rel = 0.0
@@ -512,10 +568,13 @@ def _run_parity_checks(
                 rows.append(
                     {
                         "case": name,
+                        "observable": obs,
                         "cuda_aware_mode": ca_mode,
                         "cuda_aware_active": bool(mpi_res.runtime.get("cuda_aware_mpi", False)),
                         "precision": prec,
                         "rel_linf": rel,
+                        "channel_errors": ch_errs,
+                        "energy_rel_linf": e_err,
                         "tolerance": tol,
                         "passed": ok,
                     }
@@ -655,7 +714,7 @@ def _run_ucx_host_staging_check(
         if local_test:
             ref = solve_matrix_free(build_matrix_free_model_3d(cfg), device=device, quiet=True)
             res = run_local_mpi_3d(cfg, mpi_grid=mpi_grid, device=device, quiet=True)
-            rel = _rel_linf(_extract_primary(ref), _extract_primary(res))
+            rel, _, _ = _compare_results(ref, res)
             ca_active = bool(res.runtime.get("cuda_aware_mpi", False))
             ok = (not resolved_flag) and (not ca_active) and (rel <= 1e-12)
         else:
@@ -664,7 +723,7 @@ def _run_ucx_host_staging_check(
             )
             if rank == 0:
                 ref = solve_matrix_free(build_matrix_free_model_3d(cfg), device=device, quiet=True)
-                rel = _rel_linf(_extract_primary(ref), _extract_primary(res))
+                rel, _, _ = _compare_results(ref, res)
                 ca_active = bool(res.runtime.get("cuda_aware_mpi", False))
                 ok = (not resolved_flag) and (not ca_active) and (rel <= 1e-12)
             else:
@@ -720,14 +779,13 @@ def _run_cpu_rank_sweep_check(
         cuda_aware_mpi="off",
     )
     ref_res = solve_matrix_free(build_matrix_free_model_3d(cfg), device="cpu", quiet=True)
-    ref_arr = _extract_primary(ref_res)
 
     rows: list[dict[str, Any]] = []
     all_ok = True
     for n_ranks in cpu_ranks:
         grid = parse_grid("auto", n_ranks)
         mpi_res = run_local_mpi_3d(cfg, mpi_grid=grid, device="cpu", quiet=True)
-        rel = _rel_linf(ref_arr, _extract_primary(mpi_res))
+        rel, ch_errs, e_err = _compare_results(ref_res, mpi_res)
         ok = bool(np.isfinite(rel) and rel <= 1e-12)
         all_ok = all_ok and ok
         rows.append(
@@ -735,6 +793,8 @@ def _run_cpu_rank_sweep_check(
                 "ranks": n_ranks,
                 "grid": list(grid),
                 "rel_linf": rel,
+                "channel_errors": ch_errs,
+                "energy_rel_linf": e_err,
                 "tolerance": 1e-12,
                 "passed": ok,
             }
@@ -794,6 +854,7 @@ def _run_scaling_and_memory_checks(
     comm: Any | None,
     mpi_grid: tuple[int, int],
     device: str,
+    min_scaling_efficiency: float = 0.25,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Checks (d) strong/weak scaling & (e) O(N/P) per-rank memory + rank-0 archive publish."""
     from wavesimfem._publishing import publish_simulation_result
@@ -885,9 +946,18 @@ def _run_scaling_and_memory_checks(
         finally:
             shutil.rmtree(tmp_pub, ignore_errors=True)
 
+        timings_ok = bool(
+            math.isfinite(strong_1_ms)
+            and strong_1_ms > 0.0
+            and math.isfinite(strong_p_ms)
+            and strong_p_ms > 0.0
+            and math.isfinite(weak_p_ms)
+            and weak_p_ms > 0.0
+        )
         scaling = {
-            "passed": True,
+            "passed": timings_ok,
             "local_emulated": True,
+            "threshold_enforced": False,
             "strong": {
                 "ranks": size,
                 "global_dofs": global_dofs,
@@ -999,9 +1069,24 @@ def _run_scaling_and_memory_checks(
     finally:
         shutil.rmtree(tmp_pub, ignore_errors=True)
 
+    strong_eff = (strong_1_ms / max(strong_p_ms, 1e-9)) / size
+    weak_eff = strong_1_ms / max(weak_p_ms, 1e-9)
+    timings_ok = bool(
+        math.isfinite(strong_1_ms)
+        and strong_1_ms > 0.0
+        and math.isfinite(strong_p_ms)
+        and strong_p_ms > 0.0
+        and math.isfinite(weak_p_ms)
+        and weak_p_ms > 0.0
+    )
+    eff_ok = size == 1 or (
+        strong_eff >= min_scaling_efficiency and weak_eff >= min_scaling_efficiency
+    )
     scaling = {
-        "passed": True,
+        "passed": bool(timings_ok and eff_ok),
         "local_emulated": False,
+        "threshold_enforced": True,
+        "min_efficiency": float(min_scaling_efficiency),
         "strong": {
             "ranks": size,
             "global_dofs": global_dofs,
@@ -1011,14 +1096,14 @@ def _run_scaling_and_memory_checks(
                 global_dofs * steps * 4.0 / max(float(rp.loop_seconds), 1e-12) / 1e9, 4
             ),
             "speedup": round(strong_1_ms / max(strong_p_ms, 1e-9), 4),
-            "efficiency": round((strong_1_ms / max(strong_p_ms, 1e-9)) / size, 4),
+            "efficiency": round(strong_eff, 4),
         },
         "weak": {
             "ranks": size,
             "global_dofs": weak_dofs,
             "single_rank_ms_per_step": round(strong_1_ms, 4),
             "mpi_ms_per_step": round(weak_p_ms, 4),
-            "efficiency": round(strong_1_ms / max(weak_p_ms, 1e-9), 4),
+            "efficiency": round(weak_eff, 4),
         },
     }
     memory = {
@@ -1088,13 +1173,19 @@ def _inject_abort_worker() -> int:
 
         comm = MPI.COMM_WORLD
         cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
-        solve_matrix_free_mpi_3d(
-            cfg,
-            comm=_AbortingMPIWrapper(comm, cuda_aware=False),
-            mpi_grid="auto",
-            device="cpu",
-            quiet=True,
-        )
+        try:
+            solve_matrix_free_mpi_3d(
+                cfg,
+                comm=_AbortingMPIWrapper(comm, cuda_aware=False),
+                mpi_grid="auto",
+                device="cpu",
+                quiet=True,
+            )
+        except BaseException as exc:  # noqa: BLE001 — flush injected error and abort communicator cleanly
+            sys.stderr.write(f"[rank {comm.Get_rank()}] {type(exc).__name__}: {exc}\n")
+            sys.stderr.flush()
+            comm.Abort(1)
+            return 1
     except ImportError:
         from wavesimfem.matrix_free.mpi_3d import LocalMPIComm, solve_matrix_free_mpi_3d
 
@@ -1138,6 +1229,51 @@ def _inject_abort_worker() -> int:
     return 0
 
 
+def _build_mpi_abort_command(script: str) -> tuple[list[str], dict[str, str]] | None:
+    """Select ``srun`` (inside Slurm) or ``mpiexec``/``mpirun`` for a 2-rank abort probe."""
+    if os.environ.get("SLURM_JOB_ID"):
+        srun = shutil.which("srun")
+        if srun is not None:
+            env = _sanitized_mpi_subprocess_env()
+            for keep in (
+                "SLURM_JOB_ID",
+                "SLURM_JOB_NODELIST",
+                "SLURM_NODELIST",
+                "SLURM_JOB_NUM_NODES",
+                "SLURM_NNODES",
+                "SLURM_CLUSTER_NAME",
+                "SLURM_JOB_PARTITION",
+                "SLURM_JOB_ACCOUNT",
+            ):
+                if keep in os.environ:
+                    env[keep] = os.environ[keep]
+            return [
+                srun,
+                "--mpi=pmix",
+                "--overlap",
+                "-n",
+                "2",
+                sys.executable,
+                script,
+                "--_inject-abort",
+            ], env
+    launcher = shutil.which("mpiexec") or shutil.which("mpirun")
+    if launcher is None:
+        return None
+    cmd = [launcher]
+    try:
+        ver = subprocess.run(
+            [launcher, "--version"], capture_output=True, text=True, timeout=5.0, check=False
+        )
+        ver_txt = f"{ver.stdout}\n{ver.stderr}".lower()
+        if "open mpi" in ver_txt or "open-rte" in ver_txt:
+            cmd.append("--oversubscribe")
+    except (OSError, subprocess.SubprocessError):
+        pass
+    cmd.extend(["-n", "2", sys.executable, script, "--_inject-abort"])
+    return cmd, _sanitized_mpi_subprocess_env()
+
+
 def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, Any]:
     """Check (f): bounded-timeout subprocess exits non-zero with the injected failure marker."""
     script = str(Path(__file__).resolve())
@@ -1146,14 +1282,13 @@ def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, A
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
     else:
-        launcher = shutil.which("mpiexec") or shutil.which("mpirun")
-        if launcher is None:
+        launch = _build_mpi_abort_command(script)
+        if launch is None:
             return {
                 "passed": False,
-                "error": "Neither mpiexec nor mpirun found in PATH for abort check",
+                "error": "Neither srun (Slurm) nor mpiexec/mpirun found in PATH for abort check",
             }
-        cmd = [launcher, "-n", "2", sys.executable, script, "--_inject-abort"]
-        env = _sanitized_mpi_subprocess_env()
+        cmd, env = launch
 
     t0 = time.perf_counter()
     try:
@@ -1215,7 +1350,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.local_test:
         comm = None
         rank = 0
-        mpi_grid = parse_grid(args.gpu_grid, 2) if args.gpu_grid != "auto" else (2, 1)
+        mpi_grid = parse_grid(args.gpu_grid, None) if args.gpu_grid != "auto" else (2, 1)
         mpi_size = mpi_grid[0] * mpi_grid[1]
     else:
         from mpi4py import MPI
@@ -1257,6 +1392,7 @@ def main(argv: list[str] | None = None) -> int:
         comm=comm,
         mpi_grid=mpi_grid,
         device=resolved_device,
+        min_scaling_efficiency=float(args.min_scaling_efficiency),
     )
 
     exit_code = 0

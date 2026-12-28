@@ -34,6 +34,7 @@ import datetime
 import importlib.metadata
 import importlib.util
 import json
+import math
 import os
 import platform
 import re
@@ -205,14 +206,10 @@ def evaluate_coverage(
     num_branches = int(totals.get("num_branches", 0))
     cov_branches = int(totals.get("covered_branches", 0))
 
-    line_pct = (100.0 * cov_lines / num_stmts) if num_stmts > 0 else 100.0
-    branch_pct = (100.0 * cov_branches / num_branches) if num_branches > 0 else 100.0
+    line_pct = (100.0 * cov_lines / num_stmts) if num_stmts > 0 else 0.0
+    branch_pct = (100.0 * cov_branches / num_branches) if num_branches > 0 else 0.0
     total_denom = num_stmts + num_branches
-    combined_pct = (
-        100.0 * (cov_lines + cov_branches) / total_denom
-        if total_denom > 0
-        else float(totals.get("percent_covered", 100.0))
-    )
+    combined_pct = 100.0 * (cov_lines + cov_branches) / total_denom if total_denom > 0 else 0.0
 
     per_module: dict[str, dict[str, Any]] = {}
     for raw_name, file_entry in sorted(data.get("files", {}).items()):
@@ -231,12 +228,16 @@ def evaluate_coverage(
             "branch_pct": round((100.0 * f_brcov / f_br) if f_br > 0 else 100.0, 2),
         }
 
-    gate_ok = (line_pct >= min_line_cov) and (branch_pct >= min_branch_cov)
     failures: list[str] = []
-    if line_pct < min_line_cov:
+    if num_stmts <= 0:
+        failures.append("no statements measured (num_statements == 0)")
+    elif line_pct < min_line_cov:
         failures.append(f"line coverage {line_pct:.2f}% < {min_line_cov:.2f}%")
-    if branch_pct < min_branch_cov:
+    if num_branches <= 0:
+        failures.append("no branches measured (num_branches == 0)")
+    elif branch_pct < min_branch_cov:
         failures.append(f"branch coverage {branch_pct:.2f}% < {min_branch_cov:.2f}%")
+    gate_ok = len(failures) == 0
 
     return {
         "passed": bool(gate_ok) if enforce_gate else True,
@@ -279,6 +280,8 @@ def compare_benchmarks(
 
     deltas: list[dict[str, Any]] = []
     regressions: list[dict[str, Any]] = []
+    workload_mismatches: list[dict[str, Any]] = []
+    invalid_metrics: list[dict[str, Any]] = []
     missing_in_current: list[str] = []
     skipped_no_gpu: list[str] = []
     memory_audit: list[dict[str, Any]] = []
@@ -293,9 +296,31 @@ def compare_benchmarks(
             continue
 
         cur = cur_by_key[key]
+        for field in ("category", "device", "precision", "ndofs", "n_steps"):
+            if field in base and field in cur and base[field] != cur[field]:
+                workload_mismatches.append(
+                    {
+                        "key": key,
+                        "field": field,
+                        "baseline": base[field],
+                        "current": cur[field],
+                    }
+                )
+
         base_ms = base.get("ms_per_step")
         cur_ms = cur.get("ms_per_step")
         noise_ignored = False
+
+        if (base_ms is None) != (cur_ms is None):
+            invalid_metrics.append(
+                {
+                    "key": key,
+                    "reason": (
+                        f"ms_per_step presence mismatch: baseline={base_ms!r}, current={cur_ms!r}"
+                    ),
+                }
+            )
+            continue
 
         if base_ms is not None and cur_ms is not None:
             metric = "ms_per_step"
@@ -307,6 +332,16 @@ def compare_benchmarks(
             cval = float(cur.get("setup_s", 0.0))
             if bval < setup_noise_floor_s:
                 noise_ignored = True
+
+        if not math.isfinite(bval) or not math.isfinite(cval) or bval < 0.0 or cval < 0.0:
+            invalid_metrics.append(
+                {
+                    "key": key,
+                    "metric": metric,
+                    "reason": f"non-finite or negative timing: baseline={bval!r}, current={cval!r}",
+                }
+            )
+            continue
 
         delta_pct = 100.0 * (cval - bval) / max(bval, 1e-12)
         regressed = (not noise_ignored) and (delta_pct > max_regression_pct)
@@ -341,16 +376,27 @@ def compare_benchmarks(
                 }
             )
 
+    active_compared = sum(1 for d in deltas if not d["noise_floor_ignored"])
     missing_ok = bool(allow_missing) or (len(missing_in_current) == 0)
-    passed = (len(regressions) == 0) and missing_ok and (len(deltas) > 0 or len(base_by_key) == 0)
+    passed = (
+        len(base_by_key) > 0
+        and active_compared > 0
+        and len(regressions) == 0
+        and len(workload_mismatches) == 0
+        and len(invalid_metrics) == 0
+        and missing_ok
+    )
     return {
         "passed": passed,
         "skipped": False,
         "allow_missing": bool(allow_missing),
         "max_regression_pct": float(max_regression_pct),
         "compared_count": len(deltas),
+        "active_compared_count": active_compared,
         "regression_count": len(regressions),
         "regressions": regressions,
+        "workload_mismatches": workload_mismatches,
+        "invalid_metrics": invalid_metrics,
         "missing_in_current": missing_in_current,
         "skipped_no_gpu": skipped_no_gpu,
         "deltas": deltas,
@@ -526,12 +572,13 @@ def _run_benchmarks_stage(
         }
 
     current_data = json.loads(current_path.read_text(encoding="utf-8"))
-    res = compare_benchmarks(
+    initial_res = compare_benchmarks(
         baseline_data,
         current_data,
         max_regression_pct=max_regression_pct,
         allow_missing=bool(bench_only),
     )
+    res = initial_res
 
     retried_records: list[dict[str, Any]] = []
     if res["regressions"]:
@@ -591,6 +638,8 @@ def _run_benchmarks_stage(
     res["mode"] = "full"
     res["baseline_path"] = str(baseline_path)
     res["duration_s"] = round(elapsed, 3)
+    res["initial_deltas"] = list(initial_res["deltas"])
+    res["initial_regressions"] = list(initial_res["regressions"])
     res["retried"] = retried_records
     return res
 

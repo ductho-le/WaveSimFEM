@@ -672,6 +672,60 @@ def build_irregular_cavity_3d_mesh(
         )
 
 
+def _resolve_plate_and_inclusion_names(
+    spec: Any,
+    defect: Mapping[str, Any] | None,
+) -> tuple[str, str]:
+    """Resolve ``(solid_name, inclusion_name)`` by explicit key or region role, never blindly swapping."""
+    region_names = [str(r.name) for r in spec.regions]
+    if not region_names:
+        return "plate", "inclusion"
+    is_inclusion = (
+        isinstance(defect, Mapping) and str(defect.get("type", "")).strip().lower() == "inclusion"
+    )
+    if not is_inclusion or len(region_names) == 1:
+        return region_names[0], (region_names[1] if len(region_names) > 1 else "inclusion")
+
+    assert isinstance(defect, Mapping)
+    explicit_inc = defect.get("region") or defect.get("inclusion_name")
+    if explicit_inc is not None:
+        inc_str = str(explicit_inc)
+        if inc_str not in region_names:
+            raise MeshError(
+                f"Inclusion defect references unknown region {inc_str!r}; "
+                f"available regions: {region_names}"
+            )
+        solid_candidates = [n for n in region_names if n != inc_str]
+        return solid_candidates[0], inc_str
+
+    lower_map = {n.lower(): n for n in region_names}
+    if "inclusion" in lower_map:
+        inc_name = lower_map["inclusion"]
+        solid_candidates = [n for n in region_names if n != inc_name]
+        return solid_candidates[0], inc_name
+
+    inc_tokens = ("inclusion", "defect", "insert", "core")
+    plate_tokens = ("plate", "matrix", "host", "background", "solid")
+    inc_matches = [n for n in region_names if any(tok in n.lower() for tok in inc_tokens)]
+    if len(inc_matches) == 1:
+        inc_name = inc_matches[0]
+        solid_candidates = [n for n in region_names if n != inc_name]
+        return solid_candidates[0], inc_name
+
+    if "plate" in lower_map:
+        solid_name = lower_map["plate"]
+        inc_candidates = [n for n in region_names if n != solid_name]
+        return solid_name, inc_candidates[0]
+
+    plate_matches = [n for n in region_names if any(tok in n.lower() for tok in plate_tokens)]
+    if len(plate_matches) == 1:
+        solid_name = plate_matches[0]
+        inc_candidates = [n for n in region_names if n != solid_name]
+        return solid_name, inc_candidates[0]
+
+    return region_names[0], region_names[1]
+
+
 def build_mesh_from_spec(
     spec: IrregularGeometrySpec,
     *,
@@ -747,7 +801,7 @@ def build_mesh_from_spec(
                 save_msh_path=save_path,
             )
         if geom == "plate_with_defect_3d":
-            region_names = [r.name for r in spec.regions]
+            solid_name, inclusion_name = _resolve_plate_and_inclusion_names(spec, p.get("defect"))
             return build_plate_with_defect_3d_mesh(
                 length=float(p["length"]),
                 thickness=float(p["thickness"]),
@@ -758,8 +812,8 @@ def build_mesh_from_spec(
                 cracks=spec.cracks,
                 element_type=spec.element_type,
                 degree=spec.degree,
-                solid_name=region_names[0] if region_names else "plate",
-                inclusion_name=region_names[1] if len(region_names) > 1 else "inclusion",
+                solid_name=solid_name,
+                inclusion_name=inclusion_name,
                 save_msh_path=save_path,
             )
         if geom == "irregular_cavity_3d":
@@ -813,7 +867,7 @@ def build_mesh_from_spec(
             save_msh_path=save_path,
         )
     if geom == "plate_with_defect":
-        region_names = [r.name for r in spec.regions]
+        solid_name, inclusion_name = _resolve_plate_and_inclusion_names(spec, p.get("defect"))
         return build_plate_with_defect_mesh(
             length=float(p["length"]),
             thickness=float(p["thickness"]),
@@ -823,8 +877,8 @@ def build_mesh_from_spec(
             cracks=spec.cracks,
             element_type=spec.element_type,
             degree=spec.degree,
-            solid_name=region_names[0] if region_names else "plate",
-            inclusion_name=region_names[1] if len(region_names) > 1 else "inclusion",
+            solid_name=solid_name,
+            inclusion_name=inclusion_name,
             save_msh_path=save_path,
         )
     if geom == "irregular_cavity":

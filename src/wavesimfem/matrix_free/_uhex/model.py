@@ -29,6 +29,7 @@ from wavesimfem.matrix_free._uhex.mesh import (
     _hex_local_faces,
     _lagrange_1d_eval,
     _match_quad_face_orientation,
+    _min_hex_interior_jacobian_batch,
     _tensor_resample_3d,
     _voigt21_from_region,
 )
@@ -780,6 +781,12 @@ def build_unstructured_hex_model_3d(
                     "Inverted or degenerate curved solid hex element "
                     f"(min detJ={float(np.min(det)):g})"
                 )
+            min_det_int = _min_hex_interior_jacobian_batch(xyz_b, p)
+            if not math.isfinite(min_det_int) or min_det_int <= 0.0:
+                raise MeshError(
+                    "Inverted or folded curved solid hex element in interior "
+                    f"(min Gauss detJ={min_det_int:g})"
+                )
             rho_b = s_cell_rho[start:end]
             m_loc = det.reshape(end - start, -1) * w3_ref[None, :] * rho_b[:, None]
             np.add.at(mass_s, c_blk.ravel(), m_loc.ravel())
@@ -825,6 +832,12 @@ def build_unstructured_hex_model_3d(
                 raise MeshError(
                     "Inverted or degenerate curved fluid hex element "
                     f"(min detJ={float(np.min(det)):g})"
+                )
+            min_det_int = _min_hex_interior_jacobian_batch(xyz_b, p)
+            if not math.isfinite(min_det_int) or min_det_int <= 0.0:
+                raise MeshError(
+                    "Inverted or folded curved fluid hex element in interior "
+                    f"(min Gauss detJ={min_det_int:g})"
                 )
             ik_b = f_cell_inv_K[start:end]
             ir_b = f_cell_inv_rho[start:end]
@@ -1064,6 +1077,11 @@ def build_unstructured_hex_model_3d(
         return cast(np.ndarray, np.exp(-0.5 * r2 / (sigma * sigma)))
 
     if src_kind == "acoustic_volume":
+        if profile == "piston":
+            raise ValueError(
+                "spatial_profile='piston' is not supported for source_kind='acoustic_volume'; "
+                "use 'gaussian' or 'uniform'."
+            )
         if len(fluid_cells) == 0:
             raise ValueError("acoustic_volume source requires a fluid region")
         target_reg = cfg_resolved.get("source_region")
@@ -1122,6 +1140,11 @@ def build_unstructured_hex_model_3d(
                 for comp in range(3):
                     np.add.at(raw_u[:, comp], s_loc[valid], w_loc * dir_pts[valid, comp])
     elif src_kind == "body_force":
+        if profile == "piston":
+            raise ValueError(
+                "spatial_profile='piston' is not supported for source_kind='body_force'; "
+                "use 'gaussian' or 'uniform'."
+            )
         fdir = np.array(
             [
                 float(cfg_resolved.get("source_fx", 0.0)),

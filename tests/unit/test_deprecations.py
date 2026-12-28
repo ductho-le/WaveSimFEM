@@ -241,6 +241,18 @@ def test_conflicting_write_vtx_and_write_vtk_raises() -> None:
 
 
 @pytest.mark.ci
+def test_matching_write_vtk_and_write_vtx_in_yaml_emits_deprecation_warning() -> None:
+    """Matching output.write_vtx alongside output.write_vtk in YAML must still emit DeprecationWarning."""
+    cfg = copy.deepcopy(BASE_2D_CONFIG)
+    cfg.setdefault("output", {})["write_vtk"] = True
+    cfg["output"]["write_vtx"] = True
+    with pytest.warns(DeprecationWarning, match="write_vtx"):
+        resolved = parse_and_resolve_config(custom_cfg=cfg)
+    assert resolved["write_vtk"] is True
+    assert "write_vtx" not in resolved
+
+
+@pytest.mark.ci
 def test_schema_deprecated_keys_and_legacy_aliases_map_to_canonical() -> None:
     """Every deprecated schema key and legacy alias resolves identically to its canonical form."""
     deprecated_specs = [spec for spec in CONFIG_SCHEMA if spec.deprecated]

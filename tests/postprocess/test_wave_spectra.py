@@ -214,3 +214,15 @@ def test_polarization_requires_matching_shapes_and_valid_time():
         polarization_spectrum(times, values, values[:, :-1])
     with pytest.raises(ValueError, match="32 time"):
         polarization_spectrum(times[:8], values[:8], values[:8])
+
+
+def test_phase_velocity_numpy_scalar_guards():
+    """[POST-F006] phase_velocity_spectrum accepts np.integer max_frequencies and rejects np.bool_."""
+    times, positions, values, _ = _wave()
+    vels = np.linspace(500, 5000, 100)
+    res = phase_velocity_spectrum(times, positions, values, vels, max_frequencies=np.int64(32))
+    assert len(res["frequencies"]) <= 32
+    with pytest.raises(ValueError, match="direction"):
+        phase_velocity_spectrum(times, positions, values, vels, direction=np.bool_(True))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="max_frequencies"):
+        phase_velocity_spectrum(times, positions, values, vels, max_frequencies=np.bool_(True))  # type: ignore[arg-type]

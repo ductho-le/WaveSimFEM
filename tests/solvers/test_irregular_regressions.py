@@ -294,8 +294,16 @@ def test_empty_or_wrong_phase_boundary_is_rejected():
     summary = structure_from_config(cfg)
     spec = parse_irregular_spec(cfg, summary["all_regions"])
     spec = replace(spec, solid_boundaries=(BoundarySpec("999", "fixed", "solid"),))
-    with pytest.raises(ValueError, match="no facets adjacent"):
+    with pytest.raises(ValueError, match="Unknown Physical Group"):
         build_unstructured_model(cfg, summary, spec, model.mesh)
+    empty_mesh = replace(
+        model.mesh,
+        physical_groups={**model.mesh.physical_groups, "empty_edge": (1, 999)},
+        physical_groups_by_dim={**model.mesh.physical_groups_by_dim, (1, "empty_edge"): 999},
+    )
+    spec = replace(spec, solid_boundaries=(BoundarySpec("empty_edge", "fixed", "solid"),))
+    with pytest.raises(ValueError, match="no facets adjacent"):
+        build_unstructured_model(cfg, summary, spec, empty_mesh)
     spec = replace(
         spec,
         solid_boundaries=(),
@@ -880,3 +888,257 @@ def test_unstructured_element_bounds_certify_assembled_spectrum(fluid):
         exact = float(eigsh(sym, k=1, which="LA", return_eigenvectors=False)[0])
         assert ops.element_bounds[key] >= exact * (1.0 - 1e-12)
         assert b_c[key] >= exact * (1.0 - 1e-12)
+
+
+def test_plate_with_defect_inclusion_name_order_invariance_2d_and_3d():
+    """[MESH-F001] 2D and 3D plate_with_defect match inclusion/plate by role, never positional swap."""
+    pytest.importorskip("gmsh")
+    plate_reg = {"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}
+    inc_reg = {"name": "inclusion", "rho": 8000.0, "E": 200e9, "nu": 0.29}
+
+    # 2D: reversed region order [inclusion, plate] must assign outer=plate (2700), inner=inclusion (8000)
+    for regs in ([plate_reg, inc_reg], [inc_reg, plate_reg]):
+        cfg = _plate_config()
+        cfg["structure"]["regions"] = list(regs)
+        cfg["structure"]["parametric"].update(
+            h_mesh=0.0015,
+            defect={"type": "inclusion", "x_center": 0.01, "y_center": 0.002, "radius": 0.001},
+        )
+        cfg["sensors"]["points"] = [[0.002, 0.002], [0.01, 0.002]]
+        model = build_problem(parse_and_resolve_config(custom_cfg=cfg))
+        centroids = np.mean(model.mesh.nodes[model.mesh.cells], axis=1)
+        outer_cell = int(np.argmin(np.linalg.norm(centroids - np.array([0.002, 0.002]), axis=1)))
+        inner_cell = int(np.argmin(np.linalg.norm(centroids - np.array([0.01, 0.002]), axis=1)))
+        outer_reg = model.cell_tag_to_region[int(model.mesh.cell_tags[outer_cell])]
+        inner_reg = model.cell_tag_to_region[int(model.mesh.cell_tags[inner_cell])]
+        assert outer_reg["name"] == "plate" and outer_reg["rho"] == pytest.approx(2700.0)
+        assert inner_reg["name"] == "inclusion" and inner_reg["rho"] == pytest.approx(8000.0)
+
+    # 3D: reversed region order [inclusion, plate]
+    cfg3 = {
+        "geometry": {"dimension": 3},
+        "solver": {"type": "explicit", "CFL": 0.5, "duration": 2e-6, "device": "cpu"},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [inc_reg, plate_reg],
+            "parametric": {
+                "geometry": "plate_with_defect_3d",
+                "length": 0.02,
+                "thickness": 0.004,
+                "width": 0.004,
+                "h_mesh": 0.002,
+                "defect": {
+                    "type": "inclusion",
+                    "x_center": 0.01,
+                    "y_center": 0.002,
+                    "z_center": 0.002,
+                    "radius": 0.0012,
+                },
+            },
+        },
+        "mesh": {"source": "parametric_defect", "element_type": "tet", "degree": 1},
+        "excitation": {
+            "f_center": 2e5,
+            "source_kind": "traction",
+            "source_physical_group": "top",
+        },
+        "sensors": {"points": [[0.002, 0.002, 0.002], [0.01, 0.002, 0.002]]},
+        "postprocess": {"run_postprocess": False},
+    }
+    model3 = build_problem(parse_and_resolve_config(custom_cfg=cfg3))
+    centroids3 = np.mean(model3.mesh.nodes[model3.mesh.cells], axis=1)
+    outer_cell3 = int(
+        np.argmin(np.linalg.norm(centroids3 - np.array([0.002, 0.002, 0.002]), axis=1))
+    )
+    inner_cell3 = int(
+        np.argmin(np.linalg.norm(centroids3 - np.array([0.01, 0.002, 0.002]), axis=1))
+    )
+    outer_reg3 = model3.cell_tag_to_region[int(model3.mesh.cell_tags[outer_cell3])]
+    inner_reg3 = model3.cell_tag_to_region[int(model3.mesh.cell_tags[inner_cell3])]
+    assert outer_reg3["name"] == "plate" and outer_reg3["rho"] == pytest.approx(2700.0)
+    assert inner_reg3["name"] == "inclusion" and inner_reg3["rho"] == pytest.approx(8000.0)
+
+
+def test_load_msh_rejects_interior_folded_quad9_and_hex27(tmp_path):
+    """[MESH-F002] High-order elements folded at interior Gauss points must fail load_msh."""
+    gmsh = pytest.importorskip("gmsh")
+    from wavesimfem.errors import MeshError
+    from wavesimfem.meshing import load_msh
+
+    # 2D folded Quad9: positive nodal Jacobian at all 9 GLL nodes, negative at interior Gauss pts
+    p_q9 = tmp_path / "folded_quad9.msh"
+    q9_pts = [
+        (0.0, 0.0),
+        (1.0, 0.0),
+        (1.0, 1.0),
+        (0.0, 1.0),
+        (0.5, 0.0),
+        (1.0, 0.5),
+        (0.5, 1.0),
+        (0.0, 0.5),
+        (0.84, 0.84),  # shifted center creates negative interior detJ while nodal detJ > 0
+    ]
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("fq9")
+        s = gmsh.model.addDiscreteEntity(2)
+        gmsh.model.mesh.addNodes(
+            2, s, list(range(1, 10)), [v for x, y in q9_pts for v in (x, y, 0.0)]
+        )
+        gmsh.model.mesh.addElementsByType(s, 10, [1], list(range(1, 10)))
+        gmsh.model.addPhysicalGroup(2, [s], tag=1, name="solid")
+        gmsh.write(str(p_q9))
+    finally:
+        gmsh.finalize()
+    with pytest.raises(MeshError, match="Degenerate or inverted"):
+        load_msh(p_q9)
+
+    # 3D folded Hex27: shift interior node 26 so nodal detJ > 0 but interior Gauss detJ < 0
+    from wavesimfem._unstructured.elements_3d import _HEX27_GRID_POS
+
+    p_h27 = tmp_path / "folded_hex27.msh"
+    h27_pts = 0.5 * (np.asarray(_HEX27_GRID_POS, dtype=np.float64) + 1.0)
+    h27_pts[26] = np.array([0.84, 0.84, 0.84])
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("fh27")
+        vol = gmsh.model.addDiscreteEntity(3)
+        gmsh.model.mesh.addNodes(3, vol, list(range(1, 28)), h27_pts.ravel().tolist())
+        gmsh.model.mesh.addElementsByType(vol, 12, [1], list(range(1, 28)))
+        gmsh.model.addPhysicalGroup(3, [vol], tag=1, name="solid")
+        gmsh.write(str(p_h27))
+    finally:
+        gmsh.finalize()
+    with pytest.raises(MeshError, match="Degenerate or inverted"):
+        load_msh(p_h27, dim=3)
+
+
+def test_load_msh_rejects_nonconforming_t_junction_2d_and_3d(tmp_path):
+    """[MESH-F003] Nonconforming T-junction hanging nodes are rejected in 2D and 3D."""
+    gmsh = pytest.importorskip("gmsh")
+    from wavesimfem.errors import MeshError
+    from wavesimfem.meshing import load_msh
+
+    # 2D T-junction: 1 coarse quad meeting 2 refined quads along x=0.01 with hanging node (0.01,0.005)
+    p_nc2 = tmp_path / "nc_2d.msh"
+    pts2 = [
+        (0.0, 0.0),
+        (0.01, 0.0),
+        (0.01, 0.01),
+        (0.0, 0.01),
+        (0.02, 0.0),
+        (0.02, 0.005),
+        (0.01, 0.005),
+        (0.02, 0.01),
+    ]
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("nc2")
+        s1 = gmsh.model.addDiscreteEntity(2)
+        s2 = gmsh.model.addDiscreteEntity(2)
+        gmsh.model.mesh.addNodes(2, s1, [1, 2, 3, 4], [v for x, y in pts2[:4] for v in (x, y, 0.0)])
+        gmsh.model.mesh.addNodes(2, s2, [5, 6, 7, 8], [v for x, y in pts2[4:] for v in (x, y, 0.0)])
+        gmsh.model.mesh.addElementsByType(s1, 3, [1], [1, 2, 3, 4])
+        gmsh.model.mesh.addElementsByType(s2, 3, [2, 3], [2, 5, 6, 7, 7, 6, 8, 3])
+        gmsh.model.addPhysicalGroup(2, [s1, s2], tag=1, name="plate")
+        gmsh.write(str(p_nc2))
+    finally:
+        gmsh.finalize()
+    with pytest.raises(MeshError, match="Nonconforming"):
+        load_msh(p_nc2)
+
+    # 3D T-junction: 1 coarse hex8 meeting 2 refined hex8s along x=0.01
+    p_nc3 = tmp_path / "nc_3d.msh"
+    pts3 = [
+        (0.0, 0.0, 0.0),
+        (0.01, 0.0, 0.0),
+        (0.01, 0.01, 0.0),
+        (0.0, 0.01, 0.0),
+        (0.0, 0.0, 0.01),
+        (0.01, 0.0, 0.01),
+        (0.01, 0.01, 0.01),
+        (0.0, 0.01, 0.01),
+        (0.02, 0.0, 0.0),
+        (0.02, 0.005, 0.0),
+        (0.01, 0.005, 0.0),
+        (0.02, 0.0, 0.01),
+        (0.02, 0.005, 0.01),
+        (0.01, 0.005, 0.01),
+        (0.02, 0.01, 0.0),
+        (0.02, 0.01, 0.01),
+    ]
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("nc3")
+        v1 = gmsh.model.addDiscreteEntity(3)
+        v2 = gmsh.model.addDiscreteEntity(3)
+        gmsh.model.mesh.addNodes(3, v1, list(range(1, 9)), [v for pt in pts3[:8] for v in pt])
+        gmsh.model.mesh.addNodes(3, v2, list(range(9, 17)), [v for pt in pts3[8:] for v in pt])
+        gmsh.model.mesh.addElementsByType(v1, 5, [1], [1, 2, 3, 4, 5, 6, 7, 8])
+        gmsh.model.mesh.addElementsByType(
+            v2,
+            5,
+            [2, 3],
+            [2, 9, 10, 11, 6, 12, 13, 14, 11, 10, 15, 3, 14, 13, 16, 7],
+        )
+        gmsh.model.addPhysicalGroup(3, [v1, v2], tag=1, name="plate")
+        gmsh.write(str(p_nc3))
+    finally:
+        gmsh.finalize()
+    with pytest.raises(MeshError, match="Nonconforming"):
+        load_msh(p_nc3, dim=3)
+
+
+def test_cad_units_accepts_schema_units_and_rejects_empty():
+    """[MESH-F004] geometry_spec accepts ('M','MM','CM','UM','IN') and rejects ''."""
+    for unit in ("M", "MM", "CM", "UM", "IN"):
+        cfg = _plate_config()
+        cfg["mesh"]["cad_units"] = unit
+        resolved = parse_and_resolve_config(custom_cfg=cfg)
+        summary = structure_from_config(resolved)
+        spec = parse_irregular_spec(resolved, summary["all_regions"])
+        assert spec.cad_units == unit
+
+    bad = _plate_config()
+    bad["mesh"]["cad_units"] = ""
+    with pytest.raises(ValueError, match="cad_units"):
+        parse_and_resolve_config(custom_cfg=bad)
+
+
+def test_physical_tag_validates_numeric_tags_and_preserves_cross_dim_names(tmp_path):
+    """[MESH-F005] Numeric physical_tag verifies existence/dim; same-name cross-dim groups preserved."""
+    gmsh = pytest.importorskip("gmsh")
+    from wavesimfem.errors import MeshError
+    from wavesimfem.meshing import load_msh
+
+    p_msh = tmp_path / "cross_dim.msh"
+    gmsh.initialize()
+    try:
+        gmsh.option.setNumber("General.Terminal", 0)
+        gmsh.model.add("cdim")
+        s = gmsh.model.addDiscreteEntity(2)
+        c = gmsh.model.addDiscreteEntity(1)
+        pts = [0.0, 0.0, 0.0, 0.01, 0.0, 0.0, 0.01, 0.01, 0.0, 0.0, 0.01, 0.0]
+        gmsh.model.mesh.addNodes(2, s, [1, 2, 3, 4], pts)
+        gmsh.model.mesh.addElementsByType(s, 3, [1], [1, 2, 3, 4])
+        gmsh.model.mesh.addElementsByType(c, 1, [2], [4, 3])
+        gmsh.model.addPhysicalGroup(2, [s], tag=10, name="shared")
+        gmsh.model.addPhysicalGroup(1, [c], tag=20, name="shared")
+        gmsh.write(str(p_msh))
+    finally:
+        gmsh.finalize()
+
+    mesh = load_msh(p_msh)
+    assert mesh.physical_tag("shared", dim=2) == 10
+    assert mesh.physical_tag("shared", dim=1) == 20
+    assert mesh.physical_groups["shared"] == (2, 10)
+    assert mesh.physical_tag("10", dim=2) == 10
+    assert mesh.physical_tag("20", dim=1) == 20
+    with pytest.raises(MeshError, match="dimension"):
+        mesh.physical_tag("10", dim=1)
+    with pytest.raises(MeshError, match="Unknown Physical Group"):
+        mesh.physical_tag("999", dim=1)

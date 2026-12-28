@@ -140,7 +140,17 @@ def test_vtk_writer_round_trip_bit_exact_multislab(tmp_path, dtype):
     np.testing.assert_array_equal(vel[:, 1], v2.ravel())
 
 
-def test_vtk_cross_engine_parity_matrix_free_cpu_csr_and_cuda(tmp_path):
+def _load_final_vtr_frames(out_dir: Path) -> tuple[np.ndarray, np.ndarray]:
+    vtr_s = sorted((out_dir / "vtk_snapshots").glob("solid_*.vtr"))
+    vtr_p = sorted((out_dir / "vtk_snapshots").glob("fluid_*.vtr"))
+    assert len(vtr_s) >= 2 and len(vtr_p) >= 2
+    return (
+        read_vtr_file(vtr_s[-1])["point_data"]["displacement"],
+        read_vtr_file(vtr_p[-1])["point_data"]["pressure"],
+    )
+
+
+def test_vtk_cross_engine_parity_matrix_free_cpu_and_csr(tmp_path):
     cfg_csr = _trilayer_cfg(tmp_path / "csr", degree=2)
     cfg_csr["solver"]["engine"] = "csr"
     run_simulation(cfg=cfg_csr)
@@ -149,39 +159,77 @@ def test_vtk_cross_engine_parity_matrix_free_cpu_csr_and_cuda(tmp_path):
     cfg_mf["solver"]["engine"] = "matrix_free"
     run_simulation(cfg=cfg_mf)
 
-    def _load_final_frames(out_dir: Path) -> tuple[np.ndarray, np.ndarray]:
-        vtr_s = sorted((out_dir / "vtk_snapshots").glob("solid_*.vtr"))
-        vtr_p = sorted((out_dir / "vtk_snapshots").glob("fluid_*.vtr"))
-        assert len(vtr_s) >= 2 and len(vtr_p) >= 2
-        return (
-            read_vtr_file(vtr_s[-1])["point_data"]["displacement"],
-            read_vtr_file(vtr_p[-1])["point_data"]["pressure"],
-        )
-
-    u_csr, p_csr = _load_final_frames(tmp_path / "csr")
-    u_cpu, p_cpu = _load_final_frames(tmp_path / "mf_cpu")
+    u_csr, p_csr = _load_final_vtr_frames(tmp_path / "csr")
+    u_cpu, p_cpu = _load_final_vtr_frames(tmp_path / "mf_cpu")
     assert np.max(np.abs(u_csr)) > 0.0 and np.max(np.abs(p_csr)) > 0.0
     np.testing.assert_allclose(u_cpu, u_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(u_csr)))
     np.testing.assert_allclose(p_cpu, p_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(p_csr)))
 
-    if is_cupy_available():
-        for integ in ("rk4", "central_diff"):
-            out_gpu = tmp_path / f"mf_cuda_{integ}"
-            cfg_gpu = _trilayer_cfg(out_gpu, degree=2)
-            cfg_gpu["solver"].update(
-                device="cuda", engine="matrix_free", integrator=integ, cuda_graphs=True
-            )
-            run_simulation(cfg=cfg_gpu)
-            u_gpu, p_gpu = _load_final_frames(out_gpu)
-            assert np.isfinite(u_gpu).all() and np.max(np.abs(u_gpu)) > 0.0
-            assert np.isfinite(p_gpu).all() and np.max(np.abs(p_gpu)) > 0.0
-            if integ == "rk4":
-                np.testing.assert_allclose(
-                    u_gpu, u_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(u_csr))
-                )
-                np.testing.assert_allclose(
-                    p_gpu, p_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(p_csr))
-                )
+
+@pytest.mark.gpu
+def test_vtk_cross_engine_parity_cuda(tmp_path):
+    if not is_cupy_available():
+        pytest.skip("CUDA device not available")
+    cfg_csr = _trilayer_cfg(tmp_path / "csr", degree=2)
+    cfg_csr["solver"]["engine"] = "csr"
+    run_simulation(cfg=cfg_csr)
+    u_csr, p_csr = _load_final_vtr_frames(tmp_path / "csr")
+
+    for integ in ("rk4", "central_diff"):
+        out_gpu = tmp_path / f"mf_cuda_{integ}"
+        cfg_gpu = _trilayer_cfg(out_gpu, degree=2)
+        cfg_gpu["solver"].update(
+            device="cuda", engine="matrix_free", integrator=integ, cuda_graphs=True
+        )
+        run_simulation(cfg=cfg_gpu)
+        u_gpu, p_gpu = _load_final_vtr_frames(out_gpu)
+        assert np.isfinite(u_gpu).all() and np.max(np.abs(u_gpu)) > 0.0
+        assert np.isfinite(p_gpu).all() and np.max(np.abs(p_gpu)) > 0.0
+        if integ == "rk4":
+            np.testing.assert_allclose(u_gpu, u_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(u_csr)))
+            np.testing.assert_allclose(p_gpu, p_csr, rtol=1e-6, atol=1e-6 * np.max(np.abs(p_csr)))
+
+
+def test_vtk_pvd_preserves_previous_file_on_write_error(tmp_path, monkeypatch):
+    import wavesimfem.storage as storage_mod
+    from wavesimfem.vtk_export import _write_pvd_file
+
+    pvd = tmp_path / "solid_wavefield.pvd"
+    _write_pvd_file(pvd, [(0.0, 0, "vtk_snapshots/solid_step0000000_slab0.vtr")])
+    orig_bytes = pvd.read_bytes()
+
+    def _fail_replace(_src, _dst):
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(storage_mod.os, "replace", _fail_replace)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _write_pvd_file(pvd, [(1.0e-6, 0, "vtk_snapshots/solid_step0000001_slab0.vtr")])
+    assert pvd.read_bytes() == orig_bytes
+    assert not list(tmp_path.glob(".*.tmp"))
+
+
+def test_vtk_writer_rejects_non_finite_and_preserves_prior_pvd(tmp_path):
+    from wavesimfem.errors import NonFiniteStateError
+
+    cfg = parse_and_resolve_config(custom_cfg=_trilayer_cfg(tmp_path, degree=1))
+    model = build_matrix_free_model(cfg)
+    u_ok = np.zeros((model.Ny_s, model.Nx), dtype=np.float64)
+    p_ok = np.zeros((model.Ny_f, model.Nx), dtype=np.float64)
+    with StructuredVTKWriter(tmp_path, model) as writer:
+        writer.write_step(0, 0.0, u1=u_ok, u2=u_ok, p=p_ok)
+    prior_pvd = (tmp_path / "solid_wavefield.pvd").read_text(encoding="utf-8")
+
+    u_bad = u_ok.copy()
+    u_bad[0, 0] = np.nan
+    with (
+        pytest.raises(NonFiniteStateError, match="Non-finite VTK field"),
+        StructuredVTKWriter(tmp_path, model) as writer,
+    ):
+        writer.write_step(0, 0.0, u1=u_ok, u2=u_ok, p=p_ok)
+        writer.write_step(2, 1.0e-7, u1=u_bad, u2=u_ok, p=p_ok)
+
+    assert (tmp_path / "solid_wavefield.pvd").read_text(encoding="utf-8") == prior_pvd
+    assert not (tmp_path / "vtk_snapshots" / "solid_step0000002_slab0.vtr").exists()
 
 
 def test_write_vtx_alias_triggers_vtk_output_with_warning(tmp_path):

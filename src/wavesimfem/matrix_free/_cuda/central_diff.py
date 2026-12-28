@@ -569,7 +569,10 @@ def run_central_diff(
             self.used_cuda_graphs = False
             per_field_k = 5 if self._is_gll else 1
             kernels_per_step = per_field_k * ((1 if m.Ny_s > 0 else 0) + (1 if m.Ny_f > 0 else 0))
-            unit_nodes = graph_unit_samples * stride * max(1, kernels_per_step)
+            unit_nodes = (
+                graph_unit_samples * (stride * max(1, kernels_per_step) + (3 if do_energy else 1))
+                + 2
+            )
             if (
                 self.cuda_graphs_requested
                 and (total_rec_samples - 1) >= graph_unit_samples
@@ -707,8 +710,8 @@ def run_central_diff(
                             f"  [{100.0 * steps_exec / n_steps:5.1f}%]  "
                             f"step {steps_exec}/{n_steps}  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                         )
-                        while next_report <= steps_exec:
-                            next_report += rep
+                    while next_report <= steps_exec:
+                        next_report += rep
             else:
                 _launch_bump(1, 0, 0)
 
@@ -786,8 +789,8 @@ def run_central_diff(
                             f"  [{100.0 * step_now / n_steps:5.1f}%]  "
                             f"step {step_now}/{n_steps}  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                         )
-                        while next_report <= step_now:
-                            next_report += rep
+                    while next_report <= step_now:
+                        next_report += rep
 
             steps_exec = max(steps_exec, total_rec_samples * stride)
             tail_steps = n_steps - steps_exec

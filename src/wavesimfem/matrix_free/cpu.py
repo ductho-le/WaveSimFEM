@@ -294,6 +294,11 @@ class MatrixFreeCPUExecutor:
     ) -> None:
         if vtk_writer is None:
             return
+        for arr in (u1, u2, v1, v2, p):
+            if arr is not None and not np.isfinite(arr).all():
+                raise NonFiniteStateError(
+                    f"Non-finite state before VTK snapshot at step {step_now}"
+                )
         u1_p = (u1 * self._inv_s) if u1 is not None else None
         u2_p = (u2 * self._inv_s) if u2 is not None else None
         v1_p = (v1 * self._inv_s) if v1 is not None else None
@@ -545,20 +550,21 @@ class MatrixFreeCPUExecutor:
                 if record_energy and m.Ny_f > 0:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
 
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, v1, v2, p)
-
-            if step % rep == 0 or step == n_steps:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_steps)
+            if step % rep == 0 or step == n_steps or need_vtk:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
                         raise NonFiniteStateError(f"Non-finite state at step {step}/{n_steps}")
-                if log_func is not None and step % rep == 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    eta = elapsed / step * (n_steps - step)
-                    log_func(
-                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
-                        f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
-                    )
+            if need_vtk:
+                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, v1, v2, p)
+
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                eta = elapsed / step * (n_steps - step)
+                log_func(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                    f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                )
 
         loop_seconds = pytime.perf_counter() - t_loop
         self._last_U1 = u1
@@ -914,22 +920,23 @@ class MatrixFreeCPUExecutor:
                 if record_energy:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
 
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_coarse):
-                self._emit_vtk_snapshot(vtk_writer, step, dt_c, gk_step, u1, u2, v1, v2, p)
-
-            if step % rep == 0 or step == n_coarse:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_coarse)
+            if step % rep == 0 or step == n_coarse or need_vtk:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if not np.isfinite(arr).all():
                         raise NonFiniteStateError(
                             f"Non-finite slab LTS state at step {step}/{n_coarse}"
                         )
-                if log_func is not None and step % rep == 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    eta = elapsed / step * (n_coarse - step)
-                    log_func(
-                        f"  [{100.0 * step / n_coarse:5.1f}%]  step {step}/{n_coarse} "
-                        f"(LTS p={p_ratio})  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
-                    )
+            if need_vtk:
+                self._emit_vtk_snapshot(vtk_writer, step, dt_c, gk_step, u1, u2, v1, v2, p)
+
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                eta = elapsed / step * (n_coarse - step)
+                log_func(
+                    f"  [{100.0 * step / n_coarse:5.1f}%]  step {step}/{n_coarse} "
+                    f"(LTS p={p_ratio})  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                )
 
         loop_seconds = pytime.perf_counter() - t_loop
         self._last_U1 = u1
@@ -1062,21 +1069,22 @@ class MatrixFreeCPUExecutor:
                 if do_energy:
                     fluid_energy[row] = self.fluid_energy(p, p_int, gk_step, Ik)
 
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                sv1, sv2 = _sync_cd_vel(step)
-                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, sv1, sv2, p)
-
-            if step % rep == 0 or step == n_steps:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_steps)
+            if step % rep == 0 or step == n_steps or need_vtk:
                 for arr in (u1, u2, v1, v2, p, w, p_int):
                     if arr is not None and not np.isfinite(arr).all():
                         raise NonFiniteStateError(f"Non-finite state at step {step}/{n_steps}")
-                if log_func is not None and step % rep == 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    eta = elapsed / step * (n_steps - step)
-                    log_func(
-                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
-                        f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
-                    )
+            if need_vtk:
+                sv1, sv2 = _sync_cd_vel(step)
+                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, sv1, sv2, p)
+
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                eta = elapsed / step * (n_steps - step)
+                log_func(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                    f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                )
 
         loop_seconds = pytime.perf_counter() - t_loop
         self._last_U1 = u1
@@ -1399,22 +1407,23 @@ class MatrixFreeCPUExecutor:
                 if record_energy and m.Ny_f > 0:
                     fluid_energy[row] = self.fluid_energy(p, z, gk_step, Ik)
 
-            if vtk_writer is not None and (step % save_every_use == 0 or step == n_steps):
-                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, v1, v2, p)
-
-            if step % rep == 0 or step == n_steps:
+            need_vtk = vtk_writer is not None and (step % save_every_use == 0 or step == n_steps)
+            if step % rep == 0 or step == n_steps or need_vtk:
                 for arr in (u1, u2, v1, v2, z, p):
                     if arr is not None and not np.isfinite(arr).all():
                         raise NonFiniteStateError(
                             f"Non-finite RKL2-split state at step {step}/{n_steps}"
                         )
-                if log_func is not None and step % rep == 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    eta = elapsed / step * (n_steps - step)
-                    log_func(
-                        f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps} "
-                        f"(RKL2 s=({s_s},{s_p}))  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
-                    )
+            if need_vtk:
+                self._emit_vtk_snapshot(vtk_writer, step, dt, gk_step, u1, u2, v1, v2, p)
+
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                eta = elapsed / step * (n_steps - step)
+                log_func(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps} "
+                    f"(RKL2 s=({s_s},{s_p}))  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+                )
 
         loop_seconds = pytime.perf_counter() - t_loop
         self._last_U1 = u1

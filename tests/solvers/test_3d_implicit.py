@@ -478,20 +478,29 @@ def test_v15_pure_solid_3d_pcg_cpu_and_gpu_parity() -> None:
             res_dir.histories[k], res_cpu.histories[k], rtol=1e-10, label=f"solid3d_cpu_{k}"
         )
 
-    if HAS_CUDA:
-        gpu_dev = select_device("cuda:0", log_func=None)
-        cfg_gpu = _solid_3d_cfg(implicit_solver="pcg", device="cuda:0")
-        res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
-        assert res_gpu.runtime["engine"] == "cupy"
-        assert res_gpu.runtime["device"].startswith("cuda")
-        assert res_gpu.runtime["mean_krylov_iters"] < 50
-        for k in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
-            assert_parity(
-                res_dir.histories[k],
-                res_gpu.histories[k],
-                rtol=1e-10,
-                label=f"solid3d_gpu_{k}",
-            )
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_v15_pure_solid_3d_pcg_gpu_parity() -> None:
+    """3D Q2 anisotropic solid with roller_x/roller_z: splu == GPU PCG < 1e-10."""
+    cfg_ref = _solid_3d_cfg(implicit_solver="direct", device="cpu")
+    model = build_problem(cfg_ref)
+    ops = assemble_sparse_operators(model)
+    res_dir = solve_implicit(model, ops, device=CPU_DEVICE, quiet=True)
+
+    gpu_dev = select_device("cuda:0", log_func=None)
+    cfg_gpu = _solid_3d_cfg(implicit_solver="pcg", device="cuda:0")
+    res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
+    assert res_gpu.runtime["engine"] == "cupy"
+    assert res_gpu.runtime["device"].startswith("cuda")
+    assert res_gpu.runtime["mean_krylov_iters"] < 50
+    for k in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+        assert_parity(
+            res_dir.histories[k],
+            res_gpu.histories[k],
+            rtol=1e-10,
+            label=f"solid3d_gpu_{k}",
+        )
 
 
 @pytest.mark.parametrize("observable", ["pressure", "particle_velocity"])
@@ -516,15 +525,30 @@ def test_v15_pure_fluid_3d_pcg_cpu_and_gpu_parity(observable: str) -> None:
             res_dir.histories[k], res_cpu.histories[k], rtol=1e-10, label=f"fluid3d_cpu_{k}"
         )
 
-    if HAS_CUDA:
-        gpu_dev = select_device("cuda:0", log_func=None)
-        cfg_gpu = _fluid_3d_cfg(observable=observable, implicit_solver="pcg", device="cuda:0")
-        res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
-        assert res_gpu.runtime["engine"] == "cupy"
-        for k in keys:
-            assert_parity(
-                res_dir.histories[k], res_gpu.histories[k], rtol=1e-10, label=f"fluid3d_gpu_{k}"
-            )
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("observable", ["pressure", "particle_velocity"])
+def test_v15_pure_fluid_3d_pcg_gpu_parity(observable: str) -> None:
+    """3D Q2 fluid with radiation: splu == GPU PCG < 1e-10 on p and 3-comp v."""
+    cfg_dir = _fluid_3d_cfg(observable=observable, implicit_solver="direct", device="cpu")
+    model = build_problem(cfg_dir)
+    ops = assemble_sparse_operators(model)
+    res_dir = solve_implicit(model, ops, device=CPU_DEVICE, quiet=True)
+
+    keys = (
+        ("sensor_data_pressure",)
+        if observable == "pressure"
+        else ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz")
+    )
+    gpu_dev = select_device("cuda:0", log_func=None)
+    cfg_gpu = _fluid_3d_cfg(observable=observable, implicit_solver="pcg", device="cuda:0")
+    res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
+    assert res_gpu.runtime["engine"] == "cupy"
+    for k in keys:
+        assert_parity(
+            res_dir.histories[k], res_gpu.histories[k], rtol=1e-10, label=f"fluid3d_gpu_{k}"
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -566,20 +590,42 @@ def test_v15_coupled_3d_structured_minres_cpu_and_gpu(
             label=f"coupled3d_cpu_ri{rho_inf}_{k}",
         )
 
-    if HAS_CUDA:
-        gpu_dev = select_device("cuda:0", log_func=None)
-        cfg_gpu = _coupled_3d_cfg(
-            observable=observable, implicit_solver="minres", device="cuda:0", rho_inf=rho_inf
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("rho_inf", [None, 0.8])
+@pytest.mark.parametrize("observable", ["displacement", "pressure", "particle_velocity"])
+def test_v15_coupled_3d_structured_minres_gpu(rho_inf: float | None, observable: str) -> None:
+    """Coupled 3D aluminum+water Q2: splu == GPU MINRES + BJ/Schur < 1e-10."""
+    cfg_dir = _coupled_3d_cfg(
+        observable=observable, implicit_solver="direct", device="cpu", rho_inf=rho_inf
+    )
+    model = build_problem(cfg_dir)
+    ops = assemble_sparse_operators(model)
+    res_dir = solve_implicit(model, ops, device=CPU_DEVICE, quiet=True)
+
+    keys = (
+        ("sensor_data_x", "sensor_data_y", "sensor_data_z")
+        if observable == "displacement"
+        else (
+            ("sensor_data_pressure",)
+            if observable == "pressure"
+            else ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz")
         )
-        res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
-        assert res_gpu.runtime["engine"] == "cupy"
-        for k in keys:
-            assert_parity(
-                res_dir.histories[k],
-                res_gpu.histories[k],
-                rtol=1e-10,
-                label=f"coupled3d_gpu_ri{rho_inf}_{k}",
-            )
+    )
+    gpu_dev = select_device("cuda:0", log_func=None)
+    cfg_gpu = _coupled_3d_cfg(
+        observable=observable, implicit_solver="minres", device="cuda:0", rho_inf=rho_inf
+    )
+    res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
+    assert res_gpu.runtime["engine"] == "cupy"
+    for k in keys:
+        assert_parity(
+            res_dir.histories[k],
+            res_gpu.histories[k],
+            rtol=1e-10,
+            label=f"coupled3d_gpu_ri{rho_inf}_{k}",
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -607,23 +653,6 @@ def test_v15_v17_unstructured_sphere_3d_implicit_parity_and_energy(elem_type: st
         label=f"sphere_{elem_type}_cpu",
     )
 
-    if HAS_CUDA:
-        gpu_dev = select_device("cuda:0", log_func=None)
-        cfg_gpu = _sphere_3d_implicit_cfg(
-            elem_type=elem_type,
-            implicit_solver="minres",
-            implicit_precond="block_jacobi",
-            device="cuda:0",
-        )
-        res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
-        assert res_gpu.runtime["engine"] == "cupy"
-        assert_parity(
-            res_dir.histories["sensor_data_pressure"],
-            res_gpu.histories["sensor_data_pressure"],
-            rtol=1e-10,
-            label=f"sphere_{elem_type}_gpu",
-        )
-
     # V1.7: Lossless coupled Newmark energy conservation < 1e-12
     # Start from rest (v=0, pdot=0, z=0) so the first-integral constant M_p pdot + K_p z - C^T v == 0.
     rng = np.random.default_rng(123)
@@ -646,6 +675,33 @@ def test_v15_v17_unstructured_sphere_3d_implicit_parity_and_energy(elem_type: st
         e_now = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
         max_drift = max(max_drift, abs(e_now - e0) / e0)
     assert max_drift < 1e-12, f"{elem_type} lossless Newmark energy drift {max_drift:.3e} >= 1e-12"
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA or not HAS_GMSH, reason="CUDA GPU and gmsh required")
+@pytest.mark.parametrize("elem_type", ["tet", "hex"])
+def test_v15_v17_unstructured_sphere_3d_implicit_gpu_parity(elem_type: str) -> None:
+    """Curved 3D sphere_in_fluid (Tet10 & Hex27): direct == GPU MINRES < 1e-10."""
+    cfg_dir = _sphere_3d_implicit_cfg(elem_type=elem_type, implicit_solver="direct")
+    model = build_problem(cfg_dir)
+    ops = assemble_unstructured_operators_3d(model)
+    res_dir = solve_implicit(model, ops, device=CPU_DEVICE, quiet=True)
+
+    gpu_dev = select_device("cuda:0", log_func=None)
+    cfg_gpu = _sphere_3d_implicit_cfg(
+        elem_type=elem_type,
+        implicit_solver="minres",
+        implicit_precond="block_jacobi",
+        device="cuda:0",
+    )
+    res_gpu = solve_implicit(build_problem(cfg_gpu), ops, device=gpu_dev, quiet=True)
+    assert res_gpu.runtime["engine"] == "cupy"
+    assert_parity(
+        res_dir.histories["sensor_data_pressure"],
+        res_gpu.histories["sensor_data_pressure"],
+        rtol=1e-10,
+        label=f"sphere_{elem_type}_gpu",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -790,26 +846,58 @@ def test_v17_lossless_layered_3d_coupled_newmark_energy_conservation() -> None:
     u0 = rng.standard_normal(ops.n_solid_dofs) * 1e-8
     p0 = rng.standard_normal(ops.n_fluid_dofs) * 1e-2
 
-    for dev in [CPU_DEVICE, select_device("cuda:0", log_func=None)] if HAS_CUDA else [CPU_DEVICE]:
-        stepper = ImplicitNewmarkStepper(
-            ops,
-            dt=8.0e-8,
-            use_model_forcing=False,
-            initial={"u": u0, "p": p0},
-            implicit_solver="minres",
-            implicit_tol=1e-13,
-            device=dev,
-        )
-        e0 = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
-        assert e0 > 0.0
-        max_drift = 0.0
-        for step_i in range(30):
-            stepper.step(step_i * 8.0e-8)
-            e_now = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
-            max_drift = max(max_drift, abs(e_now - e0) / e0)
-        assert max_drift < 1e-12, (
-            f"Layered 3D Newmark ({dev.device}) energy drift {max_drift:.3e} >= 1e-12"
-        )
+    stepper = ImplicitNewmarkStepper(
+        ops,
+        dt=8.0e-8,
+        use_model_forcing=False,
+        initial={"u": u0, "p": p0},
+        implicit_solver="minres",
+        implicit_tol=1e-13,
+        device=CPU_DEVICE,
+    )
+    e0 = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
+    assert e0 > 0.0
+    max_drift = 0.0
+    for step_i in range(30):
+        stepper.step(step_i * 8.0e-8)
+        e_now = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
+        max_drift = max(max_drift, abs(e_now - e0) / e0)
+    assert max_drift < 1e-12, (
+        f"Layered 3D Newmark ({CPU_DEVICE.device}) energy drift {max_drift:.3e} >= 1e-12"
+    )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_v17_lossless_layered_3d_coupled_newmark_energy_conservation_gpu() -> None:
+    """Lossless coupled 3D layered Q2 Newmark on CUDA GPU conserves discrete energy to < 1e-12."""
+    cfg = _coupled_3d_cfg(lossless=True, implicit_solver="minres", device="cpu")
+    model = build_problem(cfg)
+    ops = assemble_sparse_operators(model)
+
+    rng = np.random.default_rng(99)
+    u0 = rng.standard_normal(ops.n_solid_dofs) * 1e-8
+    p0 = rng.standard_normal(ops.n_fluid_dofs) * 1e-2
+    gpu_dev = select_device("cuda:0", log_func=None)
+    stepper = ImplicitNewmarkStepper(
+        ops,
+        dt=8.0e-8,
+        use_model_forcing=False,
+        initial={"u": u0, "p": p0},
+        implicit_solver="minres",
+        implicit_tol=1e-13,
+        device=gpu_dev,
+    )
+    e0 = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
+    assert e0 > 0.0
+    max_drift = 0.0
+    for step_i in range(30):
+        stepper.step(step_i * 8.0e-8)
+        e_now = sum(stepper.solid_energy()) + sum(stepper.fluid_energy())
+        max_drift = max(max_drift, abs(e_now - e0) / e0)
+    assert max_drift < 1e-12, (
+        f"Layered 3D Newmark ({gpu_dev.device}) energy drift {max_drift:.3e} >= 1e-12"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -883,11 +971,11 @@ def test_v15_amg_precond_raises_clean_import_error_without_pyamg() -> None:
 # Gate V1.5: 3D Implicit VTK Export (.vtr and .vtu) & run_simulation Integration
 # ---------------------------------------------------------------------------
 def test_v15_3d_implicit_vtk_export_and_run_simulation(tmp_path: Path) -> None:
-    """End-to-end 3D implicit run_simulation with .vtr (volume) and .vtu (Tet10) round-trip."""
+    """End-to-end 3D implicit run_simulation on CPU with .vtr (volume) and .vtu (Tet10) round-trip."""
     out_struct = tmp_path / "implicit_struct_3d"
     cfg_s = _solid_3d_cfg(
         implicit_solver="pcg",
-        device="auto",
+        device="cpu",
         duration=6.0e-7,
         dt=2.0e-7,
         write_vtk=True,
@@ -907,7 +995,7 @@ def test_v15_3d_implicit_vtk_export_and_run_simulation(tmp_path: Path) -> None:
         cfg_u = _sphere_3d_implicit_cfg(
             elem_type="tet",
             implicit_solver="minres",
-            device="auto",
+            device="cpu",
             duration=4.0e-7,
             dt=2.0e-7,
             write_vtk=True,
@@ -920,6 +1008,28 @@ def test_v15_3d_implicit_vtk_export_and_run_simulation(tmp_path: Path) -> None:
         assert len(vtu_files) >= 2
         vtu_data = read_vtu_file(vtu_files[-1])
         assert vtu_data["points"].shape[1] == 3
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_v15_3d_implicit_vtk_export_and_run_simulation_gpu(tmp_path: Path) -> None:
+    """End-to-end 3D implicit run_simulation on CUDA GPU with .vtr volume round-trip."""
+    out_struct = tmp_path / "imp_gpu_3d"
+    cfg_s = _solid_3d_cfg(
+        implicit_solver="pcg",
+        device="cuda:0",
+        duration=6.0e-7,
+        dt=2.0e-7,
+        write_vtk=True,
+        output_dir=str(out_struct),
+    )
+    archive_s, _ = run_simulation(cfg=cfg_s)
+    with np.load(archive_s) as d_s:
+        assert "sensor_data_z" in d_s and np.isfinite(d_s["sensor_data_z"]).all()
+    vtr_files = sorted(out_struct.rglob("*.vtr"))
+    assert len(vtr_files) >= 2
+    vtr_data = read_vtr_file(vtr_files[-1])
+    assert vtr_data["point_data"]["displacement"].shape[-1] == 3
 
 
 # ---------------------------------------------------------------------------
@@ -1424,3 +1534,114 @@ def test_block_jacobi_inv_peak_ram_within_1_2x_matrix_size() -> None:
 
     assert peak_sub <= 1.2 * as_sub_bytes
     assert M_inv_sub.shape == As_sub.shape
+
+
+def test_gpu_escalation_records_device_fallback_cpu_unit() -> None:
+    """IMP-F002: escalating from a GPU active_device to CPU spilu GMRES appends to fallbacks."""
+    n = 18
+    A = sp.diags(
+        [np.full(n - 1, -0.2), np.full(n, 4.0), np.full(n - 1, -0.2)],
+        [-1, 0, 1],
+        format="csr",
+    )
+    solver = AdaptiveImplicitLinearSolver(
+        As=A,
+        Ap=None,
+        C_eq=None,
+        dim=3,
+        solver_mode="pcg",
+        precond_mode="auto",
+        tol=1e-12,
+        device=CPU_DEVICE,
+    )
+    # Control: CPU->CPU escalation does not log a GPU->CPU device-migration fallback
+    b = np.ones(n, dtype=np.float64)
+    solver._escalate_and_resolve(b)
+    assert solver.fallbacks == []
+
+    # Simulated GPU->CPU escalation records the device migration in fallbacks
+    solver_gpu = AdaptiveImplicitLinearSolver(
+        As=A,
+        Ap=None,
+        C_eq=None,
+        dim=3,
+        solver_mode="pcg",
+        precond_mode="auto",
+        tol=1e-12,
+        device=CPU_DEVICE,
+    )
+    solver_gpu._mode = "gpu_pcg"
+    solver_gpu.device_label = "cuda:0"
+    assert solver_gpu.active_device == "cuda:0"
+    sol = solver_gpu._escalate_and_resolve(b)
+    assert np.isfinite(sol).all()
+    assert solver_gpu.active_device == "cpu"
+    assert any("cuda:0" in msg and "Escalated" in msg for msg in solver_gpu.fallbacks)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_gpu_escalation_records_device_fallback() -> None:
+    """IMP-F002 (live GPU): coarse-dt GPU->CPU escalation records fallback in runtime['fallbacks']."""
+    gpu_dev = select_device("cuda:0", log_func=None)
+    cfg = _coupled_3d_cfg(
+        observable="pressure",
+        implicit_solver="minres",
+        implicit_precond="auto",
+        device="cuda:0",
+        Lx=0.030,
+        Lz=0.030,
+        h_s=0.001,
+        h_f=0.003,
+        nx=4,
+        ny_s=2,
+        ny_f=3,
+        nz=4,
+        dt=5.0e-7,
+        duration=4.0e-6,
+    )
+    res = solve_implicit(build_problem(cfg), device=gpu_dev, quiet=True)
+    assert res.runtime["escalated"] is True
+    assert res.runtime["device"] == "cpu"
+    assert any("cuda:0" in msg for msg in res.runtime["fallbacks"])
+
+
+def test_implicit_nonfinite_state_aborts_before_vtk_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FAULT-F002: non-finite implicit state raises NonFiniteStateError before vtk_writer.write_step."""
+    from wavesimfem.errors import NonFiniteStateError
+
+    cfg = _solid_3d_cfg(
+        degree=1,
+        nx=2,
+        ny=1,
+        nz=2,
+        implicit_solver="direct",
+        device="cpu",
+        dt=1.0e-7,
+        duration=3.0e-7,
+    )
+    model = build_problem(cfg)
+    ops = assemble_sparse_operators(model)
+
+    written_steps: list[int] = []
+
+    class _SpyVTK:
+        def write_step(self, step_idx: int, t_now: float, **kw: Any) -> None:
+            for arr in kw.values():
+                if arr is not None:
+                    assert np.isfinite(arr).all(), f"NaN reached VTK writer at step {step_idx}"
+            written_steps.append(step_idx)
+
+    orig_step = ImplicitNewmarkStepper.step
+
+    def _poison_step(self: ImplicitNewmarkStepper, t: float, dt: float | None = None) -> None:
+        orig_step(self, t, dt)
+        if t > 0.0:
+            self.u[0] = np.nan
+
+    monkeypatch.setattr(ImplicitNewmarkStepper, "step", _poison_step)
+    with pytest.raises(NonFiniteStateError):
+        solve_implicit(model, ops, device=CPU_DEVICE, quiet=True, vtk_writer=_SpyVTK())
+    assert 0 in written_steps and 2 not in written_steps

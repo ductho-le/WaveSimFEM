@@ -476,3 +476,221 @@ def test_coupled_spectral_radius_hypot_tightening_bounds_all_roots():
             roots = np.roots([1.0, complex(d, s), k])
             assert np.all(roots.real <= 1e-12 * max(1.0, rad))
             assert np.all(np.abs(roots) <= rad * (1.0 + 1e-12))
+
+
+def test_cached_1d_basis_and_quadrature_arrays_are_readonly():
+    """MF-F001: @lru_cache 1D basis & quadrature tables are immutable (writeable=False)."""
+    from wavesimfem.matrix_free._model_2d_ops import _ref_1d_basis
+    from wavesimfem.matrix_free.model import _quadrature_1d
+
+    for deg, quad in ((1, "exact"), (2, "exact"), (3, "gll"), (5, "gll")):
+        for arr in _ref_1d_basis(deg, quad):
+            assert arr.flags.writeable is False
+            with pytest.raises(ValueError, match="read-only"):
+                arr.ravel()[0] = -999.0
+
+    for arr in _quadrature_1d(2, 6):
+        assert arr.flags.writeable is False
+        with pytest.raises(ValueError, match="read-only"):
+            arr.ravel()[0] = -999.0
+
+
+def test_is_isotropic_vs_cubic_voigt21_and_silicon_fastpath():
+    """MF-F003: is_isotropic_voigt21 rejects cubic Silicon (Zener A!=1) while cubic fastpath stays exact."""
+    from wavesimfem.constitutive_3d import isotropic_voigt_3d, matrix_to_voigt21
+    from wavesimfem.matrix_free._cpu_3d_ops import (
+        OperatorCache3D,
+        is_cubic_voigt21,
+        is_isotropic_voigt21,
+    )
+    from wavesimfem.matrix_free._model_3d_ops import _apply_solid_phys_op_3d
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+
+    v_iso = matrix_to_voigt21(isotropic_voigt_3d(70.0e9, 0.33))
+    assert is_isotropic_voigt21(v_iso) is True
+    assert is_cubic_voigt21(v_iso) is True
+
+    # Silicon cubic crystal: c11=165.7, c12=63.9, c44=79.6 GPa -> Zener A = 1.564 != 1
+    c11, c12, c44 = 165.7e9, 63.9e9, 79.6e9
+    v_si = np.zeros(21, dtype=np.float64)
+    v_si[0] = v_si[6] = v_si[11] = c11
+    v_si[1] = v_si[2] = v_si[7] = c12
+    v_si[15] = v_si[18] = v_si[20] = c44
+    assert is_isotropic_voigt21(v_si) is False
+    assert is_cubic_voigt21(v_si) is True
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.008,
+                "absorb_length": 0.0,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "silicon",
+                    "thickness": 0.004,
+                    "material_model": "anisotropic",
+                    "rho": 2330.0,
+                    "C": v_si.tolist(),
+                },
+            },
+            "mesh": {"nx": 2, "nz": 2, "ny_per_region": [2], "degree": 2, "quadrature": "gll"},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "traction_max": 1e5,
+                "f_center": 4e5,
+                "source_x": 0.004,
+                "source_z": 0.004,
+            },
+            "sensors": {"observable": "displacement", "points": [[0.004, 0.002, 0.004]]},
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    m = build_matrix_free_model_3d(cfg)
+    cache = OperatorCache3D(m)
+    assert cache.solid_groups[0].iso is not None
+    rng = np.random.default_rng(42)
+    u = rng.standard_normal((3, m.Ny_s, m.Nz, m.Nx))
+    cache.s_u_phys[:, :, : m.Nz, : m.Nx] = u
+    cache.apply_solid(cache.s_u_phys, cache.s_r_phys, include_k=True, include_d=False)
+    r_ref = _apply_solid_phys_op_3d(m, u[0], u[1], u[2], include_k=True, include_d=False)
+    r_got = cache.s_r_phys[:, :, : m.Nz, : m.Nx]
+    rel = float(
+        np.linalg.norm(r_got - np.stack(r_ref, axis=0)) / np.linalg.norm(np.stack(r_ref, axis=0))
+    )
+    assert rel < 1e-13
+
+
+def test_3d_structured_acoustic_volume_uniform_unnormalized_and_piston_rejected():
+    """MAT-F001: 3D layered acoustic_volume uniform is unnormalized volumetric density (sum=Vol); piston rejected."""
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+
+    lx, ly, lz = 0.006, 0.004, 0.005
+    vol_expected = lx * ly * lz
+    base = {
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": lx,
+            "absorb_length": 0.0,
+            "sensing_width": lz,
+            "absorb_width": 0.0,
+        },
+        "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "water",
+                "thickness": ly,
+                "material_model": "fluid",
+                "rho": 1000.0,
+                "c_fluid": 1500.0,
+            },
+        },
+        "mesh": {"nx": 2, "nz": 2, "ny_per_region": [2], "degree": 2, "quadrature": "gll"},
+        "excitation": {
+            "source_kind": "acoustic_volume",
+            "source_region": "water",
+            "spatial_profile": "uniform",
+            "source_amplitude": 1.0,
+            "f_center": 3e5,
+            "source_x": 0.5 * lx,
+            "source_y": 0.5 * ly,
+            "source_z": 0.5 * lz,
+        },
+        "sensors": {"observable": "pressure", "points": [[0.5 * lx, 0.5 * ly, 0.5 * lz]]},
+        "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6},
+        "postprocess": {"run_postprocess": False},
+    }
+    m = build_matrix_free_model_3d(parse_and_resolve_config(custom_cfg=base))
+    assert m.load_p0 is not None
+    # Recover raw_lp from energy-scaled load_p0 = raw_lp * inv_sqrt_mp
+    sqrt_mp = (
+        (1.0 / m.inv_sqrt_wy_p)[:, None, None]
+        * (1.0 / m.inv_sqrt_wz)[None, :, None]
+        * (1.0 / m.inv_sqrt_wx)[None, None, :]
+    )
+    raw_sum = float(np.sum(m.load_p0 * sqrt_mp))
+    assert raw_sum == pytest.approx(vol_expected, rel=1e-12)
+
+    # spatial_profile='piston' rejected for acoustic_volume
+    cfg_piston = parse_and_resolve_config(custom_cfg=base)
+    cfg_piston["spatial_profile"] = "piston"
+    cfg_piston["piston_radius"] = 0.001
+    with pytest.raises(ValueError, match="piston"):
+        build_matrix_free_model_3d(cfg_piston)
+
+
+def test_cpu_2d_and_3d_nonfinite_state_aborts_before_vtk_write(tmp_path):
+    """FAULT-F002: 2D and 3D CPU executors raise NonFiniteStateError before VTK writer sees NaN."""
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.matrix_free.cpu import MatrixFreeCPUExecutor
+    from wavesimfem.matrix_free.cpu_3d import MatrixFreeCPUExecutor3D
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+
+    class _SpyVTK:
+        def __init__(self) -> None:
+            self.steps: list[int] = []
+
+        def write_step(self, step_idx: int, t_now: float, **kw) -> None:
+            for arr in kw.values():
+                if arr is not None:
+                    assert np.isfinite(arr).all(), f"NaN reached VTK writer at step {step_idx}"
+            self.steps.append(step_idx)
+
+    m2 = build_matrix_free_model(_base_plate_cfg(tmp_path))
+    spy2 = _SpyVTK()
+    with np.errstate(over="ignore", invalid="ignore"), pytest.raises(NonFiniteStateError):
+        MatrixFreeCPUExecutor(m2, "double").run(
+            1.0e100, 4, 2, integrator="rk4", vtk_writer=spy2, save_every=1, report_every=10
+        )
+    assert 0 in spy2.steps and len(spy2.steps) < 5
+
+    cfg3 = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.008,
+                "absorb_length": 0.0,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "plate",
+                    "thickness": 0.004,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                },
+            },
+            "mesh": {"nx": 2, "nz": 2, "ny_per_region": [1], "degree": 1, "quadrature": "gll"},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "traction_max": 1e5,
+                "f_center": 4e5,
+                "source_x": 0.004,
+                "source_z": 0.004,
+            },
+            "sensors": {"observable": "displacement", "points": [[0.004, 0.002, 0.004]]},
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    m3 = build_matrix_free_model_3d(cfg3)
+    spy3 = _SpyVTK()
+    with np.errstate(over="ignore", invalid="ignore"), pytest.raises(NonFiniteStateError):
+        MatrixFreeCPUExecutor3D(m3, "double").run(
+            1.0e100, 4, 2, integrator="rk4", vtk_writer=spy3, save_every=1, report_every=10
+        )
+    assert 0 in spy3.steps and len(spy3.steps) < 5

@@ -17,7 +17,7 @@ import math
 from typing import Any
 
 import numpy as np
-from scipy.special import eval_legendre, h1vp, hankel1, jv, jve, jvp, yv
+from scipy.special import eval_legendre, hankel1, hankel1e, jv, jve, yv
 
 from wavesimfem.sources import acoustic_waveform_vec as _acoustic_waveform_vec
 
@@ -49,7 +49,9 @@ def _check_modes(n_max: int) -> None:
 def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int) -> np.ndarray:
     """Exact Morse-Ingard scattering coefficients ``R_n = -J_n'(ka) / H_n^{(1)'}(ka)``.
 
-    Returns complex array of shape ``(n_max + 1, len(k_f))``.
+    Returns complex array of shape ``(n_max + 1, len(k_f))``. Negative real
+    wavenumbers use causal upper-half-plane conjugate symmetry
+    ``R_n(-|k|) = conj(R_n(|k|))``.
     """
     _positive_parameters(radius=radius)
     _check_modes(n_max)
@@ -59,30 +61,135 @@ def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int
     x = kf * float(radius)
     out = np.zeros((n_max + 1, len(kf)), dtype=np.complex128)
     nz = np.abs(x) > 1e-12
+    if not np.any(nz):
+        return out
     xz = x[nz]
+    is_real_pos = bool(np.all((np.imag(xz) == 0.0) & (np.real(xz) > 0.0)))
+    is_real_any = bool(np.all(np.imag(xz) == 0.0))
+    if not is_real_any:
+        neg_real = (np.imag(x) == 0.0) & (np.real(x) < -1e-12)
+        if np.any(neg_real):
+            out[:, neg_real] = np.conj(
+                rigid_cylinder_modal_coefficients(-kf[neg_real], radius=radius, n_max=n_max)
+            )
+            nz = nz & ~neg_real
+            if not np.any(nz):
+                return out
+            xz = x[nz]
+    neg_mask = (np.real(xz) < 0.0) if (is_real_any and not is_real_pos) else None
     for n in range(n_max + 1):
-        jp = jvp(n, xz, 1)
-        hp = h1vp(n, xz, 1)
-        ok = np.isfinite(jp) & np.isfinite(hp) & (np.abs(hp) > 1e-200) & (np.abs(jp) > 1e-300)
-        vals = np.zeros_like(xz, dtype=np.complex128)
-        if np.any(ok):
-            vals[ok] = -jp[ok] / hp[ok]
-        out[n, nz] = vals
+        if is_real_any:
+            xr = np.abs(np.real(xz))
+            jr = jv(n, xr)
+            jr1 = jv(n + 1, xr)
+            yr = yv(n, xr)
+            yr1 = yv(n + 1, xr)
+            ok = (
+                np.isfinite(jr)
+                & np.isfinite(jr1)
+                & np.isfinite(yr)
+                & np.isfinite(yr1)
+                & (np.abs(yr) < 1e150)
+                & (np.abs(yr1) < 1e150)
+            )
+            vals = np.zeros_like(xz, dtype=np.complex128)
+            if np.any(ok):
+                xok = xr[ok]
+                re_den = n * jr[ok] - xok * jr1[ok]
+                im_den = n * yr[ok] - xok * yr1[ok]
+                den = re_den + 1j * im_den
+                good = np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
+                if np.any(good):
+                    idx_ok = np.flatnonzero(ok)[good]
+                    vals[idx_ok] = -re_den[good] / den[good]
+            if neg_mask is not None:
+                vals = np.where(neg_mask, np.conj(vals), vals)
+            out[n, nz] = vals
+        else:
+            jn = jv(n, xz)
+            jn1 = jv(n + 1, xz)
+            hn = hankel1(n, xz)
+            gamma = _safe_hankel1_logderiv(n, xz, hn)
+            ok = (
+                np.isfinite(jn)
+                & np.isfinite(jn1)
+                & np.isfinite(hn)
+                & np.isfinite(gamma)
+                & (np.abs(hn) > 1e-200)
+                & (np.abs(hn) < 1e150)
+                & (np.abs(gamma) > 1e-200)
+            )
+            vals = np.zeros_like(xz, dtype=np.complex128)
+            if np.any(ok):
+                xjp = n * jn[ok] - xz[ok] * jn1[ok]
+                vals[ok] = -(xjp / gamma[ok]) / hn[ok]
+            out[n, nz] = vals
     return out
 
 
+def _bessel_ratio_cf(n: int, x: np.ndarray) -> np.ndarray:
+    """Exact Gauss continued fraction for ``x * J_{n+1}(x) / J_n(x)`` when ``|x| < n``."""
+    x2 = x * x
+    cf = np.zeros_like(x, dtype=np.complex128)
+    for k in range(32, 0, -1):
+        cf = x2 / (2.0 * (n + k) - cf)
+    return cf
+
+
+def _bessel_correction_pair(n: int, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return normalized pole-free pair ``(c, b)`` with ``b / c = x * J_{n+1}(x) / J_n(x)``.
+
+    Uses exponentially scaled ``jve`` (preventing large-``|Im(x)|`` overflow),
+    normalizes by ``max(|c|, |b|)`` so exact zeros of ``J_n(x)`` remain finite
+    and accurate without dividing by ``J_n(x)``, and falls back to the exact
+    Gauss continued fraction when both ``jve(n, x)`` and ``jve(n + 1, x)``
+    underflow in the high-order small-argument regime.
+    """
+    jn = jve(n, x)
+    jn1 = jve(n + 1, x)
+    finite = np.isfinite(jn) & np.isfinite(jn1)
+    c = np.ones_like(x, dtype=np.complex128)
+    b = np.zeros_like(x, dtype=np.complex128)
+    mag = np.zeros(x.shape, dtype=np.float64)
+    if np.any(finite):
+        mag[finite] = np.maximum(np.abs(jn[finite]), np.abs(jn1[finite]))
+    direct = finite & (mag > 1e-200)
+    if np.any(direct):
+        xd = x[direct]
+        cd = jn[direct]
+        bd = xd * jn1[direct]
+        scale = np.maximum(np.abs(cd), np.abs(bd))
+        c[direct] = cd / scale
+        b[direct] = bd / scale
+    if not np.all(direct):
+        u_mask = ~direct
+        b[u_mask] = _bessel_ratio_cf(n, x[u_mask])
+    return c, b
+
+
 def _bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
-    """Return ``n - x J_n'(x) / J_n(x)`` without subtractive cancellation."""
-    # Exact recurrence: x J_n'(x) / J_n(x) = n - x * J_{n+1}(x) / J_n(x)
-    # Using scipy.special.jv: when |J_n(x)| underflows for small |x| << n,
-    # the asymptotic expansion gives x J_n'(x) / J_n(x) = n - x^2 / (2*(n+1)) + O(x^4).
-    jn = jv(n, x)
-    jn1 = jv(n + 1, x)
-    good = np.abs(jn) > 1e-200
+    """Return ``n - x J_n'(x) / J_n(x) = x J_{n+1}(x) / J_n(x)`` without cancellation.
+
+    Uses exponentially scaled ``jve`` for complex arguments, exact Gauss
+    continued fraction in the high-order small-argument underflow regime, and
+    preserves true poles (``inf``) at exact real zeros of ``J_n(x)`` rather than
+    misclassifying them as small-argument underflow.
+    """
+    jn = jve(n, x)
+    jn1 = jve(n + 1, x)
+    finite = np.isfinite(jn) & np.isfinite(jn1)
+    abs_jn = np.where(finite, np.abs(jn), 0.0)
+    abs_jn1 = np.where(finite, np.abs(jn1), 0.0)
+    good = finite & (abs_jn > 1e-200)
+    pole = finite & (~good) & (abs_jn1 > 1e-200)
+    small = ~(good | pole)
     ratio = np.empty_like(x, dtype=np.complex128)
-    ratio[good] = x[good] * (jn1[good] / jn[good])
-    xg = x[~good]
-    ratio[~good] = (xg * xg) / (2.0 * (n + 1.0))
+    if np.any(good):
+        ratio[good] = x[good] * (jn1[good] / jn[good])
+    if np.any(pole):
+        ratio[pole] = np.inf
+    if np.any(small):
+        ratio[small] = _bessel_ratio_cf(n, x[small])
     return ratio
 
 
@@ -93,9 +200,30 @@ def _safe_hankel1_logderiv(n: int, x: np.ndarray, hn: np.ndarray) -> np.ndarray:
     hn1 = hankel1(n + 1, x)
     good = np.isfinite(hn) & np.isfinite(hn1) & (np.abs(hn) > 1e-200) & (np.abs(hn) < 1e200)
     out = np.empty_like(x, dtype=np.complex128)
-    out[good] = n - x[good] * (hn1[good] / hn[good])
-    out[~good] = -float(n)
+    if np.any(good):
+        out[good] = n - x[good] * (hn1[good] / hn[good])
+    if not np.all(good):
+        out[~good] = -float(n)
     return out
+
+
+def _faran_cylinder_elastic_minors(
+    n: int, xL: np.ndarray, xT: np.ndarray, u: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Pole-free, cancellation-free 2D elastic cylinder boundary minors ``(S_n, U_n)``."""
+    cl, bl = _bessel_correction_pair(n, xL)
+    if n == 0:
+        return 2.0 * bl - u * cl, -bl
+    ct, bt = _bessel_correction_pair(n, xT)
+    cl_ct = cl * ct
+    bl_ct_p_cl_bt = bl * ct + cl * bt
+    stress = (
+        4.0 * n * (n - 1) * (u * cl_ct - (n + 1.0) * bl_ct_p_cl_bt)
+        - (u * cl - 2.0 * bl) * (u * ct - 2.0 * bt)
+        + 4.0 * n * n * bl * bt
+    )
+    radial = n * (u * cl_ct - 2.0 * bl_ct_p_cl_bt) + bl * (2.0 * bt - u * ct)
+    return stress, radial
 
 
 def faran_cylinder_modal_coefficients(
@@ -111,9 +239,10 @@ def faran_cylinder_modal_coefficients(
 ) -> np.ndarray:
     """Exact Faran (1951) plane-strain elastic cylinder scattering coefficients ``R_n(omega)``.
 
-    Uses column-normalized Helmholtz potentials (Bessel/Hankel log-derivatives)
-    and dimensionless minors to retain small-argument terms in the boundary
-    system. The zero-frequency limit is returned as zero.
+    Uses pole-free normalized Bessel pairs and dimensionless minors to eliminate
+    both small-argument cancellation and exact-``J_n``-zero singularities. The
+    zero-frequency limit is returned as zero. Negative real frequencies use
+    causal upper-half-plane conjugate symmetry ``R_n(-|omega|) = conj(R_n(|omega|))``.
 
     Every lossless mode satisfies exact unitarity ``|1 + 2 R_n(omega)| = 1``.
 
@@ -131,43 +260,96 @@ def faran_cylinder_modal_coefficients(
     if not np.any(nz):
         return out
 
-    wa = w[nz] * radius
-    xf, xL, xT = wa / c_f, wa / c_L, wa / c_T
-    u = xT * xT
-    inertia = (rho_f / rho_s) * u
-    for n in range(n_max + 1):
-        jf = jv(n, xf)
-        hf = hankel1(n, xf)
-        ok = np.isfinite(jf) & np.isfinite(hf) & (np.abs(hf) > 1e-200)
-        if not np.any(ok):
-            continue
-
-        # Eliminate the two solid potentials using the traction and radial
-        # displacement minors. Write alpha_j = x_j J'_n(x_j)/J_n(x_j) = n - d_j.
-        # At small ka, d_j is O(x_j^2). Forming alpha_j first and subtracting
-        # O(n^4) terms in the stress determinant can produce an artificial 0/0.
-        dl = _bessel_correction(n, xL)
-        if n == 0:
-            # Radially symmetric compression has no shear potential.
-            stress = 2 * dl - u
-            radial = -dl
-        else:
-            dt = _bessel_correction(n, xT)
-            stress = (
-                4 * n * (n - 1) * (u - (n + 1) * (dl + dt))
-                - (u - 2 * dl) * (u - 2 * dt)
-                + 4 * n * n * dl * dt
+    wz = w[nz]
+    is_real_pos = bool(np.all((np.imag(wz) == 0.0) & (np.real(wz) > 0.0)))
+    is_real_any = bool(np.all(np.imag(wz) == 0.0))
+    if not is_real_any:
+        neg_real = (np.imag(w) == 0.0) & (np.real(w) < -1e-12)
+        if np.any(neg_real):
+            out[:, neg_real] = np.conj(
+                faran_cylinder_modal_coefficients(
+                    -w[neg_real],
+                    radius=radius,
+                    rho_s=rho_s,
+                    c_L=c_L,
+                    c_T=c_T,
+                    rho_f=rho_f,
+                    c_f=c_f,
+                    n_max=n_max,
+                )
             )
-            radial = n * (u - 2 * (dl + dt)) + dl * (2 * dt - u)
-
-        # Keep J and xJ' separate to avoid dividing by J at an incident-field zero.
-        xjp = n * jf - xf * jv(n + 1, xf)
-        gamma = _safe_hankel1_logderiv(n, xf, hf)
-        numerator = xjp * stress + jf * (inertia * radial)
-        denominator = gamma * stress + inertia * radial
-        rn = np.zeros_like(wa)
-        rn[ok] = -(numerator[ok] / denominator[ok]) / hf[ok]
-        out[n, nz] = rn
+            nz = nz & ~neg_real
+            if not np.any(nz):
+                return out
+            wz = w[nz]
+    neg_mask = (np.real(wz) < 0.0) if (is_real_any and not is_real_pos) else None
+    wa = np.abs(np.real(wz)) * float(radius) if is_real_any else wz * float(radius)
+    xf, xL, xT = wa / float(c_f), wa / float(c_L), wa / float(c_T)
+    u = xT * xT
+    inertia = (float(rho_f) / float(rho_s)) * u
+    for n in range(n_max + 1):
+        stress, radial = _faran_cylinder_elastic_minors(n, xL, xT, u)
+        if is_real_any:
+            xf_r = np.real(xf)
+            jf_r = jv(n, xf_r)
+            jf1_r = jv(n + 1, xf_r)
+            yf_r = yv(n, xf_r)
+            yf1_r = yv(n + 1, xf_r)
+            s_r = np.real(stress)
+            iu_r = np.real(inertia * radial)
+            ok = (
+                np.isfinite(jf_r)
+                & np.isfinite(jf1_r)
+                & np.isfinite(yf_r)
+                & np.isfinite(yf1_r)
+                & np.isfinite(s_r)
+                & np.isfinite(iu_r)
+                & (np.abs(yf_r) < 1e150)
+                & (np.abs(yf1_r) < 1e150)
+            )
+            if not np.any(ok):
+                continue
+            xok = xf_r[ok]
+            re_den = (n * jf_r[ok] - xok * jf1_r[ok]) * s_r[ok] + jf_r[ok] * iu_r[ok]
+            im_den = (n * yf_r[ok] - xok * yf1_r[ok]) * s_r[ok] + yf_r[ok] * iu_r[ok]
+            den = re_den + 1j * im_den
+            good = np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
+            rn = np.zeros_like(wz, dtype=np.complex128)
+            if np.any(good):
+                idx_ok = np.flatnonzero(ok)[good]
+                rn[idx_ok] = -re_den[good] / den[good]
+            if neg_mask is not None:
+                rn = np.where(neg_mask, np.conj(rn), rn)
+            out[n, nz] = rn
+        else:
+            jf = jv(n, xf)
+            jf1 = jv(n + 1, xf)
+            hf = hankel1(n, xf)
+            gamma = _safe_hankel1_logderiv(n, xf, hf)
+            ok = (
+                np.isfinite(jf)
+                & np.isfinite(jf1)
+                & np.isfinite(hf)
+                & np.isfinite(gamma)
+                & np.isfinite(stress)
+                & np.isfinite(radial)
+                & (np.abs(hf) > 1e-200)
+                & (np.abs(hf) < 1e150)
+            )
+            if not np.any(ok):
+                continue
+            xjp = n * jf[ok] - xf[ok] * jf1[ok]
+            iu_ok = inertia[ok] * radial[ok]
+            numerator = xjp * stress[ok] + jf[ok] * iu_ok
+            denominator = gamma[ok] * stress[ok] + iu_ok
+            good = (
+                np.isfinite(numerator) & np.isfinite(denominator) & (np.abs(denominator) > 1e-300)
+            )
+            rn = np.zeros_like(wz, dtype=np.complex128)
+            if np.any(good):
+                idx_ok = np.flatnonzero(ok)[good]
+                rn[idx_ok] = -(numerator[good] / denominator[good]) / hf[idx_ok]
+            out[n, nz] = rn
     return out
 
 
@@ -352,26 +534,22 @@ def faran_transient_monopole_pressure(
 
     if not kf.size:
         raise ValueError("No frequency bins in the source band. Increase the time span or padding.")
-    ka_max = float(np.max(np.abs(kf)) * float(radius))
-    n_modes = int(
-        n_max
-        if n_max is not None
-        else max(18, math.ceil(ka_max + 4.5 * ka_max ** (1.0 / 3.0) + 14))
-    )
+    if not rigid:
+        _positive_parameters(rho_s=rho_s, c_L=c_L, c_T=c_T)
 
-    if rigid:
-        R_n = rigid_cylinder_modal_coefficients(kf, radius=radius, n_max=n_modes)
+    a = float(radius)
+    ka_max = float(np.max(np.abs(kf)) * a)
+    if n_max is not None:
+        n_modes = int(n_max)
     else:
-        R_n = faran_cylinder_modal_coefficients(
-            w_act,
-            radius=radius,
-            rho_s=rho_s,
-            c_L=c_L,
-            c_T=c_T,
-            rho_f=rho_f,
-            c_f=c_f,
-            n_max=n_modes,
+        n_wiscombe = max(18, math.ceil(ka_max + 4.5 * ka_max ** (1.0 / 3.0) + 14))
+        q_geom = (a * a) / (R_s * float(np.min(r_rec)))
+        n_geom = (
+            min(512, math.ceil(math.log(1e-12) / math.log(min(q_geom, 1.0 - 1e-12))))
+            if q_geom > 0.05
+            else 0
         )
+        n_modes = int(max(n_wiscombe, n_geom))
 
     # Exact incident pressure at every receiver: S0(w) * H_0^(1)(kf * |x - x_s|)
     n_act = int(np.sum(active))
@@ -381,23 +559,69 @@ def faran_transient_monopole_pressure(
 
     p_inc_hat[active, :] = S0[:, None] * hankel1(0, np.outer(kf, d_src_rec))
 
-    # Exact Graf + Faran scattered pressure sum over modes n = 0 .. n_modes
+    # Exact Graf + Faran scattered sum using overflow-free cylindrical Hankel
+    # ratios rho_n(x_a, y) = H_n^(1)(y) / H_n^(1)(x_a) and the exact Wronskian
+    # identity J_n(x) H_n^(1)(x) = 2i / (pi * (x J_{n+1}(x)/J_n(x) - g_n(x))),
+    # where g_n(x) = x H_{n+1}^(1)(x) / H_n^(1)(x) obeys the unconditionally
+    # forward-stable recurrence g_n = 2n - x^2 / g_{n-1}.
+    xa = kf * a
+    xs = kf * R_s
+    xr = np.outer(kf, r_rec)
+    h0e_a = hankel1e(0, xa)
+    h0e_s = hankel1e(0, xs)
+    h0e_r = hankel1e(0, xr)
+    g_a = xa * (hankel1e(1, xa) / h0e_a)
+    g_s = xs * (hankel1e(1, xs) / h0e_s)
+    g_r = xr * (hankel1e(1, xr) / h0e_r)
+    hratio_s: np.ndarray = (h0e_s / h0e_a) * np.exp(1j * (xs - xa))
+    hratio_r: np.ndarray = (h0e_r / h0e_a[:, None]) * np.exp(1j * (xr - xa[:, None]))
+
+    if not rigid:
+        wa = w_act * a
+        xL, xT = wa / float(c_L), wa / float(c_T)
+        u = xT * xT
+        inertia = (float(rho_f) / float(rho_s)) * u
+
     phi = theta_rec - theta_s
     scat_act = np.zeros((n_act, n_rec), dtype=np.complex128)
+    two_i_over_pi = 2.0j / math.pi
     for n in range(n_modes + 1):
+        if n > 0:
+            g_a = 2.0 * n - (xa * xa) / g_a
+            g_s = 2.0 * n - (xs * xs) / g_s
+            g_r = 2.0 * n - (xr * xr) / g_r
+
         eps_n = 1.0 if n == 0 else 2.0
-        rn = R_n[n]
-        active_n = np.isfinite(rn) & (np.abs(rn) > 0.0)
-        if not np.any(active_n):
-            continue
-        kf_n = kf[active_n]
-        h_src = hankel1(n, kf_n * R_s)  # (n_ok,)
-        h_rec = hankel1(n, np.outer(kf_n, r_rec))  # (n_ok, n_rec)
+        ca, ba = _bessel_correction_pair(n, xa)
+        gamma_a = n - g_a
+        w_den = ba - g_a * ca
+        xjp_norm = n * ca - ba
+
+        if rigid:
+            den_q = w_den * gamma_a
+            ok_q = np.isfinite(xjp_norm) & np.isfinite(den_q) & (np.abs(den_q) > 1e-300)
+            q_n = np.zeros(n_act, dtype=np.complex128)
+            if np.any(ok_q):
+                q_n[ok_q] = -two_i_over_pi * (xjp_norm[ok_q] / den_q[ok_q])
+        else:
+            stress, radial = _faran_cylinder_elastic_minors(n, xL, xT, u)
+            iu_n = inertia * radial
+            num_n = xjp_norm * stress + ca * iu_n
+            den_n = gamma_a * stress + iu_n
+            den_q = w_den * den_n
+            ok_q = np.isfinite(num_n) & np.isfinite(den_q) & (np.abs(den_q) > 1e-300)
+            q_n = np.zeros(n_act, dtype=np.complex128)
+            if np.any(ok_q):
+                q_n[ok_q] = -two_i_over_pi * (num_n[ok_q] / den_q[ok_q])
+
         cos_phi = np.cos(n * phi)  # (n_rec,)
-        term = (eps_n * h_src * rn[active_n])[:, None] * h_rec * cos_phi[None, :]
+        term = (eps_n * q_n * hratio_s)[:, None] * hratio_r * cos_phi[None, :]
         good_n = np.all(np.isfinite(term), axis=1)
-        idx_n = np.flatnonzero(active_n)[good_n]
-        scat_act[idx_n] += term[good_n]
+        if np.any(good_n):
+            scat_act[good_n] += term[good_n]
+
+        hratio_s = (a / R_s) * (g_s / g_a) * hratio_s
+        hratio_r = (a / r_rec[None, :]) * (g_r / g_a[:, None]) * hratio_r
     p_scat_hat[active, :] = S0[:, None] * scat_act
 
     # Inverse FFT back to real time (with phase shift when times[0] > 0) and undo exp(-eta * t)
@@ -1038,7 +1262,11 @@ def polar_directivity(
         raise ValueError("Provide one angle per scattered trace")
     if not np.isfinite(angles).all() or not np.isfinite(traces).all():
         raise ValueError("Angles and scattered traces must be finite")
-    if not math.isfinite(frequency) or not 0 <= frequency <= (0.5 / dt) * (1 + 1e-12):
+    if (
+        isinstance(frequency, (bool, np.bool_))
+        or not math.isfinite(frequency)
+        or not 0 <= frequency <= (0.5 / dt) * (1 + 1e-12)
+    ):
         raise ValueError("frequency must be finite and between zero and Nyquist")
     # A single DFT sample costs O(nt * n_receivers), including off-bin frequencies.
     # Split real and imaginary products to avoid copying a full complex trace matrix.

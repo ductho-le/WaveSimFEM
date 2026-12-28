@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from wavesimfem.device import DeviceInfo
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.gpu.graphs import (
     DEFAULT_MAX_GRAPH_NODES,
     capture_cuda_graph,
@@ -150,6 +151,7 @@ def init_executor(
     executor._k_rkl2_s = executor._mod.get_function("sem_gll_3d_rkl2_solid_stage")
     executor._k_rkl2_f = executor._mod.get_function("sem_gll_3d_rkl2_fluid_stage")
     executor._k_energy = executor._mod.get_function("sem_gll_3d_fluid_energy_kernel")
+    executor._k_energy_fin = executor._mod.get_function("sem_gll_3d_fluid_energy_finalize_kernel")
     executor._k_sample = executor._mod.get_function("sample_sensors_3d_kernel")
     executor._k_bump = executor._mod.get_function("bump_counters_3d_kernel")
     executor._k_zero_e = executor._mod.get_function("zero_energy_row_3d_kernel")
@@ -278,10 +280,17 @@ def upload_static(executor: Any, cp: Any) -> None:
         executor._d_load_p0 = executor._to_dev(cp, m.load_p0, dt)
         executor._d_load_dp = executor._to_dev(cp, m.load_dp, dt)
         executor._d_pres_field = executor._to_dev(cp, m.pres_field, dt)
+        total_f_cells = int(m.ny_f_cells) * int(m.nz) * int(m.nx)
+        executor._n_energy_blocks = (total_f_cells + executor._kc - 1) // executor._kc
+        executor._d_energy_block_sums = cp.zeros(
+            (max(1, executor._n_energy_blocks), 2), dtype=cp.float64
+        )
     else:
         executor._f_y_lists, executor._f_y_counts = [], [0, 0]
         executor._d_inv_wy_p = executor._d_f_gy_node = None
         executor._d_load_p0 = executor._d_load_dp = executor._d_pres_field = None
+        executor._n_energy_blocks = 0
+        executor._d_energy_block_sums = None
 
     # Sensors
     n_s = len(m.sensor_x)
@@ -508,36 +517,46 @@ def emit_sample_and_energy(
             ),
         )
     if record_energy and m.Ny_f > 0:
-        executor._k_zero_e((1,), (1,), (d_energy_ring, d_row, np.int32(row_offset), np.int32(1)))
         total_f_cells = m.ny_f_cells * m.nz * m.nx
-        grid_e = ((total_f_cells + executor._kc - 1) // executor._kc,)
-        executor._k_energy(
-            grid_e,
-            (executor._op_blk,),
+        n_e_blocks = (total_f_cells + executor._kc - 1) // executor._kc
+        if total_f_cells > 0:
+            executor._k_energy(
+                (n_e_blocks,),
+                (executor._op_blk,),
+                (
+                    p,
+                    p_int,
+                    executor._d_inv_wx,
+                    executor._d_inv_wz,
+                    executor._d_inv_wy_p,
+                    _null_or_arr(executor._d_pres_field),
+                    _null_or_arr(d_pres_g),
+                    _null_or_arr(d_pres_I),
+                    executor._d_f_node_base,
+                    executor._d_f_hy,
+                    executor._d_f_inv_K,
+                    executor._d_f_inv_rho,
+                    executor._d_energy_block_sums,
+                    d_sample_idx,
+                    np.int32(row_offset),
+                    np.int32(m.Nx),
+                    np.int32(m.Nz),
+                    np.int32(m.nx),
+                    np.int32(m.nz),
+                    np.int32(m.ny_f_cells),
+                    sc(m.hx),
+                    sc(m.hz),
+                ),
+            )
+        executor._k_energy_fin(
+            (1,),
+            (256,),
             (
-                p,
-                p_int,
-                executor._d_inv_wx,
-                executor._d_inv_wz,
-                executor._d_inv_wy_p,
-                _null_or_arr(executor._d_pres_field),
-                _null_or_arr(d_pres_g),
-                _null_or_arr(d_pres_I),
-                executor._d_f_node_base,
-                executor._d_f_hy,
-                executor._d_f_inv_K,
-                executor._d_f_inv_rho,
+                executor._d_energy_block_sums,
+                np.int32(n_e_blocks),
                 d_energy_ring,
                 d_row,
-                d_sample_idx,
                 np.int32(row_offset),
-                np.int32(m.Nx),
-                np.int32(m.Nz),
-                np.int32(m.nx),
-                np.int32(m.nz),
-                np.int32(m.ny_f_cells),
-                sc(m.hx),
-                sc(m.hz),
             ),
         )
 
@@ -585,6 +604,11 @@ def emit_vtk_snapshot(
             p_p = p_p + gk_val * m.pres_field
     else:
         p_p = None
+    for arr in (u1_p, u2_p, u3_p, v1_p, v2_p, v3_p, p_p):
+        if arr is not None and not np.isfinite(arr).all():
+            raise NonFiniteStateError(
+                f"Non-finite 3D CUDA state before VTK snapshot at step {step_now}"
+            )
     vtk_writer.write_step(
         step_now,
         step_now * dt,

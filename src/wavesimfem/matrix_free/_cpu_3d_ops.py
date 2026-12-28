@@ -24,14 +24,30 @@ def sum3(vy: np.ndarray, vz: np.ndarray, vx: np.ndarray) -> np.ndarray:
     return np.asarray(vy[:, None, None] + vz[None, :, None] + vx[None, None, :])
 
 
-def is_isotropic_voigt21(v: np.ndarray) -> bool:
-    """Return True if a 21-component symmetric Voigt vector is strictly isotropic."""
+def is_cubic_voigt21(v: np.ndarray) -> bool:
+    """Return True if a 21-component Voigt vector has axis-aligned cubic (or isotropic) symmetry.
+
+    Cubic materials satisfy ``C11 = C22 = C33``, ``C12 = C13 = C23``,
+    ``C44 = C55 = C66`` with all other entries zero. The 3D CPU fast-path uses
+    ``v[15]`` (``C44``) directly for shear components, so it is exact for both
+    isotropic and axis-aligned cubic crystals (e.g., Silicon with Zener A != 1).
+    """
     nz = set(np.flatnonzero(v != 0.0).tolist())
     return bool(
         nz <= {0, 1, 2, 6, 7, 11, 15, 18, 20}
         and v[0] == v[6] == v[11]
         and v[1] == v[2] == v[7]
         and v[15] == v[18] == v[20]
+    )
+
+
+def is_isotropic_voigt21(v: np.ndarray) -> bool:
+    """Return True if a 21-component symmetric Voigt vector is strictly isotropic."""
+    if not is_cubic_voigt21(v):
+        return False
+    scale = max(abs(float(v[0])), abs(float(v[1])), abs(float(v[15])), 1.0)
+    return bool(
+        np.isclose(float(v[15]), 0.5 * (float(v[0]) - float(v[1])), rtol=1e-12, atol=1e-12 * scale)
     )
 
 
@@ -218,9 +234,11 @@ class OperatorCache3D:
                 if bool(m.s_cell_has_visco[ey])
                 else None
             )
+            # Fast-path uses C11=v[0], C12=v[1], and independent C44=v[15] for shear,
+            # so it is exact for both strictly isotropic and axis-aligned cubic crystals.
             iso = (
                 (float(v21[0]), float(v21[1]), np.ascontiguousarray(wv * float(v21[15])))
-                if is_isotropic_voigt21(v21)
+                if is_cubic_voigt21(v21)
                 else None
             )
             gy_c = strided_gy(m.s_gy_node, yb0, ny_g, deg, p1) if has_b else None

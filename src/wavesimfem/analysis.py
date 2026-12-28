@@ -84,12 +84,15 @@ from wavesimfem.units import (
     wavenumber_unit,
 )
 
-# Vertical-component axis labels for each archived physical observable.
+# Vertical/transverse-component axis labels for each archived physical observable.
 _AMPLITUDE_LABELS = {
     "displacement": "Displacement $u_2$",
+    "displacement_z": "Displacement $u_3$",
     "pressure": "Pressure $p$",
     "velocity": "Velocity $v_2$",
+    "velocity_z": "Velocity $v_3$",
     "particle_velocity": "Particle velocity $v_2$",
+    "particle_velocity_z": "Particle velocity $v_3$",
 }
 
 
@@ -185,7 +188,8 @@ def plot_quick_overview(
     fs = 1 / (times[1] - times[0])
     filtered, band = bandpass_filter(values, fs, f_center)
     tu, xu = time_unit(np.max(np.abs(times))), length_unit(np.max(np.abs(offsets)))
-    uu = observable_unit(np.max(np.abs(filtered)), observable)
+    base_observable = observable[:-2] if observable.endswith("_z") else observable
+    uu = observable_unit(np.max(np.abs(filtered)), base_observable)
     amplitude_label = _AMPLITUDE_LABELS[observable]
     td, xd, ud = np.asarray(tu(times)), np.asarray(xu(offsets)), np.asarray(uu(filtered))
     tex = resolve_usetex(usetex)
@@ -256,7 +260,11 @@ def plot_quick_overview(
         paths = _save(fig, os.path.splitext(output_path)[0], [extension], 300)
         notes = Path(output_path).with_suffix("").with_name(Path(output_path).stem + "_README.md")
         with atomic_output(notes) as stream:
-            field_desc = "pressure" if observable == "pressure" else "vertical"
+            field_desc = (
+                "pressure"
+                if observable == "pressure"
+                else ("transverse" if observable.endswith("_z") else "vertical")
+            )
             band_note = (
                 f"Zero-phase{_band_text(band)}."
                 if band
@@ -369,7 +377,35 @@ def plot_full_analysis(
     rec = read_archive(sensor_data_filepath)
     data = rec.data
     observable = rec.observable
-    missing = {"f_center", "c_L"} - set(data)
+    top_region: dict[str, Any] | None = None
+    try:
+        profile = structure_profile(data)
+        regions = profile["regions"]
+        if regions:
+            top_region = next((r for r in reversed(regions) if not r["is_halfspace"]), regions[-1])
+    except (ValueError, TypeError, KeyError):
+        top_region = None
+
+    c_L_resolved: float | None = float(data["c_L"]) if "c_L" in data else None
+    c_T_resolved: float | None = float(data["c_T"]) if "c_T" in data else None
+    if c_L_resolved is None and top_region is not None:
+        for key in ("c_L_m_s", "c_fluid_m_s", "axial_qP_m_s", "sizing_c_L_m_s"):
+            val = top_region.get(key)
+            if val is not None and np.isfinite(float(val)) and float(val) > 0:
+                c_L_resolved = float(val)
+                break
+    if c_T_resolved is None and top_region is not None:
+        for key in ("c_T_m_s", "axial_qSV_m_s", "sizing_c_T_m_s"):
+            val = top_region.get(key)
+            if val is not None and np.isfinite(float(val)) and float(val) > 0:
+                c_T_resolved = float(val)
+                break
+
+    missing = set()
+    if "f_center" not in data:
+        missing.add("f_center")
+    if c_L_resolved is None:
+        missing.add("c_L")
     if missing:
         raise ValueError(f"Archive is missing required key(s): {sorted(missing)}")
     times = rec.times
@@ -378,9 +414,10 @@ def plot_full_analysis(
     assert sensor_data_y is not None
     sensor_data_x = rec.x_component
     sensor_data_z = rec.z_component
+    assert c_L_resolved is not None
     f_center = float(data["f_center"])
-    c_L = float(data["c_L"])
-    c_T = float(data["c_T"]) if "c_T" in data else None
+    c_L = float(c_L_resolved)
+    c_T = c_T_resolved
     st_mode = str(rec.scalar("structure_mode", ""))
     c_R = (
         float(data["c_R"])
@@ -413,14 +450,6 @@ def plot_full_analysis(
         if "n_cycles" in data and np.isfinite(data["n_cycles"]) and int(data["n_cycles"]) > 0
         else None
     )
-    top_region: dict[str, Any] | None = None
-    try:
-        profile = structure_profile(data)
-        regions = profile["regions"]
-        if regions:
-            top_region = next((r for r in reversed(regions) if not r["is_halfspace"]), regions[-1])
-    except (ValueError, TypeError, KeyError):
-        top_region = None
 
     # Validate before indexing/filtering. Coordinates carry physical units.
     if times.ndim != 1 or sensor_x.ndim != 1 or len(times) < 32 or len(sensor_x) < 3:

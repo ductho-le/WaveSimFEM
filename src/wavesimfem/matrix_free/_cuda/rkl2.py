@@ -794,7 +794,7 @@ def run_rkl2_split(
                 * ((1 if m.Ny_s > 0 else 0) + (1 if m.Ny_f > 0 else 0))
             )
             kernels_per_step = max(1, 2 * (rkl_s_k + rkl_p_k) + wave_k)
-            nodes_per_sample = stride * kernels_per_step
+            nodes_per_sample = stride * kernels_per_step + 2 + (3 if do_energy else 0)
             if self.cuda_graphs_requested and total_rec_samples > 0:
                 target_steps = int(getattr(self, "_rk4_graph_target_steps", 256))
                 max_batch_nodes = max(1, 4096 // max(1, nodes_per_sample))
@@ -935,8 +935,8 @@ def run_rkl2_split(
                             f"step {step_now}/{n_steps} (RKL2 s=({s_s},{s_p}))  "
                             f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                         )
-                        while next_report <= step_now:
-                            next_report += rep
+                    while next_report <= step_now:
+                        next_report += rep
 
             tail_base = total_rec_samples * stride
             tail_steps = n_steps - tail_base

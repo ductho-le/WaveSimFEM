@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from wavesimfem.errors import ConfigError
+from wavesimfem.errors import ConfigError, NonFiniteStateError
 from wavesimfem.materials import _gll_1d
+from wavesimfem.matrix_free._mpi.comm import _MPI4PyWrapper
 from wavesimfem.reporting import warn
+from wavesimfem.storage import atomic_output
 
 if TYPE_CHECKING:
     from wavesimfem.matrix_free._mpi.decomp import LocalSubmodelBundle3D
@@ -64,8 +67,9 @@ class ParallelStructuredVTKWriter:
     def __enter__(self) -> ParallelStructuredVTKWriter:
         return self
 
-    def __exit__(self, *_: Any) -> None:
-        self.flush_pvd()
+    def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
+        if exc_type is None:
+            self.flush_pvd()
 
     def _piece_extent(self, ny_slab: int) -> tuple[int, int, int, int, int, int]:
         d = self.decomp
@@ -130,7 +134,8 @@ class ParallelStructuredVTKWriter:
             "</VTKFile>",
             "",
         ]
-        path.write_text("\n".join(lines), encoding="utf-8")
+        with atomic_output(path, binary=False) as fh:
+            fh.write("\n".join(lines))
 
     def write_step(
         self,
@@ -150,79 +155,99 @@ class ParallelStructuredVTKWriter:
         m = self.model
         d = self.decomp
         dt = self.field_dtype
+
+        local_arrays = [a for a in (u1, u2, u3, v1, v2, v3, p) if a is not None]
+        local_ok = 1.0 if all(bool(np.isfinite(a).all()) for a in local_arrays) else 0.0
+        if self.comm.allreduce_min(local_ok) < 1.0:
+            raise NonFiniteStateError(f"Non-finite wavefield state at VTK snapshot step {step}")
+
         xc, zc = self._loc_coords_closed()
         nx_end = d.degree * d.nx_global
         nz_end = d.degree * d.nz_global
 
-        if m.Ny_s > 0 and u1 is not None and u2 is not None and u3 is not None:
-            for slab in m.solid_slabs:
-                r0, r1 = slab.node_row_start, slab.node_row_end + 1
-                ny_slab = r1 - r0
-                disp = np.stack([u1[r0:r1], u2[r0:r1], u3[r0:r1]], axis=-1).astype(dt)
-                arrs: list[tuple[str, np.ndarray, int]] = [
-                    ("displacement", self._close_loc_periodic(disp), 3)
-                ]
-                pfields = [("displacement", 3)]
-                if v1 is not None and v2 is not None and v3 is not None:
-                    vel = np.stack([v1[r0:r1], v2[r0:r1], v3[r0:r1]], axis=-1).astype(dt)
-                    arrs.append(("velocity", self._close_loc_periodic(vel), 3))
-                    pfields.append(("velocity", 3))
-                piece_name = f"solid_step{step:07d}_slab{slab.slab_id}_r{d.rank:04d}.vtr"
-                ext = self._piece_extent(ny_slab)
-                _write_vtr_file(
-                    self.snap_dir / piece_name,
-                    xc,
-                    self.y_solid[r0:r1],
-                    arrs,
-                    z_coords=zc,
-                    compression_level=self.compression_level,
-                    extent=ext,
-                )
-                gathered = self.comm.gather((ext, piece_name), root=0)
-                if d.rank == 0 and gathered is not None:
-                    pvtr_name = f"solid_step{step:07d}_slab{slab.slab_id}.pvtr"
-                    self._write_pvtr_master(
-                        self.snap_dir / pvtr_name,
-                        (0, nx_end, 0, ny_slab - 1, 0, nz_end),
-                        gathered,
-                        pfields,
+        try:
+            if m.Ny_s > 0 and u1 is not None and u2 is not None and u3 is not None:
+                for slab in m.solid_slabs:
+                    r0, r1 = slab.node_row_start, slab.node_row_end + 1
+                    ny_slab = r1 - r0
+                    disp = np.stack([u1[r0:r1], u2[r0:r1], u3[r0:r1]], axis=-1).astype(dt)
+                    arrs: list[tuple[str, np.ndarray, int]] = [
+                        ("displacement", self._close_loc_periodic(disp), 3)
+                    ]
+                    pfields = [("displacement", 3)]
+                    if v1 is not None and v2 is not None and v3 is not None:
+                        vel = np.stack([v1[r0:r1], v2[r0:r1], v3[r0:r1]], axis=-1).astype(dt)
+                        arrs.append(("velocity", self._close_loc_periodic(vel), 3))
+                        pfields.append(("velocity", 3))
+                    piece_name = f"solid_step{step:07d}_slab{slab.slab_id}_r{d.rank:04d}.vtr"
+                    ext = self._piece_extent(ny_slab)
+                    _write_vtr_file(
+                        self.snap_dir / piece_name,
+                        xc,
+                        self.y_solid[r0:r1],
+                        arrs,
+                        z_coords=zc,
+                        compression_level=self.compression_level,
+                        extent=ext,
                     )
-                    self._solid_entries.append(
-                        (float(time_val), slab.slab_id, f"vtk_snapshots/{pvtr_name}")
-                    )
+                    gathered = self.comm.gather((ext, piece_name), root=0)
+                    if d.rank == 0 and gathered is not None:
+                        pvtr_name = f"solid_step{step:07d}_slab{slab.slab_id}.pvtr"
+                        self._write_pvtr_master(
+                            self.snap_dir / pvtr_name,
+                            (0, nx_end, 0, ny_slab - 1, 0, nz_end),
+                            gathered,
+                            pfields,
+                        )
+                        self._solid_entries.append(
+                            (float(time_val), slab.slab_id, f"vtk_snapshots/{pvtr_name}")
+                        )
 
-        if m.Ny_f > 0 and p is not None:
-            for slab in m.fluid_slabs:
-                r0, r1 = slab.node_row_start, slab.node_row_end + 1
-                ny_slab = r1 - r0
-                pres_vtr = self._close_loc_periodic(np.asarray(p[r0:r1], dtype=dt))
-                piece_name = f"fluid_step{step:07d}_slab{slab.slab_id}_r{d.rank:04d}.vtr"
-                ext = self._piece_extent(ny_slab)
-                _write_vtr_file(
-                    self.snap_dir / piece_name,
-                    xc,
-                    self.y_fluid[r0:r1],
-                    [("pressure", pres_vtr, 1)],
-                    z_coords=zc,
-                    compression_level=self.compression_level,
-                    extent=ext,
-                )
-                gathered = self.comm.gather((ext, piece_name), root=0)
-                if d.rank == 0 and gathered is not None:
-                    pvtr_name = f"fluid_step{step:07d}_slab{slab.slab_id}.pvtr"
-                    self._write_pvtr_master(
-                        self.snap_dir / pvtr_name,
-                        (0, nx_end, 0, ny_slab - 1, 0, nz_end),
-                        gathered,
-                        [("pressure", 1)],
+            if m.Ny_f > 0 and p is not None:
+                for slab in m.fluid_slabs:
+                    r0, r1 = slab.node_row_start, slab.node_row_end + 1
+                    ny_slab = r1 - r0
+                    pres_vtr = self._close_loc_periodic(np.asarray(p[r0:r1], dtype=dt))
+                    piece_name = f"fluid_step{step:07d}_slab{slab.slab_id}_r{d.rank:04d}.vtr"
+                    ext = self._piece_extent(ny_slab)
+                    _write_vtr_file(
+                        self.snap_dir / piece_name,
+                        xc,
+                        self.y_fluid[r0:r1],
+                        [("pressure", pres_vtr, 1)],
+                        z_coords=zc,
+                        compression_level=self.compression_level,
+                        extent=ext,
                     )
-                    self._fluid_entries.append(
-                        (float(time_val), slab.slab_id, f"vtk_snapshots/{pvtr_name}")
-                    )
+                    gathered = self.comm.gather((ext, piece_name), root=0)
+                    if d.rank == 0 and gathered is not None:
+                        pvtr_name = f"fluid_step{step:07d}_slab{slab.slab_id}.pvtr"
+                        self._write_pvtr_master(
+                            self.snap_dir / pvtr_name,
+                            (0, nx_end, 0, ny_slab - 1, 0, nz_end),
+                            gathered,
+                            [("pressure", 1)],
+                        )
+                        self._fluid_entries.append(
+                            (float(time_val), slab.slab_id, f"vtk_snapshots/{pvtr_name}")
+                        )
 
-        self.comm.Barrier()
-        if d.rank == 0:
-            self.flush_pvd()
+            self.comm.Barrier()
+            if d.rank == 0:
+                self.flush_pvd()
+        except BaseException as exc:
+            if (
+                isinstance(self.comm, _MPI4PyWrapper)
+                and self.comm.Get_size() > 1
+                and not isinstance(exc, (ConfigError, NonFiniteStateError))
+            ):
+                sys.stderr.write(
+                    f"[MPI rank {d.rank}/{d.size}] ParallelStructuredVTKWriter failure "
+                    f"({type(exc).__name__}: {exc}); aborting MPI communicator.\n"
+                )
+                sys.stderr.flush()
+                self.comm.Abort(1)
+            raise
 
     def flush_pvd(self) -> None:
         if self.decomp.rank != 0:
@@ -245,4 +270,5 @@ class ParallelStructuredVTKWriter:
                 "</VTKFile>",
                 "",
             ]
-            (self.output_dir / fname).write_text("\n".join(lines), encoding="utf-8")
+            with atomic_output(self.output_dir / fname, binary=False) as fh:
+                fh.write("\n".join(lines))

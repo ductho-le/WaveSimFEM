@@ -43,18 +43,19 @@ __global__ void sem_gll_solid_op(
     const int iy = nloc / P1;
     const int ix = nloc - iy * P1;
 
-    const int n_cells_c = n_x_c * n_y_c;
-    const int cell_id = blockIdx.x * KC + c;
+    const size_t n_cells_c = (size_t)n_x_c * (size_t)n_y_c;
+    const size_t cell_id = (size_t)blockIdx.x * (size_t)KC + (size_t)c;
     const int active = (cell_id < n_cells_c);
 
-    int ey = 0, gi = 0, gj = 0, doff = 0;
+    int ey = 0, gi = 0, gj = 0;
+    size_t doff = 0;
     size_t off = 0;
     REAL hy = (REAL)1.0, inv_hx = (REAL)1.0, inv_hy = (REAL)1.0, inv_s = (REAL)0.0;
     if (active) {
-        const int iy_idx = cell_id / n_x_c;
-        const int ix_idx = cell_id - iy_idx * n_x_c;
+        const size_t iy_idx = cell_id / (size_t)n_x_c;
+        const size_t ix_idx = cell_id - iy_idx * (size_t)n_x_c;
         ey = ey_list[iy_idx];
-        const int ex = ix_idx * 2 + cx;
+        const int ex = (int)ix_idx * 2 + cx;
         gi = ex * DEG + ix;
         gj = cell_node_base[ey] + iy;
         off = (size_t)gj * (size_t)Nx + (size_t)gi;
@@ -62,7 +63,7 @@ __global__ void sem_gll_solid_op(
         inv_hx = (REAL)1.0 / hx;
         inv_hy = (REAL)1.0 / hy;
         inv_s = inv_sqrt_wx[gi] * inv_sqrt_wy_s[gj];
-        doff = ey * 6;
+        doff = (size_t)ey * 6ULL;
     }
 
     const REAL w_q = GLL_W[ix] * GLL_W[iy];
@@ -249,8 +250,8 @@ __global__ void sem_gll_fluid_op(
     const int iy = nloc / P1;
     const int ix = nloc - iy * P1;
 
-    const int n_cells_c = n_x_c * n_y_c;
-    const int cell_id = blockIdx.x * KC + c;
+    const size_t n_cells_c = (size_t)n_x_c * (size_t)n_y_c;
+    const size_t cell_id = (size_t)blockIdx.x * (size_t)KC + (size_t)c;
     const int active = (cell_id < n_cells_c);
 
     int ey = 0, gi = 0, gj = 0;
@@ -258,10 +259,10 @@ __global__ void sem_gll_fluid_op(
     REAL hy_hx_ir = (REAL)0.0, hx_hy_ir = (REAL)0.0, inv_s = (REAL)0.0;
     int is_free = 1;
     if (active) {
-        const int iy_idx = cell_id / n_x_c;
-        const int ix_idx = cell_id - iy_idx * n_x_c;
+        const size_t iy_idx = cell_id / (size_t)n_x_c;
+        const size_t ix_idx = cell_id - iy_idx * (size_t)n_x_c;
         ey = ey_list[iy_idx];
-        const int ex = ix_idx * 2 + cx;
+        const int ex = (int)ix_idx * 2 + cx;
         gi = ex * DEG + ix;
         gj = cell_node_base[ey] + iy;
         off = (size_t)gj * (size_t)Nx + (size_t)gi;
@@ -401,7 +402,9 @@ __global__ void sem_gll_rk4_solid_update(
 #endif
 
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = (
+            ((size_t)d_step[0] + (size_t)step_offset) * 4ULL + (size_t)stage_idx
+        ) * (size_t)src_stride_terms;
         const REAL sf = src_table[s_base + 0];
         if (sf != (REAL)0.0) {
             const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
@@ -531,6 +534,12 @@ __global__ void sem_gll_rk4_fluid_update(
 
 #if HAS_F_DIR
     if (!free_mask[idx]) {
+        if (collar_k_out != 0 && gj >= collar_row_lo && gj < collar_row_lo + collar_n_rows) {
+            const size_t ck_stride = (size_t)collar_n_rows * (size_t)Nx;
+            const size_t ck_idx = (size_t)(gj - collar_row_lo) * (size_t)Nx + (size_t)gi;
+            collar_k_out[((size_t)stage_idx * 2ULL + 0ULL) * ck_stride + ck_idx] = (REAL)0.0;
+            collar_k_out[((size_t)stage_idx * 2ULL + 1ULL) * ck_stride + ck_idx] = (REAL)0.0;
+        }
         if (stage_idx < 3) {
             P_out[idx] = (REAL)0.0;
             W_out[idx] = (REAL)0.0;
@@ -563,7 +572,9 @@ __global__ void sem_gll_rk4_fluid_update(
 #endif
 
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = (
+            ((size_t)d_step[0] + (size_t)step_offset) * 4ULL + (size_t)stage_idx
+        ) * (size_t)src_stride_terms;
         const REAL s0 = src_table[s_base + 0];
         const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
         if (load_p0 != 0 && s0 != (REAL)0.0) ap += s0 * load_p0[loff];
@@ -669,7 +680,7 @@ __global__ void sem_gll_cd2_solid_update(
     }
 #endif
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const REAL sf = src_table[(size_t)(d_step[0] + step_offset) * (size_t)src_stride_terms + 0];
+        const REAL sf = src_table[((size_t)d_step[0] + (size_t)step_offset) * (size_t)src_stride_terms + 0];
         if (sf != (REAL)0.0) {
             const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
             if (load_u1 != 0) a1 += sf * load_u1[loff];
@@ -755,7 +766,7 @@ __global__ void sem_gll_cd2_fluid_update(
     }
 #endif
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)(d_step[0] + step_offset) * (size_t)src_stride_terms;
+        const size_t s_base = ((size_t)d_step[0] + (size_t)step_offset) * (size_t)src_stride_terms;
         const REAL s0 = src_table[s_base + 0];
         const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
         if (load_p0 != 0 && s0 != (REAL)0.0) ap += s0 * load_p0[loff];

@@ -344,16 +344,20 @@ def solve_explicit_csr(
     else:
         bounds = coupled_bounds_from_sparse(sparse_ops)
 
+    csr_fallbacks: list[str] = []
     lts_part = None
     if subcycling != "off":
         from wavesimfem.lts import build_lts_partition
 
         lts_part = build_lts_partition(sparse_ops, bounds, subcycling, step_bound=step_bound)
-        if lts_part is None and subcycling != "auto" and not quiet:
-            warn(
+        if lts_part is None and subcycling != "auto":
+            fb_msg = (
                 f"solver.subcycling={subcycling} could not separate coarse/fine zones on this mesh; "
                 "falling back to single-rate RK4."
             )
+            csr_fallbacks.append(fb_msg)
+            if not quiet:
+                warn(fb_msg)
 
     if lts_part is not None:
         dt_limit = float(lts_part.dt_coarse_limit)
@@ -628,7 +632,7 @@ def solve_explicit_csr(
                     "damping_bound": float(bounds["damping"]),
                     "dt_limit": dt_limit,
                     "sample_stride": stride,
-                    "fallbacks": [],
+                    "fallbacks": list(csr_fallbacks),
                 },
             )
 
@@ -674,7 +678,7 @@ def solve_explicit_csr(
             "damping_bound": float(bounds["damping"]),
             "dt_limit": dt_limit,
             "sample_stride": stride,
-            "fallbacks": list(res_c.fallbacks),
+            "fallbacks": [*csr_fallbacks, *list(res_c.fallbacks)],
         },
         fluid_energy=res_c.fluid_energy,
         coupling_bound=float(bounds["coupling"]),
@@ -776,6 +780,12 @@ def run_simulation(
             raise ValueError("MPI execution (--mpi) supports structured 3D layered meshes only")
         if stype != "explicit":
             raise ValueError("MPI execution (--mpi) supports explicit time integration only")
+        req_engine = str(resolved.get("engine", "auto")).lower().strip()
+        if req_engine not in ("auto", "matrix_free"):
+            raise ValueError(
+                f"MPI execution (--mpi) supports engine='matrix_free' (or 'auto') only, "
+                f"got {req_engine!r}"
+            )
         if resolved.get("integrator", "rk4") not in ("rk4", "rkl2_split"):
             raise ValueError(
                 f"MPI execution (--mpi) supports integrator='rk4' or 'rkl2_split', "

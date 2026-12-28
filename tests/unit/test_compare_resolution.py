@@ -140,3 +140,40 @@ def test_relative_metrics_rejects_zero_reference():
     ones = np.ones((16, 4, 2))
     with pytest.raises(ValueError, match="zero or non-finite amplitude"):
         comparison.relative_metrics(ones, zeros)
+
+
+def test_compare_resolution_3d_refines_nz_extracts_uz_and_rejects_disjoint_times():
+    """PHYS-F006: 3D refinement updates nz, _extract_history preserves z, and overlap is checked."""
+    import numpy as np
+
+    from wavesimfem.config import parse_and_resolve_config
+
+    cfg_3d = parse_and_resolve_config(
+        config_path=str(TOOL.parents[1] / "configs" / "11_plate_3d_aluminum_lamb_sh.yaml")
+    )
+    _, variants = comparison.resolution_variants(cfg_3d, 2.0, 0.5)
+    assert variants[0]["nx"] == cfg_3d["nx"] * 2
+    assert variants[0]["nz"] == cfg_3d["nz"] * 2
+    assert variants[1]["nz"] == cfg_3d["nz"]
+
+    # Pure SH wave in sensor_data_z must be preserved as 3rd component (not dropped to all-zero)
+    nt, ns = 10, 3
+    archive_3d = {
+        "sensor_observable": np.array("displacement"),
+        "sensor_data_x": np.zeros((nt, ns)),
+        "sensor_data_y": np.zeros((nt, ns)),
+        "sensor_data_z": np.ones((nt, ns)) * 2.5,
+    }
+    hist = comparison._extract_history(archive_3d)
+    assert hist.shape == (nt, ns, 3)
+    assert float(np.linalg.norm(hist)) > 0.0
+
+    # Covered time span succeeds; disjoint / extrapolated span raises ValueError
+    ref_t = np.linspace(0.0, 1.0, 21)
+    ref_v = np.ones((21, 2, 1))
+    interp_ok = comparison.interpolate_reference(np.linspace(0.0, 1.0, 11), ref_t, ref_v)
+    assert interp_ok.shape == (11, 2, 1)
+    with pytest.raises(ValueError, match="outside reference time span"):
+        comparison.interpolate_reference(np.linspace(0.0, 1.2, 11), ref_t, ref_v)
+    with pytest.raises(ValueError, match="outside reference time span"):
+        comparison.interpolate_reference(np.linspace(-0.1, 0.9, 11), ref_t, ref_v)

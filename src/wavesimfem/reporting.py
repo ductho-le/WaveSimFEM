@@ -8,21 +8,47 @@ that applications can silence, redirect, or capture it with the standard
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
-from collections.abc import Sequence
+import threading
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from typing import Any
 
 from wavesimfem.units import fmt_frequency, fmt_length, length_unit
 
 LOGGER_NAME = "wavesimfem"
 logger = logging.getLogger(LOGGER_NAME)
+_VERBOSITY_LOCK = threading.RLock()
+_GLOBAL_LEVEL: int = logging.INFO
+_SCOPED_FLOORS: list[int] = []
+_SCOPED_VERBOSITY: ContextVar[int | None] = ContextVar("wavesimfem_verbosity", default=None)
+
+
+def _resolve_log_level(level: int | str) -> int:
+    if isinstance(level, str):
+        resolved = logging.getLevelName(level.upper())
+        if isinstance(resolved, int):
+            return resolved
+        raise ValueError(f"Unknown log level: {level!r}")
+    return int(level)
+
+
+def _sync_logger_floor() -> None:
+    floor = min(_GLOBAL_LEVEL, *_SCOPED_FLOORS) if _SCOPED_FLOORS else _GLOBAL_LEVEL
+    logger.setLevel(floor)
 
 
 class _StdoutHandler(logging.Handler):
     """Write plain messages to whatever ``sys.stdout`` is at emit time."""
 
     def emit(self, record: logging.LogRecord) -> None:
+        effective = _SCOPED_VERBOSITY.get()
+        if effective is None:
+            effective = _GLOBAL_LEVEL
+        if record.levelno < effective:
+            return
         try:
             stream = sys.stdout
             stream.write(self.format(record) + "\n")
@@ -41,7 +67,31 @@ if not any(isinstance(h, _StdoutHandler) for h in logger.handlers):
 
 def set_verbosity(level: int | str) -> None:
     """Set the package log level (e.g. ``"WARNING"`` for quiet runs)."""
-    logger.setLevel(level.upper() if isinstance(level, str) else level)
+    global _GLOBAL_LEVEL
+    resolved = _resolve_log_level(level)
+    with _VERBOSITY_LOCK:
+        _GLOBAL_LEVEL = resolved
+        _sync_logger_floor()
+
+
+@contextlib.contextmanager
+def _scoped_verbosity(level: int | str | None) -> Iterator[None]:
+    """Temporarily override verbosity for the current execution context without global leakage."""
+    if level is None:
+        yield
+        return
+    resolved = _resolve_log_level(level)
+    token = _SCOPED_VERBOSITY.set(resolved)
+    with _VERBOSITY_LOCK:
+        _SCOPED_FLOORS.append(resolved)
+        _sync_logger_floor()
+    try:
+        yield
+    finally:
+        _SCOPED_VERBOSITY.reset(token)
+        with _VERBOSITY_LOCK:
+            _SCOPED_FLOORS.remove(resolved)
+            _sync_logger_floor()
 
 
 def log(msg: str = "") -> None:
@@ -74,16 +124,18 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
         return
 
     regions = summary["all_regions"]
+    is_custom_mesh = summary.get("structure_mode") == "custom_mesh"
     th_unit = length_unit(min((r["thickness"] for r in regions), default=1.0))
-    widths = [5, 27, 12, 15, 11, 11, 11, 14]
+    widths = [5, 27, 12, 15, 11, 11, 11, 18]
     w_no, w_name, w_th, w_mod, w_rho, w_cl, w_ct, w_role = widths
     top = "┌" + "┬".join("─" * c for c in widths) + "┐"
     mid = "├" + "┼".join("─" * c for c in widths) + "┤"
     bot = "└" + "┴".join("─" * c for c in widths) + "┘"
+    th_header = "Thick" if is_custom_mesh else f"Thick [{th_unit.label}]"
     log("\n" + top)
     log(
         f"│ {'No.':<{w_no - 2}} │ {'Region / Layer Name':<{w_name - 2}} │ "
-        f"{f'Thick [{th_unit.label}]':<{w_th - 2}} │ {'Model':<{w_mod - 2}} │ "
+        f"{th_header:<{w_th - 2}} │ {'Model':<{w_mod - 2}} │ "
         f"{'ρ [kg/m³]':<{w_rho - 2}} │ {'c_L [m/s]':<{w_cl - 2}} │ "
         f"{'c_T [m/s]':<{w_ct - 2}} │ {'Domain Role':<{w_role - 2}} │"
     )
@@ -101,9 +153,12 @@ def print_structure_table(summary: dict[str, Any], rank: int = 0, f0: float | No
             if r.get("is_fluid", False)
             else f"{r['c_T']:<{w_ct - 2}.1f}"
         )
+        th_display = (
+            f"{'—':<{w_th - 2}}" if is_custom_mesh else f"{th_unit(r['thickness']):<{w_th - 2}.4g}"
+        )
         log(
             f"│ {i + 1:<{w_no - 2}} │ {r['name'][: w_name - 2]:<{w_name - 2}} │ "
-            f"{th_unit(r['thickness']):<{w_th - 2}.4g} │ "
+            f"{th_display} │ "
             f"{model_display[: w_mod - 2]:<{w_mod - 2}} │ "
             f"{r['rho']:<{w_rho - 2}.1f} │ {r['c_L']:<{w_cl - 2}.1f} │ "
             f"{ct_display} │ {r['role'][: w_role - 2]:<{w_role - 2}} │"

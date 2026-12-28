@@ -350,3 +350,56 @@ def test_config_step_bound_alias_resolves_to_certified(alias):
     raw["step_bound"] = alias
     cfg = parse_and_resolve_config(custom_cfg=raw)
     assert cfg["step_bound"] == "certified"
+
+
+def test_validate_tensor_rejects_relative_singular_and_bools():
+    """validate_tensor enforces relative PD floor 1e-12*eig_max and rejects bools (MAT-F003)."""
+    # Rank-deficient 1e11 Pa tensor with tiny numerical-noise min eigenvalue (~3.8e-6)
+    with pytest.raises(ValueError, match="positive definite"):
+        validate_tensor([1.0e11, 1.0e11, 0.0, 1.0e11, 0.0, 1.0e-5], "C", positive=True)
+    # Direct bools & mixed bool/float lists rejected
+    with pytest.raises(ValueError, match="non-boolean"):
+        validate_tensor([True, 0.0, 0.0, 1.0, 0.0, 1.0], "C", positive=True)
+    with pytest.raises(ValueError, match="non-boolean"):
+        validate_tensor(np.array([True, False, False, True, False, True]), "C", positive=True)
+    # Passing control: well-conditioned isotropic tensor passes
+    mat = validate_tensor([1.0e11, 4.0e10, 0.0, 1.0e11, 0.0, 3.0e10], "C", positive=True)
+    assert mat.shape == (3, 3)
+
+
+def test_central_diff_damped_banner_notes_first_order_lagged_damping(capsys):
+    """central_diff banner notes 1st-order lagged-damping accuracy when damping > 0 (TIME-F003)."""
+    from wavesimfem.matrix_free import build_matrix_free_model, solve_matrix_free
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {
+                "type": "explicit",
+                "integrator": "central_diff",
+                "CFL": 0.5,
+                "duration": 1.0e-7,
+                "device": "cpu",
+            },
+            "geometry": {"sensing_length": 0.008, "absorb_length": 0.002},
+            "absorbing_boundaries": {"alpha": 2.0e5, "beta": 0.0},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 0.001,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70.0e9,
+                    "nu": 0.33,
+                },
+            },
+            "excitation": {"source_kind": "traction", "f_center": 4.0e5, "source_x": 0.005},
+            "mesh": {"nx": 4, "ny_per_region": [1], "degree": 1},
+            "sensors": {"n_sensors": 2, "sensor_offset": 0.001, "sensor_pitch": 0.001},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    capsys.readouterr()
+    solve_matrix_free(build_matrix_free_model(cfg), device="cpu", quiet=False)
+    out = capsys.readouterr().out
+    assert "1st-order in damped regions" in out

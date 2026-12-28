@@ -21,7 +21,6 @@ def _load_module() -> ModuleType:
     return mod
 
 
-@pytest.mark.ci
 def test_committed_baseline_reports_render_deterministically(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -42,8 +41,8 @@ def test_committed_baseline_reports_render_deterministically(
 
     assert metrics1 == metrics2
     assert metrics1["coverage_baseline"]["available"] is True
-    assert metrics1["coverage_baseline"]["line_percent"] == pytest.approx(90.49)
-    assert metrics1["coverage_baseline"]["branch_percent"] == pytest.approx(79.45)
+    assert 0.0 < float(metrics1["coverage_baseline"]["line_percent"]) <= 100.0
+    assert 0.0 < float(metrics1["coverage_baseline"]["branch_percent"]) <= 100.0
     assert metrics1["benchmarks"]["available"] is True
     assert metrics1["benchmarks"]["count"] >= 30
 
@@ -51,8 +50,6 @@ def test_committed_baseline_reports_render_deterministically(
     md2 = mod.render_markdown(metrics2)
     assert md1 == md2
     assert "## Release Metrics Summary" in md1
-    assert "90.49%" in md1
-    assert "79.45%" in md1
     assert "struct_2d_q2_cpu_fp64" in md1
 
     js1 = mod.render_json(metrics1)
@@ -60,7 +57,9 @@ def test_committed_baseline_reports_render_deterministically(
     assert js1 == js2
     parsed = json.loads(js1)
     assert parsed["schema_version"] == 1
-    assert parsed["coverage_baseline"]["line_percent"] == pytest.approx(90.49)
+    assert parsed["coverage_baseline"]["line_percent"] == pytest.approx(
+        metrics1["coverage_baseline"]["line_percent"]
+    )
 
     rc = mod.main(
         [
@@ -74,6 +73,101 @@ def test_committed_baseline_reports_render_deterministically(
     )
     assert rc == 0
     assert capsys.readouterr().out == js1
+
+
+@pytest.mark.ci
+def test_ci_tests_do_not_depend_on_gitignored_local_directories(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """REL-F005 regression: @pytest.mark.ci tests run on clean checkouts without skipping on gitignored dirs."""
+    import ast
+
+    # 1. Verify deterministic rendering via synthetic clean-checkout fixtures (zero repo reports/ dependency)
+    mod = _load_module()
+    rep_dir = tmp_path / "reports"
+    (rep_dir / "baseline").mkdir(parents=True)
+    (rep_dir / "baseline" / "coverage_summary.json").write_text(
+        json.dumps(
+            {
+                "baseline_tag": "v1.5.5",
+                "git_commit": "0123456789abcdef",
+                "python": "3.11.15",
+                "platform": "Linux",
+                "pytest_suite": {"passed": 2000, "skipped": 0, "failed": 0, "duration_s": 300.0},
+                "totals": {
+                    "num_statements": 1000,
+                    "covered_lines": 912,
+                    "line_percent": 91.2,
+                    "num_branches": 400,
+                    "covered_branches": 330,
+                    "branch_percent": 82.5,
+                    "combined_percent": 88.71,
+                },
+                "modules": {"a.py": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bench_path = tmp_path / "baseline.json"
+    bench_path.write_text(
+        json.dumps(
+            {
+                "repeats": 3,
+                "environment": {"git_commit": "0123456789abcdef", "platform": "Linux"},
+                "benchmarks": [
+                    {
+                        "key": "struct_2d_q2_cpu_fp64",
+                        "category": "structured_2d",
+                        "device": "cpu",
+                        "precision": "double",
+                        "ndofs": 5000,
+                        "n_steps": 50,
+                        "ms_per_step": 0.42,
+                        "setup_s": 0.02,
+                        "peak_ram_mb": 42.0,
+                        "peak_vram_mb": 0.0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m1 = mod.collect_release_metrics(reports_dir=rep_dir, benchmarks_path=bench_path)
+    m2 = mod.collect_release_metrics(reports_dir=rep_dir, benchmarks_path=bench_path)
+    assert m1 == m2
+    assert mod.render_markdown(m1) == mod.render_markdown(m2)
+    assert "91.20%" in mod.render_markdown(m1)
+    assert "82.50%" in mod.render_markdown(m1)
+    rc = mod.main(
+        ["--format", "json", "--reports-dir", str(rep_dir), "--benchmarks", str(bench_path)]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out) == m1
+
+    # 2. Verify no @pytest.mark.ci test in test_docs_snippets.py or test_release_metrics.py calls pytest.skip
+    #    on gitignored local-only paths (docs/, reports/, benchmarks/).
+    for rel in ("tests/unit/test_docs_snippets.py", "tests/unit/test_release_metrics.py"):
+        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+        for node in tree.body:
+            if not isinstance(node, ast.FunctionDef) or not node.name.startswith("test_"):
+                continue
+            has_ci = any(
+                isinstance(dec, ast.Attribute) and dec.attr == "ci" for dec in node.decorator_list
+            )
+            if not has_ci:
+                continue
+            has_skip_call = any(
+                isinstance(sub, ast.Call)
+                and isinstance(sub.func, ast.Attribute)
+                and sub.func.attr == "skip"
+                and isinstance(sub.func.value, ast.Name)
+                and sub.func.value.id == "pytest"
+                for sub in ast.walk(node)
+            )
+            assert not has_skip_call, (
+                f"{rel}::{node.name} is marked @pytest.mark.ci but calls pytest.skip()"
+            )
 
 
 @pytest.mark.ci
@@ -111,7 +205,7 @@ def test_full_reports_all_sections_and_out_file(tmp_path: Path) -> None:
     (reports_dir / "baseline" / "coverage_summary.json").write_text(
         json.dumps(
             {
-                "baseline_tag": "v1.6.0",
+                "baseline_tag": "v1.5.5",
                 "git_commit": "abcdef1234567890",
                 "python": "3.11.15",
                 "platform": "Linux",

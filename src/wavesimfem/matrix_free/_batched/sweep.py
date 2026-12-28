@@ -47,6 +47,7 @@ def _model_batch_compat_key(
     cfg = model.cfg
     return (
         int(model.degree),
+        str(model.quadrature),
         int(model.nx),
         tuple(int(v) for v in model.layout.ny_per_region),
         tuple(bool(rs.is_fluid) for rs in model.regions),
@@ -150,6 +151,7 @@ def _package_mf_result(
             "engine": "matrix_free_cuda",
             "device": dev.device,
             "precision": dtype.name,
+            "quadrature": model.quadrature,
             "step_bound": step_bound,
             "cuda_graphs": bool(used_cuda_graphs),
             "fallbacks": list(fallbacks),
@@ -209,7 +211,6 @@ def run_batched_sweep(
     built_models: list[StructuredWaveModel | StructuredWaveModel3D] = []
     build_times: list[float] = []
     run_opts: list[tuple[str, str, str, bool, bool]] = []
-    has_3d = False
     for raw in configs:
         merged = flatten_config(raw)
         if str(merged.get("solver_type", "explicit")).lower().strip() != "explicit":
@@ -242,7 +243,6 @@ def run_batched_sweep(
             )
         t0 = pytime.perf_counter()
         if int(resolved.get("dimension", 2)) == 3:
-            has_3d = True
             model: StructuredWaveModel | StructuredWaveModel3D = build_matrix_free_model_3d(
                 resolved
             )
@@ -257,8 +257,8 @@ def run_batched_sweep(
         cg_i = bool(resolved.get("cuda_graphs", True))
         run_opts.append((prec_i, integ_i, sb_i, rec_e_i, cg_i))
 
-    # Sequential path for CPU, explicit batch_size == 1, single config, or 3D (reuses compiled 3D CUDA modules with zero VRAM multiplication)
-    if (not dev.is_gpu) or bs_mode == 1 or len(configs) == 1 or has_3d:
+    # Sequential path for CPU, explicit batch_size == 1, or single config
+    if (not dev.is_gpu) or bs_mode == 1 or len(configs) == 1:
         results_seq: list[MatrixFreeSolveResult | MatrixFreeAcousticResult] = []
         for model, build_s in zip(built_models, build_times, strict=True):
             res = solve_matrix_free(model, device=dev, quiet=quiet)
@@ -270,39 +270,42 @@ def run_batched_sweep(
 
     import cupy as cp
 
-    models_2d: list[StructuredWaveModel] = []
-    for built_m in built_models:
-        assert isinstance(built_m, StructuredWaveModel)
-        models_2d.append(built_m)
-
-    # Group compatible CUDA configs while preserving original output order
+    results: list[MatrixFreeSolveResult | MatrixFreeAcousticResult | None] = [None] * len(configs)
+    models_2d: dict[int, StructuredWaveModel] = {}
     groups: dict[tuple[Any, ...], list[int]] = {}
-    for idx, (model_2d, opts) in enumerate(zip(models_2d, run_opts, strict=True)):
-        key = _model_batch_compat_key(model_2d, *opts)
+    for idx, (built_m, opts) in enumerate(zip(built_models, run_opts, strict=True)):
+        if isinstance(built_m, StructuredWaveModel3D):
+            # 3D models run sequentially (reusing compiled 3D CUDA modules) while 2D items still batch
+            res = solve_matrix_free(built_m, device=dev, quiet=quiet)
+            res.setup_seconds += build_times[idx]
+            res.runtime.setdefault("batched", False)
+            res.runtime.setdefault("batch_size", 1)
+            results[idx] = res
+            continue
+        models_2d[idx] = built_m
+        key = _model_batch_compat_key(built_m, *opts)
         groups.setdefault(key, []).append(idx)
 
-    results: list[MatrixFreeSolveResult | MatrixFreeAcousticResult | None] = [None] * len(configs)
     dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
 
     for idxs in groups.values():
-        if len(idxs) == 1:
-            i0 = idxs[0]
-            res = solve_matrix_free(models_2d[i0], device=dev, quiet=quiet)
-            res.setup_seconds += build_times[i0]
-            res.runtime.setdefault("batched", False)
-            res.runtime.setdefault("batch_size", 1)
-            results[i0] = res
-            continue
-
         prec_g, integ_g, sb_g, rec_e_g, cg_g = run_opts[idxs[0]]
-        if integ_g == "rkl2_split":
-            # shortcut: batched 3D-grid CUDA path covers exact-GL Q1/Q2 RK4/CD2 only
-            raise ValueError(
-                "BatchedMatrixFreeCUDAExecutor does not support integrator='rkl2_split'; "
-                "use solve_matrix_free for RKL2-split sweeps."
-            )
-        if integ_g not in ("rk4", "central_diff"):
-            raise ValueError(f"Unknown integrator {integ_g!r}; choose 'rk4' or 'central_diff'")
+        m_rep = models_2d[idxs[0]]
+        # BatchedMatrixFreeCUDAExecutor supports exact-GL Q1/Q2 RK4/CD2; transparently
+        # fall back to sequential solve_matrix_free for GLL, Q3-Q5, RKL2-split, or singletons.
+        if (
+            len(idxs) == 1
+            or m_rep.degree not in (1, 2)
+            or m_rep.quadrature != "exact"
+            or integ_g not in ("rk4", "central_diff")
+        ):
+            for i0 in idxs:
+                res = solve_matrix_free(models_2d[i0], device=dev, quiet=quiet)
+                res.setup_seconds += build_times[i0]
+                res.runtime.setdefault("batched", False)
+                res.runtime.setdefault("batch_size", 1)
+                results[i0] = res
+            continue
         sb_g = normalize_step_bound(sb_g)
 
         # Query VRAM and gridDim.z budgets safely

@@ -23,7 +23,16 @@ _hpc_mod = runpy.run_path(str(HPC_SCRIPT))
 _full_mod = runpy.run_path(str(FULL_SUITE_SCRIPT))
 
 
-def _git_rev(ref: str) -> str:
+def _git_rev(ref: str) -> str | None:
+    if not (REPO / ".git").exists():
+        proc = subprocess.run(
+            ["git", "rev-parse", ref],
+            cwd=REPO,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else None
     proc = subprocess.run(
         ["git", "rev-parse", ref],
         cwd=REPO,
@@ -73,9 +82,15 @@ def test_hpc_cli_parsers_and_git_hashes() -> None:
         parse_cpu_ranks("0,2")
 
     hashes = git_tree_hashes(REPO)
-    assert hashes["head"] == _git_rev("HEAD")
-    assert hashes["src_tree"] == _git_rev("HEAD:src")
-    assert hashes["tests_tree"] == _git_rev("HEAD:tests")
+    if (REPO / ".git").exists():
+        assert hashes["head"] == _git_rev("HEAD")
+        assert hashes["src_tree"] == _git_rev("HEAD:src")
+        assert hashes["tests_tree"] == _git_rev("HEAD:tests")
+    else:
+        assert set(hashes) == {"head", "src_tree", "tests_tree"}
+        assert hashes["head"] == _git_rev("HEAD")
+        assert hashes["src_tree"] == _git_rev("HEAD:src")
+        assert hashes["tests_tree"] == _git_rev("HEAD:tests")
 
 
 @pytest.mark.ci
@@ -544,3 +559,131 @@ def test_full_suite_coverage_gate_failure_flips_passed(tmp_path: Path) -> None:
     assert report["coverage"]["gate_enforced"] is True
     assert report["coverage"]["passed"] is False
     assert report["passed"] is False
+
+
+@pytest.mark.ci
+def test_hpc_validate_local_2x2_grid_all_channels_and_scaling_fields(tmp_path: Path) -> None:
+    """--local-test honors --gpu-grid 2x2 (4 ranks), checks all channels+energy, and marks scaling threshold (MPI-F002)."""
+    report_path = tmp_path / "hpc_local_2x2.json"
+    cmd = [
+        sys.executable,
+        str(HPC_SCRIPT),
+        "--local-test",
+        "--gpu-grid",
+        "2x2",
+        "--modes",
+        "off",
+        "--cpu-ranks",
+        "1,2",
+        "--device",
+        "cpu",
+        "--skip-abort",
+        "--out",
+        str(report_path),
+    ]
+    proc = subprocess.run(
+        cmd, cwd=REPO, env=_clean_env(), capture_output=True, text=True, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert report["passed"] is True
+    assert report["environment"]["mpi_ranks"] == 4
+    assert report["environment"]["mpi_grid"] == [2, 2]
+    assert report["checks"]["scaling"]["threshold_enforced"] is False
+    parity_cases = {c["case"]: c for c in report["checks"]["parity"]["cases"]}
+    assert "q2_rk4_displacement_fp64" in parity_cases
+    disp_case = parity_cases["q2_rk4_displacement_fp64"]
+    assert set(disp_case["channel_errors"]) == {
+        "sensor_data_x",
+        "sensor_data_y",
+        "sensor_data_z",
+    }
+    assert disp_case["energy_rel_linf"] <= 1e-12
+
+
+@pytest.mark.ci
+def test_hpc_compare_results_catches_non_primary_channel_and_energy_errors() -> None:
+    """_compare_results catches corruption in secondary channels & fluid_energy (MPI-F002)."""
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    cmp = _hpc_mod["_compare_results"]
+    ref = SimpleNamespace(
+        times=np.array([0.0, 1.0]),
+        histories={
+            "sensor_data_x": np.array([[1.0], [2.0]]),
+            "sensor_data_y": np.array([[1.0], [2.0]]),
+            "sensor_data_z": np.array([[1.0], [2.0]]),
+        },
+        fluid_energy=np.array([[1.0, 0.5], [0.8, 0.7]]),
+    )
+    bad_z = SimpleNamespace(
+        times=ref.times.copy(),
+        histories={**ref.histories, "sensor_data_z": np.array([[1.0], [-2.0]])},
+        fluid_energy=ref.fluid_energy.copy(),
+    )
+    rel_z, ch_z, _ = cmp(ref, bad_z)
+    assert rel_z > 1.0 and ch_z["sensor_data_z"] > 1.0
+
+    bad_e = SimpleNamespace(
+        times=ref.times.copy(),
+        histories=dict(ref.histories),
+        fluid_energy=np.array([[1.0, 0.5], [5.0, 0.7]]),
+    )
+    rel_e, _, e_err = cmp(ref, bad_e)
+    assert rel_e > 0.5 and e_err > 0.5
+
+
+@pytest.mark.ci
+def test_hpc_abort_launcher_slurm_detection_and_real_mpi_abort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_build_mpi_abort_command prefers srun inside Slurm; _inject_abort_worker calls comm.Abort(1) (MPI-F001)."""
+    import types
+
+    build_cmd = _hpc_mod["_build_mpi_abort_command"]
+    monkeypatch.setenv("SLURM_JOB_ID", "12345")
+    monkeypatch.setenv("SLURM_STEP_ID", "7")
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/srun" if name == "srun" else None)
+    launch = build_cmd("/tmp/hpc_validate.py")
+    assert launch is not None
+    cmd, env = launch
+    assert cmd[0] == "/usr/bin/srun" and "--mpi=pmix" in cmd
+    assert env["SLURM_JOB_ID"] == "12345"
+    assert "SLURM_STEP_ID" not in env
+
+    # Mock mpi4py so _inject_abort_worker takes the real-MPI path and verify comm.Abort(1) is called
+    abort_calls: list[int] = []
+
+    class _FakeMPIRequest:
+        @staticmethod
+        def Waitall(_reqs: list[Any]) -> None:
+            pass
+
+    class _FakeComm:
+        def Get_rank(self) -> int:
+            return 1
+
+        def Get_size(self) -> int:
+            return 2
+
+        def allreduce(self, val: Any, op: Any = None) -> Any:
+            return val
+
+        def Abort(self, code: int = 1) -> None:
+            abort_calls.append(int(code))
+
+    fake_mpi = types.SimpleNamespace(
+        COMM_WORLD=_FakeComm(),
+        SUM=1,
+        MIN=2,
+        MAX=3,
+        Request=_FakeMPIRequest,
+    )
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+    rc = _hpc_mod["_inject_abort_worker"]()
+    assert rc == 1
+    assert len(abort_calls) >= 1 and all(c == 1 for c in abort_calls)

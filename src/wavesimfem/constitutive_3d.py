@@ -283,6 +283,10 @@ def lame_voigt_3d(lmbda: float, mu: float) -> np.ndarray:
 
 def isotropic_voigt_3d(E: float, nu: float) -> np.ndarray:
     """Construct the symmetric ``(6, 6)`` isotropic 3D Voigt stiffness matrix from ``(E, nu)``."""
+    if isinstance(E, (bool, np.bool_)) or isinstance(nu, (bool, np.bool_)):
+        raise ValueError(
+            f"Isotropic 3D elasticity requires numeric E > 0 and -1 < nu < 0.5, got E={E!r}, nu={nu!r}"
+        )
     e_val = float(E)
     nu_val = float(nu)
     if not (np.isfinite(e_val) and e_val > 0.0 and np.isfinite(nu_val) and -1.0 < nu_val < 0.5):
@@ -291,7 +295,10 @@ def isotropic_voigt_3d(E: float, nu: float) -> np.ndarray:
         )
     mu = e_val / (2.0 * (1.0 + nu_val))
     lmbda = e_val * nu_val / ((1.0 + nu_val) * (1.0 - 2.0 * nu_val))
-    return lame_voigt_3d(lmbda, mu)
+    c_mat = lame_voigt_3d(lmbda, mu)
+    if not np.isfinite(c_mat).all():
+        raise ValueError(f"Isotropic 3D elasticity parameters overflowed for E={E!r}, nu={nu!r}")
+    return c_mat
 
 
 def project_3d_to_2d_plane_strain(C_6x6: np.ndarray) -> np.ndarray:

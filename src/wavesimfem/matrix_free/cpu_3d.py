@@ -468,6 +468,9 @@ class MatrixFreeCPUExecutor3D:
     ) -> None:
         if vtk is None:
             return
+        for arr in (u, v, p):
+            if arr is not None and not np.isfinite(arr).all():
+                raise NonFiniteStateError(f"Non-finite 3D state before VTK snapshot at step {step}")
         u_p = (
             (u * self._inv_s_cache[None])
             if (u is not None and self._inv_s_cache is not None)
@@ -577,21 +580,24 @@ class MatrixFreeCPUExecutor3D:
                 ctx.histories[c_i][row] = val
             if ctx.record_energy and self.model.Ny_f > 0:
                 ctx.fluid_energy[row] = self.fluid_energy(p, p_int, gk, Ik)
-        if ctx.vtk_writer is not None and (step % ctx.save_every == 0 or step == ctx.n_steps):
-            self._emit_vtk(ctx.vtk_writer, step, ctx.dt, gk, u, vs, p)
-        if step % ctx.rep == 0 or step == ctx.n_steps:
+        need_vtk = ctx.vtk_writer is not None and (
+            step % ctx.save_every == 0 or step == ctx.n_steps
+        )
+        if step % ctx.rep == 0 or step == ctx.n_steps or need_vtk:
             for arr in (u, v, p, w, p_int):
                 if arr is not None and not np.isfinite(arr).all():
                     raise NonFiniteStateError(
                         f"Non-finite {ctx.err_label} at step {step}/{ctx.n_steps}"
                     )
-            if ctx.log_func is not None and step % ctx.rep == 0:
-                elapsed = pytime.perf_counter() - ctx.t_loop
-                tag = f" {ctx.log_tag}" if ctx.log_tag else ""
-                ctx.log_func(
-                    f"  [{100.0 * step / ctx.n_steps:5.1f}%]  step {step}/{ctx.n_steps}{tag}  "
-                    f"elapsed {elapsed:.1f}s  ETA {elapsed / step * (ctx.n_steps - step):.1f}s"
-                )
+        if need_vtk:
+            self._emit_vtk(ctx.vtk_writer, step, ctx.dt, gk, u, vs, p)
+        if ctx.log_func is not None and step % ctx.rep == 0:
+            elapsed = pytime.perf_counter() - ctx.t_loop
+            tag = f" {ctx.log_tag}" if ctx.log_tag else ""
+            ctx.log_func(
+                f"  [{100.0 * step / ctx.n_steps:5.1f}%]  step {step}/{ctx.n_steps}{tag}  "
+                f"elapsed {elapsed:.1f}s  ETA {elapsed / step * (ctx.n_steps - step):.1f}s"
+            )
 
     def _store_last_state(
         self,

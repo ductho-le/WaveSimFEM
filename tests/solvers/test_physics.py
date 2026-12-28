@@ -34,7 +34,7 @@ def test_s0_plate_velocity_low_frequency(tmp_path, solver):
     pitch, n_sensors = 2e-3, 31
     path, _ = run_simulation(
         cfg={
-            "solver": {"type": solver, "duration": 50e-6, "CFL": 0.8},
+            "solver": {"type": solver, "device": "cpu", "duration": 50e-6, "CFL": 0.8},
             "geometry": {"sensing_length": 0.12, "absorb_length": 0.05},
             "structure": {
                 "mode": "1_layer",
@@ -119,3 +119,23 @@ def test_vtk_snapshots_are_written(tmp_path):
     snap = read_vtr_file(vtr_files[-1])
     assert "displacement" in snap["point_data"]
     assert np.max(np.abs(snap["point_data"]["displacement"])) > 0.0
+
+
+def test_sh_wavenumber_near_cutoff_precision_and_bool_rejection():
+    """PHYS-F007: sh_wavenumber avoids near-cutoff cancellation and sh_dispersion_curves rejects bools."""
+    from wavesimfem.lamb import sh_dispersion_curves, sh_wavenumber
+
+    thickness, c_t = 1.0e-3, 3100.0
+    f_cut = c_t / (2.0 * thickness)
+    for eps in (1e-15, 1e-14):
+        f_near = f_cut * (1.0 + eps)
+        k_t = 2.0 * np.pi * f_near / c_t
+        k_cut = np.pi / thickness
+        k_exact = float(np.sqrt((k_t - k_cut) * (k_t + k_cut)))
+        k_got = float(sh_wavenumber(f_near, thickness, c_t, mode=1))
+        assert k_got == pytest.approx(k_exact, rel=1e-12)
+
+    with pytest.raises(ValueError, match="frequencies_hz"):
+        sh_dispersion_curves([True], thickness, c_t)
+    with pytest.raises(ValueError, match="frequencies_hz"):
+        sh_dispersion_curves(np.array([True, True]), thickness, c_t)

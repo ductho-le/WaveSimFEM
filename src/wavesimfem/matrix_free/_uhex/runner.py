@@ -13,6 +13,7 @@ from wavesimfem._publishing import (
     MatrixFreeSolveResult,
     package_solve_result,
 )
+from wavesimfem.config_schema import normalize_subcycling
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
 from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.materials import sampled_time_grid
@@ -47,6 +48,11 @@ def solve_unstructured_hex_3d(
     if integrator not in ("rk4", "rkl2_split"):
         raise ValueError(
             f"3D unstructured hex matrix-free supports 'rk4' or 'rkl2_split', got {integrator!r}"
+        )
+    if normalize_subcycling(cfg.get("subcycling", "off")) != "off":
+        raise ValueError(
+            "solver.subcycling is not supported with 3D unstructured matrix_free hexahedra; "
+            "set solver.subcycling='off'."
         )
     record_energy = bool(cfg.get("record_energy", True))
     cuda_graphs = bool(cfg.get("cuda_graphs", True))

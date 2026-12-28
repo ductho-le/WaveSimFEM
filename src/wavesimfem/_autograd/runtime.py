@@ -12,6 +12,8 @@ from wavesimfem._autograd.helpers import (
     _import_torch,
     _wrap_torch_cuda_stream,
 )
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 
 
 def run_backward_core(
@@ -67,6 +69,9 @@ def run_backward_core(
     inv_sens_row_d = self._sensor_inv_rho_row_dev(fluid_density_scale)
 
     g_y = grad_out_dev.reshape(self.n_samples, self._S_h.shape[0])
+    if not check_arrays_finite_gpu(g_y):
+        raise NonFiniteStateError("Non-finite grad_output passed to CSR adjoint backward")
+    rep = max(50, self.n_steps // 10)
 
     # Accumulate all parameter gradients on-device (ZERO CPU-GPU sync stalls inside loop!)
     g_stiff_d = xp.zeros(self.n_solid_regions, dtype=xp.float64) if need_stiff else None
@@ -266,6 +271,25 @@ def run_backward_core(
                     k_bar = (dt6 * w_st[j - 1]) * lam + a_prev[j] * s_bar
 
             lam = z_bar
+            bwd_step = self.n_steps - step_idx
+            if (
+                bwd_step % rep == 0
+                and bwd_step < self.n_steps
+                and not check_arrays_finite_gpu(
+                    lam,
+                    lam_I,
+                    g_stiff_d,
+                    g_basis_d,
+                    g_dens_d,
+                    g_damp_d,
+                    g_fbulk_d,
+                    g_fdens_d,
+                    g_src_d,
+                )
+            ):
+                raise NonFiniteStateError(
+                    f"Non-finite CSR adjoint backward state or gradient at step {step}/{self.n_steps}"
+                )
 
     if (
         g_fdens_d is not None
@@ -279,6 +303,19 @@ def run_backward_core(
         for r, rows_d in self._sens_rows_by_fregion_d:
             inv_rf = 1.0 / float(fluid_density_scale[r])
             g_fdens_d[r] -= (inv_rf * inv_rf) * I0 * xp.dot(g_y[0, rows_d], self._s_pres_d[rows_d])
+
+    if not check_arrays_finite_gpu(
+        lam,
+        lam_I,
+        g_stiff_d,
+        g_basis_d,
+        g_dens_d,
+        g_damp_d,
+        g_fbulk_d,
+        g_fdens_d,
+        g_src_d,
+    ):
+        raise NonFiniteStateError("Non-finite CSR adjoint backward state or accumulated gradient")
 
     return {
         "stiffness_scale": bk.to_host(g_stiff_d) if g_stiff_d is not None else None,

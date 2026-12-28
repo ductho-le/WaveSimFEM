@@ -196,3 +196,27 @@ def test_compile_source_matches_source_signal(source_type, amplitude, n_cycles):
 
     with pytest.raises(ValueError, match="Unknown source_type"):
         sources.compile_source("chirp", F0)
+
+
+@pytest.mark.parametrize("source_type", ["ricker", "tone_burst"])
+def test_source_evaluators_consistent_on_nonfinite_times(source_type):
+    """[MAT-F004] Scalar and vectorized source evaluators agree: +/-inf -> 0.0 and nan -> nan."""
+    cfg = {"f_center": F0, "source_type": source_type, "n_cycles": 5}
+    compiled = sources.compile_source(source_type, F0, amplitude=1.0, n_cycles=5)
+
+    for inf_val in (float("inf"), float("-inf")):
+        assert float(sources.source_signal(inf_val, source_type, F0, 5)) == 0.0
+        assert compiled(inf_val) == 0.0
+        g, dg, ddg = sources.acoustic_waveform(inf_val, cfg)
+        assert (g, dg, ddg) == (0.0, 0.0, 0.0)
+        gv, dgv, ddgv = sources.acoustic_waveform_vec(np.array([inf_val]), cfg)
+        assert (float(gv[0]), float(dgv[0]), float(ddgv[0])) == (0.0, 0.0, 0.0)
+
+    nan_val = float("nan")
+    assert np.isnan(sources.source_signal(nan_val, source_type, F0, 5))
+    assert np.isnan(compiled(nan_val))
+    assert np.isnan(sources.compile_source(source_type, F0, amplitude=0.0, n_cycles=5)(nan_val))
+    g, dg, ddg = sources.acoustic_waveform(nan_val, cfg)
+    assert np.isnan(g) and np.isnan(dg) and np.isnan(ddg)
+    gv, dgv, ddgv = sources.acoustic_waveform_vec(np.array([nan_val]), cfg)
+    assert np.isnan(gv[0]) and np.isnan(dgv[0]) and np.isnan(ddgv[0])

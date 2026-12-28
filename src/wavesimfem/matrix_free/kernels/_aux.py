@@ -183,7 +183,7 @@ __global__ void solid_scaled_matvec(
 #if HAS_S_GX
                     if (h_gx) {
                         cell_solid_xsp_add(
-                            sh_f1, sh_f2, ly0, lx0, sx_m, sx_k, sx_g, ex * P1 * P1,
+                            sh_f1, sh_f2, ly0, lx0, sx_m, sx_k, sx_g, (size_t)ex * (size_t)(P1 * P1),
                             hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
                             cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
                             cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
@@ -194,7 +194,7 @@ __global__ void solid_scaled_matvec(
 #if HAS_S_GY
                     if (h_gy) {
                         cell_solid_ysp_add(
-                            sh_f1, sh_f2, ly0, lx0, sy_m, sy_k, sy_g, ey * P1 * P1,
+                            sh_f1, sh_f2, ly0, lx0, sy_m, sy_k, sy_g, (size_t)ey * (size_t)(P1 * P1),
                             hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
                             cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
                             cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
@@ -378,13 +378,13 @@ __global__ void fluid_scaled_matvec(
                     }
                     if (h_gx) {
                         cell_fluid_xsp_add(
-                            sh_f, ly0, lx0, sx_m, sx_k, ex * P1 * P1,
+                            sh_f, ly0, lx0, sx_m, sx_k, (size_t)ex * (size_t)(P1 * P1),
                             alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
                         );
                     }
                     if (h_gy) {
                         cell_fluid_ysp_add(
-                            sh_f, ly0, lx0, sy_m, sy_k, ey * P1 * P1,
+                            sh_f, ly0, lx0, sy_m, sy_k, (size_t)ey * (size_t)(P1 * P1),
                             alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
                         );
                     }
@@ -580,8 +580,9 @@ __global__ void sample_sensors_kernel(
 }
 
 // ---------------------------------------------------------------------------
-// Shared-Memory Tile + Warp-Reduced Consistent Fluid Energy Accumulator
-// Computes 0.5 * p^T M_p p and 0.5 * I^T K_p I on (32 x 8) cell tiles.
+// Deterministic 2-Pass Consistent Fluid Energy Reduction (Zero Cross-Block Atomics)
+// Pass 1 computes per-block (ep, ek) on (32 x 8) cell tiles; Pass 2 reduces blocks
+// in deterministic block-index order into energy_ring.
 // ---------------------------------------------------------------------------
 __global__ void fluid_energy_cells_kernel(
     const REAL* __restrict__ P_in,
@@ -595,14 +596,13 @@ __global__ void fluid_energy_cells_kernel(
     const REAL* __restrict__ cell_hy,
     const REAL* __restrict__ cell_inv_K,
     const REAL* __restrict__ cell_inv_rho,
-    double* __restrict__ energy_ring,
-    const int* __restrict__ d_row,
+    double* __restrict__ block_sums,
     const int* __restrict__ d_sample_idx,
     int row_offset,
     int Nx, int nx, int ny_f_cells,
 #if BATCHED
     const REAL* __restrict__ hx_arr,
-    int Ny_f, int chunk_rows, int pres_hist_b_stride
+    int Ny_f, int pres_hist_b_stride
 #else
     REAL hx
 #endif
@@ -621,7 +621,8 @@ __global__ void fluid_energy_cells_kernel(
     cell_hy += _b * _ncf;
     cell_inv_K += _b * _ncf;
     cell_inv_rho += _b * _ncf;
-    energy_ring += _b * (size_t)chunk_rows * 2;
+    const size_t _n_blocks = (size_t)gridDim.x * (size_t)gridDim.y;
+    block_sums += _b * _n_blocks * 2ULL;
     const REAL hx = hx_arr[_b];
 #endif
     __shared__ REAL sh_p[SY_E][SX_E];
@@ -761,9 +762,50 @@ __global__ void fluid_energy_cells_kernel(
             sep += sh_wep[w];
             sek += sh_wek[w];
         }
+        const size_t bid = (size_t)blockIdx.y * (size_t)gridDim.x + (size_t)blockIdx.x;
+        block_sums[bid * 2ULL + 0] = sep;
+        block_sums[bid * 2ULL + 1] = sek;
+    }
+}
+
+__global__ void fluid_energy_reduce_kernel(
+    const double* __restrict__ block_sums,
+    int n_blocks,
+    double* __restrict__ energy_ring,
+    const int* __restrict__ d_row,
+    int row_offset
+#if BATCHED
+    , int chunk_rows
+#endif
+) {
+    __shared__ double sh_ep[256];
+    __shared__ double sh_ek[256];
+    const int tid = threadIdx.x;
+#if BATCHED
+    const size_t _b = (size_t)blockIdx.z;
+    block_sums += _b * (size_t)n_blocks * 2ULL;
+    energy_ring += _b * (size_t)chunk_rows * 2ULL;
+#endif
+    double sep = 0.0, sek = 0.0;
+    for (size_t i = (size_t)tid; i < (size_t)n_blocks; i += 256ULL) {
+        sep += block_sums[i * 2ULL + 0];
+        sek += block_sums[i * 2ULL + 1];
+    }
+    sh_ep[tid] = sep;
+    sh_ek[tid] = sek;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_ep[tid] += sh_ep[tid + s];
+            sh_ek[tid] += sh_ek[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
         const size_t row = (size_t)d_row[0] + (size_t)row_offset;
-        atomicAdd(&energy_ring[row * 2 + 0], sep);
-        atomicAdd(&energy_ring[row * 2 + 1], sek);
+        energy_ring[row * 2ULL + 0] = sh_ep[0];
+        energy_ring[row * 2ULL + 1] = sh_ek[0];
     }
 }
 

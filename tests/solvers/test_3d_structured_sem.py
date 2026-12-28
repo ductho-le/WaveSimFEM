@@ -1083,6 +1083,8 @@ class TestGateV21CubicCavitySuperconvergence:
 # ---------------------------------------------------------------------------
 @pytest.mark.slow
 class TestGateV22AcousticMonopole3D:
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU not available")
     def test_3d_acoustic_monopole_greens_function_unscaled(self):
         # Wave equation in acoustic fluid:
         #   (1/K) p_tt - div((1/rho) grad p) = A * s(t) * g_3D(x - x_s)
@@ -1163,7 +1165,7 @@ class TestGateV22AcousticMonopole3D:
             }
         )
         m = build_matrix_free_model_3d(cfg)
-        res = solve_matrix_free(m, device="cuda" if _HAS_GPU else "cpu", quiet=True)
+        res = solve_matrix_free(m, device="cuda", quiet=True)
         t = res.times
         p_num = res.histories["sensor_data_pressure"]  # (nt, 2)
 
@@ -1306,21 +1308,118 @@ class TestStructured3DCentralDiffAndSlabLTS:
                 np.max(np.abs(r3_cpu.histories[key]))
             )
 
-        if _HAS_GPU:
-            r3_gpu = solve_matrix_free(m3, device="cuda", quiet=True)
-            assert r3_gpu.runtime["cuda_graphs"] is True
-            assert_parity(
-                r3_cpu.histories[key],
-                r3_gpu.histories[key],
-                rtol=1e-12,
-                label=f"CD2 CPU==GPU {observable}",
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU not available")
+    @pytest.mark.parametrize(
+        "observable", ["displacement", "velocity", "pressure", "particle_velocity"]
+    )
+    def test_3d_central_diff_cpu_gpu_parity(self, observable: str) -> None:
+        """3D central_diff CUDA Graphs match CPU (< 1e-12) across all observables."""
+        is_fluid_obs = observable in ("pressure", "particle_velocity")
+        cfg_3d = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {
+                    "type": "explicit",
+                    "integrator": "central_diff",
+                    "step_bound": "certified",
+                    "CFL": 0.6,
+                    "dt": 1.5e-8,
+                    "duration": 1.8e-6,
+                    "device": "cpu",
+                    "record_energy": True,
+                },
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.012,
+                    "absorb_length": 0.003,
+                    "sensing_width": 0.006,
+                    "absorb_width": 0.0,
+                },
+                "structure": {
+                    "mode": "plate_on_halfspace",
+                    "layers": [
+                        {
+                            "name": "Al",
+                            "thickness": 2.0e-3,
+                            "material_model": "isotropic",
+                            "rho": 2700.0,
+                            "E": 70.0e9,
+                            "nu": 0.33,
+                        }
+                    ],
+                    "substrate": {
+                        "name": "Water",
+                        "thickness": 4.0e-3,
+                        "absorb_depth": 1.5e-3,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                },
+                "absorbing_boundaries": {"alpha": 1.5e5, "beta": 0.0},
+                "solid_boundaries": {"back": "periodic", "front": "periodic"},
+                "acoustic_boundaries": {
+                    "bottom": "radiation",
+                    "back": "periodic",
+                    "front": "periodic",
+                },
+                "excitation": {
+                    "source_kind": "traction",
+                    "source_boundary": "top",
+                    "spatial_profile": "line_z",
+                    "f_center": 6.0e5,
+                    "source_x": 0.008,
+                    "excitation_width": 2.0e-3,
+                    "source_fx": 0.4,
+                    "source_fy": -1.0,
+                    "source_fz": 0.0,
+                },
+                "mesh": {
+                    "nx": 8,
+                    "ny_per_region": [2, 2],
+                    "nz": 2,
+                    "degree": 3,
+                    "quadrature": "gll",
+                },
+                "sensors": {
+                    "observable": observable,
+                    "region": "Water" if is_fluid_obs else "Al",
+                    "n_sensors": 3,
+                    "sensor_offset": 2.0e-3,
+                    "sensor_pitch": 2.0e-3,
+                    "sensor_y": -1.0e-3 if is_fluid_obs else 2.0e-3,
+                    "sensor_z": 0.003,
+                    "sample_rate": 1.0 / (3 * 1.5e-8),
+                },
+                "postprocess": {"run_postprocess": False},
+                "output": {"quick_plot": False},
+            }
+        )
+        m3 = build_matrix_free_model_3d(cfg_3d)
+        r3_cpu = solve_matrix_free(m3, device="cpu", quiet=True)
+        r3_gpu = solve_matrix_free(m3, device="cuda", quiet=True)
+        assert r3_gpu.runtime["cuda_graphs"] is True
+        key = (
+            "sensor_data_pressure"
+            if observable == "pressure"
+            else (
+                "sensor_data_vy"
+                if observable in ("velocity", "particle_velocity")
+                else "sensor_data_y"
             )
-            assert_parity(
-                r3_cpu.fluid_energy,
-                r3_gpu.fluid_energy,
-                rtol=1e-11,
-                label=f"CD2 E CPU==GPU {observable}",
-            )
+        )
+        assert_parity(
+            r3_cpu.histories[key],
+            r3_gpu.histories[key],
+            rtol=1e-12,
+            label=f"CD2 CPU==GPU {observable}",
+        )
+        assert_parity(
+            r3_cpu.fluid_energy,
+            r3_gpu.fluid_energy,
+            rtol=1e-11,
+            label=f"CD2 E CPU==GPU {observable}",
+        )
 
     def test_3d_slab_lts_rk4_2d_identity_cpu_gpu_parity_and_accuracy(self) -> None:
         """3D Horizontal-Slab LTS-RK4 matches 2D (< 1e-12), CPU == CUDA Graphs (< 1e-12), and single-rate RK4."""
@@ -1437,7 +1536,7 @@ class TestStructured3DCentralDiffAndSlabLTS:
         )
         r3_ref = solve_matrix_free(
             build_matrix_free_model_3d(cfg_3d_ref),
-            device="cuda" if _HAS_GPU else "cpu",
+            device="cpu",
             quiet=True,
         )
         p_lts = r3_cpu.histories["sensor_data_pressure"]
@@ -1452,87 +1551,162 @@ class TestStructured3DCentralDiffAndSlabLTS:
         rel_ref = float(np.linalg.norm(p_lts - p_ref_interp) / np.linalg.norm(p_ref_interp))
         assert rel_ref < 2e-3, f"3D Slab LTS-RK4 vs single-rate RK4 error {rel_ref:.3e} >= 2e-3"
 
-        if _HAS_GPU:
-            # Verify auto ratio selection & CUDA Graph execution on full 3D point-source model too!
-            r3_gpu = solve_matrix_free(m3, device="cuda", quiet=True)
-            assert r3_gpu.runtime["cuda_graphs"] is True
-            assert_parity(
-                r3_cpu.histories["sensor_data_pressure"],
-                r3_gpu.histories["sensor_data_pressure"],
-                rtol=1e-12,
-                label="Slab-LTS CPU==GPU",
-            )
-            assert_parity(
-                r3_cpu.fluid_energy,
-                r3_gpu.fluid_energy,
-                rtol=1e-11,
-                label="Slab-LTS E CPU==GPU",
-            )
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU not available")
+    def test_3d_slab_lts_rk4_cpu_gpu_parity_and_auto(self) -> None:
+        """3D Horizontal-Slab LTS-RK4 CUDA Graphs match CPU and activate subcycling='auto'."""
+        base_3d = {
+            "solver": {
+                "type": "explicit",
+                "integrator": "rk4",
+                "step_bound": "certified",
+                "subcycling": "auto",
+                "CFL": 0.7,
+                "duration": 1.5e-6,
+                "device": "cpu",
+                "record_energy": True,
+            },
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.016,
+                "absorb_length": 0.004,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "plate_on_halfspace",
+                "layers": [
+                    {
+                        "name": "Al",
+                        "thickness": 1.0e-3,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    }
+                ],
+                "substrate": {
+                    "name": "Water",
+                    "thickness": 14.0e-3,
+                    "absorb_depth": 4.0e-3,
+                    "material_model": "fluid",
+                    "rho": 1000.0,
+                    "c": 1500.0,
+                },
+            },
+            "absorbing_boundaries": {"alpha": 1.0e5, "beta": 0.0},
+            "solid_boundaries": {"back": "periodic", "front": "periodic"},
+            "acoustic_boundaries": {
+                "bottom": "radiation",
+                "back": "periodic",
+                "front": "periodic",
+            },
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "spatial_profile": "line_z",
+                "f_center": 6.0e5,
+                "excitation_width": 2.5e-3,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "mesh": {"nx": 8, "ny_per_region": [14, 2], "nz": 2, "degree": 2, "quadrature": "gll"},
+            "sensors": {
+                "observable": "pressure",
+                "region": "Water",
+                "n_sensors": 3,
+                "sensor_offset": 2.0e-3,
+                "sensor_pitch": 2.5e-3,
+                "sensor_y": -3.0e-3,
+                "sensor_z": 0.004,
+                "sample_rate": 2.0e7,
+            },
+            "postprocess": {"run_postprocess": False},
+            "output": {"quick_plot": False},
+        }
+        m3 = build_matrix_free_model_3d(parse_and_resolve_config(custom_cfg=base_3d))
+        r3_cpu = solve_matrix_free(m3, device="cpu", quiet=True)
+        r3_gpu = solve_matrix_free(m3, device="cuda", quiet=True)
+        assert r3_gpu.runtime["integrator"] == "LTS-RK4"
+        assert r3_gpu.runtime["cuda_graphs"] is True
+        assert_parity(
+            r3_cpu.histories["sensor_data_pressure"],
+            r3_gpu.histories["sensor_data_pressure"],
+            rtol=1e-12,
+            label="Slab-LTS CPU==GPU",
+        )
+        assert_parity(
+            r3_cpu.fluid_energy,
+            r3_gpu.fluid_energy,
+            rtol=1e-11,
+            label="Slab-LTS E CPU==GPU",
+        )
 
-            # Also verify subcycling='auto' activates cleanly on 3D GPU with point source + 3D sponge
-            cfg_auto = parse_and_resolve_config(
-                custom_cfg={
-                    **base_3d,
-                    "geometry": {
-                        "dimension": 3,
-                        "sensing_length": 0.012,
-                        "absorb_length": 0.004,
-                        "sensing_width": 0.012,
-                        "absorb_width": 0.004,
-                    },
-                    "solid_boundaries": {},
-                    "acoustic_boundaries": {"bottom": "radiation"},
-                    "excitation": {
-                        "source_kind": "traction",
-                        "source_boundary": "top",
-                        "f_center": 6.0e5,
-                        "excitation_width": 2.5e-3,
-                        "source_x": 0.008,
-                        "source_z": 0.010,
-                        "source_fx": 0.2,
-                        "source_fy": -1.0,
-                        "source_fz": 0.3,
-                    },
-                    "mesh": {
-                        "nx": 6,
-                        "ny_per_region": [14, 2],
-                        "nz": 6,
-                        "degree": 3,
-                        "quadrature": "gll",
-                    },
-                    "sensors": {
-                        "observable": "particle_velocity",
-                        "region": "Water",
-                        "n_sensors": 2,
-                        "sensor_offset": 2.0e-3,
-                        "sensor_pitch": 2.0e-3,
-                        "sensor_y": -3.0e-3,
-                        "sensor_z": 0.010,
-                        "sample_rate": 2.0e7,
-                    },
-                    "solver": {
-                        "type": "explicit",
-                        "integrator": "rk4",
-                        "step_bound": "certified",
-                        "subcycling": "auto",
-                        "CFL": 0.7,
-                        "duration": 1.0e-6,
-                        "device": "cuda",
-                    },
-                }
+        # Also verify subcycling='auto' activates cleanly on 3D GPU with point source + 3D sponge
+        cfg_auto = parse_and_resolve_config(
+            custom_cfg={
+                **base_3d,
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.012,
+                    "absorb_length": 0.004,
+                    "sensing_width": 0.012,
+                    "absorb_width": 0.004,
+                },
+                "solid_boundaries": {},
+                "acoustic_boundaries": {"bottom": "radiation"},
+                "excitation": {
+                    "source_kind": "traction",
+                    "source_boundary": "top",
+                    "f_center": 6.0e5,
+                    "excitation_width": 2.5e-3,
+                    "source_x": 0.008,
+                    "source_z": 0.010,
+                    "source_fx": 0.2,
+                    "source_fy": -1.0,
+                    "source_fz": 0.3,
+                },
+                "mesh": {
+                    "nx": 6,
+                    "ny_per_region": [14, 2],
+                    "nz": 6,
+                    "degree": 3,
+                    "quadrature": "gll",
+                },
+                "sensors": {
+                    "observable": "particle_velocity",
+                    "region": "Water",
+                    "n_sensors": 2,
+                    "sensor_offset": 2.0e-3,
+                    "sensor_pitch": 2.0e-3,
+                    "sensor_y": -3.0e-3,
+                    "sensor_z": 0.010,
+                    "sample_rate": 2.0e7,
+                },
+                "solver": {
+                    "type": "explicit",
+                    "integrator": "rk4",
+                    "step_bound": "certified",
+                    "subcycling": "auto",
+                    "CFL": 0.7,
+                    "duration": 1.0e-6,
+                    "device": "cuda",
+                },
+            }
+        )
+        m_auto = build_matrix_free_model_3d(cfg_auto)
+        r_auto_cpu = solve_matrix_free(m_auto, device="cpu", quiet=True)
+        r_auto_gpu = solve_matrix_free(m_auto, device="cuda", quiet=True)
+        assert r_auto_gpu.runtime["integrator"] == "LTS-RK4"
+        assert r_auto_gpu.runtime["cuda_graphs"] is True
+        for k_v in ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"):
+            assert_parity(
+                r_auto_cpu.histories[k_v],
+                r_auto_gpu.histories[k_v],
+                rtol=1e-12,
+                label=f"3D Auto-LTS {k_v}",
             )
-            m_auto = build_matrix_free_model_3d(cfg_auto)
-            r_auto_cpu = solve_matrix_free(m_auto, device="cpu", quiet=True)
-            r_auto_gpu = solve_matrix_free(m_auto, device="cuda", quiet=True)
-            assert r_auto_gpu.runtime["integrator"] == "LTS-RK4"
-            assert r_auto_gpu.runtime["cuda_graphs"] is True
-            for k_v in ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"):
-                assert_parity(
-                    r_auto_cpu.histories[k_v],
-                    r_auto_gpu.histories[k_v],
-                    rtol=1e-12,
-                    label=f"3D Auto-LTS {k_v}",
-                )
 
 
 # ---------------------------------------------------------------------------
@@ -1972,18 +2146,83 @@ class TestStructured3DRegressions:
         with np.errstate(over="ignore", invalid="ignore"), pytest.raises(FloatingPointError):
             MatrixFreeCPUExecutor3D(m).run(1.0e100, 5, 10, integrator="central_diff")
 
-        if _HAS_GPU:
-            from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU not available")
+    def test_3d_central_diff_non_periodic_point_source_and_short_nan_check_gpu(self) -> None:
+        from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
 
-            r_gpu = solve_matrix_free(m, device="cuda", quiet=True)
-            for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
-                assert_parity(
-                    r_cpu.histories[key], r_gpu.histories[key], rtol=1e-12, label=f"CD2 3D {key}"
-                )
-            dev = select_device("cuda", log_func=None)
-            ex_gpu = MatrixFreeCUDAExecutor3D(m, dev, precision="double", cuda_graphs=True)
-            with pytest.raises(FloatingPointError):
-                ex_gpu.run(1.0e100, 5, 10, integrator="central_diff")
+        cfg = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {
+                    "type": "explicit",
+                    "integrator": "central_diff",
+                    "CFL": 0.5,
+                    "dt": 1.0e-8,
+                    "duration": 1.2e-7,
+                },
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.002,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.002,
+                },
+                "absorbing_boundaries": {"alpha": 1.0e5, "beta": 0.0},
+                "structure": {
+                    "mode": "plate_on_halfspace",
+                    "layers": [
+                        {
+                            "name": "Al",
+                            "thickness": 2.0e-3,
+                            "material_model": "isotropic",
+                            "rho": 2700.0,
+                            "E": 70.0e9,
+                            "nu": 0.33,
+                        }
+                    ],
+                    "substrate": {
+                        "name": "Water",
+                        "thickness": 2.0e-3,
+                        "absorb_depth": 1.0e-3,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1480.0,
+                    },
+                },
+                "acoustic_boundaries": {"bottom": "radiation"},
+                "excitation": {
+                    "source_kind": "traction",
+                    "source_boundary": "top",
+                    "spatial_profile": "gaussian",
+                    "f_center": 1.0e6,
+                    "excitation_width": 1.8e-3,
+                    "source_x": 0.005,
+                    "source_z": 0.005,
+                    "source_fx": 0.3,
+                    "source_fy": -0.9,
+                    "source_fz": 0.4,
+                },
+                "mesh": {"nx": 4, "ny_per_region": [1, 1], "nz": 4, "degree": 2},
+                "sensors": {
+                    "observable": "displacement",
+                    "points": [[0.006, 2.0e-3, 0.006], [0.007, 1.0e-3, 0.005]],
+                    "sample_rate": 2.5e7,
+                },
+                "postprocess": {"run_postprocess": False},
+                "output": {"quick_plot": False},
+            }
+        )
+        m = build_matrix_free_model_3d(cfg)
+        r_cpu = solve_matrix_free(m, device="cpu", quiet=True)
+        r_gpu = solve_matrix_free(m, device="cuda", quiet=True)
+        for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+            assert_parity(
+                r_cpu.histories[key], r_gpu.histories[key], rtol=1e-12, label=f"CD2 3D {key}"
+            )
+        dev = select_device("cuda", log_func=None)
+        ex_gpu = MatrixFreeCUDAExecutor3D(m, dev, precision="double", cuda_graphs=True)
+        with pytest.raises(FloatingPointError):
+            ex_gpu.run(1.0e100, 5, 10, integrator="central_diff")
 
     @pytest.mark.gpu
     @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU not available")

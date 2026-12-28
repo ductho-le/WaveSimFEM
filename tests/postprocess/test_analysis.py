@@ -549,3 +549,50 @@ def test_latex_available_detects_windows_ghostscript_names(monkeypatch, gs_name)
         lambda tool: f"C:/bin/{tool}.exe" if tool in ("latex", "dvipng") else None,
     )
     assert analysis.latex_available() is False
+
+
+def test_plot_full_analysis_custom_mesh_uniform_line_without_top_level_c_l(tmp_path):
+    """[POST-F003] plot_full_analysis resolves c_L/c_T from archived custom_mesh YAML config."""
+    import yaml
+
+    t = np.arange(128) * 1e-7
+    x = np.linspace(0.015, 0.035, 8)
+    sig = 1e-9 * np.sin(2 * np.pi * 3e5 * t[:, None] - 500.0 * x[None, :])
+    cfg = {
+        "structure_mode": "custom_mesh",
+        "regions": [
+            {
+                "name": "solid",
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70e9,
+                "nu": 0.33,
+            }
+        ],
+    }
+    arch = tmp_path / "custom_mesh.npz"
+    np.savez(
+        arch,
+        times=t,
+        sensor_x=x,
+        sensor_data_x=0.3 * sig,
+        sensor_data_y=sig,
+        f_center=3e5,
+        structure_mode="custom_mesh",
+        simulation_config_yaml=yaml.safe_dump(cfg),
+    )
+    out = analysis.plot_full_analysis(str(arch), str(tmp_path / "out"), formats=("png",), dpi=72)
+    assert os.path.getsize(out) > 0
+
+
+def test_plot_quick_overview_transverse_z_observable_label(tmp_path):
+    """[POST-F006] plot_quick_overview supports displacement_z transverse labeling without API drift."""
+    t = np.arange(200) * 1e-7
+    x = 0.01 + np.arange(8) * 1e-3
+    data = np.sin(2 * np.pi * 5e5 * t[:, None] - 500 * x[None, :])
+    out = analysis.plot_quick_overview(
+        t, x, data, 5e5, 0.005, str(tmp_path / "quick_z.png"), observable="displacement_z"
+    )
+    assert os.path.getsize(out) > 0
+    readme = (tmp_path / "quick_z_README.md").read_text(encoding="utf-8")
+    assert "Recorded transverse wavefield" in readme

@@ -344,3 +344,47 @@ def test_run_simulation_nan_writes_no_archive(
     assert not (out_dir / "simulation_config.yaml").exists()
     if out_dir.exists():
         assert list(out_dir.iterdir()) == []
+
+
+@pytest.mark.ci
+def test_run_simulation_nan_with_vtk_preserves_prior_pvd_and_writes_no_nan_vtr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mid-run NaN with write_vtk=True must preserve prior valid .pvd and write zero NaN .vtr files."""
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.vtk_export import read_vtr_file
+
+    out_dir = tmp_path / "vtk_prior"
+    good_cfg = tiny_2d_solid_cfg(engine="matrix_free", duration=6.0e-7)
+    good_cfg["output"].update(output_dir=str(out_dir), write_vtk=True, target_snapshots=4)
+    good_npz, _ = solvers.run_simulation(cfg=good_cfg)
+    prior_npz_bytes = Path(good_npz).read_bytes()
+    prior_pvd_text = (out_dir / "solid_wavefield.pvd").read_text(encoding="utf-8")
+
+    orig_src = mf_model.source_signal
+
+    def _nan_after_step0(t: Any, *args: Any, **kwargs: Any) -> Any:
+        out = np.asarray(orig_src(t, *args, **kwargs), dtype=np.float64).copy()
+        if out.ndim >= 1 and len(out) > 2:
+            out[1:] = np.nan
+            return out
+        return float(out)
+
+    bad_cfg = tiny_2d_solid_cfg(engine="matrix_free", duration=6.0e-7)
+    bad_cfg["output"].update(output_dir=str(out_dir), write_vtk=True, target_snapshots=20)
+    monkeypatch.setattr(mf_model, "source_signal", _nan_after_step0)
+    with pytest.raises(NonFiniteStateError):
+        solvers.run_simulation(cfg=bad_cfg)
+
+    assert Path(good_npz).read_bytes() == prior_npz_bytes
+    assert (out_dir / "solid_wavefield.pvd").read_text(encoding="utf-8") == prior_pvd_text
+    for vtr in (out_dir / "vtk_snapshots").glob("*.vtr"):
+        assert np.isfinite(read_vtr_file(vtr)["point_data"]["displacement"]).all()
+
+    fresh_dir = tmp_path / "vtk_fresh"
+    fresh_cfg = tiny_2d_solid_cfg(engine="matrix_free", duration=6.0e-7)
+    fresh_cfg["output"].update(output_dir=str(fresh_dir), write_vtk=True, target_snapshots=20)
+    with pytest.raises(NonFiniteStateError):
+        solvers.run_simulation(cfg=fresh_cfg)
+    assert not (fresh_dir / "solid_wavefield.pvd").exists()
+    assert not list((fresh_dir / "vtk_snapshots").glob("*.vtr"))

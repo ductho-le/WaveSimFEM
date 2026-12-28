@@ -652,13 +652,28 @@ def _discover_fluid_solid_facets_3d(
     is_fluid_cell: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Find every 2D interior face shared by one solid cell and one fluid cell."""
-    _, _, n_fn = _facet_cell_type_for_3d(mesh.cell_type)
+    facet_type, _, n_fn = _facet_cell_type_for_3d(mesh.cell_type)
+    n_corners = 3 if facet_type.startswith("tri") else 4
     s_keys, s_cids, s_fnodes = _build_cell_face_index_3d(mesh, np.flatnonzero(is_solid_cell))
-    f_keys, _, _ = _build_cell_face_index_3d(mesh, np.flatnonzero(is_fluid_cell))
+    f_keys, _, f_fnodes = _build_cell_face_index_3d(mesh, np.flatnonzero(is_fluid_cell))
     if len(s_keys) == 0 or len(f_keys) == 0:
         return np.zeros((0, n_fn), dtype=np.int64), np.zeros(0, dtype=np.int64)
     pos = np.searchsorted(s_keys, f_keys)
     valid = (pos < len(s_keys)) & (s_keys[np.minimum(pos, len(s_keys) - 1)] == f_keys)
+    if n_fn > n_corners and not np.all(valid):
+        # Detect P2 nonconforming FSI faces that share corner vertices but differ on mid-nodes.
+        s_ckeys = _rows_to_void_view(np.sort(s_fnodes[:, :n_corners], axis=1))
+        s_ckeys_sorted = np.sort(s_ckeys)
+        unmatched_f = f_fnodes[~valid]
+        f_ckeys = _rows_to_void_view(np.sort(unmatched_f[:, :n_corners], axis=1))
+        cpos = np.searchsorted(s_ckeys_sorted, f_ckeys)
+        chits = (cpos < len(s_ckeys_sorted)) & (
+            s_ckeys_sorted[np.minimum(cpos, len(s_ckeys_sorted) - 1)] == f_ckeys
+        )
+        if np.any(chits):
+            raise MeshError(
+                "Nonconforming 3D fluid-solid interface: mismatched mid-edge/mid-face nodes"
+            )
     if not np.any(valid):
         return np.zeros((0, n_fn), dtype=np.int64), np.zeros(0, dtype=np.int64)
     hits = pos[valid]

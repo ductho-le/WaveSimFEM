@@ -157,7 +157,9 @@ def launch_energy_eval(
 ) -> None:
     m = self.model
     sc = self._scalar
-    args = (
+    if self._energy_n_blocks <= 0:
+        return
+    pass1_args = (
         P,
         P_int,
         self._d_inv_sqrt_wx,
@@ -169,8 +171,7 @@ def launch_energy_eval(
         self._d_f_cell_hy,
         self._d_f_cell_inv_K,
         self._d_f_cell_inv_rho,
-        d_energy_ring,
-        d_row,
+        self._d_energy_block_buf,
         d_sample_idx,
         np.int32(row_offset),
         np.int32(m.Nx),
@@ -179,13 +180,22 @@ def launch_energy_eval(
         sc(m.hx),
     )
     if self._is_gll:
-        total_cells = m.nx * m.ny_f_cells
-        if total_cells > 0:
-            grid = ((total_cells + self._sem_kc - 1) // self._sem_kc,)
-            self._k_sem_energy(grid, (self._sem_blk,), args)
+        grid = (self._energy_n_blocks,)
+        self._k_sem_energy(grid, (self._sem_blk,), pass1_args)
     else:
         energy_grid = ((m.nx + 31) // 32, (m.ny_f_cells + 7) // 8)
-        self._k_energy(energy_grid, self._block_2d, args)
+        self._k_energy(energy_grid, self._block_2d, pass1_args)
+    self._k_energy_reduce(
+        (1,),
+        (256,),
+        (
+            self._d_energy_block_buf,
+            np.int32(self._energy_n_blocks),
+            d_energy_ring,
+            d_row,
+            np.int32(row_offset),
+        ),
+    )
 
 
 def scaled_solid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:

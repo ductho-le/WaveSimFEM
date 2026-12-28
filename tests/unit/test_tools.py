@@ -748,3 +748,304 @@ def test_core_audit_regressions_newmark_ricker_exports_storage_dll_and_cli(
     cli.main(["-c", str(custom_yaml), "--write-vtx", "--dry-run"])
     out_text = capsys.readouterr().out
     assert out_text.count("deprecated") == 1
+
+
+@pytest.mark.ci
+def test_manifest_in_includes_all_test_fixtures_and_goldens() -> None:
+    """REL-F001 regression: MANIFEST.in packages fixtures, goldens, HPC templates, and git config."""
+    manifest = (REPO / "MANIFEST.in").read_text(encoding="utf-8")
+    for required in (
+        ".gitattributes",
+        ".gitignore",
+        "recursive-include tools/hpc *.md *.sbatch",
+        "recursive-include tests/fixtures *",
+        "recursive-include tests/golden *",
+    ):
+        assert required in manifest, f"MANIFEST.in missing required rule: {required!r}"
+    # Verify key fixture and golden directories are populated on disk
+    assert (REPO / "tests" / "fixtures" / "api_surface.txt").is_file()
+    assert (REPO / "tests" / "golden" / "manifest.json").is_file()
+    assert list((REPO / "tools" / "hpc").glob("*.sbatch"))
+
+
+@pytest.mark.ci
+def test_mypy_config_has_no_unused_override_sections() -> None:
+    """REL-F006 regression: pyproject.toml mypy overrides contain no unused wildcard sections."""
+    import tomllib
+
+    data = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))
+    overrides = data.get("tool", {}).get("mypy", {}).get("overrides", [])
+    declared: set[str] = set()
+    for section in overrides:
+        mods = section.get("module", [])
+        if isinstance(mods, str):
+            declared.add(mods)
+        else:
+            declared.update(str(m) for m in mods)
+    unused_removed = {
+        "cupy.*",
+        "gmsh.*",
+        "mpi4py.*",
+        "mpl_toolkits",
+        "psutil",
+        "psutil.*",
+        "pyamg.*",
+    }
+    assert declared.isdisjoint(unused_removed), (
+        f"Unused mypy override entries still present: {sorted(declared & unused_removed)}"
+    )
+
+
+@pytest.mark.ci
+def test_evaluate_coverage_rejects_zero_statements_or_branches(tmp_path: Path) -> None:
+    """QA-F001 regression: evaluate_coverage must reject 0 statements or 0 branches (never 100%)."""
+    import json
+    import runpy
+
+    full_mod = runpy.run_path(str(REPO / "tools" / "full_suite.py"))
+    evaluate_coverage = full_mod["evaluate_coverage"]
+
+    for name, stmts, br in (
+        ("zero_both.json", 0, 0),
+        ("zero_stmts.json", 0, 100),
+        ("zero_branches.json", 100, 0),
+    ):
+        p = tmp_path / name
+        p.write_text(
+            json.dumps(
+                {
+                    "totals": {
+                        "num_statements": stmts,
+                        "covered_lines": 0,
+                        "num_branches": br,
+                        "covered_branches": 0,
+                        "percent_covered": 100.0,
+                    },
+                    "files": {},
+                }
+            ),
+            encoding="utf-8",
+        )
+        res = evaluate_coverage(p, min_line_cov=90.0, min_branch_cov=80.0, enforce_gate=True)
+        assert res["passed"] is False, f"{name} must fail Gate G6"
+        assert res["gate_met"] is False
+        assert res["failures"], f"{name} must record failure reasons"
+        if stmts == 0:
+            assert res["line_pct"] == 0.0
+        if br == 0:
+            assert res["branch_pct"] == 0.0
+
+
+@pytest.mark.ci
+def test_compare_benchmarks_rejects_empty_nan_mismatch_and_fallback() -> None:
+    """QA-F002 regression: compare_benchmarks rejects empty, noise-only, NaN, mismatch, and fallback."""
+    import runpy
+
+    full_mod = runpy.run_path(str(REPO / "tools" / "full_suite.py"))
+    compare_benchmarks = full_mod["compare_benchmarks"]
+
+    # 1. Empty baseline/current must fail
+    res_empty = compare_benchmarks({"benchmarks": []}, {"benchmarks": []})
+    assert res_empty["passed"] is False
+    assert res_empty["active_compared_count"] == 0
+
+    # 2. Noise-floor-only benchmarks (all < 10ms) must fail
+    noise_base = {
+        "benchmarks": [{"key": "tiny", "device": "cpu", "ms_per_step": None, "setup_s": 0.002}]
+    }
+    noise_cur = {
+        "benchmarks": [{"key": "tiny", "device": "cpu", "ms_per_step": None, "setup_s": 0.500}]
+    }
+    res_noise = compare_benchmarks(noise_base, noise_cur)
+    assert res_noise["passed"] is False
+
+    # 3. NaN / Inf / negative timing must fail
+    good_base = {
+        "benchmarks": [
+            {
+                "key": "b1",
+                "category": "structured_2d",
+                "device": "cpu",
+                "precision": "double",
+                "ndofs": 1000,
+                "n_steps": 50,
+                "ms_per_step": 5.0,
+                "setup_s": 0.05,
+            }
+        ]
+    }
+    for bad_val in (float("nan"), float("inf"), -1.0):
+        bad_cur = {
+            "benchmarks": [
+                {
+                    "key": "b1",
+                    "category": "structured_2d",
+                    "device": "cpu",
+                    "precision": "double",
+                    "ndofs": 1000,
+                    "n_steps": 50,
+                    "ms_per_step": bad_val,
+                    "setup_s": 0.05,
+                }
+            ]
+        }
+        res_bad = compare_benchmarks(good_base, bad_cur)
+        assert res_bad["passed"] is False
+        assert res_bad["invalid_metrics"]
+
+    # 4. Missing ms_per_step must NOT fall back to setup_s
+    fallback_cur = {
+        "benchmarks": [
+            {
+                "key": "b1",
+                "category": "structured_2d",
+                "device": "cpu",
+                "precision": "double",
+                "ndofs": 1000,
+                "n_steps": 50,
+                "ms_per_step": None,
+                "setup_s": 0.002,
+            }
+        ]
+    }
+    res_fb = compare_benchmarks(good_base, fallback_cur)
+    assert res_fb["passed"] is False
+    assert res_fb["invalid_metrics"]
+
+    # 5. Workload mismatch (ndofs / n_steps / precision / device) must fail
+    mismatch_cur = {
+        "benchmarks": [
+            {
+                "key": "b1",
+                "category": "structured_2d",
+                "device": "cpu",
+                "precision": "single",
+                "ndofs": 500,
+                "n_steps": 10,
+                "ms_per_step": 1.0,
+                "setup_s": 0.05,
+            }
+        ]
+    }
+    res_mm = compare_benchmarks(good_base, mismatch_cur)
+    assert res_mm["passed"] is False
+    assert res_mm["workload_mismatches"]
+
+
+@pytest.mark.ci
+def test_verify_3d_suite_composes_m_flag_and_covers_verification() -> None:
+    """QA-F006 regression: verify_3d_suite composes -m filters and covers tests/verification/."""
+    import runpy
+
+    v3 = runpy.run_path(str(REPO / "tools" / "verify_3d_suite.py"))
+    targets = v3["TIER_TARGETS"]
+    build_cmd = v3["build_tier_cmd"]
+
+    # Every configured target file must exist on disk
+    all_targets = [t for lst in targets.values() for t in lst]
+    for target in all_targets:
+        rel_file = target.split("::", 1)[0]
+        assert (REPO / rel_file).is_file(), f"Missing verify_3d_suite target: {target}"
+
+    # Must include verification parity, property, gradients, oracles, compat, golden
+    joined = "\n".join(all_targets)
+    for required in (
+        "tests/verification/property/",
+        "tests/verification/parity/test_parity_3d.py",
+        "tests/verification/parity/test_parity_hex3d.py",
+        "tests/verification/gradients/",
+        "tests/verification/oracles/",
+        "tests/verification/test_golden.py",
+        "tests/verification/test_compat.py",
+    ):
+        assert required in joined, f"verify_3d_suite missing verification coverage: {required}"
+
+    # Composing -m must combine expressions into a single pytest -m flag instead of overwriting
+    cmd = build_cmd("1", ["-m", "not gpu", "-k", "parity"])
+    pytest_args = cmd[3:]
+    assert pytest_args.count("-m") == 1
+    m_idx = pytest_args.index("-m")
+    assert pytest_args[m_idx + 1] == "(not slow) and ((not gpu))"
+    assert "-k" in pytest_args and "parity" in pytest_args
+
+
+@pytest.mark.ci
+def test_not_gpu_marker_contains_zero_unmarked_cuda_tests() -> None:
+    """QA-F009 regression: no unmarked test function may require GPU or run live CUDA branches."""
+    import ast
+
+    def _has_gpu_mark(decorators: list[ast.expr]) -> bool:
+        for dec in decorators:
+            src = ast.unparse(dec)
+            if "mark.gpu" in src or "pytest.mark.gpu" in src:
+                return True
+        return False
+
+    def _has_gpu_skipif(decorators: list[ast.expr]) -> bool:
+        for dec in decorators:
+            src = ast.unparse(dec)
+            if "skipif" in src and any(tok in src.upper() for tok in ("CUDA", "GPU", "CUPY")):
+                return True
+        return False
+
+    def _module_has_gpu_pytestmark(tree: ast.Module) -> bool:
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if (
+                        isinstance(tgt, ast.Name)
+                        and tgt.id == "pytestmark"
+                        and "mark.gpu" in ast.unparse(node.value)
+                    ):
+                        return True
+        return False
+
+    guard_tokens = re.compile(
+        r"\b(?:if\s+(?:HAS_CUDA|HAS_GPU|_HAS_CUDA|_HAS_GPU|has_gpu|has_cuda|"
+        r"_has_gpu\(\)|_has_cuda\(\)|torch\.cuda\.is_available\(\)|"
+        r"cuda_available\(\)))\b"
+    )
+    unmarked: list[str] = []
+
+    for test_file in sorted((REPO / "tests").rglob("test_*.py")):
+        rel = test_file.relative_to(REPO).as_posix()
+        src = test_file.read_text(encoding="utf-8")
+        tree = ast.parse(src, filename=rel)
+        if _module_has_gpu_pytestmark(tree):
+            continue
+
+        def _check_func(
+            fn: ast.FunctionDef | ast.AsyncFunctionDef,
+            prefix: str,
+            inherited_gpu: bool,
+            file_src: str = src,
+        ) -> None:
+            if not fn.name.startswith("test_"):
+                return
+            is_gpu = inherited_gpu or _has_gpu_mark(fn.decorator_list)
+            if is_gpu:
+                return
+            node_id = f"{prefix}::{fn.name}"
+            if _has_gpu_skipif(fn.decorator_list):
+                unmarked.append(f"{node_id} (skipif GPU/CUDA without @pytest.mark.gpu)")
+                return
+            fn_src = ast.get_source_segment(file_src, fn) or ""
+            # Ignore unit tests that mock CUDA/device behavior
+            if "monkeypatch" in fn_src or "unittest.mock" in fn_src:
+                return
+            if guard_tokens.search(fn_src):
+                unmarked.append(f"{node_id} (hybrid live-CUDA guard without @pytest.mark.gpu)")
+
+        for item in tree.body:
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                _check_func(item, rel, False)
+            elif isinstance(item, ast.ClassDef) and item.name.startswith("Test"):
+                cls_gpu = _has_gpu_mark(item.decorator_list)
+                for sub in item.body:
+                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        _check_func(sub, f"{rel}::{item.name}", cls_gpu)
+
+    assert not unmarked, (
+        f"Found {len(unmarked)} unmarked GPU/hybrid-CUDA test(s) exposed to '-m not gpu':\n"
+        + "\n".join(f"  - {u}" for u in unmarked)
+    )

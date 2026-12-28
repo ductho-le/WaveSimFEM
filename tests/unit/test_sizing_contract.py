@@ -226,3 +226,35 @@ def test_disk_history_costs_allow_a_row_larger_than_chunk_budget(monkeypatch):
     row_mb = 2 * cfg["n_sensors"] * 8 / 1024**2
     assert disk["transfer_mem_mb"] >= row_mb
     assert disk["collection_mem_mb"] >= row_mb
+
+
+@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("quadrature", ["auto", "exact", "gll"])
+def test_preflight_engine_matches_solver_for_2d_gll(degree, quadrature):
+    """[MAT-F002] preflight_estimate predicts matrix_free for 2D Q1/Q2 GLL matching solver dispatch."""
+    from wavesimfem.device import select_device
+    from wavesimfem.solvers import _resolve_explicit_engine
+
+    cfg = plate_config(
+        solver_type="explicit",
+        degree=degree,
+        quadrature=quadrature,
+        engine="auto",
+        device="cpu",
+        integrator="rk4",
+        step_bound="gershgorin",
+    )
+    est = preflight_estimate(cfg, rank=1)
+    actual = _resolve_explicit_engine(cfg, "explicit", select_device("cpu", log_func=None))
+    assert est["engine_est"] == actual
+
+
+@pytest.mark.parametrize("degree", [1, 2, 3, 4])
+def test_cached_gll_arrays_are_readonly(degree):
+    """[MF-F001] Cached 1D GLL and reference tables must be read-only to prevent silent corruption."""
+    from wavesimfem.materials import _gll_1d, _gll_reference_1d
+
+    for arr in (*_gll_1d(degree), *_gll_reference_1d(degree)):
+        assert not arr.flags.writeable
+        with pytest.raises(ValueError, match="read-only"):
+            arr.flat[0] = 999.0

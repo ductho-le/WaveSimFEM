@@ -22,6 +22,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 _CUDA_DLL_DIRS: tuple[str, ...] | None = None
 _CUDA_DLL_DIR_HANDLES: list[Any] = []
+_CUDA_DLL_LOCK = threading.Lock()
 
 
 def _get_win32_path() -> str:
@@ -63,53 +65,56 @@ def ensure_cuda_dll_directories() -> None:
     if sys.platform != "win32" or not hasattr(os, "add_dll_directory"):
         return
 
-    if _CUDA_DLL_DIRS is None:
-        discovered: list[str] = []
-        spec = importlib.util.find_spec("nvidia")
-        if spec is not None and spec.submodule_search_locations:
-            seen: set[str] = set()
-            for loc in spec.submodule_search_locations:
-                root = Path(loc)
-                for pattern in ("*/bin", "*/bin/x64"):
-                    for bin_dir in sorted(root.glob(pattern)):
-                        if not bin_dir.is_dir():
-                            continue
-                        resolved = str(bin_dir.resolve())
-                        norm = os.path.normcase(os.path.normpath(resolved))
-                        if norm in seen:
-                            continue
-                        seen.add(norm)
-                        discovered.append(resolved)
-                        try:
-                            _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
-                        except OSError:
-                            logger.debug("Could not register CUDA DLL directory: %s", resolved)
-        _CUDA_DLL_DIRS = tuple(discovered)
+    with _CUDA_DLL_LOCK:
+        if _CUDA_DLL_DIRS is None:
+            discovered: list[str] = []
+            spec = importlib.util.find_spec("nvidia")
+            if spec is not None and spec.submodule_search_locations:
+                seen: set[str] = set()
+                for loc in spec.submodule_search_locations:
+                    root = Path(loc)
+                    for pattern in ("*/bin", "*/bin/x64"):
+                        for bin_dir in sorted(root.glob(pattern)):
+                            if not bin_dir.is_dir():
+                                continue
+                            resolved = str(bin_dir.resolve())
+                            norm = os.path.normcase(os.path.normpath(resolved))
+                            if norm in seen:
+                                continue
+                            seen.add(norm)
+                            discovered.append(resolved)
+                            try:
+                                _CUDA_DLL_DIR_HANDLES.append(os.add_dll_directory(resolved))
+                            except OSError:
+                                logger.debug("Could not register CUDA DLL directory: %s", resolved)
+            _CUDA_DLL_DIRS = tuple(discovered)
 
-    if not _CUDA_DLL_DIRS:
-        return
+        if not _CUDA_DLL_DIRS:
+            return
 
-    # Verify live Win32 PEB PATH (not just Python's cached os.environ dict).
-    win_path = _get_win32_path()
-    win_entries = [p for p in win_path.split(os.pathsep) if p]
-    win_norm = {os.path.normcase(os.path.normpath(p)) for p in win_entries}
-    missing = [d for d in _CUDA_DLL_DIRS if os.path.normcase(os.path.normpath(d)) not in win_norm]
-    if not missing:
-        return
+        # Verify live Win32 PEB PATH (not just Python's cached os.environ dict).
+        win_path = _get_win32_path()
+        win_entries = [p for p in win_path.split(os.pathsep) if p]
+        win_norm = {os.path.normcase(os.path.normpath(p)) for p in win_entries}
+        missing = [
+            d for d in _CUDA_DLL_DIRS if os.path.normcase(os.path.normpath(d)) not in win_norm
+        ]
+        if not missing:
+            return
 
-    # Merge any entries lost from Win32 PATH (e.g. after external gmsh.initialize())
-    # back from Python's os.environ['PATH'] and prepend missing CUDA wheel dirs.
-    py_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
-    merged: list[str] = []
-    merged_norm: set[str] = set()
-    for p in (*missing, *win_entries, *py_entries):
-        norm = os.path.normcase(os.path.normpath(p))
-        if norm not in merged_norm:
-            merged_norm.add(norm)
-            merged.append(p)
-    new_path = os.pathsep.join(merged)
-    ctypes.windll.kernel32.SetEnvironmentVariableW("PATH", new_path)
-    os.environ["PATH"] = new_path
+        # Merge any entries lost from Win32 PATH (e.g. after external gmsh.initialize())
+        # back from Python's os.environ['PATH'] and prepend missing CUDA wheel dirs.
+        py_entries = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+        merged: list[str] = []
+        merged_norm: set[str] = set()
+        for p in (*missing, *win_entries, *py_entries):
+            norm = os.path.normcase(os.path.normpath(p))
+            if norm not in merged_norm:
+                merged_norm.add(norm)
+                merged.append(p)
+        new_path = os.pathsep.join(merged)
+        ctypes.windll.kernel32.SetEnvironmentVariableW("PATH", new_path)
+        os.environ["PATH"] = new_path
 
 
 DEVICE_CHOICES_HELP = "auto, cpu, cuda, cuda:N"

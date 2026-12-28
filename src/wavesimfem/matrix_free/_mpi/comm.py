@@ -338,6 +338,9 @@ class _MPI4PyWrapper:
     def bcast(self, value: Any, root: int = 0) -> Any:
         return self._comm.bcast(value, root=int(root))
 
+    def Abort(self, errorcode: int = 1) -> None:
+        self._comm.Abort(int(errorcode))
+
 
 def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
     """Detect whether the active MPI runtime supports direct CUDA device-pointer transfers."""
@@ -440,6 +443,13 @@ def _wrap_comm(comm: Any | None, *, cuda_aware: str | bool = "auto") -> Any:
                 "`pip install 'wavesimfem[mpi]'`) or an explicit LocalMPIComm."
             ) from exc
         return _MPI4PyWrapper(MPI.COMM_WORLD, cuda_aware=cuda_aware)
-    if isinstance(comm, (LocalMPIComm, _MPI4PyWrapper)):
+    if isinstance(comm, LocalMPIComm):
+        return comm
+    if isinstance(comm, _MPI4PyWrapper):
+        ca_is_auto = isinstance(cuda_aware, str) and cuda_aware.strip().lower() == "auto"
+        if not ca_is_auto:
+            resolved = _resolve_cuda_aware(cuda_aware)
+            if resolved != comm.cuda_aware:
+                return type(comm)(comm._comm, cuda_aware=cuda_aware)
         return comm
     return _MPI4PyWrapper(comm, cuda_aware=cuda_aware)

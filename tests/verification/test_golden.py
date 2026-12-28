@@ -13,7 +13,9 @@ import hashlib
 import importlib.util
 import json
 import math
+import os
 import platform
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -77,6 +79,7 @@ def _build_raw_cfg(entry: dict[str, Any]) -> dict[str, Any]:
     raw["run_postprocess"] = False
     raw["write_vtk"] = False
     raw["quick_plot"] = False
+    raw["save_mesh"] = False
     raw.pop("write_vtx", None)
     raw.pop("output_dir", None)
 
@@ -93,17 +96,22 @@ def _build_raw_cfg(entry: dict[str, Any]) -> dict[str, Any]:
 def _run_golden_case(entry: dict[str, Any]) -> dict[str, np.ndarray]:
     from wavesimfem.config import parse_and_resolve_config
     from wavesimfem.device import CPU_DEVICE
+    from wavesimfem.reporting import logger as ws_logger
     from wavesimfem.reporting import set_verbosity
     from wavesimfem.solvers import build_problem, solve_explicit, solve_implicit
 
+    prev_level = ws_logger.level
     set_verbosity("ERROR")
-    raw = _build_raw_cfg(entry)
-    resolved = parse_and_resolve_config(custom_cfg=raw)
-    model = build_problem(resolved)
-    if resolved["solver_type"] == "implicit":
-        res = solve_implicit(model, device=CPU_DEVICE, quiet=True)
-    else:
-        res = solve_explicit(model, device=CPU_DEVICE, quiet=True)
+    try:
+        raw = _build_raw_cfg(entry)
+        resolved = parse_and_resolve_config(custom_cfg=raw)
+        model = build_problem(resolved)
+        if resolved["solver_type"] == "implicit":
+            res = solve_implicit(model, device=CPU_DEVICE, quiet=True)
+        else:
+            res = solve_explicit(model, device=CPU_DEVICE, quiet=True)
+    finally:
+        set_verbosity(prev_level)
 
     times_full = np.asarray(res.times, dtype=np.float64)
     idx = _decimate_indices(len(times_full), int(entry["decimate_max_samples"]))
@@ -206,13 +214,47 @@ def _installed_gmsh_version() -> str | None:
         return None
 
 
+_BLAS_THREAD_ENV_VARS: tuple[str, ...] = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "BLIS_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+)
+
+
+def _current_blas_threads() -> int | None:
+    """Return the active pinned BLAS/OpenMP thread count when uniformly set, else ``None``."""
+    vals: set[int] = set()
+    for var in _BLAS_THREAD_ENV_VARS:
+        raw = os.environ.get(var)
+        if raw is None or not raw.strip():
+            return None
+        try:
+            n = int(raw.strip())
+        except ValueError:
+            return None
+        if n <= 0:
+            return None
+        vals.add(n)
+    return next(iter(vals)) if len(vals) == 1 else None
+
+
 def _is_reference_platform(manifest: dict[str, Any]) -> bool:
-    """True only on the exact OS/Python/NumPy/SciPy environment that froze the golden archives."""
+    """True only when OS/Python/NumPy/SciPy and BLAS thread policy match the golden manifest."""
+    manifest_threads = manifest.get("blas_threads")
+    if manifest_threads is None:
+        # Legacy manifests frozen without a recorded BLAS thread policy cannot guarantee
+        # exact bit-identity under single-thread BLAS execution; enforce Gate G1 rtol=1e-12
+        # plus exact integer metadata instead.
+        return False
     return (
         platform.platform() == manifest.get("platform")
         and platform.python_version() == manifest.get("python")
         and np.__version__ == manifest.get("numpy")
         and scipy.__version__ == manifest.get("scipy")
+        and _current_blas_threads() == int(manifest_threads)
     )
 
 
@@ -242,7 +284,8 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
 
     # Live-meshed unstructured Gmsh cases (frozen_mesh=None) cannot match node-for-node
     # across different Gmsh versions because Delaunay/recombine triangulations differ;
-    # the live mesh + solve above still verifies finite non-zero waveforms and key schema.
+    # the live mesh + solve above still verifies finite non-zero waveforms and key schema,
+    # then skips explicitly so CI/audit output never records an unverified golden as PASS.
     manifest_gmsh = manifest.get("gmsh")
     if (
         entry.get("requires_gmsh")
@@ -251,7 +294,10 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
         and _installed_gmsh_version() != manifest_gmsh
     ):
         assert float(got["dt"]) > 0.0 and int(got["n_steps"]) > 0
-        return
+        pytest.skip(
+            f"{entry['id']}: live-meshed Gmsh version {_installed_gmsh_version()!r} != "
+            f"manifest {manifest_gmsh!r} (smoke solve passed; exact golden comparison skipped)"
+        )
 
     det = entry["determinism"]
     assert det in ("bit_identical", "rtol"), f"{entry['id']}: invalid determinism mode {det!r}"
@@ -285,3 +331,86 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
             assert rel_err <= rtol, (
                 f"{entry['id']}: '{k}' rel L-inf error {rel_err:.3e} > rtol={rtol:.3e}"
             )
+
+
+@pytest.mark.ci
+def test_gmsh_version_mismatch_skips_explicitly_not_silent_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unpinned live-Gmsh golden replay must call pytest.skip on Gmsh version mismatch."""
+    fake_npz = tmp_path / "live_gmsh.npz"
+    arrays = {
+        "times": np.array([0.0, 1e-7], dtype=np.float64),
+        "dt": np.array(1e-7, dtype=np.float64),
+        "n_steps": np.array(1, dtype=np.int64),
+        "n_samples_raw": np.array(2, dtype=np.int64),
+        "decimate_indices": np.array([0, 1], dtype=np.int64),
+        "sensor_data_pressure": np.array([[0.0], [1.0]], dtype=np.float64),
+        "resolved_config_yaml": np.array("solver: {}\n"),
+    }
+    np.savez(fake_npz, **arrays)
+
+    entry = {
+        "id": "synthetic_live_gmsh",
+        "npz_file": "live_gmsh.npz",
+        "requires_gmsh": True,
+        "frozen_mesh": None,
+        "determinism": "bit_identical",
+        "rtol": 0.0,
+    }
+    manifest = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+        "gmsh": "4.15.2",
+        "blas_threads": 1,
+    }
+    got = {k: v for k, v in arrays.items() if k != "resolved_config_yaml"}
+    got["sensor_data_pressure"] = np.array([[0.0], [2.5]], dtype=np.float64)
+
+    mod = sys.modules[__name__]
+    monkeypatch.setattr(mod, "GOLDEN_DIR", tmp_path)
+    monkeypatch.setattr(mod, "_load_manifest", lambda: manifest)
+    monkeypatch.setattr(mod, "_run_golden_case", lambda _e: got)
+    monkeypatch.setattr(mod, "_installed_gmsh_version", lambda: "4.99.0")
+
+    with pytest.raises(pytest.skip.Exception, match="live-meshed Gmsh version"):
+        test_golden_regression(entry)
+
+
+@pytest.mark.ci
+def test_manifest_records_blas_thread_policy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """make_goldens pins single-thread BLAS, and _is_reference_platform enforces thread policy."""
+    import runpy
+
+    mg = runpy.run_path(str(REPO_ROOT / "tools" / "make_goldens.py"))
+    assert mg["GOLDEN_BLAS_THREADS"] == 1
+    assert set(mg["GOLDEN_THREAD_ENV"]) == set(_BLAS_THREAD_ENV_VARS)
+    assert all(v == "1" for v in mg["GOLDEN_THREAD_ENV"].values())
+
+    base_manifest = {
+        "platform": platform.platform(),
+        "python": platform.python_version(),
+        "numpy": np.__version__,
+        "scipy": scipy.__version__,
+    }
+    # Legacy manifest without blas_threads must not claim exact reference bit-identity
+    for var in _BLAS_THREAD_ENV_VARS:
+        monkeypatch.setenv(var, "1")
+    assert _is_reference_platform(base_manifest) is False
+
+    # Manifest with matching blas_threads=1 matches when all BLAS thread vars are pinned to 1
+    pinned_manifest = {**base_manifest, "blas_threads": 1}
+    assert _is_reference_platform(pinned_manifest) is True
+
+    # Mismatched or unpinned thread env disables strict bit-identity and falls back to Gate G1 rtol
+    monkeypatch.setenv("OMP_NUM_THREADS", "4")
+    assert _is_reference_platform(pinned_manifest) is False
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    assert _is_reference_platform(pinned_manifest) is False
+
+    # _build_raw_cfg must disable save_mesh just like tools/make_goldens.py
+    manifest = _load_manifest()
+    sample_entry = manifest["cases"][0]
+    assert _build_raw_cfg(sample_entry)["save_mesh"] is False

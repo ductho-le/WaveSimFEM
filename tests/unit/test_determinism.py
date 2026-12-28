@@ -405,6 +405,13 @@ def _assert_bit_identical(r1: Any, r2: Any) -> None:
         if a.size and float(np.max(np.abs(a))) > 0.0:
             found_nonzero = True
     assert found_nonzero, "Expected non-zero wavefield signal"
+    e1 = getattr(r1, "fluid_energy", None)
+    e2 = getattr(r2, "fluid_energy", None)
+    if e1 is not None and e2 is not None and np.asarray(e1).size > 0:
+        a1 = np.asarray(e1)
+        a2 = np.asarray(e2)
+        assert np.isfinite(a1).all()
+        assert np.array_equal(a1, a2), "fluid_energy differed between identical runs"
 
 
 @pytest.mark.ci
@@ -586,3 +593,120 @@ def test_determinism_adjoint_3d_cuda() -> None:
     assert np.array_equal(o1, o2)
     assert np.array_equal(gs1, gs2)
     assert np.array_equal(gd1, gd2)
+
+
+def _cfg_3d_coupled_energy(
+    engine: str = "matrix_free", *, nx: int = 8, nz: int = 4
+) -> dict[str, Any]:
+    solver_block: dict[str, Any] = {
+        "type": "explicit",
+        "engine": engine,
+        "integrator": "rk4",
+        "CFL": 0.5,
+        "dt": 1.5e-8,
+        "duration": 1.5e-7,
+        "device": "cpu",
+        "record_energy": True,
+    }
+    if engine == "matrix_free":
+        solver_block["step_bound"] = "certified"
+    return parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.016,
+                "absorb_length": 0.0,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "plate",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    },
+                    {
+                        "name": "water",
+                        "thickness": 0.008,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                ],
+            },
+            "mesh": {
+                "degree": 2,
+                "quadrature": "gll",
+                "nx": nx,
+                "nz": nz,
+                "ny_per_region": [1, 4],
+            },
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "bottom",
+                "source_type": "ricker",
+                "f_center": 400.0e3,
+                "traction_max": 1.0e6,
+                "source_x": 0.008,
+                "source_z": 0.004,
+                "excitation_width": 0.003,
+                "source_fx": 0.0,
+                "source_fy": 1.0,
+                "source_fz": 0.0,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "region": "water",
+                "n_sensors": 3,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.005,
+                "sensor_z": 0.004,
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "solver": solver_block,
+            "postprocess": {"run_postprocess": False},
+            "output": {"write_vtk": False, "quick_plot": False},
+        }
+    )
+
+
+def test_determinism_mf_3d_coupled_energy_cpu() -> None:
+    """CU3-F001: coupled 3D MF histories and fluid_energy are bit-exact on CPU."""
+    cfg = _cfg_3d_coupled_energy("matrix_free", nx=4, nz=2)
+    model = build_matrix_free_model_3d(cfg, structure_from_config(cfg))
+    r1 = solve_matrix_free(model, device="cpu", quiet=True)
+    r2 = solve_matrix_free(model, device="cpu", quiet=True)
+    assert float(np.max(np.abs(r1.fluid_energy))) > 0.0
+    _assert_bit_identical(r1, r2)
+
+
+@pytest.mark.gpu
+def test_determinism_mf_3d_coupled_energy_cuda() -> None:
+    """CU3-F001: coupled 3D MF histories and multi-block fluid_energy are bit-exact on CUDA."""
+    if not is_cupy_available():
+        pytest.skip("CUDA device not available")
+    cfg = _cfg_3d_coupled_energy("matrix_free", nx=8, nz=4)
+    model = build_matrix_free_model_3d(cfg, structure_from_config(cfg))
+    r1 = solve_matrix_free(model, device="cuda:0", quiet=True)
+    r2 = solve_matrix_free(model, device="cuda:0", quiet=True)
+    assert float(np.max(np.abs(r1.fluid_energy))) > 0.0
+    _assert_bit_identical(r1, r2)
+
+
+@pytest.mark.gpu
+def test_determinism_csr_3d_coupled_energy_cuda() -> None:
+    """GPU-F004: coupled 3D CSR histories and multi-block fluid_energy are bit-exact on CUDA."""
+    if not is_cupy_available():
+        pytest.skip("CUDA device not available")
+    cfg = _cfg_3d_coupled_energy("csr", nx=4, nz=4)
+    model = build_problem(cfg)
+    r1 = solve_explicit_csr(model, device="cuda:0", quiet=True)
+    r2 = solve_explicit_csr(model, device="cuda:0", quiet=True)
+    assert float(np.max(np.abs(r1.fluid_energy))) > 0.0
+    _assert_bit_identical(r1, r2)

@@ -413,9 +413,8 @@ class _CupyBackend(_NumpyLikeBackend):
             const {t}* __restrict__ kp_data,
             const {t}* __restrict__ p_vec,
             const {t}* __restrict__ p_int,
-            const int* __restrict__ d_row,
-            int row_off, int has_mpnnz, int has_kpnnz,
-            {t}* __restrict__ e_ring,
+            int has_mpnnz, int has_kpnnz,
+            {t}* __restrict__ block_sums,
             int np_
         ) {{
             __shared__ {t} sh_ep[32];
@@ -466,9 +465,41 @@ class _CupyBackend(_NumpyLikeBackend):
                     bep += sh_ep[s];
                     bek += sh_ek[s];
                 }}
+                block_sums[(long long)blockIdx.x * 2LL] = bep;
+                block_sums[(long long)blockIdx.x * 2LL + 1LL] = bek;
+            }}
+        }}
+
+        __global__ void wavesim_csr_energy_finalize_{suf}(
+            const {t}* __restrict__ block_sums,
+            int n_blocks,
+            const int* __restrict__ d_row,
+            int row_off,
+            {t}* __restrict__ e_ring
+        ) {{
+            __shared__ {t} sh_ep[256];
+            __shared__ {t} sh_ek[256];
+            int tid = threadIdx.x;
+            {t} ep = ({t})0.0;
+            {t} ek = ({t})0.0;
+            for (int b = tid; b < n_blocks; b += 256) {{
+                ep += block_sums[(long long)b * 2LL];
+                ek += block_sums[(long long)b * 2LL + 1LL];
+            }}
+            sh_ep[tid] = ep;
+            sh_ek[tid] = ek;
+            __syncthreads();
+            for (int s = 128; s > 0; s >>= 1) {{
+                if (tid < s) {{
+                    sh_ep[tid] += sh_ep[tid + s];
+                    sh_ek[tid] += sh_ek[tid + s];
+                }}
+                __syncthreads();
+            }}
+            if (tid == 0) {{
                 long long out_row = (long long)d_row[0] + (long long)row_off;
-                atomicAdd(&e_ring[out_row * 2LL], bep);
-                atomicAdd(&e_ring[out_row * 2LL + 1LL], bek);
+                e_ring[out_row * 2LL] = sh_ep[0];
+                e_ring[out_row * 2LL + 1LL] = sh_ek[0];
             }}
         }}
 
@@ -493,6 +524,7 @@ class _CupyBackend(_NumpyLikeBackend):
             "write_sample": mod.get_function(f"wavesim_csr_write_sample_{suf}"),
             "zero_energy": mod.get_function(f"wavesim_csr_zero_energy_{suf}"),
             "energy_accum": mod.get_function(f"wavesim_csr_energy_accum_{suf}"),
+            "energy_finalize": mod.get_function(f"wavesim_csr_energy_finalize_{suf}"),
             "bump": mod.get_function(f"wavesim_csr_bump_{suf}"),
         }
         self._graph_kernels = cached

@@ -138,14 +138,15 @@ def phase_velocity_spectrum(
         or np.any(np.diff(velocities) <= 0)
     ):
         raise ValueError("Provide 8--2048 finite, positive, increasing trial phase velocities")
-    if isinstance(direction, bool) or direction not in (-1, 1):
+    if isinstance(direction, (bool, np.bool_)) or direction not in (-1, 1):
         raise ValueError("direction must be +1 or -1")
     if (
-        isinstance(max_frequencies, bool)
-        or not isinstance(max_frequencies, int)
-        or not 2 <= max_frequencies <= 2048
+        isinstance(max_frequencies, (bool, np.bool_))
+        or not isinstance(max_frequencies, (int, np.integer))
+        or not 2 <= int(max_frequencies) <= 2048
     ):
         raise ValueError("max_frequencies must be an integer from 2 to 2048")
+    max_frequencies = int(max_frequencies)
     nt, nx = values.shape
     offsets = positions - positions[0]
     aperture = float(offsets[-1])
@@ -418,8 +419,11 @@ def slowness_spectrum_3d(
     z_pos = coords[:, 2] if coords.shape[1] == 3 else coords[:, 1]
     aperture_x = float(np.ptp(x_pos))
     aperture_z = float(np.ptp(z_pos))
-    if aperture_x <= 0.0 and aperture_z <= 0.0:
-        raise ValueError("sensor_coords must have nonzero spatial aperture in x or z")
+    if aperture_x <= 0.0 or aperture_z <= 0.0:
+        raise ValueError(
+            "slowness_spectrum_3d requires nonzero 2D planar aperture in both x and z; "
+            "use phase_velocity_spectrum for 1D linear receiver arrays"
+        )
     dx = x_pos - float(np.mean(x_pos))
     dz = z_pos - float(np.mean(z_pos))
 

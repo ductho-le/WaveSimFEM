@@ -316,7 +316,7 @@ def test_engine_rejects_single_precision_overflow_and_underflow(case):
             n_steps=2,
             source=_source,
             backend=make_backend(CPU_DEVICE, "single"),
-            history_callback=lambda idx, _sx, _sy: callbacks_seen.append(idx),
+            history_callback=lambda times, _values: callbacks_seen.append(len(times)),
         )
     assert callbacks_seen == []
 
@@ -398,3 +398,235 @@ def test_cupy_backend_fused_kernels_and_precision_preservation(monkeypatch, prec
     assert calls[-1] == f"wavesim_force_balance_{expected_c}"
     np.testing.assert_allclose(out, [-0.5, 0.5, 1.5], rtol=1e-6)
     assert backend.needs_scratch is False
+
+
+def test_ensure_cuda_dll_directories_thread_safe(monkeypatch, tmp_path):
+    """FAULT-F004: concurrent ensure_cuda_dll_directories calls serialize registration safely."""
+    import concurrent.futures
+    import importlib.util
+    import os
+    import sys
+    import types
+
+    import wavesimfem.device as device_mod
+
+    bin_dir = tmp_path / "cuda_nvrtc" / "bin"
+    bin_dir.mkdir(parents=True)
+    added: list[str] = []
+    path_holder = {"val": ""}
+
+    fake_k32 = types.SimpleNamespace(
+        SetEnvironmentVariableW=lambda name, val: (
+            path_holder.__setitem__("val", val) if name == "PATH" else None
+        )
+    )
+    fake_windll = types.SimpleNamespace(kernel32=fake_k32)
+
+    monkeypatch.setattr(device_mod, "_CUDA_DLL_DIRS", None)
+    monkeypatch.setattr(device_mod, "_CUDA_DLL_DIR_HANDLES", [])
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(os, "add_dll_directory", lambda p: added.append(p) or p, raising=False)
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: (
+            types.SimpleNamespace(submodule_search_locations=[str(tmp_path)])
+            if name == "nvidia"
+            else None
+        ),
+    )
+    monkeypatch.setattr(device_mod, "_get_win32_path", lambda: path_holder["val"])
+    monkeypatch.setattr(device_mod.ctypes, "windll", fake_windll, raising=False)
+    monkeypatch.setenv("PATH", "")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(device_mod.ensure_cuda_dll_directories) for _ in range(16)]
+        for fut in futs:
+            fut.result()
+
+    assert len(added) == 1
+    assert str(bin_dir.resolve()) in path_holder["val"]
+
+
+def test_csr_rk4_vtk_rejects_nonfinite_before_write_step():
+    """FAULT-F002: integrate_explicit_rk4 raises NonFiniteStateError before writing NaN VTK."""
+    from wavesimfem.errors import NonFiniteStateError
+
+    K, C, inv_mass, load, S = _random_damped_system(n=24)
+    written: list[tuple[int, bool]] = []
+
+    class _SpyVTK:
+        def write_step(self, step_idx: int, _t: float, **fields) -> None:
+            all_ok = all(np.isfinite(v).all() for v in fields.values() if v is not None)
+            written.append((step_idx, all_ok))
+
+    with pytest.raises(NonFiniteStateError):
+        integrate_explicit_rk4(
+            K,
+            C,
+            inv_mass,
+            load,
+            S,
+            dt=1.0,
+            n_steps=400,
+            source=lambda _t: 1.0,
+            backend=make_backend(CPU_DEVICE, "double"),
+            save_every=1,
+            vtk_writer=_SpyVTK(),
+            solid_grid_shape=(3, 4),
+        )
+    assert written, "Expected initial finite step 0 snapshot"
+    assert all(ok for _, ok in written), "Non-finite state leaked to VTK writer!"
+
+
+def test_capture_cuda_graph_node_cap_records_fallback():
+    """GPU-F002: capture_cuda_graph records a fallback entry when est_nodes > max_nodes."""
+    from wavesimfem.gpu.graphs import capture_cuda_graph
+
+    fallbacks: list[str] = []
+    graph = capture_cuda_graph(
+        lambda: None,
+        est_nodes=5000,
+        max_nodes=4096,
+        warn_prefix="CSR CUDA Graph capture",
+        warn_on_node_cap=True,
+        fallbacks=fallbacks,
+    )
+    assert graph is None
+    assert len(fallbacks) == 1
+    assert "5000 nodes > 4096" in fallbacks[0]
+
+
+@pytest.mark.gpu
+def test_csr_rkl2_gpu_quiet_sync_node_cap_and_tail_vtk(monkeypatch):
+    """GPU-F001/F002/F003: CSR RKL2 GPU advances next_report quietly, logs node-cap fallback, emits tail VTK."""
+    from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.device import is_cupy_available
+    from wavesimfem.gpu import csr_rkl2
+    from wavesimfem.gpu.csr_rkl2 import integrate_coupled_rkl2_split
+    from wavesimfem.solvers import build_problem
+    from wavesimfem.sparse_ops import assemble_sparse_operators
+
+    if not is_cupy_available():
+        pytest.skip("CUDA device not available")
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 2, "sensing_length": 0.012, "absorb_length": 0.002},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "water",
+                        "thickness": 0.003,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                    {
+                        "name": "plate",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    },
+                ],
+            },
+            "mesh": {"degree": 1, "quadrature": "gll", "nx": 6, "ny_per_region": [2, 2]},
+            "excitation": {"source_kind": "traction", "f_center": 400.0e3, "source_x": 0.006},
+            "sensors": {
+                "observable": "pressure",
+                "region": "water",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.0015,
+            },
+            "absorbing_boundaries": {"alpha": 2.0e5, "beta": 0.0},
+            "solver": {
+                "type": "explicit",
+                "integrator": "rkl2_split",
+                "CFL": 0.5,
+                "duration": 2e-7,
+            },
+            "postprocess": {"run_postprocess": False},
+            "output": {"quick_plot": False},
+        }
+    )
+    ops = assemble_sparse_operators(build_problem(cfg))
+    gpu = select_device("cuda:0", log_func=None)
+    bk = make_backend(gpu, "double")
+
+    # 1. GPU-F001: quiet mode (report_interval=0) checks finiteness at ~10% intervals, not every iteration
+    calls = [0]
+    orig_check = csr_rkl2.check_arrays_finite_gpu
+
+    def _spy_check(*a, **kw):
+        calls[0] += 1
+        return orig_check(*a, **kw)
+
+    monkeypatch.setattr(csr_rkl2, "check_arrays_finite_gpu", _spy_check)
+    integrate_coupled_rkl2_split(
+        ops,
+        dt=1.0e-8,
+        n_steps=40,
+        s_solid=3,
+        s_fluid=3,
+        backend=bk,
+        sample_every=2,
+        report_interval=0,
+        cuda_graphs=True,
+    )
+    quiet_checks = calls[0]
+    calls[0] = 0
+    integrate_coupled_rkl2_split(
+        ops,
+        dt=1.0e-8,
+        n_steps=40,
+        s_solid=3,
+        s_fluid=3,
+        backend=bk,
+        sample_every=2,
+        report_interval=4,
+        log_func=lambda _m: None,
+        cuda_graphs=True,
+    )
+    logged_checks = calls[0]
+    assert quiet_checks == logged_checks
+
+    # 2. GPU-F002: oversized sample_every exceeding 4096 nodes records fallback metadata
+    res_cap = integrate_coupled_rkl2_split(
+        ops,
+        dt=1.0e-8,
+        n_steps=200,
+        s_solid=3,
+        s_fluid=3,
+        backend=bk,
+        sample_every=200,
+        cuda_graphs=True,
+    )
+    assert res_cap.used_cuda_graphs is False
+    assert any("4096" in msg for msg in res_cap.fallbacks)
+
+    # 3. GPU-F003: tail loop (n_steps=11, sample_every=4 -> tail steps 9,10,11) emits intermediate VTK
+    vtk_steps: list[int] = []
+
+    class _RecordVTK:
+        def write_step(self, step_idx: int, _t: float, **fields) -> None:
+            assert all(np.isfinite(v).all() for v in fields.values() if v is not None)
+            vtk_steps.append(step_idx)
+
+    integrate_coupled_rkl2_split(
+        ops,
+        dt=1.0e-8,
+        n_steps=11,
+        s_solid=3,
+        s_fluid=3,
+        backend=bk,
+        sample_every=4,
+        save_every=2,
+        vtk_writer=_RecordVTK(),
+        cuda_graphs=True,
+    )
+    assert vtk_steps == [0, 2, 4, 6, 8, 10, 11]

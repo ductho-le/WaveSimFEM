@@ -10,8 +10,9 @@ import numpy as np
 import pytest
 import yaml
 
-CONFIGS = sorted((Path(__file__).resolve().parents[2] / "configs").glob("0*.yaml"))
-CONFIGS_3D = sorted((Path(__file__).resolve().parents[2] / "configs").glob("1[1-5]_*.yaml"))
+CONFIGS_DIR = Path(__file__).resolve().parents[2] / "configs"
+CONFIGS = sorted(p for p in CONFIGS_DIR.glob("[0-9][0-9]_*.yaml") if int(p.name[:2]) <= 10)
+CONFIGS_3D = sorted(p for p in CONFIGS_DIR.glob("[0-9][0-9]_*.yaml") if int(p.name[:2]) >= 11)
 # Fixed smoke-test grids check finite short-run output independently of the
 # frequency used for temporal accuracy and sensor sampling; they are not
 # convergence meshes.
@@ -24,6 +25,16 @@ SMOKE_GRIDS = {
     "06_plate_in_halfspaces_immersed_water": (379, [17, 6, 17]),
     "07_fluid_acoustic": (50, [4]),
     "08_fluid_solid_acoustic": (80, [8, 2]),
+}
+SMOKE_PARAMETRIC_2D = {
+    "10_cylinder_faran_scattering": {
+        "parametric": {
+            "h_cylinder": 0.0025,
+            "h_fluid": 0.003,
+            "h_outer": 0.0055,
+        },
+        "cycles": 2.0,
+    },
 }
 SMOKE_3D_OVERRIDES = {
     "11_plate_3d_aluminum_lamb_sh": {
@@ -49,14 +60,40 @@ SMOKE_3D_OVERRIDES = {
 }
 
 
+@pytest.mark.ci
+def test_all_numbered_shipped_configs_are_discovered() -> None:
+    """Every numbered shipped configs/[0-9][0-9]_*.yaml must be covered by 2D or 3D smoke suites."""
+    all_numbered = sorted(CONFIGS_DIR.glob("[0-9][0-9]_*.yaml"))
+    discovered = sorted([*CONFIGS, *CONFIGS_3D])
+    assert [p.name for p in discovered] == [p.name for p in all_numbered]
+    assert "10_cylinder_faran_scattering.yaml" in [p.name for p in CONFIGS]
+    for config in CONFIGS:
+        cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+        if config.stem in SMOKE_PARAMETRIC_2D:
+            ov = SMOKE_PARAMETRIC_2D[config.stem]
+            assert set(ov["parametric"]).issubset(cfg["structure"]["parametric"])
+        else:
+            assert config.stem in SMOKE_GRIDS
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize("config", CONFIGS, ids=lambda p: p.stem)
 def test_shipped_example_runs_end_to_end(tmp_path, config):
-    """Each example runs through the CLI with a coarse mesh and a few periods."""
-    cfg = yaml.safe_load(config.read_text())
+    """Each 2D example (including 10_cylinder_faran_scattering) runs through the CLI."""
+    cfg = yaml.safe_load(config.read_text(encoding="utf-8"))
+    if cfg.get("structure", {}).get("mode") == "custom_mesh":
+        pytest.importorskip("gmsh")
     f0 = float(cfg["excitation"]["f_center"])
-    nx, rows = SMOKE_GRIDS[config.stem]
-    cfg["mesh"].update(nx=nx, ny_per_region=rows)
+    is_parametric = config.stem in SMOKE_PARAMETRIC_2D
+    if is_parametric:
+        ov = SMOKE_PARAMETRIC_2D[config.stem]
+        cfg["structure"]["parametric"].update(ov["parametric"])
+        cfg.setdefault("output", {})["quick_plot"] = False
+        dur = float(ov["cycles"]) / f0
+    else:
+        nx, rows = SMOKE_GRIDS[config.stem]
+        cfg["mesh"].update(nx=nx, ny_per_region=rows)
+        dur = 4.0 / f0
     smoke_config = tmp_path / config.name
     smoke_config.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     out = tmp_path / config.stem
@@ -68,13 +105,13 @@ def test_shipped_example_runs_end_to_end(tmp_path, config):
         str(smoke_config),
         "-q",
         "--duration",
-        repr(4.0 / f0),
-        "--max-frequency",
-        repr(f0),
+        repr(dur),
         "--no-postprocess",
         "--output",
         str(out),
     ]
+    if not is_parametric:
+        cmd.extend(["--max-frequency", repr(f0)])
     subprocess.run(cmd, check=True, timeout=600)
     with np.load(out / "sensor_data.npz") as data:
         observable = cfg.get("sensors", {}).get("observable", "displacement")
@@ -90,10 +127,11 @@ def test_shipped_example_runs_end_to_end(tmp_path, config):
             assert str(data["sensor_observable"]) == observable
             assert str(data["sensor_units"]) == unit
             assert "sensor_data_y" not in data
-        assert data["times"][-1] == pytest.approx(4.0 / f0)
-        runtime = yaml.safe_load(str(data["simulation_config_yaml"]))["runtime"]
-        assert runtime["nx"] == nx
-        assert runtime["ny_per_region"] == rows
+        assert data["times"][-1] == pytest.approx(dur)
+        if not is_parametric:
+            runtime = yaml.safe_load(str(data["simulation_config_yaml"]))["runtime"]
+            assert runtime["nx"] == nx
+            assert runtime["ny_per_region"] == rows
 
 
 def test_smoke_3d_override_keys_match_configs():

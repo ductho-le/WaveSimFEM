@@ -435,3 +435,70 @@ def test_array_spectra_excludes_ulp_rounded_nyquist_bin():
     spec = wave_reports._array_spectra(t, x, u, u, band=(0.0, 0.5 / dt))
     nyquist = 0.5 / dt
     assert np.all(spec["frequency"] < nyquist * (1.0 - 1e-12))
+
+
+def test_structure_report_3d_components_polarization_readme_and_nyquist_warning(
+    tmp_path, captured_figures, monkeypatch
+):
+    """[POST-F004] 3D reports include all 3 maps, 3D SH polarization, accurate README, & Nyquist warnings."""
+    nt, nx = 512, 16
+    t = np.arange(nt, dtype=float) * 5e-8
+    x = 0.010 + np.arange(nx, dtype=float) * 1.5e-3
+    tau = t[:, None] - (x[None, :] - 0.010) / 3120.0 - 4e-6
+    uz = 1e-9 * np.exp(-0.5 * (tau / 1.5e-6) ** 2) * np.cos(2 * np.pi * 400e3 * tau)
+    zeros = np.zeros_like(uz)
+    cfg = {
+        "dimension": 3,
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "Aluminum",
+                "thickness": 2e-3,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70e9,
+                "nu": 0.33,
+            },
+        },
+    }
+    arch = tmp_path / "sh0_3d.npz"
+    np.savez(
+        arch,
+        dimension=3,
+        schema_version=2,
+        times=t,
+        sensor_x=x,
+        sensor_y=2e-3,
+        source_x=0.010,
+        f_center=400e3,
+        c_L=6198.0,
+        c_T=3120.0,
+        rho=2700.0,
+        sensor_observable="displacement",
+        sensor_units="m",
+        sensor_data_x=zeros,
+        sensor_data_y=zeros,
+        sensor_data_z=uz,
+        simulation_config_yaml=yaml.safe_dump(cfg),
+    )
+    warnings_seen: list[str] = []
+    monkeypatch.setattr(wave_reports, "warn", warnings_seen.append)
+    rep = wave_reports.write_structure_report(
+        arch,
+        tmp_path / "out",
+        formats=("png",),
+        f_max="500 MHz",
+        k_max="500 rad/mm",
+    )
+    assert len(warnings_seen) == 2
+    assert rep["summary"]["has_3d_components"] is True
+    assert rep["summary"]["structure_diagnostic"] == "polarization_3d"
+    assert rep["summary"]["sh_power_fraction_median"] == pytest.approx(1.0, abs=1e-6)
+    assert "polarization_3d_method" in rep
+    prop_titles = [ax.get_title() for ax in captured_figures[1].axes if ax.get_title()]
+    assert any("Horizontal" in ttl for ttl in prop_titles)
+    assert any("Vertical" in ttl for ttl in prop_titles)
+    assert any("Transverse" in ttl for ttl in prop_titles)
+    readme = (tmp_path / "out" / "wave_physics" / "README.md").read_text(encoding="utf-8")
+    assert "Horizontal, vertical and transverse wavefields" in readme
+    assert "across all three components" in readme

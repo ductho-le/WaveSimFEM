@@ -47,18 +47,18 @@ def _ref_1d_basis(
     quad = resolve_quadrature(degree, quadrature)
     if quad == "gll":
         nodes, gll_w, d1 = _gll_1d(degree)
+        nodes = np.array(nodes, dtype=np.float64, copy=True)
+        gll_w = np.array(gll_w, dtype=np.float64, copy=True)
         m1 = np.diag(gll_w)
         k1 = (d1.T * gll_w) @ d1
         g1 = gll_w[:, None] * d1
-        return nodes, gll_w, m1, k1, g1
-    if degree == 1:
+    elif degree == 1:
         nodes = np.array([0.0, 1.0], dtype=np.float64)
         gll_w = np.array([0.5, 0.5], dtype=np.float64)
         m1 = np.array([[1.0 / 3.0, 1.0 / 6.0], [1.0 / 6.0, 1.0 / 3.0]], dtype=np.float64)
         k1 = np.array([[1.0, -1.0], [-1.0, 1.0]], dtype=np.float64)
         g1 = np.array([[-0.5, 0.5], [-0.5, 0.5]], dtype=np.float64)
-        return nodes, gll_w, m1, k1, g1
-    if degree == 2:
+    elif degree == 2:
         nodes = np.array([0.0, 0.5, 1.0], dtype=np.float64)
         gll_w = np.array([1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], dtype=np.float64)
         m1 = (
@@ -82,8 +82,11 @@ def _ref_1d_basis(
             )
             / 6.0
         )
-        return nodes, gll_w, m1, k1, g1
-    raise ValueError(f"Exact Gauss-Legendre basis supports Q1 and Q2 only, got degree={degree}")
+    else:
+        raise ValueError(f"Exact Gauss-Legendre basis supports Q1 and Q2 only, got degree={degree}")
+    for arr in (nodes, gll_w, m1, k1, g1):
+        arr.setflags(write=False)
+    return nodes, gll_w, m1, k1, g1
 
 
 # ---------------------------------------------------------------------------

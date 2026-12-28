@@ -327,11 +327,16 @@ def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> M
     h_x = plate_length / nx
     h_y_per_region = [r["thickness"] / n for r, n in zip(regions, ny_per_region, strict=True)]
     if dim == 3:
-        if cfg.get("nz") is None:
+        raw_nz = cfg.get("nz")
+        if raw_nz is None:
             raise ValueError("3D structured mesh requires mesh.nz")
-        nz = int(cfg["nz"])
-        if nz < 1:
-            raise ValueError(f"mesh.nz must be a positive integer, got {cfg['nz']!r}")
+        if (
+            isinstance(raw_nz, (bool, np.bool_))
+            or not isinstance(raw_nz, (int, np.integer))
+            or int(raw_nz) < 1
+        ):
+            raise ValueError(f"mesh.nz must be a positive integer, got {raw_nz!r}")
+        nz = int(raw_nz)
         pw = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
         hz_val = pw / nz
         plate_width: float | None = pw
@@ -438,6 +443,8 @@ def _gll_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         nodes = np.array([0.0, 1.0], dtype=np.float64)
         weights = np.array([0.5, 0.5], dtype=np.float64)
         d1 = np.array([[-1.0, 1.0], [-1.0, 1.0]], dtype=np.float64)
+        for arr in (nodes, weights, d1):
+            arr.setflags(write=False)
         return nodes, weights, d1
 
     p_leg = Legendre.basis(deg)
@@ -459,6 +466,8 @@ def _gll_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             if q != b:
                 d1[q, b] = (p_vals[q] / p_vals[b]) / (nodes[q] - nodes[b])
         d1[q, q] = -float(np.sum(d1[q]))
+    for arr in (nodes, weights, d1):
+        arr.setflags(write=False)
     return nodes, weights, d1
 
 
@@ -487,6 +496,8 @@ def _gll_reference_1d(degree: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
                 if j != i and j != k:
                     prod *= (tq - nodes[j]) / (nodes[i] - nodes[j])
             dbasis[:, i] += prod
+    for arr in (wq, basis, dbasis):
+        arr.setflags(write=False)
     return wq, basis, dbasis
 
 

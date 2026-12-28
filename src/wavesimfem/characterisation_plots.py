@@ -254,7 +254,20 @@ def render_characterisation(
 
     # Two columns preserve room for 10 pt labels at the fixed publication width.
     nrows = int(np.ceil(len(selected) / 2))
+    pm_plane_note = f"${symbol}_x$--${symbol}_y$"
     if observable != "pressure":
+        if component == "z" and uz_arr is not None:
+            use_x_comp = float(np.max(np.abs(ux[:, selected]))) >= float(
+                np.max(np.abs(uy[:, selected]))
+            )
+            pm_x = ux if use_x_comp else uy
+            pm_y = uz_arr
+            pm_x_sym = f"${symbol}_x$" if use_x_comp else f"${symbol}_y$"
+            pm_y_sym = f"${symbol}_z$"
+            pm_plane_note = f"{pm_x_sym}--{pm_y_sym}"
+        else:
+            pm_x, pm_y = ux, uy
+            pm_x_sym, pm_y_sym = f"${symbol}_x$", f"${symbol}_y$"
         fig = _figure(76 * nrows)
         gs = fig.add_gridspec(
             nrows,
@@ -269,8 +282,8 @@ def render_characterisation(
         axes = [fig.add_subplot(gs[j // 2, j % 2]) for j in range(len(selected))]
         motion_limit = (
             max(
-                float(np.max(np.abs(uu(ux[:, selected])))),
-                float(np.max(np.abs(uu(uy[:, selected])))),
+                float(np.max(np.abs(uu(pm_x[:, selected])))),
+                float(np.max(np.abs(uu(pm_y[:, selected])))),
             )
             * 1.08
             or 1
@@ -278,7 +291,7 @@ def render_characterisation(
         norm = Normalize(td[0], td[-1])
         collection: LineCollection | None = None
         for j, (ax, i) in enumerate(zip(axes, selected, strict=True)):
-            points = np.column_stack((uu(ux[:, i]), uu(uy[:, i])))
+            points = np.column_stack((uu(pm_x[:, i]), uu(pm_y[:, i])))
             segments = np.stack((points[:-1], points[1:]), axis=1)
             active = (envelope[:-1, i] > 0.05 * amplitude[i]) | (
                 envelope[1:, i] > 0.05 * amplitude[i]
@@ -289,8 +302,8 @@ def render_characterisation(
             collection.set_array(td[:-1][active])
             ax.add_collection(collection)
             ax.set(
-                xlabel=_label(f"${symbol}_x$", uu),
-                ylabel=_label(f"${symbol}_y$", uu),
+                xlabel=_label(pm_x_sym, uu),
+                ylabel=_label(pm_y_sym, uu),
                 title=f"({chr(97 + j)}) $x={xd[i]:.3g}$ {xu.tex}",
                 xlim=(-motion_limit, motion_limit),
                 ylim=(-motion_limit, motion_limit),
@@ -368,7 +381,7 @@ def render_characterisation(
     report["figure_notes"] = dict(
         arrival_velocity="Packet tracking, arrival regression and residuals. The observable colour scale saturates at its robust display limits; the colour bar has flat ends. Accepted/excluded receivers are screened for complete, unambiguous packets. The residual band is one stored time sample. Peak tracking describes the selected packet and does not identify a guided mode.",
         pulse_evolution="Envelopes are normalised independently; peak decay uses the maximum across the complete receiver array as a shared reference. Apparent decay includes spreading, interference and numerical loss, and is not an intrinsic material attenuation measurement. Pulse width is the envelope-weighted RMS duration.",
-        particle_motion="Equal physical axes and shared limits preserve polarisation shape and relative amplitude. Segments below 5% of the selected-component envelope peak are hidden. Colour indicates time within the selected gate.",
+        particle_motion=f"Equal physical axes ({pm_plane_note}) and shared limits preserve polarisation shape and relative amplitude. Segments below 5% of the selected-component envelope peak are hidden. Colour indicates time within the selected gate.",
         time_frequency="Hann short-time Fourier spectra share one power reference, 87.5% overlap and a -60 dB display floor. Fourfold FFT padding interpolates the spectrum; it does not improve physical frequency resolution. Gate edges are not extrapolated.",
     )
     if observable == "pressure":

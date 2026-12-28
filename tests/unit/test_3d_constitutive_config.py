@@ -898,3 +898,85 @@ class TestGateV05SchemaAndValidation3D:
         assert_vtk_node_bijection(
             pts, pts, np.array([[0, 1, 2, 3]]), expected_cell_coords=pts[None]
         )
+
+
+def test_2d_normalize_region_rejects_rank_deficient_high_scale_and_bool():
+    """[MAT-F003] 2D anisotropic _normalize_region rejects rank-2 1e11 Pa singular tensors & bools."""
+    from wavesimfem.materials import _normalize_region
+
+    q, _ = np.linalg.qr(np.random.default_rng(4).normal(size=(3, 3)))
+    m = q @ np.diag([0.0, 1.0e11, 2.0e11]) @ q.T
+    m = 0.5 * (m + m.T)
+    voigt = [m[0, 0], m[0, 1], m[0, 2], m[1, 1], m[1, 2], m[2, 2]]
+    with pytest.raises(ValueError, match="positive definite"):
+        _normalize_region(
+            {
+                "name": "sing",
+                "thickness": 1e-3,
+                "material_model": "anisotropic",
+                "rho": 2700.0,
+                "C": voigt,
+            },
+            "sing",
+            "Plate",
+            False,
+            None,
+            0.0,
+            dim=2,
+        )
+    with pytest.raises(ValueError, match="six finite numbers"):
+        _normalize_region(
+            {
+                "name": "bool_c",
+                "thickness": 1e-3,
+                "material_model": "anisotropic",
+                "rho": 2700.0,
+                "C": [True, False, False, True, False, True],
+            },
+            "bool_c",
+            "Plate",
+            False,
+            None,
+            0.0,
+            dim=2,
+        )
+
+
+def test_constitutive_and_layout_direct_helper_guards():
+    """[MAT-F005] Direct helper guards reject bools, overflows, invalid c_L, and ill-conditioned nu."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.materials import _normalize_region, compute_rayleigh_speed
+
+    with pytest.raises(ValueError, match="numeric"):
+        isotropic_voigt_3d(True, False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="overflowed"):
+        isotropic_voigt_3d(1.0e308, 0.49)
+
+    with pytest.raises(ValueError, match="c_L"):
+        compute_rayleigh_speed(3000.0, c_L=-500.0, nu=0.33)
+    with pytest.raises(ValueError, match="c_L"):
+        compute_rayleigh_speed(3000.0, c_L=3100.0, nu=0.33)
+
+    cfg = parse_and_resolve_config(custom_cfg=_base_3d_layered_cfg())
+    summary = structure_from_config(cfg)
+    bad_cfg = dict(cfg, nz=True)
+    with pytest.raises(ValueError, match=r"mesh\.nz"):
+        compute_mesh_layout(bad_cfg, summary)
+
+    with pytest.raises(ConfigError, match="ill-conditioned"):
+        _normalize_region(
+            {
+                "name": "near_incomp",
+                "thickness": 1e-3,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70e9,
+                "nu": 0.5 - 1e-13,
+            },
+            "near_incomp",
+            "Plate",
+            False,
+            None,
+            0.0,
+            dim=3,
+        )

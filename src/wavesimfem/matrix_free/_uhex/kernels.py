@@ -80,9 +80,16 @@ __global__ LAUNCH_BOUNDS_OP void uhex_3d_solid_op(
     if (valid) {
         cid = color_cells[c_slot];
         nid = conn[(size_t)cid * P3 + lnode];
+        #if PER_CELL_COORDS
+        const size_t c_idx = ((size_t)cid * P3 + lnode) * 3;
+        sh0[tid] = coords[c_idx + 0];
+        sh1[tid] = coords[c_idx + 1];
+        sh2[tid] = coords[c_idx + 2];
+        #else
         sh0[tid] = coords[(size_t)nid * 3 + 0];
         sh1[tid] = coords[(size_t)nid * 3 + 1];
         sh2[tid] = coords[(size_t)nid * 3 + 2];
+        #endif
     } else {
         sh0[tid] = (REAL)0.0; sh1[tid] = (REAL)0.0; sh2[tid] = (REAL)0.0;
     }
@@ -339,9 +346,16 @@ __global__ LAUNCH_BOUNDS_OP void uhex_3d_fluid_op(
     if (valid) {
         cid = color_cells[c_slot];
         nid = conn[(size_t)cid * P3 + lnode];
+        #if PER_CELL_COORDS
+        const size_t c_idx = ((size_t)cid * P3 + lnode) * 3;
+        sh0[tid] = coords[c_idx + 0];
+        sh1[tid] = coords[c_idx + 1];
+        sh2[tid] = coords[c_idx + 2];
+        #else
         sh0[tid] = coords[(size_t)nid * 3 + 0];
         sh1[tid] = coords[(size_t)nid * 3 + 1];
         sh2[tid] = coords[(size_t)nid * 3 + 2];
+        #endif
     } else {
         sh0[tid] = (REAL)0.0; sh1[tid] = (REAL)0.0; sh2[tid] = (REAL)0.0;
     }
@@ -827,6 +841,7 @@ def _compile_uhex_3d_module(
     *,
     has_s_dir: bool = False,
     has_f_dir: bool = True,
+    per_cell_coords: bool = False,
 ) -> Any:
     ensure_cuda_dll_directories()
     import cupy as cp
@@ -849,6 +864,7 @@ def _compile_uhex_3d_module(
         f"#define LAUNCH_BOUNDS_OP {lb_op}\n"
         f"#define HAS_S_DIR {1 if has_s_dir else 0}\n"
         f"#define HAS_F_DIR {1 if has_f_dir else 0}\n"
+        f"#define PER_CELL_COORDS {1 if per_cell_coords else 0}\n"
         f"__constant__ REAL GLL_D[{p1 * p1}] = {{{d_vals}}};\n"
         f"__constant__ REAL GLL_W[{p1}] = {{{w_vals}}};\n"
         'extern "C" {\n' + _UHEX_3D_CUDA_BODY + '\n}  // extern "C"\n'

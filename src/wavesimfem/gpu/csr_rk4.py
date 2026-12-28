@@ -164,6 +164,11 @@ def integrate_explicit_rk4(
                 return
             u_h = backend.to_host(u)
             v_h = backend.to_host(v)
+            if not (np.isfinite(u_h).all() and np.isfinite(v_h).all()):
+                raise NonFiniteStateError(
+                    f"Non-finite state before VTK snapshot at step {step_idx}/{n_steps} "
+                    f"(t = {t_snap:.3e} s); reduce dt/CFL or check material and damping parameters."
+                )
             ny_s, nx_s = solid_grid_shape
             vtk_writer.write_step(
                 step_idx,
@@ -222,27 +227,27 @@ def integrate_explicit_rk4(
                     pending = 0
 
             completed = step + 1
+            if completed % check_every == 0 or completed == n_steps:
+                if not backend.all_finite(z):
+                    raise NonFiniteStateError(
+                        f"Non-finite state at step {completed}/{n_steps} (t = {t + dt:.3e} s); "
+                        "reduce dt/CFL or check material and damping parameters."
+                    )
+                if report_interval > 0:
+                    elapsed = pytime.perf_counter() - t_loop
+                    rate = completed / max(elapsed, 1e-12)
+                    log(
+                        f"  [{100.0 * completed / n_steps:5.1f}%]  step {completed}/{n_steps} | "
+                        f"{rate:8.1f} steps/s | elapsed {elapsed:6.1f} s | "
+                        f"ETA {(n_steps - completed) / rate:6.1f} s"
+                    )
+
             if (snapshot_callback is not None or vtk_writer is not None) and (
                 completed % save_every == 0 or completed == n_steps
             ):
                 if snapshot_callback is not None:
                     snapshot_callback(completed, completed * dt, backend.to_host(u))
                 emit_vtk(completed, completed * dt)
-
-            if (step + 1) % check_every == 0 or step + 1 == n_steps:
-                if not backend.all_finite(z):
-                    raise NonFiniteStateError(
-                        f"Non-finite state at step {step + 1}/{n_steps} (t = {t + dt:.3e} s); "
-                        "reduce dt/CFL or check material and damping parameters."
-                    )
-                if report_interval > 0:
-                    elapsed = pytime.perf_counter() - t_loop
-                    rate = (step + 1) / max(elapsed, 1e-12)
-                    log(
-                        f"  [{100.0 * (step + 1) / n_steps:5.1f}%]  step {step + 1}/{n_steps} | "
-                        f"{rate:8.1f} steps/s | elapsed {elapsed:6.1f} s | "
-                        f"ETA {(n_steps - step - 1) / rate:6.1f} s"
-                    )
         flush(row, pending)
         backend.synchronize()
         loop_seconds = pytime.perf_counter() - t_loop
@@ -688,6 +693,11 @@ def integrate_coupled_explicit_rk4(
             if dim == 3:
                 kw["u3"] = u3_h
                 kw["v3"] = v3_h
+            for arr in kw.values():
+                if arr is not None and not np.isfinite(arr).all():
+                    raise NonFiniteStateError(
+                        f"Non-finite coupled CSR state before VTK snapshot at step {step_idx}/{n_steps}"
+                    )
             vtk_writer.write_step(step_idx, step_idx * dt, **kw)
 
         # Initial t = 0 recording
@@ -734,6 +744,7 @@ def integrate_coupled_explicit_rk4(
             d_row = xp.zeros(1, dtype=xp.int32)
             dummy_vec = backend.zeros(1)
             dummy_i32 = xp.zeros(1, dtype=xp.int32)
+            e_block_sums = backend.zeros((max(1, grid_p_sw[0]), 2)) if want_energy else None
 
             def _csr_args(mat: Any) -> tuple[Any, Any, Any, int]:
                 if mat is None or mat.nnz == 0:
@@ -879,12 +890,7 @@ def integrate_coupled_explicit_rk4(
                                 np.int32(n_sensor_rows),
                             ),
                         )
-                    if want_energy and e_ring is not None:
-                        kernels["zero_energy"](
-                            (1,),
-                            (1,),
-                            (d_row, np.int32(row_off), e_ring),
-                        )
+                    if want_energy and e_ring is not None and e_block_sums is not None:
                         if (
                             mp_op is not None
                             and kp_op is not None
@@ -903,14 +909,26 @@ def integrate_coupled_explicit_rk4(
                                     kp_data,
                                     z[2 * ns : 2 * ns + np_],
                                     p_int,
-                                    d_row,
-                                    np.int32(row_off),
                                     np.int32(has_mpnnz),
                                     np.int32(has_kpnnz),
-                                    e_ring,
+                                    e_block_sums,
                                     np.int32(np_),
                                 ),
                             )
+                            n_e_blocks = grid_p_sw[0]
+                        else:
+                            n_e_blocks = 0
+                        kernels["energy_finalize"](
+                            (1,),
+                            (256,),
+                            (
+                                e_block_sums,
+                                np.int32(n_e_blocks),
+                                d_row,
+                                np.int32(row_off),
+                                e_ring,
+                            ),
+                        )
 
                 def _launch_bump(delta_steps: int, delta_rows: int) -> None:
                     kernels["bump"](
@@ -955,7 +973,7 @@ def integrate_coupled_explicit_rk4(
                 nodes_per_sample = (
                     sample_every * max(1, nodes_per_step) + 2 + (2 if want_energy else 0)
                 )
-                if total_rec_samples > 0 and nodes_per_sample <= 4096:
+                if total_rec_samples > 0:
                     max_batch = max(1, 4096 // nodes_per_sample)
                     target_batch = max(
                         1,
@@ -979,6 +997,7 @@ def integrate_coupled_explicit_rk4(
                         est_nodes=nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="CSR CUDA Graph capture",
+                        warn_on_node_cap=True,
                         fallbacks=fallbacks,
                     )
                     if sample_graph is not None and target_batch > 1:
@@ -1150,8 +1169,6 @@ def integrate_coupled_explicit_rk4(
             Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
             if step % sample_every == 0:
                 _record_sample(gk, Ik)
-            if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
-                _emit_vtk(step, gk)
             if step % check_every == 0 or step == n_steps:
                 if not backend.all_finite(z) or (
                     p_int is not None and not backend.all_finite(p_int)
@@ -1166,6 +1183,8 @@ def integrate_coupled_explicit_rk4(
                         f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
                         f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                     )
+            if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
+                _emit_vtk(step, gk)
         _flush()
         backend.synchronize()
         loop_seconds = pytime.perf_counter() - t_loop

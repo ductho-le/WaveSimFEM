@@ -929,14 +929,18 @@ def _build_structured_model_3d_window(
         return np.asarray(wy_reg[:, None] * _gx_load()[None, :], dtype=np.float64)
 
     if source_kind == "acoustic_volume":
+        if profile == "piston":
+            raise ValueError(
+                "spatial_profile='piston' is not supported for source_kind='acoustic_volume'; "
+                "use 'gaussian', 'uniform', or 'line_z'."
+            )
         rs = eligible[0]
         sl = slice(rs.node_row_start, rs.node_row_end + 1)
         if profile == "uniform":
+            # Unnormalized volumetric density [s^-2]: sum(raw_lp) = Vol(region),
+            # matching 2D layered, 3D unstructured CSR, and curved hex conventions.
             wy_reg = _region_y_unit_load(rs)
-            vol_reg = (rs.y_top - rs.y_bot) * plate_len * plate_wid
-            raw_lp[sl] += (
-                wy_reg[:, None, None] * wz_own[None, :, None] * wx_own[None, None, :]
-            ) / vol_reg
+            raw_lp[sl] += wy_reg[:, None, None] * wz_own[None, :, None] * wx_own[None, None, :]
         elif profile == "line_z":
             wy_reg = _region_y_unit_load(rs)
             raw_lp[sl] += wy_reg[:, None, None] * wz_own[None, :, None] * _gx_load()[None, None, :]

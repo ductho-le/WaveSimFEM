@@ -27,6 +27,7 @@ import contextlib
 import datetime
 import gc
 import json
+import math
 import os
 import platform
 import socket
@@ -39,7 +40,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-import numpy as np
+from wavesimfem._launcher import THREAD_ENV_VARS, cap_blas_threads
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = REPO_ROOT / "benchmarks" / "baseline.json"
@@ -411,6 +412,7 @@ def _gpu_stabilize_clocks(dev_idx: int = 0, duration_s: float = 0.06) -> None:
 
 def collect_environment() -> dict[str, Any]:
     """Collect hardware, OS, git commit, and library version provenance."""
+    import numpy as np
     import scipy
 
     import wavesimfem
@@ -485,6 +487,7 @@ def collect_environment() -> dict[str, Any]:
         "processor": platform.processor(),
         "cpu_count": cpu_count,
         "ram_total_gb": ram_total_gb,
+        "thread_environment": {key: os.environ.get(key) for key in THREAD_ENV_VARS},
         "gpu": gpu,
         "libraries": libs,
     }
@@ -1011,10 +1014,160 @@ def _cfg_adjoint_3d_q3(*, nx: int, ny: int, nz: int) -> dict[str, Any]:
     )
 
 
+def _recompute_uhex_certified_bounds(model: Any) -> dict[str, float]:
+    """Recompute certified curved-hex element RQ bounds from ``model`` geometry & materials."""
+    import numpy as np
+
+    from wavesimfem.constitutive_3d import mandel_speed_bounds_3d, voigt21_to_matrix
+    from wavesimfem.matrix_free._uhex.mesh import _eval_hex_jacobian_batch, _gll_1d_m11
+    from wavesimfem.matrix_free._uhex.model import (
+        _certified_fluid_elem_rq_bound,
+        _certified_solid_elem_rq_bounds,
+        _line_metric_upper_factor,
+    )
+    from wavesimfem.numerics import RK4_STABILITY_RADIUS, coupled_spectral_radius
+
+    p = int(model.degree)
+    p1 = p + 1
+    _, w_gll, D_gll = _gll_1d_m11(p)
+    w3_ref = np.einsum("k,j,i->kji", w_gll, w_gll, w_gll).ravel()
+    K1 = (D_gll.T * w_gll[None, :]) @ D_gll
+    inv_sw = 1.0 / np.sqrt(w_gll)
+    K1_s = (K1 * inv_sw[:, None]) * inv_sw[None, :]
+    lam1d_gll = float(np.linalg.eigvalsh(0.5 * (K1_s + K1_s.T))[-1])
+
+    bk_s = 0.0
+    bd_visco = 0.0
+    if len(model.s_conn) > 0:
+        reg_c2 = np.zeros(len(model.s_reg_D), dtype=np.float64)
+        reg_cv2 = np.zeros(len(model.s_reg_D), dtype=np.float64)
+        for ri in range(len(model.s_reg_D)):
+            c6 = voigt21_to_matrix(model.s_reg_D[ri])
+            _, c_hi = mandel_speed_bounds_3d(c6, 1.0)
+            reg_c2[ri] = c_hi * c_hi
+            if np.any(model.s_reg_Dv[ri] != 0.0):
+                cv6 = voigt21_to_matrix(model.s_reg_Dv[ri])
+                m_sc = np.array([1.0, 1.0, 1.0, math.sqrt(2.0), math.sqrt(2.0), math.sqrt(2.0)])
+                cv_m = (m_sc[:, None] * cv6) * m_sc[None, :]
+                reg_cv2[ri] = max(0.0, float(np.linalg.eigvalsh(0.5 * (cv_m + cv_m.T))[-1]))
+
+        s_upper_k = np.zeros(len(model.s_conn), dtype=np.float64)
+        s_upper_v = np.zeros(len(model.s_conn), dtype=np.float64)
+        for start in range(0, len(model.s_conn), 256):
+            end = min(len(model.s_conn), start + 256)
+            c_blk = model.s_conn[start:end]
+            xyz_b = model.s_nodes_gll[c_blk].reshape(end - start, p1, p1, p1, 3)
+            _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
+            fac = _line_metric_upper_factor(det, invJ, lam1d_gll) / model.s_cell_rho[start:end]
+            r_blk = model.s_cell_reg[start:end]
+            s_upper_k[start:end] = fac * reg_c2[r_blk]
+            if np.any(reg_cv2[r_blk] > 0.0):
+                s_upper_v[start:end] = fac * reg_cv2[r_blk]
+
+        bk_s, bd_visco = _certified_solid_elem_rq_bounds(
+            model.s_nodes_gll,
+            model.s_conn,
+            model.s_cell_reg,
+            model.s_cell_rho,
+            model.s_reg_D,
+            model.s_reg_Dv,
+            reg_c2,
+            reg_cv2,
+            s_upper_k,
+            s_upper_v,
+            p,
+            D_gll,
+            w3_ref,
+        )
+
+    bk_p = 0.0
+    if len(model.f_conn) > 0:
+        f_upper_k = np.zeros(len(model.f_conn), dtype=np.float64)
+        for start in range(0, len(model.f_conn), 256):
+            end = min(len(model.f_conn), start + 256)
+            c_blk = model.f_conn[start:end]
+            xyz_b = model.f_nodes_gll[c_blk].reshape(end - start, p1, p1, p1, 3)
+            _, det, invJ = _eval_hex_jacobian_batch(xyz_b, D_gll)
+            c2_f = model.f_cell_inv_rho[start:end] / model.f_cell_inv_K[start:end]
+            f_upper_k[start:end] = _line_metric_upper_factor(det, invJ, lam1d_gll) * c2_f
+
+        bk_p = _certified_fluid_elem_rq_bound(
+            model.f_nodes_gll,
+            model.f_conn,
+            model.f_cell_inv_K,
+            model.f_cell_inv_rho,
+            f_upper_k,
+            p,
+            D_gll,
+            w3_ref,
+        )
+
+    gs_a_max = float(np.max(model.s_gamma_alpha)) if len(model.s_gamma_alpha) > 0 else 0.0
+    gs_b_max = (
+        float(np.max(model.s_gamma))
+        if (len(model.s_gamma) > 0 and np.any(model.s_cell_sponge != 0))
+        else 0.0
+    )
+    gf_a_max = float(np.max(model.f_gamma_alpha)) if len(model.f_gamma_alpha) > 0 else 0.0
+    gf_b_max = (
+        float(np.max(model.f_gamma))
+        if (len(model.f_gamma) > 0 and np.any(model.f_cell_sponge != 0))
+        else 0.0
+    )
+    bd_s = float(bd_visco) + gs_a_max * model.alpha_sp + gs_b_max * model.beta_sp * bk_s
+    rad_max = float(np.max(model.f_rad_diag)) if model.has_f_rad else 0.0
+    bd_p = rad_max + gf_a_max * model.alpha_sp + gf_b_max * model.beta_sp * bk_p
+    g_c = float(np.max(np.linalg.norm(model.iface_c, axis=1))) if model.n_ifaces > 0 else 0.0
+    k_max = max(bk_s, bk_p)
+    d_max = max(bd_s, bd_p)
+    radius = coupled_spectral_radius(k_max, d_max, g_c)
+    dt_limit = float(RK4_STABILITY_RADIUS / radius) if radius > 0.0 else float("inf")
+    return {
+        "stiffness": k_max,
+        "stiffness_solid": bk_s,
+        "stiffness_fluid": bk_p,
+        "damping": d_max,
+        "damping_solid": bd_s,
+        "damping_fluid": bd_p,
+        "coupling": g_c,
+        "radius": radius,
+        "dt_limit": dt_limit,
+    }
+
+
+def _aggregate_extra(trials: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate ``extra`` dict across repeated trials using medians for numeric fields."""
+    first = trials[0].get("extra")
+    if not isinstance(first, dict) or not first:
+        return {}
+    out: dict[str, Any] = {}
+    for k in first:
+        vals = [
+            t["extra"][k] for t in trials if isinstance(t.get("extra"), dict) and k in t["extra"]
+        ]
+        if not vals:
+            continue
+        if (
+            all(isinstance(v, int) and not isinstance(v, bool) for v in vals)
+            and len(set(vals)) == 1
+        ):
+            out[k] = int(vals[0])
+        elif all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in vals):
+            out[k] = float(statistics.median(vals))
+        else:
+            out[k] = vals[0]
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Per-Case Execution Logic (returns one trial dict)
 # ---------------------------------------------------------------------------
-def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> dict[str, Any]:
+def _run_one_trial(
+    key: str,
+    *,
+    setup_cache: dict[str, Any] | None = None,
+    process_base_ram_mb: float | None = None,
+) -> dict[str, Any]:
     """Execute one single measurement trial for benchmark ``key``."""
     spec = SPECS_BY_KEY[key]
     is_gpu = spec.device.startswith("cuda")
@@ -1052,6 +1205,9 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
         peak_vram_mb = max(pool_mb + torch_mb, dev_delta_mb) if is_gpu else 0.0
         peak_ram_mb = _peak_ram_mb()
         ram_after = _current_ram_mb()
+        ram_base_ref = ram_before if process_base_ram_mb is None else process_base_ram_mb
+        ram_delta_mb = max(0.0, peak_ram_mb - ram_base_ref)
+        trial_rss_delta_mb = max(0.0, ram_after - ram_before)
         ms_per_step = (1000.0 * loop_s / n_steps) if (n_steps is not None and n_steps > 0) else None
         out: dict[str, Any] = {
             "setup_s": float(setup_s),
@@ -1061,7 +1217,8 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
             "n_steps": int(n_steps) if n_steps is not None else None,
             "ndofs": int(ndofs) if ndofs is not None else None,
             "peak_ram_mb": float(peak_ram_mb),
-            "ram_delta_mb": float(max(0.0, ram_after - ram_before)),
+            "ram_delta_mb": float(ram_delta_mb),
+            "trial_rss_delta_mb": float(trial_rss_delta_mb),
             "peak_vram_mb": float(peak_vram_mb),
             "cupy_pool_mb": float(pool_mb),
             "torch_peak_vram_mb": float(torch_mb),
@@ -1079,7 +1236,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
             preflight_mb = float(setup_cache["preflight_mb"])
         else:
             deg = 2 if "_q2_" in key else 4
@@ -1126,7 +1283,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
             preflight_mb = float(setup_cache["preflight_mb"])
         else:
             deg = 2 if "_q2_" in key else 4
@@ -1182,7 +1339,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
             preflight_mb = float(setup_cache["preflight_mb"])
         else:
             if is_gpu:
@@ -1222,7 +1379,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
             preflight_mb = float(setup_cache["preflight_mb"])
         else:
             cfg = _cfg_coupled_3d(
@@ -1267,7 +1424,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
         else:
             if is_gpu:
                 cfg = _cfg_curved_hex_q3(
@@ -1303,7 +1460,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
             preflight_mb = float(setup_cache["preflight_mb"])
         else:
             if key == "implicit_3d_q1_iter_cpu_fp64":
@@ -1352,7 +1509,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
 
         if setup_cache is not None and "model" in setup_cache:
             model = setup_cache["model"]
-            t_build = float(setup_cache["t_build"])
+            t_build = 0.0
         else:
             cfg = (
                 _cfg_adjoint_3d_q3(nx=10, ny=2, nz=10)
@@ -1526,6 +1683,8 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
         )
 
     if key == "setup_coloring_uhex_3d_q3":
+        import numpy as np
+
         from wavesimfem.matrix_free._uhex.mesh import _greedy_color_cells
 
         # Build a synthetic structured 16x16x16 Q3 hex connectivity (4,096 cells, 64 nodes/cell)
@@ -1581,7 +1740,6 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
         )
 
     if key == "setup_bounds_3d_uhex_q3":
-        from wavesimfem.matrix_free.unstructured_hex3d import unstructured_hex3d_bounds
         from wavesimfem.solvers import build_problem
 
         cfg = _cfg_curved_hex_q3(
@@ -1589,7 +1747,7 @@ def _run_one_trial(key: str, *, setup_cache: dict[str, Any] | None = None) -> di
         )
         model = build_problem(cfg)
         t0 = time.perf_counter()
-        b = unstructured_hex3d_bounds(model)
+        b = _recompute_uhex_certified_bounds(model)
         setup_s = time.perf_counter() - t0
         return _finish(
             setup_s=setup_s,
@@ -1613,12 +1771,17 @@ def _worker_main(key: str, repeats: int, out_path: Path) -> int:
     spec = SPECS_BY_KEY[key]
     setup_cache: dict[str, Any] | None = {} if spec.device.startswith("cuda") else None
 
+    gc.collect()
+    process_base_ram_mb = _current_ram_mb()
+
     # Untimed warm-up (compiles CUDA kernels / builds cached CPU model for GPU trials)
-    cold = _run_one_trial(key, setup_cache=setup_cache)
+    cold = _run_one_trial(key, setup_cache=setup_cache, process_base_ram_mb=process_base_ram_mb)
 
     trials: list[dict[str, Any]] = []
     for _ in range(repeats):
-        trials.append(_run_one_trial(key, setup_cache=setup_cache))
+        trials.append(
+            _run_one_trial(key, setup_cache=setup_cache, process_base_ram_mb=process_base_ram_mb)
+        )
 
     def _med(field: str) -> float | None:
         vals = [t[field] for t in trials if t[field] is not None]
@@ -1626,6 +1789,11 @@ def _worker_main(key: str, repeats: int, out_path: Path) -> int:
             return None
         return float(statistics.median(vals))
 
+    cached_model_build_s = (
+        float(setup_cache["t_build"])
+        if (setup_cache is not None and "t_build" in setup_cache)
+        else None
+    )
     record: dict[str, Any] = {
         "key": spec.key,
         "category": spec.category,
@@ -1638,13 +1806,17 @@ def _worker_main(key: str, repeats: int, out_path: Path) -> int:
         "ms_per_step": _med("ms_per_step"),
         "setup_s": _med("setup_s"),
         "cold_setup_s": cold["setup_s"],
+        "cached_model_build_s": cached_model_build_s,
         "loop_s": _med("loop_s"),
         "wall_s": _med("wall_s"),
         "peak_ram_mb": _med("peak_ram_mb"),
         "ram_delta_mb": _med("ram_delta_mb"),
         "peak_vram_mb": _med("peak_vram_mb"),
+        "cupy_pool_mb": _med("cupy_pool_mb"),
+        "torch_peak_vram_mb": _med("torch_peak_vram_mb"),
+        "cuda_dev_delta_mb": _med("cuda_dev_delta_mb"),
         "preflight_mem_est_mb": trials[0]["preflight_mem_est_mb"],
-        "extra": trials[0].get("extra", {}),
+        "extra": _aggregate_extra(trials),
         "trials": [
             {
                 "ms_per_step": t["ms_per_step"],
@@ -1652,7 +1824,12 @@ def _worker_main(key: str, repeats: int, out_path: Path) -> int:
                 "loop_s": t["loop_s"],
                 "wall_s": t["wall_s"],
                 "peak_ram_mb": t["peak_ram_mb"],
+                "ram_delta_mb": t["ram_delta_mb"],
+                "trial_rss_delta_mb": t["trial_rss_delta_mb"],
                 "peak_vram_mb": t["peak_vram_mb"],
+                "cupy_pool_mb": t["cupy_pool_mb"],
+                "torch_peak_vram_mb": t["torch_peak_vram_mb"],
+                "cuda_dev_delta_mb": t["cuda_dev_delta_mb"],
             }
             for t in trials
         ],
@@ -1676,6 +1853,7 @@ def _run_subprocess(key: str, repeats: int) -> dict[str, Any]:
             str(out_path),
         ]
         env = dict(os.environ)
+        cap_blas_threads(env)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
         if proc.returncode != 0:
@@ -1701,6 +1879,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--_worker-key", default=None, help=argparse.SUPPRESS)
     parser.add_argument("--_worker-out", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+
+    cap_blas_threads()
 
     if args._worker_key is not None:
         return _worker_main(args._worker_key, args.repeats, Path(args._worker_out))

@@ -433,7 +433,7 @@ def _render_template(*, variant: str) -> str:
                 "# Application: reference A0/S0 dispersion in a free 1 mm aluminium plate.",
                 "# Usage: wavesim -c configs/template.yaml [--dry-run | --device cuda]",
                 "# Conventions: SI units (m, s, Hz, Pa, kg/m^3); null selects documented defaults;",
-                "# unknown keys are rejected immediately. See docs/config_reference.md.",
+                "# unknown keys are rejected immediately. See configs/README.md.",
             ]
         )
     lines.append("")
@@ -723,7 +723,7 @@ def load_config(config_path: str | os.PathLike[str]) -> dict[str, Any]:
     return data
 
 
-def _sanitize(item: Any) -> Any:
+def _sanitize(item: Any, *, strip_private: bool = True) -> Any:
     if isinstance(item, np.ndarray):
         return item.tolist()
     if isinstance(item, os.PathLike):
@@ -735,9 +735,13 @@ def _sanitize(item: Any) -> Any:
     if isinstance(item, (np.integer, int)):
         return int(item)
     if isinstance(item, Mapping):
-        return {k: _sanitize(v) for k, v in item.items() if not str(k).startswith("_")}
+        return {
+            k: _sanitize(v, strip_private=False)
+            for k, v in item.items()
+            if not (strip_private and str(k).startswith("_"))
+        }
     if isinstance(item, (list, tuple)):
-        return [_sanitize(v) for v in item]
+        return [_sanitize(v, strip_private=False) for v in item]
     return item
 
 
@@ -1115,6 +1119,38 @@ def normalize_mpi_grid(value: Any) -> str | list[int]:
     if isinstance(value, (list, tuple)) and len(value) == 2:
         return [_check_int_value(v, "solver.mpi_grid", 1) for v in value]
     raise ConfigError(f"solver.mpi_grid must be 'auto' or [px, pz] of integers >= 1, got {value!r}")
+
+
+_SOURCE_UNITS: dict[str, str] = {
+    "traction": "Pa",
+    "body_force": "N/m",
+    "acoustic_pressure": "Pa",
+    "acoustic_normal_acceleration": "m/s^2",
+    "acoustic_volume": "s^-2",
+}
+
+
+def _source_units_map(dim: int) -> dict[str, str]:
+    units = dict(_SOURCE_UNITS)
+    if int(dim) == 3:
+        units["body_force"] = "N"
+    return units
+
+
+def source_amplitude_units(cfg: Mapping[str, Any]) -> str:
+    """Return physical SI units of the configured source amplitude parameter."""
+    dim = int(cfg.get("dimension", 2))
+    kind = str(cfg.get("source_kind", "traction")).strip().lower()
+    mesh_src = str(cfg.get("mesh_source", "layered")).strip().lower().replace("-", "_")
+    profile = str(cfg.get("spatial_profile", "gaussian")).strip().lower()
+    if (
+        kind == "acoustic_volume"
+        and (mesh_src != "layered" or dim == 3)
+        and profile == "gaussian"
+        and cfg.get("excitation_width") is not None
+    ):
+        return f"m^{dim}/s^2"
+    return str(cfg.get("source_units") or _source_units_map(dim).get(kind, "Pa"))
 
 
 def normalize_cuda_aware_mpi(value: Any) -> str | bool:

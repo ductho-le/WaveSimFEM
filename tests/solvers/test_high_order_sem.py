@@ -441,10 +441,6 @@ def test_gll_cpu_csr_and_cuda_graph_parity(tmp_path, degree):
         duration=2.0e-6,
     )
     model = build_matrix_free_model(cfg)
-    b = matrix_free_gershgorin_bounds(model)
-    dt = 0.65 * b["dt_limit"]
-    n_steps = 30
-    stride = 2
 
     # 1. Matrix-free CPU vs CSR CPU (RK4)
     res_mf = solve_matrix_free(model, device="cpu", quiet=True)
@@ -461,26 +457,46 @@ def test_gll_cpu_csr_and_cuda_graph_parity(tmp_path, degree):
         res_mf.fluid_energy, res_csr.fluid_energy, rtol=1e-11, atol=1e-12 * epeak
     )
 
-    # 2. Matrix-free CPU vs 4-color CUDA Graphs (RK4 + CD2) on live GPU
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
-        ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
 
-        for integ in ("rk4", "central_diff"):
-            dt_use = dt if integ == "rk4" else 0.55 * dt
-            _, h_cpu, e_cpu, _ = ex_cpu.run(
-                dt_use, n_steps, stride, integrator=integ, record_energy=True
-            )
-            _, h_gpu, e_gpu, _ = ex_gpu.run(
-                dt_use, n_steps, stride, integrator=integ, record_energy=True
-            )
-            assert ex_gpu.used_cuda_graphs is True
-            for a, b_arr in zip(h_gpu, h_cpu, strict=True):
-                peak = max(float(np.max(np.abs(b_arr))), 1e-20)
-                np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
-            ep = max(float(np.max(np.abs(e_cpu))), 1e-30)
-            np.testing.assert_allclose(e_gpu, e_cpu, rtol=1e-12, atol=1e-12 * ep)
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("degree", [2, 3, 4, 5])
+def test_gll_cuda_graph_parity(tmp_path, degree):
+    """Matrix-free CPU == 4-color CUDA Graphs (< 1e-12) across Q2-Q5 (RK4 & CD2)."""
+    cfg = _coupled_monoclinic_cfg(
+        tmp_path / f"par_cuda_q{degree}",
+        degree=degree,
+        quadrature="gll",
+        nx=6,
+        ny_per_region=[2, 2, 2],
+        observable="particle_velocity",
+        source_kind="traction",
+        duration=2.0e-6,
+    )
+    model = build_matrix_free_model(cfg)
+    b = matrix_free_gershgorin_bounds(model)
+    dt = 0.65 * b["dt_limit"]
+    n_steps = 30
+    stride = 2
+
+    dev = select_device("cuda")
+    ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
+    ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
+
+    for integ in ("rk4", "central_diff"):
+        dt_use = dt if integ == "rk4" else 0.55 * dt
+        _, h_cpu, e_cpu, _ = ex_cpu.run(
+            dt_use, n_steps, stride, integrator=integ, record_energy=True
+        )
+        _, h_gpu, e_gpu, _ = ex_gpu.run(
+            dt_use, n_steps, stride, integrator=integ, record_energy=True
+        )
+        assert ex_gpu.used_cuda_graphs is True
+        for a, b_arr in zip(h_gpu, h_cpu, strict=True):
+            peak = max(float(np.max(np.abs(b_arr))), 1e-20)
+            np.testing.assert_allclose(a, b_arr, rtol=1e-12, atol=1e-12 * peak)
+        ep = max(float(np.max(np.abs(e_cpu))), 1e-30)
+        np.testing.assert_allclose(e_gpu, e_cpu, rtol=1e-12, atol=1e-12 * ep)
 
 
 @pytest.mark.parametrize("degree,ny_plate", [(3, 1), (4, 2)])
@@ -557,18 +573,95 @@ def test_gll_slab_lts_rk4_cpu_and_cuda_parity(tmp_path, degree, ny_plate):
 
     dt = 0.75 * part.dt_coarse_limit
     ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
-    _, h_cpu, e_cpu, _ = ex_cpu.run_lts(dt, 24, 2, part, record_energy=True)
+    _, h_cpu, _e_cpu, _ = ex_cpu.run_lts(dt, 24, 2, part, record_energy=True)
     assert np.isfinite(h_cpu[0]).all() and float(np.max(np.abs(h_cpu[0]))) > 0.0
 
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
-        _, h_gpu, e_gpu, _ = ex_gpu.run_lts(dt, 24, 2, part, record_energy=True)
-        assert ex_gpu.used_cuda_graphs is True
-        peak = max(float(np.max(np.abs(h_cpu[0]))), 1e-20)
-        np.testing.assert_allclose(h_gpu[0], h_cpu[0], rtol=1e-12, atol=1e-12 * peak)
-        epeak = max(float(np.max(np.abs(e_cpu))), 1e-30)
-        np.testing.assert_allclose(e_gpu, e_cpu, rtol=1e-12, atol=1e-12 * epeak)
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+@pytest.mark.parametrize("degree,ny_plate", [(3, 1), (4, 2)])
+def test_gll_slab_lts_rk4_cuda_parity(tmp_path, degree, ny_plate):
+    """Slab LTS-RK4 on Q3/Q4 GLL matches CPU == CUDA Graphs (< 1e-12)."""
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.025, "absorb_length": 0.004},
+            "structure": {
+                "mode": "plate_on_halfspace",
+                "layers": [
+                    {
+                        "name": "plate",
+                        "thickness": 0.8e-3,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    }
+                ],
+                "substrate": {
+                    "name": "water",
+                    "thickness": 16.0e-3,
+                    "absorb_depth": 4.0e-3,
+                    "material_model": "fluid",
+                    "rho": 1000.0,
+                    "c": 1480.0,
+                },
+            },
+            "mesh": {
+                "nx": 16,
+                "ny_per_region": [16, ny_plate],
+                "degree": degree,
+                "quadrature": "gll",
+            },
+            "acoustic_boundaries": {
+                "top": "rigid",
+                "bottom": "radiation",
+                "left": "rigid",
+                "right": "rigid",
+            },
+            "excitation": {
+                "source_kind": "traction",
+                "source_type": "ricker",
+                "f_center": 400.0e3,
+                "source_x": 0.015,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "region": "water",
+                "sensor_y": -3.0e-3,
+                "n_sensors": 3,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+            },
+            "solver": {
+                "type": "explicit",
+                "CFL": 0.75,
+                "duration": 3.0e-6,
+                "engine": "matrix_free",
+                "device": "cpu",
+                "step_bound": "certified",
+                "subcycling": "auto",
+            },
+            "absorbing_boundaries": {"alpha": 1.0e5, "beta": 0.0},
+            "output": {"output_dir": str(tmp_path / f"lts_cuda_q{degree}")},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_matrix_free_model(cfg)
+    bounds = matrix_free_lanczos_bounds(model)
+    part = build_slab_lts_partition(model, bounds, "auto", step_bound="certified")
+    assert part is not None and part.p >= 2
+
+    dt = 0.75 * part.dt_coarse_limit
+    ex_cpu = MatrixFreeCPUExecutor(model, precision="double")
+    _, h_cpu, e_cpu, _ = ex_cpu.run_lts(dt, 24, 2, part, record_energy=True)
+    dev = select_device("cuda")
+    ex_gpu = MatrixFreeCUDAExecutor(model, dev, precision="double", cuda_graphs=True)
+    _, h_gpu, e_gpu, _ = ex_gpu.run_lts(dt, 24, 2, part, record_energy=True)
+    assert ex_gpu.used_cuda_graphs is True
+    peak = max(float(np.max(np.abs(h_cpu[0]))), 1e-20)
+    np.testing.assert_allclose(h_gpu[0], h_cpu[0], rtol=1e-12, atol=1e-12 * peak)
+    epeak = max(float(np.max(np.abs(e_cpu))), 1e-30)
+    np.testing.assert_allclose(e_gpu, e_cpu, rtol=1e-12, atol=1e-12 * epeak)
 
 
 def test_high_order_q4_beats_q2_at_matched_dofs():
@@ -708,8 +801,15 @@ def test_quadrature_degree_cli_and_batched_validation(tmp_path):
     with np.load(npz_path) as data:
         assert np.isfinite(data["sensor_data_vy"]).all()
 
-    if HAS_CUDA:
-        dev = select_device("cuda")
-        m_q3 = build_matrix_free_model(cfg_run)
-        with pytest.raises(ValueError, match="exact-GL Q1/Q2"):
-            BatchedMatrixFreeCUDAExecutor([m_q3, m_q3], dev)
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_quadrature_degree_batched_cuda_validation(tmp_path):
+    """BatchedMatrixFreeCUDAExecutor rejects Q3 GLL models cleanly on live GPU."""
+    cfg_run = _coupled_monoclinic_cfg(
+        tmp_path / "e2e_q3_cuda", degree=3, quadrature="auto", nx=5, ny_per_region=[1, 1, 1]
+    )
+    dev = select_device("cuda")
+    m_q3 = build_matrix_free_model(cfg_run)
+    with pytest.raises(ValueError, match="exact-GL Q1/Q2"):
+        BatchedMatrixFreeCUDAExecutor([m_q3, m_q3], dev)

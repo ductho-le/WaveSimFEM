@@ -214,3 +214,43 @@ def test_read_archive_rejects_missing_corrupt_and_invalid_archives(tmp_path: Pat
     # Invalid source type
     with pytest.raises(TypeError, match="read_archive expects"):
         read_archive(12345)  # type: ignore[arg-type]
+
+
+@pytest.mark.ci
+def test_read_archive_rejects_dimension_coords_z_and_units_mismatch() -> None:
+    """``read_archive`` rejects contradictory dimension/coords width, dim=2+z_component, and units."""
+    base = _minimal_v1_2d_dict()
+    n_s = len(base["sensor_x"])
+
+    # dimension=3 with 2D (N, 2) sensor_coords
+    with pytest.raises(ValueError, match="sensor_coords"):
+        read_archive(
+            {
+                **base,
+                "dimension": 3,
+                "sensor_data_z": np.zeros_like(base["sensor_data_y"]),
+                "sensor_coords": np.zeros((n_s, 2), dtype=np.float64),
+            }
+        )
+
+    # dimension=2 with 3D sensor_data_z populated
+    with pytest.raises(ValueError, match="dimension=2"):
+        read_archive(
+            {
+                **base,
+                "dimension": 2,
+                "sensor_data_z": np.zeros_like(base["sensor_data_y"]),
+            }
+        )
+
+    # Contradictory sensor_units vs observable
+    with pytest.raises(ValueError, match="sensor_units"):
+        read_archive(
+            {
+                "times": base["times"],
+                "sensor_x": base["sensor_x"],
+                "sensor_observable": "pressure",
+                "sensor_data_pressure": base["sensor_data_y"],
+                "sensor_units": "m",
+            }
+        )

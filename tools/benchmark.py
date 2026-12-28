@@ -24,16 +24,56 @@ except ImportError:  # pragma: no cover - Windows
     resource = None  # type: ignore[assignment]
 
 
+def _windows_peak_working_set_bytes() -> int:
+    """Return process peak working set in bytes on Windows via psutil or Win32 API."""
+    try:
+        import psutil
+
+        mi = psutil.Process().memory_info()
+        val = getattr(mi, "peak_wset", None)
+        return int(mi.rss if val is None else val)
+    except ImportError:
+        pass
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    pmc = _ProcessMemoryCounters()
+    pmc.cb = ctypes.sizeof(pmc)
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.GetCurrentProcess()
+    if not kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+        raise RuntimeError("K32GetProcessMemoryInfo failed while querying Windows peak RSS")
+    return int(pmc.PeakWorkingSetSize)
+
+
 def peak_rss_bytes(value: float | None = None, system: str | None = None) -> int:
-    """Normalize getrusage's bytes on macOS and KiB on supported Linux hosts."""
+    """Normalize process peak RSS bytes across macOS, Linux, and Windows hosts."""
+    target_system = system or platform.system()
+    if target_system not in {"Darwin", "Linux", "Windows"}:
+        raise RuntimeError(f"Peak RSS units are not defined for this platform: {target_system}")
     if value is None:
+        if target_system == "Windows":
+            return _windows_peak_working_set_bytes()
         if resource is None:
             return 0
         value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-    system = system or platform.system()
-    if system not in {"Darwin", "Linux"}:
-        raise RuntimeError(f"Peak RSS units are not defined for this platform: {system}")
-    return int(value * (1 if system == "Darwin" else 1024))
+    scale = 1024 if target_system == "Linux" else 1
+    return int(value * scale)
 
 
 _RESERVED_OVERRIDES = frozenset({"output_dir", "run_postprocess", "write_vtk", "write_vtx"})
@@ -102,14 +142,15 @@ def parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
+    from wavesimfem._launcher import THREAD_ENV_VARS, cap_blas_threads
+
+    cap_blas_threads()
     import numpy as np
     import yaml
 
     from wavesimfem import load_config, parse_and_resolve_config, run_simulation, set_verbosity
-    from wavesimfem._launcher import THREAD_ENV_VARS, cap_blas_threads
     from wavesimfem.config import flatten_config
 
-    cap_blas_threads()
     output = args.output.resolve()
     cfg = flatten_config(load_config(str(args.config)))
     cfg.update(dict(args.overrides))
@@ -126,11 +167,11 @@ def main(argv: list[str] | None = None) -> int:
     output.mkdir(parents=True, exist_ok=False)
 
     set_verbosity("WARNING")
-    baseline_rss = peak_rss_bytes() if platform.system() in {"Darwin", "Linux"} else 0
+    baseline_rss = peak_rss_bytes() if platform.system() in {"Darwin", "Linux", "Windows"} else 0
     started = time.perf_counter()
     archive, _simulation_dir = run_simulation(cfg=cfg)
     wall = time.perf_counter() - started
-    rss_now = peak_rss_bytes() if platform.system() in {"Darwin", "Linux"} else 0
+    rss_now = peak_rss_bytes() if platform.system() in {"Darwin", "Linux", "Windows"} else 0
 
     host = socket.gethostname()
     row = {

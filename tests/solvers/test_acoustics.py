@@ -189,3 +189,34 @@ def test_near_solid_fluid_interface_auto_observable_agrees_with_preflight(
         assert problem.observable == observable
     finally:
         problem.destroy()
+
+
+def test_acoustic_reference_high_kh_plate_thin_plate_and_air_steel_scholte():
+    """PHYS-F005: acoustic_reference stays accurate at high k*H, thin plates, and air-steel Scholte."""
+    import warnings
+
+    from tests.conftest import load_tool_module
+
+    ref = load_tool_module("acoustic_reference")
+    rho_f, c_f, rho_s, c_p, c_s = 1000.0, 1500.0, 2700.0, 6100.0, 3100.0
+    c_scholte = ref.scholte_speed(rho_f, c_f, rho_s, c_p, c_s)
+
+    # 1. High k*H: both A and S modes converge to Scholte speed with zero overflow warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        for kh in (100.0, 500.0):
+            for sym in ("A", "S"):
+                c_got = ref.fluid_loaded_plate_speed(
+                    kh / 0.2, 0.2, rho_f, c_f, rho_s, c_p, c_s, symmetry=sym
+                )
+                assert abs(c_got - c_scholte) / c_scholte < 1e-6, (kh, sym, c_got, c_scholte)
+    assert not caught, f"Unexpected warnings in high-kH plate_secular: {caught}"
+
+    # 2. Thin plate (k*H = 0.002): flexural A0 root < 0.01*c_f found accurately
+    c_thin = ref.fluid_loaded_plate_speed(0.01, 0.2, rho_f, c_f, rho_s, c_p, c_s, symmetry="A")
+    assert 0.0 < c_thin < 0.01 * c_f
+    assert abs(ref.plate_secular(c_thin, 0.01, 0.2, rho_f, c_f, rho_s, c_p, c_s, "A")) < 1e-11
+
+    # 3. Light-fluid / dense-solid (air on steel): Scholte root lies just below c_f = 343 m/s
+    c_air_steel = ref.scholte_speed(1.225, 343.0, 7850.0, 5950.0, 3230.0)
+    assert 342.999 < c_air_steel < 343.0

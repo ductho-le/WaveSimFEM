@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from wavesimfem.config import parse_and_resolve_config
-from wavesimfem.device import CPU_DEVICE, is_cupy_available, select_device
+from wavesimfem.device import CPU_DEVICE, detect_available_devices, select_device
 from wavesimfem.matrix_free import (
     _apply_fluid_phys_op,
     _apply_solid_phys_op,
@@ -247,7 +247,7 @@ def test_sparse_dirichlet_lifting_operators_consistent_and_lumped():
 
 
 @pytest.mark.parametrize("degree", [1, 2])
-def test_sparse_csr_vs_matrix_free_trajectory_parity_cpu_and_cuda(degree):
+def test_sparse_csr_vs_matrix_free_trajectory_parity_cpu(degree):
     cfg = _coupled_monoclinic_cfg(degree, observable="pressure", sensor_y=-0.0005)
     model = build_matrix_free_model(cfg)
     res_csr = solve_explicit_csr(model, device=CPU_DEVICE, quiet=True)
@@ -257,12 +257,21 @@ def test_sparse_csr_vs_matrix_free_trajectory_parity_cpu_and_cuda(degree):
     rel_cpu = float(np.linalg.norm(p_cpu - p_csr) / np.linalg.norm(p_csr))
     assert rel_cpu < 1e-13
 
-    if is_cupy_available():
-        dev = select_device("cuda")
-        res_mf_gpu = solve_matrix_free(model, device=dev, quiet=True)
-        p_gpu = res_mf_gpu.histories["sensor_data_pressure"]
-        rel_gpu = float(np.linalg.norm(p_gpu - p_csr) / np.linalg.norm(p_csr))
-        assert rel_gpu < 1e-13
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("degree", [1, 2])
+def test_sparse_csr_vs_matrix_free_trajectory_parity_cuda(degree):
+    if not any(d.is_gpu for d in detect_available_devices()):
+        pytest.skip("CUDA GPU unavailable")
+    cfg = _coupled_monoclinic_cfg(degree, observable="pressure", sensor_y=-0.0005)
+    model = build_matrix_free_model(cfg)
+    res_csr = solve_explicit_csr(model, device=CPU_DEVICE, quiet=True)
+    dev = select_device("cuda")
+    res_mf_gpu = solve_matrix_free(model, device=dev, quiet=True)
+    p_csr = res_csr.histories["sensor_data_pressure"]
+    p_gpu = res_mf_gpu.histories["sensor_data_pressure"]
+    rel_gpu = float(np.linalg.norm(p_gpu - p_csr) / np.linalg.norm(p_csr))
+    assert rel_gpu < 1e-13
 
 
 def test_operator_bound_edge_cases():
@@ -316,3 +325,123 @@ def test_fluid_mass_and_stiffness_do_not_alias_csr_arrays_on_square_q2():
     assert ops.M_p.indptr is not ops.K_p.indptr
     assert float(abs(ops.M_p - ops.M_p.T).max()) == 0.0
     assert float(abs(ops.K_p - ops.K_p.T).max()) == 0.0
+
+
+def test_normalized_force_direction_rejects_zero_and_handles_extreme_scale():
+    from wavesimfem._unstructured.assembly import _normalized_force_direction
+
+    with pytest.raises(ValueError, match="2D traction direction"):
+        _normalized_force_direction({"source_fx": 0.0, "source_fy": 0.0}, 2, "traction")
+    with pytest.raises(ValueError, match="3D traction direction"):
+        _normalized_force_direction(
+            {"source_fx": 0.0, "source_fy": 0.0, "source_fz": 0.0}, 3, "traction"
+        )
+    # Overflow/underflow-safe math.hypot in 2D and 3D
+    d2 = _normalized_force_direction({"source_fx": 3e200, "source_fy": 4e200}, 2, "traction")
+    assert d2 == pytest.approx((0.6, 0.8), rel=1e-15)
+    d3 = _normalized_force_direction(
+        {"source_fx": 1e-200, "source_fy": 2e-200, "source_fz": 2e-200}, 3, "traction"
+    )
+    assert d3 == pytest.approx((1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0), rel=1e-15)
+
+
+def test_unstructured_assembly_rejects_piston_for_volumetric_sources():
+    import scipy.sparse as sp
+
+    from wavesimfem._unstructured.assembly import assemble_forcing
+    from wavesimfem._unstructured.elements_3d import OPS_3D
+    from wavesimfem._unstructured.types import UnstructuredLayout, UnstructuredWaveModel
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+
+    nodes = np.array(
+        [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+    )
+    cells = np.array([[0, 1, 2, 3]], dtype=np.int64)
+    pg = {"blk": (3, 1)}
+    mesh = UnstructuredMesh(
+        dim=3,
+        nodes=nodes,
+        cells=cells,
+        cell_type="tet4",
+        degree=1,
+        cell_tags=np.array([1], dtype=np.int32),
+        facets=np.empty((0, 3), dtype=np.int64),
+        facet_tags=np.empty(0, dtype=np.int32),
+        physical_groups=pg,
+        quality=MeshQualityReport(
+            cell_type="tet4",
+            degree=1,
+            n_nodes=4,
+            n_cells=1,
+            n_facets=0,
+            h_min=1.0,
+            h_max=1.414,
+            min_jacobian=1.0,
+            bbox=(0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+            physical_groups=pg,
+            dim=3,
+        ),
+    )
+    layout = UnstructuredLayout(
+        duration=1e-6, mesh_frequency=1e5, plate_length=1.0, h_min=1.0, h_max=1.414
+    )
+    empty = sp.csr_matrix((0, 0), dtype=np.float64)
+    for kind in ("body_force", "acoustic_volume"):
+        is_fl = kind == "acoustic_volume"
+        model = UnstructuredWaveModel(
+            cfg={"source_kind": kind, "spatial_profile": "piston", "piston_radius": 0.2},
+            summary={},
+            spec=None,  # type: ignore[arg-type]
+            mesh=mesh,
+            layout=layout,
+            dim=3,
+            field_layout=True,
+            observable="pressure" if is_fl else "displacement",
+            sensor_region={"name": "blk", "rho": 1000.0},
+            sensor_x=np.empty(0),
+            sensor_y=0.0,
+            sensor_coords=np.empty((0, 3)),
+            load_y=0.0,
+            solid_cells=np.empty(0, dtype=np.int64) if is_fl else np.array([0], dtype=np.int64),
+            fluid_cells=np.array([0], dtype=np.int64) if is_fl else np.empty(0, dtype=np.int64),
+            solid_node_ids=np.empty(0, dtype=np.int64) if is_fl else np.arange(4, dtype=np.int64),
+            fluid_node_ids=np.arange(4, dtype=np.int64) if is_fl else np.empty(0, dtype=np.int64),
+            global_to_solid=np.full(4, -1, dtype=np.int64)
+            if is_fl
+            else np.arange(4, dtype=np.int64),
+            global_to_fluid=np.arange(4, dtype=np.int64)
+            if is_fl
+            else np.full(4, -1, dtype=np.int64),
+            free_s_idx=np.empty(0, dtype=np.int64) if is_fl else np.arange(12, dtype=np.int64),
+            free_p_idx=np.arange(4, dtype=np.int64) if is_fl else np.empty(0, dtype=np.int64),
+            cell_tag_to_region={1: {"name": "blk", "rho": 1000.0, "is_acoustic": is_fl}},
+            n_solid_all_dofs=0 if is_fl else 12,
+            n_fluid_all_dofs=4 if is_fl else 0,
+            n_solid_dofs=0 if is_fl else 12,
+            n_fluid_dofs=4 if is_fl else 0,
+        )
+        with pytest.raises(ValueError, match="piston"):
+            assemble_forcing(model, OPS_3D, empty, empty, empty, empty)
+
+
+def test_assembly_2d_sensor_fallback_and_3d_non_gll_rejection():
+    from types import SimpleNamespace
+
+    from wavesimfem._sparse.assembly_3d import assemble_sparse_operators_3d
+
+    # 3D CSR assembly must explicitly reject non-GLL quadrature
+    fake_3d = SimpleNamespace(degree=2, quadrature="exact")
+    with pytest.raises(ValueError, match="quadrature='gll'"):
+        assemble_sparse_operators_3d(fake_3d)
+
+    # 2D sensor fallback with sens_dwx=None must match precomputed derivatives cleanly
+    cfg = _coupled_monoclinic_cfg(2, observable="particle_velocity", sensor_y=-0.0005)
+    model = build_matrix_free_model(cfg)
+    ops_ref = assemble_sparse_operators(model)
+    model.sens_dwx = None
+    model.sens_dwy = None
+    ops_fb = assemble_sparse_operators(model)
+    assert ops_ref.S_pvel_x is not None and ops_fb.S_pvel_x is not None
+    assert ops_ref.S_pvel_y is not None and ops_fb.S_pvel_y is not None
+    assert float(abs(ops_ref.S_pvel_x - ops_fb.S_pvel_x).max()) < 1e-12
+    assert float(abs(ops_ref.S_pvel_y - ops_fb.S_pvel_y).max()) < 1e-12

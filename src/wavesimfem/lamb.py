@@ -191,7 +191,7 @@ def sh_wavenumber(
     f_cut = float(mode) * float(c_t) / (2.0 * float(thickness))
     k_t = 2.0 * np.pi * f_arr / float(c_t)
     k_cut = float(mode) * np.pi / float(thickness)
-    diff = np.where(f_arr > f_cut, np.maximum(k_t * k_t - k_cut * k_cut, 0.0), 0.0)
+    diff = np.where(f_arr > f_cut, np.maximum((k_t - k_cut) * (k_t + k_cut), 0.0), 0.0)
     out = np.where(f_arr >= f_cut, np.sqrt(diff), np.nan)
     return float(out) if scalar else out
 
@@ -244,7 +244,26 @@ def sh_dispersion_curves(
     ):
         raise ValueError("max_mode must be a nonnegative integer")
     max_mode = int(max_mode)
-    f = np.asarray(frequencies_hz, dtype=float)
+    if isinstance(frequencies_hz, (bool, np.bool_)):
+        raise ValueError("frequencies_hz must be a non-empty positive 1D array")
+    if isinstance(frequencies_hz, np.ndarray):
+        if frequencies_hz.dtype == np.bool_ or (
+            frequencies_hz.dtype == object
+            and any(isinstance(v, (bool, np.bool_)) for v in frequencies_hz.flat)
+        ):
+            raise ValueError("frequencies_hz must be a non-empty positive 1D array")
+    elif (
+        isinstance(frequencies_hz, Sequence)
+        and not isinstance(frequencies_hz, (str, bytes))
+        and any(
+            isinstance(v, (bool, np.bool_)) for v in np.asarray(frequencies_hz, dtype=object).flat
+        )
+    ):
+        raise ValueError("frequencies_hz must be a non-empty positive 1D array")
+    try:
+        f = np.asarray(frequencies_hz, dtype=float)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("frequencies_hz must be a non-empty positive 1D array") from exc
     if f.ndim != 1 or len(f) == 0 or not np.isfinite(f).all() or np.any(f <= 0):
         raise ValueError("frequencies_hz must be a non-empty positive 1D array")
     curves: list[dict[str, Any]] = []

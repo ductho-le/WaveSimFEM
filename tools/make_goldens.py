@@ -46,6 +46,16 @@ DEFAULT_MAX_SAMPLES = 64
 SLOW_THRESHOLD_SECONDS = 2.0
 MAX_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MB hard cap
 
+GOLDEN_THREAD_ENV: dict[str, str] = {
+    "OMP_NUM_THREADS": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "BLIS_NUM_THREADS": "1",
+    "VECLIB_MAXIMUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
+}
+GOLDEN_BLAS_THREADS = 1
+
 CI_CASE_IDS = frozenset(
     {
         "feat_2d_solid_q1_csr_rk4",
@@ -3064,6 +3074,8 @@ def _run_subprocess_case(
 
     env = dict(os.environ)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["PYTHONHASHSEED"] = "0"
+    env.update(GOLDEN_THREAD_ENV)
     proc = subprocess.run(cmd, capture_output=True, text=True, env=env, check=False)
     if proc.returncode != 0:
         raise RuntimeError(
@@ -3324,12 +3336,14 @@ def main(argv: list[str] | None = None) -> int:
 
     manifest = {
         "schema_version": 1,
-        "baseline_version": getattr(wavesimfem, "__version__", "1.5.0"),
+        "baseline_version": getattr(wavesimfem, "__version__", "1.5.5"),
         "platform": platform.platform(),
         "python": platform.python_version(),
         "numpy": np.__version__,
         "scipy": scipy.__version__,
         "gmsh": gmsh_ver,
+        "blas_threads": GOLDEN_BLAS_THREADS,
+        "thread_env": dict(GOLDEN_THREAD_ENV),
         "n_cases": len(merged),
         "total_data_bytes": sum(e["npz_bytes"] for e in merged),
         "cases": merged,

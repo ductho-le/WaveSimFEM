@@ -11,6 +11,7 @@ Heavy plotting dependencies (``matplotlib``) are imported lazily only when
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import platform
@@ -24,7 +25,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from wavesimfem.config import dump_config
+from wavesimfem.config import dump_config, source_amplitude_units
 from wavesimfem.reporting import log, warn
 from wavesimfem.storage import _output_mode, atomic_output
 
@@ -404,6 +405,42 @@ def publish_archive(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str) 
     return saved_npz
 
 
+def _emit_quick_overview(
+    times: np.ndarray,
+    sensor_x: np.ndarray,
+    plot_field: np.ndarray,
+    cfg: Mapping[str, Any],
+    out_dir: str,
+    *,
+    observable: str | None = None,
+) -> None:
+    """Emit ``quick_results.png``, removing any stale plot if plotting fails after archive commit."""
+    from wavesimfem.analysis import plot_quick_overview
+
+    plot_path = os.path.join(out_dir, "quick_results.png")
+    kwargs: dict[str, Any] = {
+        "source_type": cfg["source_type"],
+        "n_cycles": cfg.get("n_cycles"),
+        "usetex": cfg["usetex"],
+    }
+    if observable is not None:
+        kwargs["observable"] = observable
+    try:
+        plot_quick_overview(
+            times,
+            sensor_x,
+            plot_field,
+            cfg["f_center"],
+            cfg["source_x"],
+            plot_path,
+            **kwargs,
+        )
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(plot_path)
+        raise
+
+
 def publish_simulation_result(
     cfg: dict[str, Any],
     model: StructuredWaveModel,
@@ -458,9 +495,8 @@ def publish_simulation_result(
                 np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4
             )
         ):
-            from wavesimfem.analysis import plot_quick_overview
-
             plot_field = result.sensor_data_y
+            plot_obs: str | None = None
             if (
                 dim == 3
                 and result.sensor_data_z is not None
@@ -468,16 +504,9 @@ def publish_simulation_result(
                 and float(np.max(np.abs(result.sensor_data_z))) > 0.0
             ):
                 plot_field = result.sensor_data_z
-            plot_quick_overview(
-                result.times,
-                model.sensor_x,
-                plot_field,
-                cfg["f_center"],
-                cfg["source_x"],
-                os.path.join(out_dir, "quick_results.png"),
-                source_type=cfg["source_type"],
-                n_cycles=cfg.get("n_cycles"),
-                usetex=cfg["usetex"],
+                plot_obs = "displacement_z"
+            _emit_quick_overview(
+                result.times, model.sensor_x, plot_field, cfg, out_dir, observable=plot_obs
             )
         return saved_npz, out_dir
 
@@ -526,16 +555,7 @@ def publish_simulation_result(
         "sensor_components": np.array(comp_labels),
         "source_kind": cfg["source_kind"],
         "source_units": cfg.get("source_units", "Pa"),
-        # q has units s^-2. For a normalized d-D Gaussian, A in q=A*s(t)*g
-        # is a spatial integral and g carries inverse area (2D) or volume (3D).
-        "source_amplitude_units": (
-            (f"m^{dim}/s^2")
-            if cfg["source_kind"] == "acoustic_volume"
-            and (cfg.get("mesh_source", "layered") != "layered" or dim == 3)
-            and cfg.get("spatial_profile") == "gaussian"
-            and cfg.get("excitation_width") is not None
-            else cfg.get("source_units", "Pa")
-        ),
+        "source_amplitude_units": source_amplitude_units(cfg),
         "initial_state": "rest",
         "fluid_pressure_energy": result.fluid_energy[:, 0],
         "fluid_kinetic_energy": result.fluid_energy[:, 1],
@@ -551,8 +571,7 @@ def publish_simulation_result(
         and np.all(np.diff(model.sensor_x) > 0)
         and np.allclose(np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4)
     ):
-        from wavesimfem.analysis import plot_quick_overview
-
+        plot_obs = model.observable
         if "sensor_data_pressure" in result.histories:
             plot_field = result.histories["sensor_data_pressure"]
         elif "sensor_data_y" in result.histories:
@@ -563,20 +582,17 @@ def publish_simulation_result(
                 and float(np.max(np.abs(result.histories["sensor_data_z"]))) > 0.0
             ):
                 plot_field = result.histories["sensor_data_z"]
+                plot_obs = f"{model.observable}_z"
         elif "sensor_data_vy" in result.histories:
             plot_field = result.histories["sensor_data_vy"]
         else:
             plot_field = list(result.histories.values())[-1]
-        plot_quick_overview(
+        _emit_quick_overview(
             result.times,
             model.sensor_x,
             plot_field,
-            cfg["f_center"],
-            cfg["source_x"],
-            os.path.join(out_dir, "quick_results.png"),
-            source_type=cfg["source_type"],
-            n_cycles=cfg.get("n_cycles"),
-            usetex=cfg["usetex"],
-            observable=model.observable,
+            cfg,
+            out_dir,
+            observable=plot_obs,
         )
     return saved_npz, out_dir

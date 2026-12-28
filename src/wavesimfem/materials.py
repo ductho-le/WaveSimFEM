@@ -230,6 +230,7 @@ def preflight_estimate(
         elif mf_eligible and (
             dim == 3
             or degree >= 3
+            or quadrature == "gll"
             or requested_device.startswith("cuda")
             or step_bound == "certified"
             or integrator in ("central_diff", "rkl2_split")

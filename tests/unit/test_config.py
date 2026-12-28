@@ -858,3 +858,144 @@ def test_newmark_gamma_matches_stepper_threshold():
     parse_and_resolve_config(
         custom_cfg=_base(solver__type="implicit", solver__gamma=0.6, solver__beta=0.3025)
     )
+
+
+def test_flat_and_nested_explicit_implicit_tol_parity(tmp_path):
+    """Flat and nested explicit configs must both reject explicit implicit_tol, while dump reload passes."""
+    nested = _base(solver__type="explicit", solver__implicit_tol=1e-10)
+    flat = {
+        "solver_type": "explicit",
+        "device": "cpu",
+        "sensing_length": 0.02,
+        "absorb_length": 0.005,
+        "f_center": 1e6,
+        "nx": 40,
+        "ny_per_region": [4],
+        "CFL": 0.8,
+        "degree": 2,
+        "structure_mode": "1_layer",
+        "single_layer": {"thickness": 0.001, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+        "implicit_tol": 1e-10,
+    }
+    with pytest.raises(ValueError, match="implicit_tol"):
+        parse_and_resolve_config(custom_cfg=nested)
+    with pytest.raises(ValueError, match="implicit_tol"):
+        parse_and_resolve_config(custom_cfg=flat)
+
+    # Reloading a dumped resolved explicit config (which carries provenance keys) still succeeds
+    resolved = parse_and_resolve_config(custom_cfg=_base(solver__type="explicit"))
+    dumped = tmp_path / "resolved.yaml"
+    dump_config(resolved, dumped)
+    reloaded = parse_and_resolve_config(config_path=dumped)
+    assert reloaded["solver_type"] == "explicit"
+
+
+def test_source_amplitude_units_and_piston_rejection_on_body_sources():
+    from wavesimfem.config import source_amplitude_units
+
+    # Contract 4 unit matrix
+    assert (
+        source_amplitude_units(
+            {
+                "dimension": 3,
+                "mesh_source": "layered",
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "gaussian",
+                "excitation_width": 0.002,
+                "source_units": "s^-2",
+            }
+        )
+        == "m^3/s^2"
+    )
+    assert (
+        source_amplitude_units(
+            {
+                "dimension": 3,
+                "mesh_source": "layered",
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "uniform",
+                "excitation_width": 0.002,
+                "source_units": "s^-2",
+            }
+        )
+        == "s^-2"
+    )
+    assert (
+        source_amplitude_units(
+            {
+                "dimension": 2,
+                "mesh_source": "layered",
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "gaussian",
+                "excitation_width": 0.002,
+                "source_units": "s^-2",
+            }
+        )
+        == "s^-2"
+    )
+    assert (
+        source_amplitude_units(
+            {
+                "dimension": 2,
+                "mesh_source": "parametric_defect",
+                "source_kind": "acoustic_volume",
+                "spatial_profile": "gaussian",
+                "excitation_width": 0.002,
+                "source_units": "s^-2",
+            }
+        )
+        == "m^2/s^2"
+    )
+    assert (
+        source_amplitude_units(
+            {
+                "dimension": 3,
+                "mesh_source": "parametric_defect",
+                "source_kind": "body_force",
+                "spatial_profile": "uniform",
+                "source_units": "N",
+            }
+        )
+        == "N"
+    )
+
+    # Unstructured 3D piston profile rejected for both body_force and acoustic_volume
+    for kind, region, extra_exc in (
+        (
+            "body_force",
+            {"name": "plate", "material_model": "isotropic", "rho": 2700.0, "E": 70e9, "nu": 0.33},
+            {"traction_max": 1.0e6},
+        ),
+        (
+            "acoustic_volume",
+            {"name": "water", "material_model": "acoustic_fluid", "rho": 1000.0, "c_fluid": 1500.0},
+            {"source_amplitude": 1.0e6, "source_region": "water"},
+        ),
+    ):
+        cfg = {
+            "geometry": {"dimension": 3},
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu"},
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [region],
+                "parametric": {
+                    "geometry": "plate_with_defect_3d",
+                    "length": 0.02,
+                    "width": 0.01,
+                    "thickness": 0.004,
+                    "h_mesh": 0.002,
+                },
+            },
+            "mesh": {"source": "parametric_defect", "element_type": "tet", "degree": 1},
+            "excitation": {
+                "f_center": 250e3,
+                "source_kind": kind,
+                "spatial_profile": "piston",
+                "piston_radius": 0.002,
+                **extra_exc,
+            },
+            "sensors": {"points": [[0.01, 0.002, 0.005]]},
+            "postprocess": {"run_postprocess": False},
+        }
+        with pytest.raises(ValueError, match="spatial_profile='piston'"):
+            parse_and_resolve_config(custom_cfg=cfg)

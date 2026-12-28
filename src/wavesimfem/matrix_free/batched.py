@@ -36,6 +36,7 @@ from wavesimfem.matrix_free.model import (
     _normalize_precision,
     _precompute_source_table,
 )
+from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.storage import HISTORY_CHUNK_BYTES
 
 _DEFAULT_HISTORY_CHUNK_BYTES = HISTORY_CHUNK_BYTES
@@ -138,6 +139,26 @@ class BatchedMatrixFreeCUDAExecutor:
         self._block_s = (block_threads(tile_thin=self._tile_thin_s),)
         self._block_f = (block_threads(tile_thin=self._tile_thin_f),)
 
+        ns_tot = int(m0.Ny_s * m0.Nx)
+        nf_tot = int(m0.Ny_f * m0.Nx)
+        gx_s = (int(m0.Nx) + self._tile_bx_s - 1) // self._tile_bx_s if m0.Ny_s > 0 else 0
+        gy_s = (int(m0.Ny_s) + self._tile_by_s - 1) // self._tile_by_s if m0.Ny_s > 0 else 0
+        gx_f = (int(m0.Nx) + self._tile_bx_f - 1) // self._tile_bx_f if m0.Ny_f > 0 else 0
+        gy_f = (int(m0.Ny_f) + self._tile_by_f - 1) // self._tile_by_f if m0.Ny_f > 0 else 0
+        gx_e = (int(m0.nx) + 31) // 32 if m0.Ny_f > 0 else 0
+        gy_e = (int(m0.ny_f_cells) + 7) // 8 if m0.Ny_f > 0 else 0
+        state_bytes = (16 * ns_tot + 10 * nf_tot) * self.dtype.itemsize * self.B
+        check_grid_index_bounds(
+            nx=int(m0.nx),
+            ny=int(m0.ny_s_cells + m0.ny_f_cells),
+            degree=int(m0.degree),
+            dim=2,
+            n_dofs=(2 * ns_tot + nf_tot),
+            buffer_bytes=state_bytes,
+            grid_dims=(max(gx_s, gx_f, gx_e), max(gy_s, gy_f, gy_e), self.B),
+            context="BatchedMatrixFreeCUDAExecutor",
+        )
+
         has_s_visco = any(bool(m.Ny_s > 0 and np.any(m.s_cell_has_visco)) for m in self.models)
         has_s_gx = any(
             bool(m.Ny_s > 0 and (m.alpha_sp > 0.0 or m.beta_sp > 0.0) and np.any(m.col_has_gx))
@@ -201,6 +222,7 @@ class BatchedMatrixFreeCUDAExecutor:
         self._k_sample = self._mod.get_function("sample_sensors_kernel")
         self._k_sample_vel = self._mod.get_function("sample_velocity_blend_kernel")
         self._k_energy = self._mod.get_function("fluid_energy_cells_kernel")
+        self._k_energy_reduce = self._mod.get_function("fluid_energy_reduce_kernel")
         self._k_bump_all = self._mod.get_function("bump_counters_kernel")
         self._k_zero_e = self._mod.get_function("zero_energy_row_kernel")
 
@@ -324,7 +346,15 @@ class BatchedMatrixFreeCUDAExecutor:
                 self.B,
             )
 
+        self._energy_n_blocks = 0
+        self._d_energy_block_buf = None
         if m0.Ny_f > 0:
+            gx_e = (int(m0.nx) + 31) // 32 if m0.nx > 0 else 0
+            gy_e = (int(m0.ny_f_cells) + 7) // 8 if m0.ny_f_cells > 0 else 0
+            self._energy_n_blocks = gx_e * gy_e
+            self._d_energy_block_buf = cp.zeros(
+                (self.B, max(1, self._energy_n_blocks), 2), dtype=cp.float64
+            )
             self._d_f_cell_lo = self._to_dev(cp, m0.f_cell_lo, np.int32)
             self._d_f_cell_hi = self._to_dev(cp, m0.f_cell_hi, np.int32)
             self._d_f_cell_node_base = self._to_dev(cp, m0.f_cell_node_base, np.int32)

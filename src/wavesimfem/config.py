@@ -49,6 +49,7 @@ from wavesimfem.config_schema import (
     _float,
     _int,
     _resolve_dispersion_limits,
+    _source_units_map,
     _validate_common_numerics,
     _validate_output_options,
     _validate_solver_options,
@@ -59,6 +60,7 @@ from wavesimfem.config_schema import (
     normalize_cuda_aware_mpi,
     normalize_mpi_grid,
     normalize_subcycling,
+    source_amplitude_units,
 )
 from wavesimfem.config_schema import (
     _sanitize as _sanitize,
@@ -117,6 +119,7 @@ __all__ = [
     "normalize_subcycling",
     "parse_and_resolve_config",
     "resolve_and_apply_config",
+    "source_amplitude_units",
 ]
 
 
@@ -131,22 +134,6 @@ def _resolve_source(cfg: dict[str, Any]) -> None:
         _int(cfg, "n_cycles", 1)
     elif cfg.get("n_cycles") is not None:
         raise ValueError("'n_cycles' only applies to source_type 'tone_burst'")
-
-
-_SOURCE_UNITS: dict[str, str] = {
-    "traction": "Pa",
-    "body_force": "N/m",
-    "acoustic_pressure": "Pa",
-    "acoustic_normal_acceleration": "m/s^2",
-    "acoustic_volume": "s^-2",
-}
-
-
-def _source_units_map(dim: int) -> dict[str, str]:
-    units = dict(_SOURCE_UNITS)
-    if int(dim) == 3:
-        units["body_force"] = "N"
-    return units
 
 
 _SIDES_2D = ("top", "bottom", "left", "right")
@@ -853,6 +840,11 @@ def _validate_unstructured_simulation(
     if cfg.get("spatial_profile") not in valid_profiles:
         raise ValueError(f"spatial_profile must be one of {valid_profiles}")
     if cfg.get("spatial_profile") == "piston":
+        if kind in ("acoustic_volume", "body_force"):
+            raise ValueError(
+                f"spatial_profile='piston' is a 2D face profile and does not apply to "
+                f"source_kind={kind!r}; use 'gaussian' or 'uniform'"
+            )
         if cfg.get("piston_radius") is None:
             raise ValueError("spatial_profile='piston' requires excitation.piston_radius > 0")
         _float(cfg, "piston_radius", positive=True)
@@ -1350,13 +1342,13 @@ def parse_and_resolve_config(
             raise ValueError(
                 "Specify only one of 'output.write_vtk' and deprecated alias 'output.write_vtx'"
             )
+        msg = (
+            "output.write_vtx is deprecated and mapped to output.write_vtk "
+            "(writes native binary ParaView .vtr/.pvd files)."
+        )
+        warn(msg)
+        warnings.warn(msg, DeprecationWarning, stacklevel=2)
         if raw_vtk is None:
-            msg = (
-                "output.write_vtx is deprecated and mapped to output.write_vtk "
-                "(writes native binary ParaView .vtr/.pvd files)."
-            )
-            warn(msg)
-            warnings.warn(msg, DeprecationWarning, stacklevel=2)
             resolved["write_vtk"] = bool(raw_vtx)
 
     if args is not None:
@@ -1365,8 +1357,10 @@ def parse_and_resolve_config(
     explicit_beta = resolved.get("beta_val") is not None
     explicit_gamma = resolved.get("gamma_val") is not None
     explicit_implicit_tol = resolved.get("implicit_tol") is not None
-    is_provenance_reload = "_config_source" in raw_cfg or "runtime" in raw_cfg
-    allow_default_implicit_tol = is_provenance_reload or "solver" not in raw_cfg
+    is_provenance_reload = (
+        "_config_source" in raw_cfg or "runtime" in raw_cfg or "source_units" in raw_cfg
+    )
+    allow_default_implicit_tol = is_provenance_reload
     explicit_element_type = resolved.get("element_type") is not None
     explicit_acoustic_boundaries = resolved.get("acoustic_boundaries") is not None
 

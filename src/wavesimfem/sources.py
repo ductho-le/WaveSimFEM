@@ -84,12 +84,14 @@ def tone_burst(t: ArrayLike, f0: float, n_cycles: int = DEFAULT_N_CYCLES) -> np.
     f0_val = _check_f0(f0)
     n = _resolve_n_cycles(n_cycles)
     t_arr = np.asarray(t, dtype=float)
+    is_nan = np.isnan(t_arr)
     inside = (t_arr >= 0.0) & (t_arr <= n / f0_val)
     # Mask before trigonometric calls so non-finite out-of-window values never warn.
     t_safe = np.where(inside, t_arr, 0.0)
     phase = 2.0 * np.pi * f0_val * t_safe
     window = 0.5 * (1.0 - np.cos(phase / n))
-    return _scalar_or_array(np.where(inside, window * np.sin(phase), 0.0))
+    val = np.where(inside, window * np.sin(phase), 0.0)
+    return _scalar_or_array(np.where(is_nan, np.nan, val))
 
 
 def _check_type(source_type: str) -> None:
@@ -140,7 +142,7 @@ def compile_source(
     if not math.isfinite(amp):
         raise ValueError(f"amplitude must be finite, got {amplitude!r}")
     if amp == 0.0:
-        return lambda _t: 0.0
+        return lambda t: math.nan if math.isnan(t) else 0.0
     if source_type == "tone_burst":
         n = _resolve_n_cycles(n_cycles)
         t_end = n / f0_val
@@ -149,6 +151,8 @@ def compile_source(
         half_amp = 0.5 * amp
 
         def _eval_tone_burst(t: float) -> float:
+            if math.isnan(t):
+                return math.nan
             if t < 0.0 or t > t_end:
                 return 0.0
             return half_amp * (1.0 - math.cos(omega_env * t)) * math.sin(omega * t)
@@ -159,6 +163,10 @@ def compile_source(
     pi_f0 = math.pi * f0_val
 
     def _eval_ricker(t: float) -> float:
+        if math.isnan(t):
+            return math.nan
+        if math.isinf(t):
+            return 0.0
         x = pi_f0 * (t - t0)
         a = x * x
         return amp * (1.0 - 2.0 * a) * math.exp(-a)
@@ -178,6 +186,8 @@ def acoustic_waveform(t: float, cfg: Mapping[str, Any]) -> tuple[float, float, f
     f = _check_f0(cfg["f_center"])
     source_type = str(cfg["source_type"])
     _check_type(source_type)
+    if math.isnan(t_val):
+        return math.nan, math.nan, math.nan
     if source_type == "tone_burst":
         n = _resolve_n_cycles(cfg.get("n_cycles"))
         if t_val < 0.0 or t_val > n / f:
@@ -196,7 +206,7 @@ def acoustic_waveform(t: float, cfg: Mapping[str, Any]) -> tuple[float, float, f
         ddg = dde * s + 2.0 * de * w * c - env * w * w * s
         return g, dg, ddg
 
-    if t_val < 0.0:
+    if t_val < 0.0 or math.isinf(t_val):
         return 0.0, 0.0, 0.0
     a = math.pi * f
     a2 = a * a
@@ -229,6 +239,7 @@ def acoustic_waveform_vec(
     source_type = str(cfg["source_type"])
     _check_type(source_type)
 
+    is_nan = np.isnan(t_arr)
     if source_type == "tone_burst":
         n = _resolve_n_cycles(cfg.get("n_cycles"))
         t_end = n / f
@@ -243,9 +254,13 @@ def acoustic_waveform_vec(
         dde = 0.5 * a * a * cos_at
         s = np.sin(w * ts)
         c = np.cos(w * ts)
-        g = np.where(inside, env * s, 0.0)
-        dg = np.where(inside, de * s + env * w * c, 0.0)
-        ddg = np.where(inside, dde * s + 2.0 * de * w * c - env * w * w * s, 0.0)
+        g = np.where(is_nan, np.nan, np.where(inside, env * s, 0.0))
+        dg = np.where(is_nan, np.nan, np.where(inside, de * s + env * w * c, 0.0))
+        ddg = np.where(
+            is_nan,
+            np.nan,
+            np.where(inside, dde * s + 2.0 * de * w * c - env * w * w * s, 0.0),
+        )
         return g, dg, ddg
 
     nonneg = (t_arr >= 0.0) & np.isfinite(t_arr)
@@ -274,9 +289,9 @@ def acoustic_waveform_vec(
         dg = np.where(in_ramp, dg_r, dg)
         ddg = np.where(in_ramp, ddg_r, ddg)
 
-    g = np.where(nonneg, g, 0.0)
-    dg = np.where(nonneg, dg, 0.0)
-    ddg = np.where(nonneg, ddg, 0.0)
+    g = np.where(is_nan, np.nan, np.where(nonneg, g, 0.0))
+    dg = np.where(is_nan, np.nan, np.where(nonneg, dg, 0.0))
+    ddg = np.where(is_nan, np.nan, np.where(nonneg, ddg, 0.0))
     return g, dg, ddg
 
 

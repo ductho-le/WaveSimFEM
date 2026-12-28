@@ -347,7 +347,7 @@ def run_batched_central_diff(
                                 np.int32(pres_hist_b_stride),
                             ),
                         )
-                if do_energy:
+                if do_energy and self._energy_n_blocks > 0:
                     if zero_energy:
                         _launch_zero_energy(row_offset, 1)
                     self._k_energy(
@@ -365,8 +365,7 @@ def run_batched_central_diff(
                             self._d_f_cell_hy,
                             self._d_f_cell_inv_K,
                             self._d_f_cell_inv_rho,
-                            d_energy_ring,
-                            d_row,
+                            self._d_energy_block_buf,
                             d_sample_idx,
                             np.int32(row_offset),
                             np.int32(m0.Nx),
@@ -374,8 +373,19 @@ def run_batched_central_diff(
                             np.int32(m0.ny_f_cells),
                             self._d_hx,
                             np.int32(m0.Ny_f),
-                            np.int32(chunk_rows),
                             np.int32(pres_hist_b_stride),
+                        ),
+                    )
+                    self._k_energy_reduce(
+                        (1, 1, B),
+                        (256,),
+                        (
+                            self._d_energy_block_buf,
+                            np.int32(self._energy_n_blocks),
+                            d_energy_ring,
+                            d_row,
+                            np.int32(row_offset),
+                            np.int32(chunk_rows),
                         ),
                     )
                 if bump:
@@ -417,7 +427,10 @@ def run_batched_central_diff(
             aligned_parity = stride & 1
             self.used_cuda_graphs = False
             kernels_per_step = (1 if m0.Ny_s > 0 else 0) + (1 if m0.Ny_f > 0 else 0)
-            unit_nodes = graph_unit_samples * stride * max(1, kernels_per_step)
+            unit_nodes = (
+                graph_unit_samples * (stride * max(1, kernels_per_step) + (3 if do_energy else 1))
+                + 2
+            )
             if (
                 self.cuda_graphs_requested
                 and (total_rec_samples - 1) >= graph_unit_samples

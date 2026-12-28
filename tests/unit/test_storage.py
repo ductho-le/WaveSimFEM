@@ -158,3 +158,86 @@ def test_disk_and_memory_fem_histories_match(tmp_path, solver):
         assert not list((tmp_path / mode).glob(".wavesim-*"))
     for key in saved[0]:
         np.testing.assert_array_equal(saved[0][key], saved[1][key])
+
+
+def test_published_source_sha256_covers_all_package_modules(tmp_path):
+    """Published runtime.source_sha256 must keep _-prefixed library modules while stripping top-level _ keys."""
+    from wavesimfem import run_simulation
+    from wavesimfem._publishing import PACKAGE_DIR
+    from wavesimfem.storage import read_archive
+
+    cfg = {
+        "solver_type": "explicit",
+        "device": "cpu",
+        "sensing_length": 0.01,
+        "absorb_length": 0.003,
+        "f_center": 5e5,
+        "source_x": 0.004,
+        "sensor_offset": 0.001,
+        "sensor_pitch": 0.001,
+        "n_sensors": 4,
+        "duration": 2e-6,
+        "max_frequency": 5e5,
+        "nx": 10,
+        "ny_per_region": [2],
+        "CFL": 0.8,
+        "degree": 2,
+        "run_postprocess": False,
+        "structure_mode": "1_layer",
+        "single_layer": {"thickness": 0.001, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+        "output_dir": str(tmp_path / "pub"),
+    }
+    npz_path, _ = run_simulation(cfg=cfg)
+    rec = read_archive(npz_path)
+    assert rec.config is not None
+    assert "_config_source" not in rec.config
+    expected = {
+        p.relative_to(PACKAGE_DIR).as_posix()
+        for p in PACKAGE_DIR.rglob("*.py")
+        if "__pycache__" not in p.parts
+    }
+    recorded = set(rec.config["runtime"]["source_sha256"])
+    assert recorded == expected
+    assert "__init__.py" in recorded and "_publishing.py" in recorded
+
+
+def test_publish_simulation_result_quick_plot_failure_removes_stale_plot(tmp_path, monkeypatch):
+    """If quick plotting fails after archive commit, any prior stale quick_results.png must be removed."""
+    import wavesimfem.analysis as analysis_mod
+    from wavesimfem import run_simulation
+
+    out_dir = tmp_path / "quick_fail"
+    cfg = {
+        "solver_type": "explicit",
+        "device": "cpu",
+        "sensing_length": 0.01,
+        "absorb_length": 0.003,
+        "f_center": 5e5,
+        "source_x": 0.004,
+        "sensor_offset": 0.001,
+        "sensor_pitch": 0.001,
+        "n_sensors": 4,
+        "duration": 2e-6,
+        "max_frequency": 5e5,
+        "nx": 10,
+        "ny_per_region": [2],
+        "CFL": 0.8,
+        "degree": 2,
+        "run_postprocess": True,
+        "quick_plot": True,
+        "structure_mode": "1_layer",
+        "single_layer": {"thickness": 0.001, "rho": 2700.0, "E": 70e9, "nu": 0.33},
+        "output_dir": str(out_dir),
+    }
+    run_simulation(cfg=cfg)
+    quick_png = out_dir / "quick_results.png"
+    assert quick_png.is_file()
+
+    def _fail_plot(*_args, **_kwargs):
+        raise RuntimeError("injected plot failure")
+
+    monkeypatch.setattr(analysis_mod, "plot_quick_overview", _fail_plot)
+    with pytest.raises(RuntimeError, match="injected plot failure"):
+        run_simulation(cfg=cfg)
+    assert (out_dir / "sensor_data.npz").is_file()
+    assert not quick_png.exists()

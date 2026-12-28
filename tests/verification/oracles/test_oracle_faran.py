@@ -16,7 +16,7 @@ import pytest
 from tests.verification.oracles._helpers import assert_convergence_order_band
 
 from wavesimfem.config import parse_and_resolve_config
-from wavesimfem.device import select_device
+from wavesimfem.device import CPU_DEVICE, select_device
 from wavesimfem.scattering import (
     faran_transient_monopole_pressure,
     faran_transient_sphere_monopole_pressure,
@@ -43,7 +43,7 @@ def test_oracle_faran_2d_cylinder_convergence_order() -> None:
     """2D curved Quad9 elastic aluminium cylinder scattering converges at O(h^4)."""
     a = 5.0e-3
     f0 = 200.0e3
-    dev = select_device("auto", log_func=None)
+    dev = CPU_DEVICE
 
     hs: list[float] = []
     errs: list[float] = []

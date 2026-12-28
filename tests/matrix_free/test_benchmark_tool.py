@@ -28,14 +28,16 @@ def test_benchmark_matrix_free_plot_only_and_exports(tmp_path):
 
     # Synthetic multi-case dataset verifying CSV, Markdown tables, and all 4 figures on CPU-only hosts
     def _rec(case: str, mode: str, ndofs: int, steps: int, setup: float, loop: float, vram: float):
+        window_s = 1.0e-5
         return {
             "case": case,
             "mode": mode,
             "cold_setup_s": setup * 1.1,
+            "window_duration": window_s,
             "warm": {
                 "ndofs": ndofs,
                 "n_steps": steps,
-                "dt": 1e-8,
+                "dt": window_s / steps,
                 "setup_s": setup,
                 "loop_s": loop,
                 "wall_s": setup + loop,
@@ -213,4 +215,96 @@ def test_audit_hardenings_upfront_validation_hyphen_normalization_and_benchmark_
     assert np.array_equal(
         bmod._extract_primary_signal(_FakeRes({"sensor_data_pressure": p_arr})),
         p_arr,
+    )
+
+
+def test_benchmark_tool_panel_a_plots_nonzero_lanczos_bars(tmp_path):
+    """PERF-F005: matched-window Lanczos modes plot non-zero Panel (a) speedups & distinguish step vs stage GDOF/s."""
+    import importlib.util
+    from pathlib import Path
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    tool_path = Path(__file__).resolve().parents[2] / "tools" / "benchmark_matrix_free.py"
+    spec = importlib.util.spec_from_file_location("benchmark_matrix_free_panel_a", tool_path)
+    assert spec is not None and spec.loader is not None
+    bmf = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = bmf
+    try:
+        spec.loader.exec_module(bmf)
+    finally:
+        sys.modules.pop(spec.name, None)
+
+    def _rec(case: str, mode: str, ndofs: int, steps: int, setup: float, loop: float, vram: float):
+        window_s = 1.0e-5
+        return {
+            "case": case,
+            "mode": mode,
+            "cold_setup_s": setup * 1.1,
+            "window_duration": window_s,
+            "warm": {
+                "ndofs": ndofs,
+                "n_steps": steps,
+                "dt": window_s / steps,
+                "setup_s": setup,
+                "loop_s": loop,
+                "wall_s": setup + loop,
+                "ms_per_step": 1000.0 * loop / steps,
+                "steps_per_s": steps / loop,
+                "pool_vram_mb": vram,
+                "dev_vram_mb": vram + 12.0,
+                "cuda_graphs": mode.startswith(("mf_", "cd2_")),
+            },
+        }
+
+    records = [
+        _rec("01_alum_144k", "csr_gpu_fp64", 144050, 1000, 0.5, 1.0, 80.0),
+        _rec("01_alum_144k", "csr_gpu_fp32_noE", 144050, 1000, 0.5, 0.6, 55.0),
+        _rec("01_alum_144k", "mf_gpu_fp64_lanczos_noE", 144050, 620, 0.04, 0.43, 25.0),
+        _rec("01_alum_144k", "cd2_gpu_fp64_lanczos_noE", 144050, 880, 0.04, 0.14, 20.0),
+        _rec("01_alum_144k", "mf_gpu_fp32_lanczos_noE", 144050, 620, 0.04, 0.053, 20.0),
+        _rec("01_alum_144k", "cd2_gpu_fp32_lanczos_noE", 144050, 880, 0.04, 0.015, 18.0),
+    ]
+    rows = {r["mode"]: r for r in bmf.build_summary_rows({"records": records})}
+    for mkey in (
+        "mf_gpu_fp64_lanczos_noE",
+        "cd2_gpu_fp64_lanczos_noE",
+        "mf_gpu_fp32_lanczos_noE",
+        "cd2_gpu_fp32_lanczos_noE",
+    ):
+        assert rows[mkey]["wall_speedup_vs_csr64"] is not None
+        assert rows[mkey]["wall_speedup_vs_csr64"] > 1.0
+
+    # RK4 stage-GDOF/s is 4x step-GDOF/s, while CD2 stage-GDOF/s equals 1x step-GDOF/s
+    assert rows["mf_gpu_fp64_lanczos_noE"]["stage_gdof_per_s"] == pytest.approx(
+        4.0 * rows["mf_gpu_fp64_lanczos_noE"]["step_gdof_per_s"]
+    )
+    assert rows["cd2_gpu_fp64_lanczos_noE"]["stage_gdof_per_s"] == pytest.approx(
+        rows["cd2_gpu_fp64_lanczos_noE"]["step_gdof_per_s"]
+    )
+
+    # Intercept Fig 1 axes before closing to prove Panel (a) Lanczos bars are non-zero
+    captured_heights: list[float] = []
+    orig_save = bmf._save_fig
+
+    def _spy_save(fig, out_dir, stem, formats):
+        ax1 = fig.axes[0]
+        captured_heights.extend(float(p.get_height()) for p in ax1.patches)
+        return orig_save(fig, out_dir, stem, formats)
+
+    bmf._save_fig = _spy_save
+    try:
+        bmf._plot_fig1_speedup(
+            bmf._index_records(records), ["01_alum_144k"], "Synthetic", tmp_path, ("png",)
+        )
+    finally:
+        bmf._save_fig = orig_save
+        plt.close("all")
+
+    assert len(captured_heights) == 4
+    assert all(h > 1.0 for h in captured_heights), (
+        f"Expected non-zero Panel (a) bars, got {captured_heights}"
     )

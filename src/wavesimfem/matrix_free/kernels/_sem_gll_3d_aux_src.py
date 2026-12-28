@@ -151,8 +151,7 @@ __global__ void sem_gll_3d_fluid_energy_kernel(
     const REAL* __restrict__ cell_hy,
     const REAL* __restrict__ cell_inv_K,
     const REAL* __restrict__ cell_inv_rho,
-    double* __restrict__ energy_ring,
-    const int* __restrict__ d_row,
+    double* __restrict__ block_sums,
     const int* __restrict__ d_sample_idx,
     int row_offset,
     int Nx, int Nz, int nx, int nz, int ny_f_cells,
@@ -249,9 +248,41 @@ __global__ void sem_gll_3d_fluid_energy_kernel(
         __syncthreads();
     }
     if (tid == 0) {
-        const int row = d_row[0] + row_offset;
-        atomicAdd(&energy_ring[row * 2 + 0], sh_ep[0]);
-        atomicAdd(&energy_ring[row * 2 + 1], sh_ek[0]);
+        block_sums[(size_t)blockIdx.x * 2ULL + 0ULL] = sh_ep[0];
+        block_sums[(size_t)blockIdx.x * 2ULL + 1ULL] = sh_ek[0];
+    }
+}
+
+__global__ void sem_gll_3d_fluid_energy_finalize_kernel(
+    const double* __restrict__ block_sums,
+    int n_blocks,
+    double* __restrict__ energy_ring,
+    const int* __restrict__ d_row,
+    int row_offset
+) {
+    __shared__ double sh_ep[256];
+    __shared__ double sh_ek[256];
+    const int tid = threadIdx.x;
+    double ep = 0.0, ek = 0.0;
+    for (int b = tid; b < n_blocks; b += 256) {
+        ep += block_sums[(size_t)b * 2ULL + 0ULL];
+        ek += block_sums[(size_t)b * 2ULL + 1ULL];
+    }
+    sh_ep[tid] = ep;
+    sh_ek[tid] = ek;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_ep[tid] += sh_ep[tid + s];
+            sh_ek[tid] += sh_ek[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+        energy_ring[row * 2ULL + 0ULL] = sh_ep[0];
+        energy_ring[row * 2ULL + 1ULL] = sh_ek[0];
     }
 }
 

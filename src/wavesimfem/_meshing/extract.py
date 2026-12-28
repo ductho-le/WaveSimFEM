@@ -62,22 +62,63 @@ def _orient_cells_positive(
     return c, min_jac
 
 
+def _gl_tensor_2d(*orders: int) -> tuple[np.ndarray, np.ndarray]:
+    xs_list, ys_list = [], []
+    for n in orders:
+        g, _ = np.polynomial.legendre.leggauss(n)
+        gx, gy = np.meshgrid(g, g, indexing="ij")
+        xs_list.append(gx.ravel())
+        ys_list.append(gy.ravel())
+    return np.concatenate(xs_list), np.concatenate(ys_list)
+
+
+def _gl_tensor_3d(*orders: int) -> np.ndarray:
+    blocks = []
+    for n in orders:
+        g, _ = np.polynomial.legendre.leggauss(n)
+        gx, gy, gz = np.meshgrid(g, g, g, indexing="ij")
+        blocks.append(np.column_stack([gx.ravel(), gy.ravel(), gz.ravel()]))
+    return np.vstack(blocks)
+
+
+_Q2_GL_XI, _Q2_GL_ETA = _gl_tensor_2d(3, 4)
+_Q1_GL_XI, _Q1_GL_ETA = _gl_tensor_2d(2)
+# 6-point interior triangle Gauss points (degree 4 exact) + centroid
+_TRI_A1, _TRI_B1 = 0.445948490915965, 0.108103018168070
+_TRI_A2, _TRI_B2 = 0.091576213509771, 0.816847572980459
+_TRI_INT_XI = np.array(
+    [1.0 / 3.0, _TRI_A1, _TRI_A1, _TRI_B1, _TRI_A2, _TRI_A2, _TRI_B2], dtype=np.float64
+)
+_TRI_INT_ETA = np.array(
+    [1.0 / 3.0, _TRI_A1, _TRI_B1, _TRI_A1, _TRI_A2, _TRI_B2, _TRI_A2], dtype=np.float64
+)
+
 _NODAL_CHECK_PTS: dict[str, tuple[np.ndarray, np.ndarray]] = {
     "quad4": (
-        np.array([-1.0, 1.0, 1.0, -1.0], dtype=np.float64),
-        np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float64),
+        np.concatenate([np.array([-1.0, 1.0, 1.0, -1.0], dtype=np.float64), _Q1_GL_XI]),
+        np.concatenate([np.array([-1.0, -1.0, 1.0, 1.0], dtype=np.float64), _Q1_GL_ETA]),
     ),
     "quad9": (
-        np.array([-1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], dtype=np.float64),
-        np.array([-1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+        np.concatenate(
+            [
+                np.array([-1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0], dtype=np.float64),
+                _Q2_GL_XI,
+            ]
+        ),
+        np.concatenate(
+            [
+                np.array([-1.0, -1.0, 1.0, 1.0, -1.0, 0.0, 1.0, 0.0, 0.0], dtype=np.float64),
+                _Q2_GL_ETA,
+            ]
+        ),
     ),
     "tri6": (
-        np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64),
-        np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64),
+        np.concatenate([np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0], dtype=np.float64), _TRI_INT_XI]),
+        np.concatenate([np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5], dtype=np.float64), _TRI_INT_ETA]),
     ),
     "tri7": (
-        np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0, 1.0 / 3.0], dtype=np.float64),
-        np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5, 1.0 / 3.0], dtype=np.float64),
+        np.concatenate([np.array([0.0, 1.0, 0.0, 0.5, 0.5, 0.0], dtype=np.float64), _TRI_INT_XI]),
+        np.concatenate([np.array([0.0, 0.0, 1.0, 0.0, 0.5, 0.5], dtype=np.float64), _TRI_INT_ETA]),
     ),
 }
 
@@ -195,10 +236,30 @@ def _orient_cells_positive_3d(
     return c, det0
 
 
+def _eval_hex_jacobian_tensor_grid(
+    xyz_t: np.ndarray, L_1d: np.ndarray, D_1d: np.ndarray
+) -> np.ndarray:
+    """Evaluate 3D tensor-product hex Jacobian determinants on an arbitrary 1D point grid."""
+
+    # xyz_t has shape (E, p1, p1, p1, 3) with axes (e, iz, iy, ix, d)
+    # Sum-factorize along ix, iy, iz for each partial derivative
+    def _apply3(A: np.ndarray, B: np.ndarray, C: np.ndarray) -> np.ndarray:
+        t1 = np.einsum("ia,ecbad->ecbid", C, xyz_t)
+        t2 = np.einsum("jb,ecbid->ecjid", B, t1)
+        out: np.ndarray = np.einsum("kc,ecjid->ekjid", A, t2)
+        return out
+
+    j_xi = _apply3(L_1d, L_1d, D_1d)
+    j_eta = _apply3(L_1d, D_1d, L_1d)
+    j_zeta = _apply3(D_1d, L_1d, L_1d)
+    det: np.ndarray = np.einsum("...i,...i->...", np.cross(j_xi, j_eta), j_zeta)
+    return det
+
+
 def _min_nodal_jacobian_3d(
     nodes: np.ndarray, cells: np.ndarray, cell_type: str, linear_jac: np.ndarray
 ) -> float:
-    """Compute exact minimum 3D isoparametric Jacobian across nodal check points."""
+    """Compute exact minimum 3D isoparametric Jacobian across nodal and interior Gauss points."""
     if cell_type == "tet4":
         return float(np.min(linear_jac))
     if cell_type in ("hex64", "hex125"):
@@ -213,11 +274,14 @@ def _min_nodal_jacobian_3d(
         t2g = np.asarray(HEX_TENSOR_TO_GMSH[p], dtype=np.int64)
         xi_eq = np.linspace(-1.0, 1.0, p1)
         _, D_eq = _lagrange_1d_eval(xi_eq, xi_eq)
+        xi_gl, _ = np.polynomial.legendre.leggauss(p1)
+        L_gl, D_gl = _lagrange_1d_eval(xi_eq, xi_gl)
         min_j = float("inf")
         for start in range(0, len(cells), 512):
             xyz_t = nodes[cells[start : start + 512][:, t2g]].reshape(-1, p1, p1, p1, 3)
-            _, det, _ = _eval_hex_jacobian_batch(xyz_t, D_eq)
-            min_j = min(min_j, float(np.min(det)))
+            _, det_eq, _ = _eval_hex_jacobian_batch(xyz_t, D_eq)
+            det_gl = _eval_hex_jacobian_tensor_grid(xyz_t, L_gl, D_gl)
+            min_j = min(min_j, float(np.min(det_eq)), float(np.min(det_gl)))
         return min_j
     from wavesimfem._unstructured.elements_3d import (
         _HEX8_GRID_POS,
@@ -225,7 +289,10 @@ def _min_nodal_jacobian_3d(
         eval_reference_basis_3d,
     )
 
-    if cell_type == "tet10":
+    if cell_type in ("tet10", "tet15"):
+        a4 = (5.0 + 3.0 * np.sqrt(5.0)) / 20.0
+        b4 = (5.0 - np.sqrt(5.0)) / 20.0
+        a11, b11 = 11.0 / 14.0, 1.0 / 14.0
         pts = np.array(
             [
                 [0.0, 0.0, 0.0],
@@ -239,26 +306,225 @@ def _min_nodal_jacobian_3d(
                 [0.0, 0.5, 0.5],
                 [0.5, 0.0, 0.5],
                 [0.25, 0.25, 0.25],
+                [a4, b4, b4],
+                [b4, a4, b4],
+                [b4, b4, a4],
+                [b4, b4, b4],
+                [a11, b11, b11],
+                [b11, a11, b11],
+                [b11, b11, a11],
+                [b11, b11, b11],
             ],
             dtype=np.float64,
         )
+        eval_type = "tet10"
+        cell_slice = cells[:, :10]
     elif cell_type == "hex8":
-        pts = np.asarray(_HEX8_GRID_POS, dtype=np.float64)
+        pts = np.vstack([np.asarray(_HEX8_GRID_POS, dtype=np.float64), _gl_tensor_3d(2)])
+        eval_type = cell_type
+        cell_slice = cells
     elif cell_type == "hex27":
-        pts = np.asarray(_HEX27_GRID_POS, dtype=np.float64)
+        pts = np.vstack([np.asarray(_HEX27_GRID_POS, dtype=np.float64), _gl_tensor_3d(2, 3, 4)])
+        eval_type = cell_type
+        cell_slice = cells
     else:
         raise MeshError(f"Unsupported 3D cell_type {cell_type!r}")
 
-    _, dxi, deta, dzeta = eval_reference_basis_3d(cell_type, pts[:, 0], pts[:, 1], pts[:, 2])
+    _, dxi, deta, dzeta = eval_reference_basis_3d(eval_type, pts[:, 0], pts[:, 1], pts[:, 2])
     min_j = float("inf")
-    for start in range(0, len(cells), 2048):
-        xyz = nodes[cells[start : start + 2048]]
+    for start in range(0, len(cell_slice), 512):
+        xyz = nodes[cell_slice[start : start + 512]]
         j0 = np.einsum("qa,ead->eqd", dxi, xyz)
         j1 = np.einsum("qa,ead->eqd", deta, xyz)
         j2 = np.einsum("qa,ead->eqd", dzeta, xyz)
         det = np.einsum("eqi,eqi->eq", np.cross(j0, j1), j2)
         min_j = min(min_j, float(np.min(det)))
     return min_j
+
+
+def _check_conforming_2d(nodes: np.ndarray, cells: np.ndarray, cell_type: str) -> None:
+    """Reject nonconforming 2D meshes with hanging corner vertices on unmatched cell edges."""
+    if len(cells) < 2:
+        return
+    from scipy.spatial import cKDTree
+
+    edge_defs: tuple[tuple[int, int, int], ...]
+    if cell_type.startswith("tri"):
+        edge_defs = (
+            ((0, 1, 3), (1, 2, 4), (2, 0, 5))
+            if cell_type != "tri3"
+            else ((0, 1, -1), (1, 2, -1), (2, 0, -1))
+        )
+    else:
+        edge_defs = (
+            ((0, 1, 4), (1, 2, 5), (2, 3, 6), (3, 0, 7))
+            if cell_type != "quad4"
+            else ((0, 1, -1), (1, 2, -1), (2, 3, -1), (3, 0, -1))
+        )
+
+    edge_counts: dict[tuple[int, int], int] = {}
+    edge_mid: dict[tuple[int, int], int] = {}
+    for a_i, b_i, m_i in edge_defs:
+        na = cells[:, a_i]
+        nb = cells[:, b_i]
+        lo = np.minimum(na, nb)
+        hi = np.maximum(na, nb)
+        if m_i >= 0:
+            nm = cells[:, m_i]
+            for u, v, mid in zip(lo.tolist(), hi.tolist(), nm.tolist(), strict=True):
+                key = (u, v)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
+                edge_mid[key] = mid
+        else:
+            for u, v in zip(lo.tolist(), hi.tolist(), strict=True):
+                key = (u, v)
+                edge_counts[key] = edge_counts.get(key, 0) + 1
+
+    unmatched = [k for k, cnt in edge_counts.items() if cnt == 1]
+    if not unmatched:
+        return
+    bdy_verts = sorted({v for edge in unmatched for v in edge})
+    bdy_arr = np.asarray(bdy_verts, dtype=np.int64)
+    bdy_pts = nodes[bdy_arr]
+    tree = cKDTree(bdy_pts)
+
+    for u, v in unmatched:
+        pa = nodes[u]
+        pb = nodes[v]
+        ab = pb - pa
+        seg_len = float(np.hypot(ab[0], ab[1]))
+        if seg_len <= 0.0:
+            continue
+        mid_pt = 0.5 * (pa + pb)
+        tol = 1e-5 * seg_len
+        radius = 0.5 * seg_len + tol
+        mid_node = edge_mid.get((u, v), -1)
+        if mid_node >= 0:
+            pm = nodes[mid_node]
+            radius = max(radius, float(np.hypot(*(pm - mid_pt))) + tol)
+        cand_idx = tree.query_ball_point(mid_pt, radius)
+        ab_sq = seg_len * seg_len
+        for ci in cand_idx:
+            nid = int(bdy_arr[ci])
+            if nid in (u, v, mid_node):
+                continue
+            p = bdy_pts[ci]
+            # Exclude coincident endpoints (e.g., split nodes on valid cracks)
+            if float(np.hypot(*(p - pa))) <= tol or float(np.hypot(*(p - pb))) <= tol:
+                continue
+            # Check interior of linear segment (pa, pb)
+            ap = p - pa
+            t = float(ap[0] * ab[0] + ap[1] * ab[1]) / ab_sq
+            if 1e-4 < t < 1.0 - 1e-4:
+                proj = pa + t * ab
+                if float(np.hypot(*(p - proj))) <= tol:
+                    raise MeshError(
+                        f"Nonconforming 2D mesh detected: vertex {nid} lies as a hanging node "
+                        f"on unmatched edge ({u}, {v})."
+                    )
+            # For curved P2/Q2 edges, also check coincidence with the mid-edge node
+            if mid_node >= 0 and float(np.hypot(*(p - nodes[mid_node]))) <= tol:
+                raise MeshError(
+                    f"Nonconforming 2D mesh detected: vertex {nid} coincides with mid-edge node "
+                    f"{mid_node} of unmatched curved edge ({u}, {v})."
+                )
+
+
+def _check_conforming_3d(nodes: np.ndarray, cells: np.ndarray, cell_type: str) -> None:
+    """Reject nonconforming 3D meshes with hanging corner vertices on unmatched cell faces."""
+    if len(cells) < 2:
+        return
+    from scipy.spatial import cKDTree
+
+    if cell_type.startswith("tet"):
+        local_faces: tuple[tuple[int, ...], ...] = (
+            (1, 2, 3),
+            (0, 3, 2),
+            (0, 1, 3),
+            (0, 2, 1),
+        )
+    else:
+        local_faces = (
+            (0, 3, 2, 1),
+            (4, 5, 6, 7),
+            (0, 1, 5, 4),
+            (3, 7, 6, 2),
+            (0, 4, 7, 3),
+            (1, 2, 6, 5),
+        )
+
+    face_counts: dict[tuple[int, ...], int] = {}
+    face_ordered: dict[tuple[int, ...], tuple[int, ...]] = {}
+    for lf in local_faces:
+        sub = cells[:, list(lf)]
+        for row in sub.tolist():
+            key = tuple(sorted(row))
+            face_counts[key] = face_counts.get(key, 0) + 1
+            if key not in face_ordered:
+                face_ordered[key] = tuple(row)
+
+    unmatched = [face_ordered[k] for k, cnt in face_counts.items() if cnt == 1]
+    if not unmatched:
+        return
+    bdy_verts = sorted({v for fac in unmatched for v in fac})
+    bdy_arr = np.asarray(bdy_verts, dtype=np.int64)
+    bdy_pts = nodes[bdy_arr]
+    tree = cKDTree(bdy_pts)
+
+    def _point_in_tri(
+        p: np.ndarray, a: np.ndarray, b: np.ndarray, c: np.ndarray, tol: float
+    ) -> bool:
+        ab = b - a
+        ac = c - a
+        n = np.cross(ab, ac)
+        n_norm = float(np.linalg.norm(n))
+        if n_norm <= 0.0:
+            return False
+        dist_plane = abs(float(np.dot(p - a, n))) / n_norm
+        if dist_plane > tol:
+            return False
+        ap = p - a
+        d00 = float(np.dot(ab, ab))
+        d01 = float(np.dot(ab, ac))
+        d11 = float(np.dot(ac, ac))
+        d20 = float(np.dot(ap, ab))
+        d21 = float(np.dot(ap, ac))
+        denom = d00 * d11 - d01 * d01
+        if abs(denom) <= 0.0:
+            return False
+        v = (d11 * d20 - d01 * d21) / denom
+        w = (d00 * d21 - d01 * d20) / denom
+        u = 1.0 - v - w
+        return u >= -1e-4 and v >= -1e-4 and w >= -1e-4
+
+    for fac in unmatched:
+        f_pts = nodes[list(fac)]
+        ctr = np.mean(f_pts, axis=0)
+        dists = np.linalg.norm(f_pts - ctr[None, :], axis=1)
+        h_face = float(np.max(dists))
+        if h_face <= 0.0:
+            continue
+        tol = 1e-5 * h_face
+        cand_idx = tree.query_ball_point(ctr, h_face + tol)
+        tris = (
+            ((f_pts[0], f_pts[1], f_pts[2]),)
+            if len(fac) == 3
+            else ((f_pts[0], f_pts[1], f_pts[2]), (f_pts[0], f_pts[2], f_pts[3]))
+        )
+        fac_set = set(fac)
+        for ci in cand_idx:
+            nid = int(bdy_arr[ci])
+            if nid in fac_set:
+                continue
+            p = bdy_pts[ci]
+            # Exclude vertices coinciding with any corner of this face (e.g., valid split 3D cracks)
+            if float(np.min(np.linalg.norm(f_pts - p[None, :], axis=1))) <= tol:
+                continue
+            if any(_point_in_tri(p, a, b, c, tol) for a, b, c in tris):
+                raise MeshError(
+                    f"Nonconforming 3D mesh detected: vertex {nid} lies as a hanging node "
+                    f"on unmatched face {fac}."
+                )
 
 
 def _edge_lengths_3d(nodes: np.ndarray, cells: np.ndarray, cell_type: str) -> tuple[float, float]:
@@ -307,7 +573,8 @@ def _extract_from_gmsh_model_3d(
             name = f"group_{gdim}d_{tag}"
         if (gdim, name) in phys_groups_by_dim:
             raise MeshError(f"Duplicate Physical Group name {name!r} in dimension {gdim}")
-        phys_groups[name] = (int(gdim), int(tag))
+        if name not in phys_groups or int(gdim) > phys_groups[name][0]:
+            phys_groups[name] = (int(gdim), int(tag))
         phys_groups_by_dim[(int(gdim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(gdim, tag)]
         if gdim == 3:
@@ -435,6 +702,7 @@ def _extract_from_gmsh_model_3d(
     min_jac = _min_nodal_jacobian_3d(nodes, cells, cell_type, elem_jac)
     if not np.isfinite(min_jac) or min_jac <= 0.0:
         raise MeshError(f"Degenerate or inverted 3D element detected (min Jacobian={min_jac:g})")
+    _check_conforming_3d(nodes, cells, cell_type)
 
     h_min, h_max = _edge_lengths_3d(nodes, cells, cell_type)
     bbox = (
@@ -502,7 +770,8 @@ def _extract_from_gmsh_model(
             name = f"group_{dim}d_{tag}"
         if (dim, name) in phys_groups_by_dim:
             raise MeshError(f"Duplicate Physical Group name {name!r} in dimension {dim}")
-        phys_groups[name] = (int(dim), int(tag))
+        if name not in phys_groups or int(dim) > phys_groups[name][0]:
+            phys_groups[name] = (int(dim), int(tag))
         phys_groups_by_dim[(int(dim), name)] = int(tag)
         ents = [int(e) for e in gmsh.model.getEntitiesForPhysicalGroup(dim, tag)]
         if dim == 2:
@@ -633,6 +902,7 @@ def _extract_from_gmsh_model(
     min_jac = _min_nodal_jacobian(nodes, cells, cell_type, elem_jac)
     if not np.isfinite(min_jac) or min_jac <= 0.0:
         raise MeshError(f"Degenerate or inverted 2D element detected (min Jacobian={min_jac:g})")
+    _check_conforming_2d(nodes, cells, cell_type)
 
     h_min, h_max = _edge_lengths(nodes, cells, cell_type)
     bbox = (

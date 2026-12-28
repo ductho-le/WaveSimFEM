@@ -1112,6 +1112,7 @@ class AdaptiveImplicitLinearSolver:
         """Auto-escalate on coarse dt (> 80 iters) to pyamg AMG or Block-Triangular spilu GMRES."""
         prev_mode = self._mode
         prev_desc = self.description
+        prev_device = self.active_device
         prev_solve_impl = self._solve_impl
         prev_x_host = self._x_prev_host
         prev_step_count = self._step_count
@@ -1123,7 +1124,12 @@ class AdaptiveImplicitLinearSolver:
                 self._setup_amg()
             else:
                 self._setup_ilu_gmres(fallback_to_bj=not prior_converged)
-            return self._solve_impl(b)
+            sol = self._solve_impl(b)
+            if prev_device != "cpu" and self.active_device == "cpu":
+                self.fallbacks.append(
+                    f"Escalated from {prev_device} iterative Krylov to {self.description}."
+                )
+            return sol
         except (MemoryError, RuntimeError) as exc:
             if prior_converged and prior_sol is not None:
                 reason = (

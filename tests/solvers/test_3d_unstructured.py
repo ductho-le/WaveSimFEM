@@ -24,7 +24,7 @@ import scipy.sparse.linalg as spla
 
 from wavesimfem.config import parse_and_resolve_config
 from wavesimfem.constitutive_3d import isotropic_voigt_3d
-from wavesimfem.device import CPU_DEVICE, select_device
+from wavesimfem.device import CPU_DEVICE, detect_available_devices, select_device
 from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
 from wavesimfem.matrix_free.runner import solve_matrix_free
 from wavesimfem.meshing import (
@@ -53,7 +53,12 @@ except ImportError:
 requires_gmsh = pytest.mark.skipif(
     not HAS_GMSH, reason="gmsh is required for 3D unstructured meshing tests"
 )
-HAS_CUDA = select_device("auto", log_func=None).is_gpu
+
+
+def _require_cuda_device():
+    if not any(d.is_gpu for d in detect_available_devices()):
+        pytest.skip("CUDA GPU unavailable")
+    return select_device("cuda", log_func=None)
 
 
 def _rel_linf(a: np.ndarray, b: np.ndarray) -> float:
@@ -337,15 +342,93 @@ def test_v13_structured_3d_mf_vs_csr_parity(degree: int, integrator: str) -> Non
         err = _rel_linf(res_mf.histories[key], res_csr_cpu.histories[key])
         assert err < 1e-12, f"MF vs CSR CPU mismatch ({key}, p={degree}, {integrator}): {err:.2e}"
 
-    if HAS_CUDA:
-        dev_gpu = select_device("auto", log_func=None)
-        res_csr_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
-        assert res_csr_gpu.runtime["cuda_graphs"] is True
-        for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
-            err = _rel_linf(res_csr_cpu.histories[key], res_csr_gpu.histories[key])
-            assert err < 1e-12, (
-                f"CSR CPU vs GPU mismatch ({key}, p={degree}, {integrator}): {err:.2e}"
-            )
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("degree", [1, 2])
+@pytest.mark.parametrize("integrator", ["rk4", "rkl2_split"])
+def test_v13_structured_3d_csr_cpu_vs_gpu_parity(degree: int, integrator: str) -> None:
+    """Verify CSR-3D CPU == CUDA Graph (< 1e-12) on coupled anisotropic viscoelastic 3D Q1/Q2."""
+    dev_gpu = _require_cuda_device()
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.008,
+                "sensing_width": 0.006,
+                "absorb_length": 0.004,
+                "absorb_width": 0.003,
+            },
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "plate",
+                        "thickness": 0.002,
+                        "material_model": "viscoelastic",
+                        "rho": 2700.0,
+                        "C": isotropic_voigt_3d(70e9, 0.33).tolist(),
+                        "ply_angle_deg": 25.0,
+                        "Cv": [
+                            [200.0, 50.0, 40.0, 0.0, 0.0, 0.0],
+                            [50.0, 200.0, 40.0, 0.0, 0.0, 0.0],
+                            [40.0, 40.0, 180.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 60.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 60.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0, 0.0, 70.0],
+                        ],
+                    },
+                    {
+                        "name": "water",
+                        "thickness": 0.003,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c_fluid": 1500.0,
+                    },
+                ],
+            },
+            "solid_boundaries": {"left": "roller_x", "back": "roller_z"},
+            "acoustic_boundaries": {"top": "radiation", "right": "radiation"},
+            "mesh": {"degree": degree, "nx": 4, "nz": 4, "ny_per_region": [2, 2]},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "bottom",
+                "source_type": "ricker",
+                "f_center": 400e3,
+                "traction_max": 1e5,
+                "source_x": 0.006,
+                "source_z": 0.004,
+                "source_fx": 0.3,
+                "source_fy": 0.8,
+                "source_fz": 0.5,
+                "excitation_width": 0.003,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 3,
+                "sensor_offset": 0.001,
+                "sensor_pitch": 0.001,
+                "sensor_y": 0.001,
+                "sensor_z": 0.004,
+            },
+            "absorbing_boundaries": {"alpha": 1e4, "beta": 1e-8},
+            "solver": {
+                "type": "explicit",
+                "integrator": integrator,
+                "step_bound": "gershgorin",
+                "CFL": 0.5,
+                "dt": 2.0e-8 if degree == 2 else 4.0e-8,
+                "duration": 1.2e-6,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_matrix_free_model_3d(cfg)
+    res_csr_cpu = solve_explicit_csr(model, device=CPU_DEVICE, quiet=True)
+    res_csr_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
+    assert res_csr_gpu.runtime["cuda_graphs"] is True
+    for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+        err = _rel_linf(res_csr_cpu.histories[key], res_csr_gpu.histories[key])
+        assert err < 1e-12, f"CSR CPU vs GPU mismatch ({key}, p={degree}, {integrator}): {err:.2e}"
 
 
 def test_v13_structured_3d_periodic_acoustic_pressure_mf_vs_csr() -> None:
@@ -540,10 +623,10 @@ def _cavity_3d_config(
         ("hex", 2, "gll", "hex27"),
     ],
 )
-def test_v13_unstructured_3d_elements_cpu_vs_gpu_parity(
+def test_v13_unstructured_3d_elements_cpu(
     elem_type: str, degree: int, lumping: str, expected_cell: str
 ) -> None:
-    """Verify 3D unstructured CSR CPU == CUDA Graph (< 1e-12) across Tet4/10/15 and Hex8/27."""
+    """Verify 3D unstructured CSR CPU solves cleanly across Tet4/10/15 and Hex8/27."""
     cfg = _cavity_3d_config(elem_type, degree, lumping, observable="displacement")
     model = build_problem(cfg)
     assert model.mesh.cell_type == expected_cell
@@ -553,18 +636,38 @@ def test_v13_unstructured_3d_elements_cpu_vs_gpu_parity(
     assert set(res_cpu.histories) == {"sensor_data_x", "sensor_data_y", "sensor_data_z"}
     assert float(np.max(np.abs(res_cpu.histories["sensor_data_z"]))) > 0.0
 
-    if HAS_CUDA:
-        dev_gpu = select_device("auto", log_func=None)
-        res_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
-        assert res_gpu.runtime["cuda_graphs"] is True
-        for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
-            err = _rel_linf(res_cpu.histories[key], res_gpu.histories[key])
-            assert err < 1e-12, f"{expected_cell} CPU vs GPU ({key}): {err:.2e}"
+
+@requires_gmsh
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    ("elem_type", "degree", "lumping", "expected_cell"),
+    [
+        ("tet", 1, "row_sum", "tet4"),
+        ("tet", 2, "hrz", "tet10"),
+        ("tet", 2, "cjt", "tet15"),
+        ("hex", 1, "gll", "hex8"),
+        ("hex", 2, "gll", "hex27"),
+    ],
+)
+def test_v13_unstructured_3d_elements_cpu_vs_gpu_parity(
+    elem_type: str, degree: int, lumping: str, expected_cell: str
+) -> None:
+    """Verify 3D unstructured CSR CPU == CUDA Graph (< 1e-12) across Tet4/10/15 and Hex8/27."""
+    dev_gpu = _require_cuda_device()
+    cfg = _cavity_3d_config(elem_type, degree, lumping, observable="displacement")
+    model = build_problem(cfg)
+    assert model.mesh.cell_type == expected_cell
+    res_cpu = solve_explicit_csr(model, device=CPU_DEVICE, quiet=True)
+    res_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
+    assert res_gpu.runtime["cuda_graphs"] is True
+    for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+        err = _rel_linf(res_cpu.histories[key], res_gpu.histories[key])
+        assert err < 1e-12, f"{expected_cell} CPU vs GPU ({key}): {err:.2e}"
 
 
 @requires_gmsh
-def test_v13_unstructured_3d_rkl2_and_particle_velocity_cpu_vs_gpu() -> None:
-    """Verify 3D unstructured RKL2-split and 3-component fluid particle_velocity CPU == GPU."""
+def test_v13_unstructured_3d_rkl2_and_particle_velocity_cpu() -> None:
+    """Verify 3D unstructured RKL2-split and 3-component fluid particle_velocity on CPU."""
     cfg = _cavity_3d_config(
         "tet", 2, "cjt", integrator="rkl2_split", observable="particle_velocity", visco=True
     )
@@ -574,23 +677,29 @@ def test_v13_unstructured_3d_rkl2_and_particle_velocity_cpu_vs_gpu() -> None:
     assert res_cpu.runtime["rkl2_stages_solid"] >= 3
     assert float(np.max(np.abs(res_cpu.histories["sensor_data_vz"]))) > 0.0
 
-    if HAS_CUDA:
-        dev_gpu = select_device("auto", log_func=None)
-        res_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
-        assert res_gpu.runtime["cuda_graphs"] is True
-        for key in ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"):
-            err = _rel_linf(res_cpu.histories[key], res_gpu.histories[key])
-            assert err < 1e-12, f"RKL2 3D CPU vs GPU ({key}): {err:.2e}"
+
+@requires_gmsh
+@pytest.mark.gpu
+def test_v13_unstructured_3d_rkl2_and_particle_velocity_cpu_vs_gpu() -> None:
+    """Verify 3D unstructured RKL2-split and 3-component fluid particle_velocity CPU == GPU."""
+    dev_gpu = _require_cuda_device()
+    cfg = _cavity_3d_config(
+        "tet", 2, "cjt", integrator="rkl2_split", observable="particle_velocity", visco=True
+    )
+    model = build_problem(cfg)
+    res_cpu = solve_explicit_csr(model, device=CPU_DEVICE, quiet=True)
+    res_gpu = solve_explicit_csr(model, device=dev_gpu, quiet=True)
+    assert res_gpu.runtime["cuda_graphs"] is True
+    for key in ("sensor_data_vx", "sensor_data_vy", "sensor_data_vz"):
+        err = _rel_linf(res_cpu.histories[key], res_gpu.histories[key])
+        assert err < 1e-12, f"RKL2 3D CPU vs GPU ({key}): {err:.2e}"
 
 
 # ---------------------------------------------------------------------------
 # Gate V1.7: 3D Coupled Lossless Energy Conservation on Curved sphere_in_fluid
 # ---------------------------------------------------------------------------
-@requires_gmsh
-@pytest.mark.parametrize(("elem_type", "lumping"), [("tet", "cjt"), ("hex", "gll")])
-def test_v17_curved_sphere_in_fluid_energy_conservation(elem_type: str, lumping: str) -> None:
-    """Verify exact lossless energy conservation (< 1e-8 drift) on curved 3D sphere_in_fluid."""
-    cfg = parse_and_resolve_config(
+def _v17_curved_sphere_cfg(elem_type: str, lumping: str) -> dict:
+    return parse_and_resolve_config(
         custom_cfg={
             "geometry": {"dimension": 3},
             "mesh": {
@@ -656,6 +765,13 @@ def test_v17_curved_sphere_in_fluid_energy_conservation(elem_type: str, lumping:
             "postprocess": {"run_postprocess": False},
         }
     )
+
+
+@requires_gmsh
+@pytest.mark.parametrize(("elem_type", "lumping"), [("tet", "cjt"), ("hex", "gll")])
+def test_v17_curved_sphere_in_fluid_energy_conservation(elem_type: str, lumping: str) -> None:
+    """Verify exact lossless energy conservation (< 1e-8 drift) on curved 3D sphere_in_fluid."""
+    cfg = _v17_curved_sphere_cfg(elem_type, lumping)
     model = build_problem(cfg)
     ops = assemble_unstructured_operators_3d(model)
     assert ops.C.nnz > 0
@@ -718,19 +834,28 @@ def test_v17_curved_sphere_in_fluid_energy_conservation(elem_type: str, lumping:
     e_solid = 0.5 * (float(np.dot(v, ops.M_s_lump * v)) + float(np.dot(u, ops.K_s @ u)))
     assert e_solid > 0.0
 
-    # Also verify full explicit CSR solve runs cleanly on CPU and GPU
+    # Also verify full explicit CSR solve runs cleanly on CPU
     res_cpu = solve_explicit_csr(model, ops=ops, device=CPU_DEVICE, quiet=True)
     assert res_cpu.histories["sensor_data_pressure"].shape[1] == 8
-    if HAS_CUDA:
-        res_gpu = solve_explicit_csr(
-            model, ops=ops, device=select_device("auto", log_func=None), quiet=True
+
+
+@requires_gmsh
+@pytest.mark.gpu
+@pytest.mark.parametrize(("elem_type", "lumping"), [("tet", "cjt"), ("hex", "gll")])
+def test_v17_curved_sphere_in_fluid_cpu_vs_gpu_parity(elem_type: str, lumping: str) -> None:
+    """Verify curved 3D sphere_in_fluid explicit CSR CPU == GPU (< 1e-12)."""
+    dev_gpu = _require_cuda_device()
+    cfg = _v17_curved_sphere_cfg(elem_type, lumping)
+    model = build_problem(cfg)
+    ops = assemble_unstructured_operators_3d(model)
+    res_cpu = solve_explicit_csr(model, ops=ops, device=CPU_DEVICE, quiet=True)
+    res_gpu = solve_explicit_csr(model, ops=ops, device=dev_gpu, quiet=True)
+    assert (
+        _rel_linf(
+            res_cpu.histories["sensor_data_pressure"], res_gpu.histories["sensor_data_pressure"]
         )
-        assert (
-            _rel_linf(
-                res_cpu.histories["sensor_data_pressure"], res_gpu.histories["sensor_data_pressure"]
-            )
-            < 1e-12
-        )
+        < 1e-12
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -999,13 +1124,174 @@ def test_v26_3d_penny_crack_zero_leakage_symmetry_and_lts() -> None:
     )
     assert _rel_linf(uy_lts, uy_ref_interp) < 5e-2
 
-    if HAS_CUDA:
-        dev_gpu = select_device("auto", log_func=None)
-        res_lts_gpu = solve_explicit_csr(model_lts, ops=ops, device=dev_gpu, quiet=True)
-        assert res_lts_gpu.runtime["cuda_graphs"] is True
-        for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
-            err = _rel_linf(res_lts_cpu.histories[key], res_lts_gpu.histories[key])
-            assert err < 1e-12, f"3D LTS-RK4 CPU vs GPU ({key}): {err:.2e}"
+
+@requires_gmsh
+@pytest.mark.gpu
+def test_v26_3d_penny_crack_lts_cpu_vs_gpu_parity() -> None:
+    """Verify graded 3D penny-crack LTS-RK4 CPU == CUDA Graph (< 1e-12)."""
+    dev_gpu = _require_cuda_device()
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "parametric_defect",
+                "element_type": "tet",
+                "degree": 2,
+                "lumping": "cjt",
+                "mesh_size": 0.005,
+                "defect_mesh_size": 0.0018,
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "parametric": {
+                    "geometry": "plate_with_defect_3d",
+                    "length": 0.024,
+                    "thickness": 0.012,
+                    "width": 0.024,
+                    "h_mesh": 0.005,
+                    "h_defect": 0.0018,
+                },
+                "regions": [
+                    {
+                        "name": "plate",
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    }
+                ],
+                "cracks": [
+                    {
+                        "name": "penny",
+                        "center": [0.012, 0.006, 0.012],
+                        "radius": 0.0035,
+                        "normal": [0.0, 1.0, 0.0],
+                    }
+                ],
+            },
+            "excitation": {
+                "source_kind": "traction",
+                "source_physical_group": "top",
+                "source_center": [0.012, 0.012, 0.012],
+                "excitation_width": 0.005,
+                "source_type": "ricker",
+                "f_center": 400e3,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "region": "plate",
+                "points": [
+                    [0.012, 0.0092, 0.012],
+                    [0.012, 0.0028, 0.012],
+                    [0.017, 0.006, 0.012],
+                    [0.007, 0.006, 0.012],
+                ],
+            },
+            "absorbing_boundaries": {"type": "none", "alpha": 0.0, "beta": 0.0},
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 2.0e-6, "subcycling": 2},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_problem(cfg)
+    ops = assemble_unstructured_operators_3d(model)
+    res_lts_cpu = solve_explicit_csr(model, ops=ops, device=CPU_DEVICE, quiet=True)
+    res_lts_gpu = solve_explicit_csr(model, ops=ops, device=dev_gpu, quiet=True)
+    assert res_lts_gpu.runtime["cuda_graphs"] is True
+    for key in ("sensor_data_x", "sensor_data_y", "sensor_data_z"):
+        err = _rel_linf(res_lts_cpu.histories[key], res_lts_gpu.histories[key])
+        assert err < 1e-12, f"3D LTS-RK4 CPU vs GPU ({key}): {err:.2e}"
+
+
+def test_nonconforming_3d_p2_fsi_mismatched_midnode_raises_mesh_error() -> None:
+    """3D P2 FSI facets sharing corners with mismatched mid-nodes must raise MeshError (CSR-F003)."""
+    from wavesimfem._unstructured.elements_3d import (
+        _HEX27_GRID_POS,
+        _discover_fluid_solid_facets_3d,
+    )
+    from wavesimfem.errors import MeshError
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+
+    # Build two conforming unit hex27 cells stacked along y: cell 0 in [0,1]^3, cell 1 in [0,1]x[1,2]x[0,1]
+    node_map: dict[tuple[float, float, float], int] = {}
+    coords: list[list[float]] = []
+
+    def _add(x: float, y: float, z: float) -> int:
+        key = (round(x, 6), round(y, 6), round(z, 6))
+        if key not in node_map:
+            node_map[key] = len(coords)
+            coords.append([x, y, z])
+        return node_map[key]
+
+    cell0 = [_add(0.5 * (xi + 1), 0.5 * (et + 1), 0.5 * (ze + 1)) for xi, et, ze in _HEX27_GRID_POS]
+    cell1 = [
+        _add(0.5 * (xi + 1), 1.0 + 0.5 * (et + 1), 0.5 * (ze + 1)) for xi, et, ze in _HEX27_GRID_POS
+    ]
+
+    pg = {"solid": (3, 1), "fluid": (3, 2)}
+    mesh_ok = UnstructuredMesh(
+        dim=3,
+        nodes=np.asarray(coords, dtype=np.float64),
+        cells=np.asarray([cell0, cell1], dtype=np.int64),
+        cell_type="hex27",
+        degree=2,
+        cell_tags=np.array([1, 2], dtype=np.int32),
+        facets=np.empty((0, 9), dtype=np.int64),
+        facet_tags=np.empty(0, dtype=np.int32),
+        physical_groups=pg,
+        quality=MeshQualityReport(
+            cell_type="hex27",
+            degree=2,
+            n_nodes=len(coords),
+            n_cells=2,
+            n_facets=0,
+            h_min=1.0,
+            h_max=1.0,
+            min_jacobian=0.125,
+            bbox=(0.0, 1.0, 0.0, 2.0, 0.0, 1.0),
+            physical_groups=pg,
+            dim=3,
+        ),
+    )
+    facets_ok, cids_ok = _discover_fluid_solid_facets_3d(
+        mesh_ok, np.array([True, False]), np.array([False, True])
+    )
+    assert len(facets_ok) == 1 and int(cids_ok[0]) == 0
+
+    # Split the shared interface mid-face node (0.5, 1.0, 0.5) on cell1 -> nonconforming FSI!
+    dup_id = len(coords)
+    coords_bad = [*coords, [0.5, 1.0, 0.5]]
+    cell1_bad = list(cell1)
+    # Local node 21 in _HEX27_GRID_POS is (0, -1, 0) -> bottom face center of cell1 at (0.5, 1.0, 0.5)
+    cell1_bad[21] = dup_id
+    mesh_bad = UnstructuredMesh(
+        dim=3,
+        nodes=np.asarray(coords_bad, dtype=np.float64),
+        cells=np.asarray([cell0, cell1_bad], dtype=np.int64),
+        cell_type="hex27",
+        degree=2,
+        cell_tags=np.array([1, 2], dtype=np.int32),
+        facets=np.empty((0, 9), dtype=np.int64),
+        facet_tags=np.empty(0, dtype=np.int32),
+        physical_groups=pg,
+        quality=MeshQualityReport(
+            cell_type="hex27",
+            degree=2,
+            n_nodes=len(coords_bad),
+            n_cells=2,
+            n_facets=0,
+            h_min=1.0,
+            h_max=1.0,
+            min_jacobian=0.125,
+            bbox=(0.0, 1.0, 0.0, 2.0, 0.0, 1.0),
+            physical_groups=pg,
+            dim=3,
+        ),
+    )
+    with pytest.raises(MeshError, match="Nonconforming 3D fluid-solid interface"):
+        _discover_fluid_solid_facets_3d(mesh_bad, np.array([True, False]), np.array([False, True]))
 
 
 # ---------------------------------------------------------------------------

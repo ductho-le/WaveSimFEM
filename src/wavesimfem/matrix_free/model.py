@@ -124,11 +124,13 @@ def _eval_lagrange_1d(degree: int, xi: np.ndarray) -> tuple[np.ndarray, np.ndarr
 
 @lru_cache(maxsize=16)
 def _quadrature_1d(degree: int, nq: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Gauss-Legendre rule on ``[0, 1]``: ``(tq, wq, L_q, dL_q)``."""
+    """Gauss-Legendre rule on ``[0, 1]``: ``(tq, wq, L_q, dL_q)`` (read-only cached arrays)."""
     xi_ref, w_ref = leggauss(nq)
     tq = 0.5 * (1.0 + xi_ref)
     wq = 0.5 * w_ref
     L_q, dL_q = _eval_lagrange_1d(degree, tq)
+    for arr in (tq, wq, L_q, dL_q):
+        arr.setflags(write=False)
     return tq, wq, L_q, dL_q
 
 
@@ -974,6 +976,12 @@ def build_matrix_free_model(
         return wy_reg
 
     if source_kind == "acoustic_volume":
+        prof_2d = str(cfg_dict.get("spatial_profile") or "gaussian").strip().lower()
+        if prof_2d == "piston":
+            raise ValueError(
+                "spatial_profile='piston' is not supported for source_kind='acoustic_volume'; "
+                "use 'gaussian' or 'uniform'."
+            )
         rs = eligible[0]
         wy_reg = _region_y_unit_load(rs)
         g_x_vol = _build_1d_gaussian_load(degree, nx, hx, source_x, sigma, nq=3 + degree)

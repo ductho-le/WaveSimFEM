@@ -775,6 +775,10 @@ def solve_implicit(
     def _emit_vtk(step_idx: int, t_now: float, p_scale: float) -> None:
         if vtk_writer is None:
             return
+        if not stepper.all_finite():
+            raise NonFiniteStateError(
+                f"Non-finite implicit Newmark state before VTK snapshot at step {step_idx}"
+            )
         is_unstruct = bool(getattr(model, "is_unstructured", False))
         u1 = u2 = u3 = v1 = v2 = v3 = None
         if model.Ny_s > 0:
@@ -866,21 +870,19 @@ def solve_implicit(
             if record_energy and model.Ny_f > 0:
                 fluid_energy[row] = stepper.fluid_energy(p_scale, boundary_integral)
 
-        if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
+        need_vtk = vtk_writer is not None and (step % save_every == 0 or step == n_steps)
+        if (step % report_every == 0 or step == n_steps or need_vtk) and not stepper.all_finite():
+            raise NonFiniteStateError(f"Non-finite implicit Newmark state at step {step}/{n_steps}")
+        if need_vtk:
             _emit_vtk(step, t_now, p_scale)
 
-        if step % report_every == 0 or step == n_steps:
-            if not stepper.all_finite():
-                raise NonFiniteStateError(
-                    f"Non-finite implicit Newmark state at step {step}/{n_steps}"
-                )
-            if not quiet and step % report_every == 0:
-                elapsed = pytime.perf_counter() - t_loop
-                eta = elapsed / step * (n_steps - step)
-                log(
-                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
-                    f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
-                )
+        if not quiet and step % report_every == 0:
+            elapsed = pytime.perf_counter() - t_loop
+            eta = elapsed / step * (n_steps - step)
+            log(
+                f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
+            )
     loop_seconds = pytime.perf_counter() - t_loop
 
     if not all(all_finite_history(h) for h in histories) or not np.isfinite(fluid_energy).all():

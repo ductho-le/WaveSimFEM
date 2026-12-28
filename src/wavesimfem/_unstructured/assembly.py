@@ -659,11 +659,13 @@ def _normalized_force_direction(cfg: Mapping[str, Any], dim: int, label: str) ->
     fy = float(cfg.get("source_fy", -1.0))
     if dim == 2:
         norm = math.hypot(fx, fy)
+        if norm <= 0.0 or not math.isfinite(norm):
+            raise ValueError(f"2D {label} direction (fx, fy) must be finite and non-zero")
         return (fx / norm, fy / norm)
     fz = float(cfg.get("source_fz", 0.0))
-    norm = math.sqrt(fx * fx + fy * fy + fz * fz)
-    if norm <= 0.0:
-        raise ValueError(f"3D {label} direction (fx, fy, fz) must be non-zero")
+    norm = math.hypot(fx, fy, fz)
+    if norm <= 0.0 or not math.isfinite(norm):
+        raise ValueError(f"3D {label} direction (fx, fy, fz) must be finite and non-zero")
     return (fx / norm, fy / norm, fz / norm)
 
 
@@ -773,6 +775,11 @@ def assemble_forcing(
             np.add.at(F_s_full, dim * s_nodes + comp, fe)
 
     elif kind in ("body_force", "acoustic_volume"):
+        if profile == "piston":
+            raise ValueError(
+                f"spatial_profile='piston' is not supported for {kind!r}; "
+                "use 'gaussian' or 'uniform'."
+            )
         solid = kind == "body_force"
         if solid and profile == "gaussian" and sigma <= 0.0:
             prefix = "3D " if dim == 3 else ""

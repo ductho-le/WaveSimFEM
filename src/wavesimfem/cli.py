@@ -16,9 +16,10 @@ from wavesimfem.config import (
     parse_and_resolve_config,
 )
 from wavesimfem.device import DEVICE_CHOICES_HELP, DeviceUnavailableError
+from wavesimfem.errors import WaveSimFEMError
 from wavesimfem.materials import STRUCTURE_MODES, preflight_estimate
 from wavesimfem.numerics import STEP_BOUNDS, normalize_step_bound
-from wavesimfem.reporting import log, logger, set_verbosity, warn
+from wavesimfem.reporting import _scoped_verbosity, log, warn
 from wavesimfem.units import parse_quantity
 
 
@@ -149,6 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solver",
+        type=_normalized_choice,
         choices=["implicit", "explicit"],
         default=None,
         help="Time integration solver scheme override (explicit | implicit)",
@@ -399,13 +401,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             print(f"{parser.prog} {__version__}")
         sys.exit(0)
-    previous_level = logger.level
-    try:
-        if args.quiet:
-            set_verbosity("WARNING")
-        elif args.verbose:
-            set_verbosity("DEBUG")
-
+    scoped_level: str = "WARNING" if args.quiet else ("DEBUG" if args.verbose else "INFO")
+    with _scoped_verbosity(scoped_level):
         if args.postprocess and args.no_postprocess:
             _exit_with_error(
                 "--postprocess and --no-postprocess cannot be used together",
@@ -525,6 +522,13 @@ def main(argv: Sequence[str] | None = None) -> None:
                         EXIT_USAGE,
                         mpi_comm=mpi_comm,
                     )
+                if str(cfg.get("engine", "auto")).lower().strip().replace("-", "_") == "csr":
+                    _exit_with_error(
+                        "invalid configuration: MPI execution (--mpi) supports engine='auto' or "
+                        "'matrix_free' only (not 'csr')",
+                        EXIT_USAGE,
+                        mpi_comm=mpi_comm,
+                    )
 
         # Preflight dry-run path
         if args.dry_run:
@@ -572,7 +576,14 @@ def main(argv: Sequence[str] | None = None) -> None:
                     verbose=args.verbose,
                     mpi_comm=mpi_comm,
                 )
-            except (OSError, ValueError, TypeError, RuntimeError) as exc:
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                RuntimeError,
+                FloatingPointError,
+                WaveSimFEMError,
+            ) as exc:
                 _exit_with_error(
                     str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose, mpi_comm=mpi_comm
                 )
@@ -634,7 +645,15 @@ def main(argv: Sequence[str] | None = None) -> None:
                         formats=cfg["figure_formats"],
                         usetex=cfg["usetex"],
                     )
-            except (OSError, ValueError, TypeError, KeyError, RuntimeError) as exc:
+            except (
+                OSError,
+                ValueError,
+                TypeError,
+                KeyError,
+                RuntimeError,
+                FloatingPointError,
+                WaveSimFEMError,
+            ) as exc:
                 _exit_with_error(
                     str(exc), EXIT_USAGE, exc=exc, verbose=args.verbose, mpi_comm=mpi_comm
                 )
@@ -643,8 +662,6 @@ def main(argv: Sequence[str] | None = None) -> None:
         log("  All tasks completed successfully!")
         log(f"  Output directory: {os.path.abspath(out_dir)}")
         log(f"{'═' * 58}\n")
-    finally:
-        set_verbosity(previous_level)
 
 
 if __name__ == "__main__":

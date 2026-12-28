@@ -221,14 +221,13 @@ def test_contradictory_combos_rejected_with_value_error() -> None:
 @pytest.mark.ci
 @settings(
     max_examples=200,
-    derandomize=True,
     deadline=None,
     database=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
 )
 @given(sample=mutated_shipped_config(max_mutations=4))
 def test_fuzz_shipped_configs_ci(sample: tuple[str, dict[str, Any]]) -> None:
-    """CI fuzzer (200 deterministic examples) over mutated shipped ``configs/*.yaml``."""
+    """CI fuzzer (200 examples, honours --hypothesis-seed) over mutated shipped ``configs/*.yaml``."""
     name, cfg = sample
     _assert_parse_contract(cfg, f"shipped:{name}")
 
@@ -236,21 +235,19 @@ def test_fuzz_shipped_configs_ci(sample: tuple[str, dict[str, Any]]) -> None:
 @pytest.mark.ci
 @settings(
     max_examples=200,
-    derandomize=True,
     deadline=None,
     database=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
 )
 @given(cfg=structured_schema_config())
 def test_fuzz_structured_schema_ci(cfg: dict[str, Any]) -> None:
-    """CI fuzzer (200 deterministic examples) over structured schema-generated configs."""
+    """CI fuzzer (200 examples, honours --hypothesis-seed) over structured schema-generated configs."""
     _assert_parse_contract(cfg, "structured_schema")
 
 
 @pytest.mark.ci
 @settings(
     max_examples=60,
-    derandomize=True,
     deadline=None,
     database=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
@@ -265,12 +262,11 @@ def test_fuzz_build_problem_ci(sample: tuple[str, dict[str, Any]]) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Hypothesis Fuzz Variants: Slow (10,000 examples, deterministic deep hunt)
+# Hypothesis Fuzz Variants: Slow (10,000 examples, deep hunt)
 # ---------------------------------------------------------------------------
 @pytest.mark.slow
 @settings(
     max_examples=10_000,
-    derandomize=True,
     deadline=None,
     database=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
@@ -280,7 +276,7 @@ def test_fuzz_build_problem_ci(sample: tuple[str, dict[str, Any]]) -> None:
     data=st.data(),
 )
 def test_fuzz_config_10k(source_is_shipped: bool, data: st.DataObject) -> None:
-    """Deep fuzzer (10,000 deterministic examples) over shipped YAMLs + structured schema."""
+    """Deep fuzzer (10,000 examples, honours --hypothesis-seed) over shipped YAMLs + schema."""
     if source_is_shipped:
         name, cfg = data.draw(mutated_shipped_config(max_mutations=5))
         _assert_parse_contract(cfg, f"10k_shipped:{name}")
@@ -292,15 +288,30 @@ def test_fuzz_config_10k(source_is_shipped: bool, data: st.DataObject) -> None:
 @pytest.mark.slow
 @settings(
     max_examples=400,
-    derandomize=True,
     deadline=None,
     database=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much],
 )
 @given(sample=tiny_layered_mutated_config())
 def test_fuzz_build_problem_slow(sample: tuple[str, dict[str, Any]]) -> None:
-    """Deep fuzzer (400 deterministic examples) checking ``parse_and_resolve_config -> build_problem``."""
+    """Deep fuzzer (400 examples, honours --hypothesis-seed) checking parse -> build_problem."""
     name, cfg = sample
     resolved = _assert_parse_contract(cfg, f"build_slow:{name}")
     if resolved is not None:
         _assert_build_contract(resolved, f"build_slow:{name}")
+
+
+@pytest.mark.ci
+def test_fuzz_settings_do_not_hardcode_derandomize() -> None:
+    """Hypothesis fuzz tests must not hardcode derandomize=True so --hypothesis-seed takes effect."""
+    import inspect
+
+    for fn in (
+        test_fuzz_shipped_configs_ci,
+        test_fuzz_structured_schema_ci,
+        test_fuzz_build_problem_ci,
+        test_fuzz_config_10k,
+        test_fuzz_build_problem_slow,
+    ):
+        assert getattr(fn, "_hypothesis_internal_settings_applied", False)
+        assert "derandomize=True" not in inspect.getsource(fn)

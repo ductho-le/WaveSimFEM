@@ -476,6 +476,11 @@ def integrate_coupled_explicit_rk4_lts(
             if dim == 3:
                 kw["u3"] = u3_h
                 kw["v3"] = v3_h
+            for arr in kw.values():
+                if arr is not None and not np.isfinite(arr).all():
+                    raise NonFiniteStateError(
+                        f"Non-finite CSR LTS state before VTK snapshot at step {step_idx}/{n_coarse}"
+                    )
             vtk_writer.write_step(step_idx, step_idx * dt_c, **kw)
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
@@ -533,6 +538,7 @@ def integrate_coupled_explicit_rk4_lts(
             d_row = xp.zeros(1, dtype=xp.int32)
             dummy_vec = backend.zeros(1)
             dummy_i32 = xp.zeros(1, dtype=xp.int32)
+            e_block_sums = backend.zeros((max(1, grid_p_sw[0]), 2)) if want_energy else None
 
             def _csr_args(mat: Any) -> tuple[Any, Any, Any, int]:
                 if mat is None or mat.nnz == 0:
@@ -880,8 +886,7 @@ def integrate_coupled_explicit_rk4_lts(
                                 np.int32(n_sensor_rows),
                             ),
                         )
-                    if want_energy and e_ring is not None:
-                        kernels["zero_energy"]((1,), (1,), (d_row, np.int32(row_off), e_ring))
+                    if want_energy and e_ring is not None and e_block_sums is not None:
                         if (
                             mp_op is not None
                             and kp_op is not None
@@ -900,14 +905,26 @@ def integrate_coupled_explicit_rk4_lts(
                                     kp_da,
                                     z[2 * ns : 2 * ns + np_],
                                     p_int,
-                                    d_row,
-                                    np.int32(row_off),
                                     np.int32(has_mp),
                                     np.int32(has_kp),
-                                    e_ring,
+                                    e_block_sums,
                                     np.int32(np_),
                                 ),
                             )
+                            n_e_blocks = grid_p_sw[0]
+                        else:
+                            n_e_blocks = 0
+                        kernels["energy_finalize"](
+                            (1,),
+                            (256,),
+                            (
+                                e_block_sums,
+                                np.int32(n_e_blocks),
+                                d_row,
+                                np.int32(row_off),
+                                e_ring,
+                            ),
+                        )
 
                 def _launch_bump(delta_c: int, delta_rows: int) -> None:
                     lts_k["bump"](
@@ -971,7 +988,7 @@ def integrate_coupled_explicit_rk4_lts(
                 total_rec_samples = n_samples - 1
                 nodes_per_macro = 19 + 20 * p
                 nodes_per_sample = sample_every * nodes_per_macro + 4
-                if total_rec_samples > 0 and nodes_per_sample <= 4096:
+                if total_rec_samples > 0:
                     max_batch = max(1, 4096 // nodes_per_sample)
                     target_batch = max(
                         1,
@@ -995,6 +1012,7 @@ def integrate_coupled_explicit_rk4_lts(
                         est_nodes=nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="CSR LTS CUDA Graph capture",
+                        warn_on_node_cap=True,
                         fallbacks=fallbacks,
                     )
                     if sample_graph is not None and target_batch > 1:
@@ -1386,8 +1404,6 @@ def integrate_coupled_explicit_rk4_lts(
             Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
             if step % sample_every == 0:
                 _record_sample(gk, Ik)
-            if vtk_writer is not None and (step % save_every == 0 or step == n_coarse):
-                _emit_vtk(step, gk)
             if step % check_every == 0 or step == n_coarse:
                 if not backend.all_finite(z) or (
                     p_int is not None and not backend.all_finite(p_int)
@@ -1400,6 +1416,8 @@ def integrate_coupled_explicit_rk4_lts(
                         f"  [{100.0 * step / n_coarse:5.1f}%]  step {step}/{n_coarse} (LTS p={p})  "
                         f"elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                     )
+            if vtk_writer is not None and (step % save_every == 0 or step == n_coarse):
+                _emit_vtk(step, gk)
         _flush()
         backend.synchronize()
         loop_seconds = pytime.perf_counter() - t_loop

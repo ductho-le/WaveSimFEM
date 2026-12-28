@@ -162,6 +162,18 @@ jobs:
           python "$GITHUB_WORKSPACE/tools/smoke_installed.py"
           python -m pip install --force-reinstall --no-deps "$GITHUB_WORKSPACE"/dist/*.tar.gz
           python "$GITHUB_WORKSPACE/tools/smoke_installed.py"
+      - name: Smoke-test sdist outside checkout (Windows & macOS on release)
+        if: runner.os != 'Linux' && github.event_name == 'workflow_call'
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -c "
+          import glob, os, subprocess, sys
+          ws = os.environ['GITHUB_WORKSPACE']
+          sdists = sorted(glob.glob(os.path.join(ws, 'dist', '*.tar.gz')))
+          assert len(sdists) == 1, sdists
+          subprocess.run([sys.executable, '-m', 'pip', 'install', '--force-reinstall', '--no-deps', sdists[0]], check=True)
+          subprocess.run([sys.executable, os.path.join(ws, 'tools', 'smoke_installed.py')], check=True)
+          "
       - name: Upload built distributions (Linux canonical artifacts)
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

@@ -10,6 +10,7 @@ import numpy as np
 
 from wavesimfem import storage as _storage
 from wavesimfem.device import DeviceInfo
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.matrix_free.model import StructuredWaveModel, _normalize_precision
 from wavesimfem.numerics import check_grid_index_bounds
 from wavesimfem.storage import HISTORY_CHUNK_BYTES
@@ -49,10 +50,13 @@ def _to_device_checked(
     *,
     label: str = "Matrix-free",
 ) -> Any:
-    """Validate finiteness on host after casting, then upload contiguously to GPU."""
+    """Validate finiteness on host before/after casting, then upload contiguously to GPU."""
     if arr is None:
         return None
-    host = np.ascontiguousarray(arr, dtype=target)
+    raw = np.asarray(arr)
+    if np.issubdtype(raw.dtype, np.floating) and not np.isfinite(raw).all():
+        raise NonFiniteStateError(f"{label} device array contains non-finite values (NaN/Inf)")
+    host = np.ascontiguousarray(raw, dtype=target)
     if np.issubdtype(host.dtype, np.floating) and not np.isfinite(host).all():
         raise ValueError(
             f"{label} device array exceeds requested floating-point precision ({precision})"
@@ -246,6 +250,7 @@ def init_executor(
         self._k_sem_fin_solid = self._mod.get_function("sem_gll_scaled_finish_solid")
         self._k_sem_fin_fluid = self._mod.get_function("sem_gll_scaled_finish_fluid")
         self._k_sem_energy = self._mod.get_function("sem_gll_fluid_energy_kernel")
+        self._k_energy_reduce = self._mod.get_function("fluid_energy_reduce_kernel")
         self._k_collar_save = self._mod.get_function("fluid_collar_save_y0")
         self._k_collar_prep = self._mod.get_function("fluid_collar_prepare")
         self._k_collar_poly = self._mod.get_function("fluid_collar_poly_step")
@@ -292,6 +297,7 @@ def init_executor(
         self._k_sample = self._mod.get_function("sample_sensors_kernel")
         self._k_sample_vel = self._mod.get_function("sample_velocity_blend_kernel")
         self._k_energy = self._mod.get_function("fluid_energy_cells_kernel")
+        self._k_energy_reduce = self._mod.get_function("fluid_energy_reduce_kernel")
         self._k_bump_all = self._mod.get_function("bump_counters_kernel")
         self._k_zero_e = self._mod.get_function("zero_energy_row_kernel")
 
@@ -396,7 +402,19 @@ def upload_static(self: Any, cp: Any) -> None:
             )
 
     # Fluid static arrays
+    self._energy_n_blocks = 0
+    self._d_energy_block_buf = None
     if m.Ny_f > 0:
+        if self._is_gll:
+            total_f_cells = int(m.nx) * int(m.ny_f_cells)
+            self._energy_n_blocks = (
+                (total_f_cells + self._sem_kc - 1) // self._sem_kc if total_f_cells > 0 else 0
+            )
+        else:
+            gx_e = (int(m.nx) + 31) // 32 if m.nx > 0 else 0
+            gy_e = (int(m.ny_f_cells) + 7) // 8 if m.ny_f_cells > 0 else 0
+            self._energy_n_blocks = gx_e * gy_e
+        self._d_energy_block_buf = cp.zeros((max(1, self._energy_n_blocks), 2), dtype=cp.float64)
         self._d_free_p = self._to_dev(cp, m.free_p_mask, np.int8)
         self._d_f_cell_node_base = self._to_dev(cp, m.f_cell_node_base, np.int32)
         self._d_f_cell_hy = self._to_dev(cp, m.f_cell_hy, dt)

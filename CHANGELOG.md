@@ -5,7 +5,7 @@ All notable changes are documented here. Versions follow
 
 ## [Unreleased]
 
-## [1.6.0] — unreleased
+## [1.5.5] — 2026-12-27
 
 ### Added
 
@@ -26,6 +26,8 @@ Several legacy option names and return shapes remain supported for backward comp
 ### Fixed
 
 **Solver stability, fault handling, and large-grid safety.** Coupled implicit Krylov solvers now floor block convergence tolerances above float64 roundoff so zero-forcing blocks do not trigger false stalls, and preconditioned conjugate gradient iterations guard against breakdown mid-loop. Dry-run configuration validation now rejects invalid 3D `acoustic_volume` piston sources and out-of-bounds lateral `source_y` positions up front. Curved-hex CUDA Graph capture enforces node limits, cleans up cleanly on capture errors, and logs a warning before falling back to direct kernel launches. Single-rank failures in multi-rank MPI runs now abort waiting peer ranks cleanly instead of hanging, while mid-run finiteness checks inside 3D MPI and 3D adjoint loops catch divergence early. Finally, 2D CUDA kernel linear offsets now use 64-bit indexing and host-side checks reject grids whose index products would overflow before memory allocation.
+
+**Production audit remediation (meshing, physics, GPU determinism, postprocessing, and release hardening).** Fixed positional region assignment on 2D and 3D `plate_with_defect` inclusion meshes so materials always bind by region name, added interior Gauss-point Jacobian validation for curved high-order elements (including curved hexahedra), and added T-junction nonconforming mesh rejection. Unified `acoustic_volume` and `body_force` amplitude normalization and provenance units across structured, unstructured, and curved-hex builders while rejecting unsupported `piston` profiles consistently. Replaced cross-block `atomicAdd` reductions in GPU `fluid_energy` kernels with deterministic two-pass per-block reductions, fixed batched 2D GPU sweep quadrature compatibility and sequential fallback, hardened VTK snapshot export with atomic writes and pre-write finiteness checks, and fixed quiet-mode CUDA progress-loop synchronization storms. Fixed 3D `particle_motion` `component="z"` handling, 1D-array rejection in `slowness_spectrum_3d`, 2D Faran cylinder scattering parity with 3D safeguards, high-$kH$ conditioning in `tools/acoustic_reference.py`, and 3D support in `tools/compare_resolution.py`. Hardened release/QA tooling (`MANIFEST.in` sdist completeness, isolated CycloneDX SBOM generation, `.gitattributes` LF normalization, single-thread BLAS pinning in benchmark/golden harnesses, strict `@pytest.mark.gpu` marker isolation, and fail-closed Gate G6/G8/G15 checks).
 
 ## [1.5.0] — 2026-12-24 — Production 3D Coupled Acoustic-Elastic Wave Simulation
 

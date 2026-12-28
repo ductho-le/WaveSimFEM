@@ -33,6 +33,8 @@ from wavesimfem._autograd.runtime import forward_differentiable, run_backward_co
 from wavesimfem.config import normalize_subcycling
 from wavesimfem.constitutive_3d import lame_voigt_3d, voigt21_to_matrix
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 from wavesimfem.materials import sampled_time_grid
 from wavesimfem.matrix_free.model import _precompute_source_table
 from wavesimfem.solvers_gpu import _CupyBackend, make_backend
@@ -377,7 +379,7 @@ class DifferentiableWaveSolver:
         else:
             req_dt = float(dt if dt is not None else cfl_use * dt_limit_box)
             if req_dt > dt_limit_box * (1.0 + 1e-12):
-                raise ValueError(
+                raise StabilityBoundError(
                     f"Requested dt={req_dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
                 )
             dt_g, n_g, stride_g = sampled_time_grid(self.cfg, model.layout, req_dt)
@@ -385,7 +387,7 @@ class DifferentiableWaveSolver:
             self.n_steps = int(n_steps if n_steps is not None else n_g)
             self.sample_every = int(sample_every if sample_every is not None else stride_g)
         if self.dt > dt_limit_box * (1.0 + 1e-12):
-            raise ValueError(
+            raise StabilityBoundError(
                 f"Configured dt={self.dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
             )
         if self.n_steps < 1 or self.sample_every < 1:
@@ -940,6 +942,7 @@ class DifferentiableWaveSolver:
         y_dev[0] = self._sample_row_dev(z, p_int, 0, inv_sens_row_d)
         ckpts: list[tuple[Any, Any | None]] = []
         K = self.checkpoint_every
+        rep = max(50, self.n_steps // 10)
 
         for step_idx in range(self.n_steps):
             if step_idx % K == 0:
@@ -960,6 +963,12 @@ class DifferentiableWaveSolver:
             if step % self.sample_every == 0:
                 row = step // self.sample_every
                 y_dev[row] = self._sample_row_dev(z, p_int, step, inv_sens_row_d)
+            if step % rep == 0 or step == self.n_steps:
+                extra = (y_dev,) if step == self.n_steps else ()
+                if not check_arrays_finite_gpu(z, p_int, *extra):
+                    raise NonFiniteStateError(
+                        f"Non-finite CSR adjoint forward state at step {step}/{self.n_steps}"
+                    )
 
         if self.observable == "pressure":
             out_dev = y_dev

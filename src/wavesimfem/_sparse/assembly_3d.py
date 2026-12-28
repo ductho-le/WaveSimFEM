@@ -227,6 +227,11 @@ def assemble_sparse_operators_3d(model: Any) -> SparseWaveOperators:
             f"3D structured CSR operator assembly is capped at degree <= 2 (got degree={deg}) "
             "due to O(p^9) 3D fill-in; use engine='matrix_free' for 3D Q3-Q5."
         )
+    if model.quadrature != "gll":
+        raise ValueError(
+            f"3D structured CSR operator assembly supports quadrature='gll' only "
+            f"(got {model.quadrature!r})."
+        )
     p1 = deg + 1
     nx, nz = model.nx, model.nz
     Nx, Nz = model.Nx, model.Nz
@@ -298,23 +303,7 @@ def assemble_sparse_operators_3d(model: Any) -> SparseWaveOperators:
             model.wy_s[:, None, None] * model.wz[None, :, None] * model.wx[None, None, :]
         ).ravel()
         M_s_lump_full = np.repeat(ms_node, 3)
-        if model.quadrature == "gll":
-            M_s_full = sp.diags(M_s_lump_full, format="csr")
-        else:
-            ip_ys, idx_ys, sl_ys = _build_1d_pattern(model.Ny_s, model.s_cell_node_base, p1)
-            my_rho = _asm_1d_data(
-                sl_ys,
-                len(idx_ys),
-                (model.s_cell_rho * model.s_cell_hy)[:, None, None] * m1[None],
-                model.ny_s_cells,
-            )
-            ip_zx, idx_zx, iz2, ix2 = _build_kron_maps(ip_z, idx_z, ip_x, idx_x, Nx)
-            ip_3d, idx_3d, iy_m, izx_m = _build_kron_maps(ip_ys, idx_ys, ip_zx, idx_zx, Nz * Nx)
-            m_sc = sp.csr_matrix(
-                (my_rho[iy_m] * mz_d[iz2[izx_m]] * mx_d[ix2[izx_m]], idx_3d, ip_3d),
-                shape=(ns_all // 3, ns_all // 3),
-            )
-            M_s_full = sp.kron(m_sc, sp.eye(3, format="csr"), format="csr")
+        M_s_full = sp.diags(M_s_lump_full, format="csr")
 
         all_s_cells = np.arange(model.ny_s_cells, dtype=np.int64)
         c_mats_all = np.array([voigt21_to_matrix(v) for v in model.s_cell_D], dtype=np.float64)
@@ -424,21 +413,7 @@ def assemble_sparse_operators_3d(model: Any) -> SparseWaveOperators:
         all_f_cells = np.arange(model.ny_f_cells, dtype=np.int64)
         ip_yf, idx_yf, sl_yf = _build_1d_pattern(model.Ny_f, model.f_cell_node_base, p1)
         nnz_yf = len(idx_yf)
-        if model.quadrature == "gll":
-            M_p_full = sp.diags(mp_node, format="csr")
-        else:
-            my_invK = _asm_1d_data(
-                sl_yf,
-                nnz_yf,
-                (model.f_cell_inv_K * model.f_cell_hy)[:, None, None] * m1[None],
-                model.ny_f_cells,
-            )
-            ip_zx, idx_zx, iz2, ix2 = _build_kron_maps(ip_z, idx_z, ip_x, idx_x, Nx)
-            ip_3d, idx_3d, iy_m, izx_m = _build_kron_maps(ip_yf, idx_yf, ip_zx, idx_zx, Nz * Nx)
-            M_p_full = sp.csr_matrix(
-                (my_invK[iy_m] * mz_d[iz2[izx_m]] * mx_d[ix2[izx_m]], idx_3d, ip_3d),
-                shape=(nf_all, nf_all),
-            )
+        M_p_full = sp.diags(mp_node, format="csr")
 
         my_invR = _asm_1d_data(
             sl_yf,

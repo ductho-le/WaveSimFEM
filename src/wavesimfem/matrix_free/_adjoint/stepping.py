@@ -313,6 +313,8 @@ def _run_backward_core(
     inv_sens_rho_d = self._sensor_inv_rho_dev(fluid_density_scale)
 
     g_y = grad_out_dev.reshape(self._out_shape)
+    if not _arrays_finite(self.is_cuda, g_y):
+        raise NonFiniteStateError("Non-finite grad_output passed to adjoint backward")
     g_stiff_d = xp.zeros(self.n_solid_regions, dtype=xp.float64) if need_stiff else None
     g_basis_d = (
         xp.zeros((self.n_solid_regions, self._n_k_basis), dtype=xp.float64) if need_basis else None

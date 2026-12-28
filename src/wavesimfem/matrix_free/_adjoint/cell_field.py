@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 
 from wavesimfem.constitutive_3d import lame_voigt_3d
+from wavesimfem.errors import NonFiniteStateError
 from wavesimfem.materials import _gll_1d
+from wavesimfem.matrix_free._adjoint.stepping import _arrays_finite
 from wavesimfem.matrix_free.bounds_3d import matrix_free_certified_bounds_3d
 from wavesimfem.matrix_free.kernels._sem_gll_3d import compile_sem_gll_3d_module
 from wavesimfem.matrix_free.model_3d import _gather_cell_axis_indices
@@ -582,6 +584,7 @@ def forward_cell_field(
                     out_dev[0] = solver._sample_row_dev(st, p_int, 0, None)
                     ckpts: list[tuple[list[Any], Any | None]] = []
                     K = solver.checkpoint_every
+                    rep = max(50, solver.n_steps // 10)
                     for step_idx in range(solver.n_steps):
                         if step_idx % K == 0:
                             ckpts.append(
@@ -598,6 +601,13 @@ def forward_cell_field(
                             out_dev[step // solver.sample_every] = solver._sample_row_dev(
                                 st, p_int, step, None
                             )
+                        if step % rep == 0 or step == solver.n_steps:
+                            extra = (out_dev,) if step == solver.n_steps else ()
+                            if not _arrays_finite(solver.is_cuda, *st, p_int, *extra):
+                                raise NonFiniteStateError(
+                                    "Non-finite cell-field adjoint forward state "
+                                    f"at step {step}/{solver.n_steps}"
+                                )
                     ctx.ckpts = ckpts
                     if solver.is_cuda:
                         return cast(Any, torch).from_dlpack(xp.ascontiguousarray(out_dev))
@@ -664,6 +674,11 @@ def forward_cell_field(
                         ctx.lame_np, ctx.rho_np, load_p0=load_p0, load_u=load_u
                     )
                     g_y = grad_dev.reshape(solver._out_shape)
+                    if not _arrays_finite(solver.is_cuda, g_y):
+                        raise NonFiniteStateError(
+                            "Non-finite grad_output passed to cell-field adjoint backward"
+                        )
+                    rep = max(50, solver.n_steps // 10)
                     g_lame_d = (
                         xp.zeros((m.ny_s_cells, m.nz, m.nx, 2), dtype=xp.float64)
                         if need_lame
@@ -797,6 +812,23 @@ def forward_cell_field(
                                         for idx in range(8)
                                     ]
                             lam = z_bar
+                            bwd_step = solver.n_steps - step_idx
+                            if (
+                                bwd_step % rep == 0
+                                and bwd_step < solver.n_steps
+                                and not _arrays_finite(
+                                    solver.is_cuda, *lam, lam_I, g_lame_d, g_ms_node_d
+                                )
+                            ):
+                                raise NonFiniteStateError(
+                                    "Non-finite cell-field adjoint backward state or gradient "
+                                    f"at step {step}/{solver.n_steps}"
+                                )
+
+                    if not _arrays_finite(solver.is_cuda, *lam, lam_I, g_lame_d, g_ms_node_d):
+                        raise NonFiniteStateError(
+                            "Non-finite cell-field adjoint backward state or accumulated gradient"
+                        )
 
                     g_lame_out = None
                     if g_lame_d is not None:

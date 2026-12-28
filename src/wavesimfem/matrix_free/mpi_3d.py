@@ -24,6 +24,7 @@ from :mod:`wavesimfem.matrix_free._mpi` alongside the top-level MPI entry points
 from __future__ import annotations
 
 import contextlib
+import sys
 import threading
 import time as pytime
 from collections.abc import Mapping
@@ -168,6 +169,19 @@ def solve_matrix_free_mpi_3d(
     cfg_dict = (
         dict(cfg) if "_config_source" in cfg else parse_and_resolve_config(custom_cfg=dict(cfg))
     )
+    if (
+        int(cfg_dict.get("dimension", 2)) != 3
+        or cfg_dict.get("mesh_source", "layered") != "layered"
+    ):
+        raise ConfigError("MPI 3D engine supports structured 3D layered meshes only")
+    stype = str(cfg_dict.get("solver_type", "explicit")).lower().strip()
+    if stype != "explicit":
+        raise ConfigError(f"MPI 3D engine supports solver.type='explicit' only, got {stype!r}")
+    req_engine = str(cfg_dict.get("engine", "auto")).lower().strip()
+    if req_engine not in ("auto", "matrix_free"):
+        raise ConfigError(
+            f"MPI 3D engine supports engine='matrix_free' (or 'auto') only, got {req_engine!r}"
+        )
     integrator = str(cfg_dict.get("integrator", "rk4")).lower().strip().replace("-", "_")
     if integrator not in ("rk4", "rkl2_split"):
         raise ConfigError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
@@ -241,95 +255,113 @@ def solve_matrix_free_mpi_3d(
             dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
 
     t_setup = pytime.perf_counter()
-    bundle = build_local_submodel_3d(cfg_dict, decomp, wcomm, summary)
-    m = bundle.model
-    step_bound = normalize_step_bound(cfg_dict.get("step_bound", "gershgorin"))
-    precision = _normalize_precision(str(cfg_dict.get("precision", "double")))
-    record_energy = bool(cfg_dict.get("record_energy", True))
+    try:
+        bundle = build_local_submodel_3d(cfg_dict, decomp, wcomm, summary)
+        m = bundle.model
+        step_bound = normalize_step_bound(cfg_dict.get("step_bound", "gershgorin"))
+        precision = _normalize_precision(str(cfg_dict.get("precision", "double")))
+        record_energy = bool(cfg_dict.get("record_energy", True))
 
-    loc_bounds = (
-        matrix_free_certified_bounds_3d(m)
-        if step_bound == "certified"
-        else matrix_free_gershgorin_bounds_3d(m)
-    )
-    # Exact global max spectral bounds across ranks so dt_limit & RKL2 match 1-rank bit-for-bit
-    bk_glob = wcomm.allreduce_max(loc_bounds["stiffness"])
-    bd_glob = wcomm.allreduce_max(loc_bounds["damping"])
-    bds_glob = wcomm.allreduce_max(loc_bounds["damping_solid"])
-    bdf_glob = wcomm.allreduce_max(loc_bounds["damping_fluid"])
-    bc_glob = wcomm.allreduce_max(loc_bounds["coupling"]) if m.field_layout else 0.0
-    dt_limit = (
-        strang_split_dt_limit(bk_glob, bc_glob)
-        if integrator == "rkl2_split"
-        else RK4_STABILITY_RADIUS / coupled_spectral_radius(bk_glob, bd_glob, bc_glob)
-    )
-
-    requested_dt = float(cfg_dict["dt"] or float(cfg_dict["CFL"]) * dt_limit)
-    if requested_dt > dt_limit * (1.0 + 1e-12):
-        raise StabilityBoundError(
-            f"Requested dt={requested_dt:g} exceeds 3D MPI stability limit {dt_limit:g}"
+        loc_bounds = (
+            matrix_free_certified_bounds_3d(m)
+            if step_bound == "certified"
+            else matrix_free_gershgorin_bounds_3d(m)
         )
-    dt_val, n_steps, stride = sampled_time_grid(cfg_dict, layout, requested_dt)
-    s_solid = (
-        rkl2_stage_count(dt_val, bds_glob)
-        if (integrator == "rkl2_split" and m.solid_has_damping)
-        else 0
-    )
-    s_fluid = (
-        rkl2_stage_count(dt_val, bdf_glob)
-        if (integrator == "rkl2_split" and m.fluid_has_damping)
-        else 0
-    )
+        # Exact global max spectral bounds across ranks so dt_limit & RKL2 match 1-rank bit-for-bit
+        bk_glob = wcomm.allreduce_max(loc_bounds["stiffness"])
+        bd_glob = wcomm.allreduce_max(loc_bounds["damping"])
+        bds_glob = wcomm.allreduce_max(loc_bounds["damping_solid"])
+        bdf_glob = wcomm.allreduce_max(loc_bounds["damping_fluid"])
+        bc_glob = wcomm.allreduce_max(loc_bounds["coupling"]) if m.field_layout else 0.0
+        dt_limit = (
+            strang_split_dt_limit(bk_glob, bc_glob)
+            if integrator == "rkl2_split"
+            else RK4_STABILITY_RADIUS / coupled_spectral_radius(bk_glob, bd_glob, bc_glob)
+        )
 
-    fallbacks: list[str] = []
-    ca_active = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
-    ca_is_auto = ca_opt is None or (isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto")
-    if ca_active and ca_is_auto:
-        dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
-        ca_active = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks)
-        if not ca_active and not fallbacks:
-            fallbacks.append(
-                "CUDA-aware MPI probe failed; falling back to host-staged GPU halo exchanges."
+        requested_dt = float(cfg_dict["dt"] or float(cfg_dict["CFL"]) * dt_limit)
+        if requested_dt > dt_limit * (1.0 + 1e-12):
+            raise StabilityBoundError(
+                f"Requested dt={requested_dt:g} exceeds 3D MPI stability limit {dt_limit:g}"
             )
-    executor = MPIMatrixFreeExecutor3D(
-        bundle, wcomm, device=dev, precision=precision, cuda_aware=ca_active
-    )
-    setup_seconds = pytime.perf_counter() - t_setup
-
-    if rank == 0 and not quiet:
-        log(
-            f"  3D MPI Matrix-Free ({decomp.px}x{decomp.pz} = {size} ranks, Q{m.degree}, "
-            f"{'CUDA-aware' if ca_active else 'staged'}): {bundle.ndofs_global:,} global DOFs, "
-            f"dt={fmt_time(dt_val)}, {n_steps} steps on {dev.summary()}"
+        dt_val, n_steps, stride = sampled_time_grid(cfg_dict, layout, requested_dt)
+        s_solid = (
+            rkl2_stage_count(dt_val, bds_glob)
+            if (integrator == "rkl2_split" and m.solid_has_damping)
+            else 0
+        )
+        s_fluid = (
+            rkl2_stage_count(dt_val, bdf_glob)
+            if (integrator == "rkl2_split" and m.fluid_has_damping)
+            else 0
         )
 
-    save_every = max(1, n_steps // int(cfg_dict["target_snapshots"]))
-    want_vtk = bool(cfg_dict.get("write_vtk", False) or cfg_dict.get("write_vtx", False))
-    with contextlib.ExitStack() as stack:
-        active_vtk = vtk_writer
-        if active_vtk is None and want_vtk:
-            out_dir = cfg_dict.get("output_dir") or "results_wavesim_mpi_3d"
-            active_vtk = stack.enter_context(ParallelStructuredVTKWriter(out_dir, bundle, wcomm))
-        times, histories, fluid_energy, loop_seconds = executor.run(
-            dt_val,
-            n_steps,
-            stride,
-            integrator=integrator,
-            record_energy=record_energy,
-            history_store=history_store if rank == 0 else None,
-            vtk_writer=active_vtk,
-            save_every=save_every,
-            s_solid=s_solid,
-            s_fluid=s_fluid,
+        fallbacks: list[str] = []
+        ca_active = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
+        ca_is_auto = ca_opt is None or (
+            isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto"
         )
+        if ca_active and ca_is_auto:
+            dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
+            ca_active = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks)
+            if not ca_active and not fallbacks:
+                fallbacks.append(
+                    "CUDA-aware MPI probe failed; falling back to host-staged GPU halo exchanges."
+                )
+        executor = MPIMatrixFreeExecutor3D(
+            bundle, wcomm, device=dev, precision=precision, cuda_aware=ca_active
+        )
+        setup_seconds = pytime.perf_counter() - t_setup
 
-    local_finite = (
-        1.0
-        if (all(all_finite_history(h) for h in histories) and np.isfinite(fluid_energy).all())
-        else 0.0
-    )
-    if not bool(wcomm.bcast(wcomm.allreduce_min(local_finite) >= 1.0, root=0)):
-        raise NonFiniteStateError("Non-finite histories in 3D MPI matrix-free simulation")
+        if rank == 0 and not quiet:
+            log(
+                f"  3D MPI Matrix-Free ({decomp.px}x{decomp.pz} = {size} ranks, Q{m.degree}, "
+                f"{'CUDA-aware' if ca_active else 'staged'}): {bundle.ndofs_global:,} global DOFs, "
+                f"dt={fmt_time(dt_val)}, {n_steps} steps on {dev.summary()}"
+            )
+
+        save_every = max(1, n_steps // int(cfg_dict["target_snapshots"]))
+        want_vtk = bool(cfg_dict.get("write_vtk", False) or cfg_dict.get("write_vtx", False))
+        with contextlib.ExitStack() as stack:
+            active_vtk = vtk_writer
+            if active_vtk is None and want_vtk:
+                out_dir = cfg_dict.get("output_dir") or "results_wavesim_mpi_3d"
+                active_vtk = stack.enter_context(
+                    ParallelStructuredVTKWriter(out_dir, bundle, wcomm)
+                )
+            times, histories, fluid_energy, loop_seconds = executor.run(
+                dt_val,
+                n_steps,
+                stride,
+                integrator=integrator,
+                record_energy=record_energy,
+                history_store=history_store if rank == 0 else None,
+                vtk_writer=active_vtk,
+                save_every=save_every,
+                s_solid=s_solid,
+                s_fluid=s_fluid,
+            )
+
+        local_finite = (
+            1.0
+            if (all(all_finite_history(h) for h in histories) and np.isfinite(fluid_energy).all())
+            else 0.0
+        )
+        if not bool(wcomm.bcast(wcomm.allreduce_min(local_finite) >= 1.0, root=0)):
+            raise NonFiniteStateError("Non-finite histories in 3D MPI matrix-free simulation")
+    except BaseException as exc:
+        if (
+            isinstance(wcomm, _MPI4PyWrapper)
+            and size > 1
+            and not isinstance(exc, (ConfigError, StabilityBoundError, NonFiniteStateError))
+        ):
+            sys.stderr.write(
+                f"[MPI rank {rank}/{size}] Unhandled {type(exc).__name__}: {exc}; "
+                "aborting MPI communicator to prevent collective deadlock.\n"
+            )
+            sys.stderr.flush()
+            wcomm.Abort(1)
+        raise
 
     runtime: dict[str, Any] = {
         "integrator": "RKL2-split" if integrator == "rkl2_split" else "RK4",

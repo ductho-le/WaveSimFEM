@@ -15,7 +15,7 @@ from wavesimfem.device import detect_available_devices  # noqa: E402
 from wavesimfem.solvers import build_problem, solve_explicit_csr  # noqa: E402
 
 HAS_CUDA = bool(torch.cuda.is_available() and any(d.is_gpu for d in detect_available_devices()))
-DEVICES = ["cpu", "cuda"] if HAS_CUDA else ["cpu"]
+DEVICES = ["cpu", pytest.param("cuda", marks=pytest.mark.gpu)] if HAS_CUDA else ["cpu"]
 
 
 def _coupled_multilayer_model(
@@ -230,7 +230,8 @@ def test_gradcheck_particle_velocity_and_solid_velocity(device: str) -> None:
         )
 
 
-def test_gradcheck_unstructured_tri7_coupled() -> None:
+@pytest.mark.parametrize("device", DEVICES)
+def test_gradcheck_unstructured_tri7_coupled(device: str) -> None:
     """Exact gradcheck on curved unstructured Tri7 fluid-solid cylinder model."""
     pytest.importorskip("gmsh")
     cfg = parse_and_resolve_config(
@@ -288,13 +289,13 @@ def test_gradcheck_unstructured_tri7_coupled() -> None:
     model = build_problem(cfg)
     solver = DifferentiableWaveSolver(
         model,
-        device="cuda" if HAS_CUDA else "cpu",
+        device=device,
         precision="double",
         n_steps=8,
         sample_every=2,
         checkpoint_every=3,
     )
-    t_dev = torch.device(f"cuda:{solver.device_id}" if HAS_CUDA else "cpu")
+    t_dev = torch.device(f"cuda:{solver.device_id}" if device == "cuda" else "cpu")
     stiff = torch.tensor([1.06], dtype=torch.float64, device=t_dev, requires_grad=True)
     dens = torch.tensor([0.95], dtype=torch.float64, device=t_dev, requires_grad=True)
     fbulk = torch.tensor([1.08], dtype=torch.float64, device=t_dev, requires_grad=True)
@@ -309,7 +310,8 @@ def test_gradcheck_unstructured_tri7_coupled() -> None:
     )
 
 
-def test_lbfgs_cfrp_anisotropic_tensor_recovery_and_stability_guard() -> None:
+@pytest.mark.parametrize("device", DEVICES)
+def test_lbfgs_cfrp_anisotropic_tensor_recovery_and_stability_guard(device: str) -> None:
     """30-iteration PyTorch L-BFGS recovers orthotropic CFRP moduli to <0.1% from noisy A-scans."""
     cfg = parse_and_resolve_config(
         custom_cfg={
@@ -346,7 +348,7 @@ def test_lbfgs_cfrp_anisotropic_tensor_recovery_and_stability_guard() -> None:
         }
     )
     model = build_problem(cfg)
-    dev = "cuda" if HAS_CUDA else "cpu"
+    dev = device
     solver = DifferentiableWaveSolver(
         model,
         device=dev,
@@ -355,7 +357,7 @@ def test_lbfgs_cfrp_anisotropic_tensor_recovery_and_stability_guard() -> None:
         min_density_scale=0.8,
         out_of_box_mode="nan",
     )
-    t_dev = torch.device(f"cuda:{solver.device_id}" if HAS_CUDA else "cpu")
+    t_dev = torch.device(f"cuda:{solver.device_id}" if device == "cuda" else "cpu")
 
     # Ground-truth hidden CFRP moduli: perturb (C11, C22, C66) by (+14%, -12%, +16%)
     true_3 = torch.tensor([1.14, 0.88, 1.16], dtype=torch.float64, device=t_dev)
@@ -419,10 +421,11 @@ def test_lbfgs_cfrp_anisotropic_tensor_recovery_and_stability_guard() -> None:
         solver_raise(density_scale=torch.tensor([-0.1], dtype=torch.float64, device=t_dev))
 
 
-def test_autograd_pure_phases_dirichlet_bcs_voigt_c_fp32_and_aliasing() -> None:
+@pytest.mark.parametrize("device", DEVICES)
+def test_autograd_pure_phases_dirichlet_bcs_voigt_c_fp32_and_aliasing(device: str) -> None:
     """Verify pure solid voigt_C, pure fluid pressure_release, Tri7 Dirichlet BCs, FP32, and aliasing."""
-    dev = "cuda" if HAS_CUDA else "cpu"
-    t_dev = torch.device("cuda:0" if HAS_CUDA else "cpu")
+    dev = device
+    t_dev = torch.device("cuda:0" if device == "cuda" else "cpu")
 
     # 1. Pure solid + physical voigt_C + non-divisible tail steps (n=11, stride=3)
     cfg_s = parse_and_resolve_config(
@@ -554,7 +557,10 @@ def test_autograd_pure_phases_dirichlet_bcs_voigt_c_fp32_and_aliasing() -> None:
     assert abs(g1_after_y2 - st1_solo.grad.item()) <= 1e-13 * max(1.0, abs(st1_solo.grad.item()))
 
 
-def test_autograd_review_regressions_acoustic_pressure_multiregion_tags_and_ckpt() -> None:
+@pytest.mark.parametrize("device", DEVICES)
+def test_autograd_review_regressions_acoustic_pressure_multiregion_tags_and_ckpt(
+    device: str,
+) -> None:
     """Guard acoustic_pressure + source_waveform, multi-region particle_velocity, tag order, and O(sqrt(N)) ckpt."""
     from wavesimfem.geometry_spec import (
         BoundarySpec,
@@ -566,8 +572,8 @@ def test_autograd_review_regressions_acoustic_pressure_multiregion_tags_and_ckpt
     from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
     from wavesimfem.unstructured_ops import build_unstructured_model
 
-    dev = "cuda" if HAS_CUDA else "cpu"
-    t_dev = torch.device("cuda:0" if HAS_CUDA else "cpu")
+    dev = device
+    t_dev = torch.device("cuda:0" if device == "cuda" else "cpu")
 
     # 1. source_waveform must raise with Dirichlet-lifted acoustic_pressure source
     cfg_ap = parse_and_resolve_config(
@@ -798,13 +804,60 @@ def test_wrap_torch_cuda_stream_compat() -> None:
     wrapped_proto = _wrap_torch_cuda_stream(fake_cp, proto_stream, device_id=0)
     assert wrapped_proto == ("from_external", proto_stream)
 
-    # Live CUDA check forcing the ExternalStream fallback path on real CuPy + PyTorch
-    if HAS_CUDA:
-        import cupy as cp
 
-        real_t = torch.cuda.current_stream(0)
-        legacy_proxy = types.SimpleNamespace(cuda_stream=int(real_t.cuda_stream))
-        cp_ext = _wrap_torch_cuda_stream(cp, legacy_proxy, device_id=0)
-        with cp_ext:
-            t_out = torch.from_dlpack(cp.arange(4, dtype=cp.float64))
-            assert float(cp.from_dlpack(t_out.detach()).sum().item()) == 6.0
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU not available")
+def test_wrap_torch_cuda_stream_compat_cuda() -> None:
+    """Live CUDA check forcing the ExternalStream fallback path on real CuPy + PyTorch."""
+    import types
+
+    import cupy as cp
+
+    from wavesimfem.autograd import _wrap_torch_cuda_stream
+
+    real_t = torch.cuda.current_stream(0)
+    legacy_proxy = types.SimpleNamespace(cuda_stream=int(real_t.cuda_stream))
+    cp_ext = _wrap_torch_cuda_stream(cp, legacy_proxy, device_id=0)
+    with cp_ext:
+        t_out = torch.from_dlpack(cp.arange(4, dtype=cp.float64))
+        assert float(cp.from_dlpack(t_out.detach()).sum().item()) == 6.0
+
+
+def test_csr_adjoint_stability_bound_error_and_nonfinite_guards() -> None:
+    """ADJ-F001 & ADJ-F002: CSR adjoint raises StabilityBoundError on dt>dt_limit and NonFiniteStateError."""
+    from wavesimfem.autograd import StabilityBoundError
+    from wavesimfem.errors import NonFiniteStateError
+
+    model = _coupled_multilayer_model(observable="pressure", nx=6, ny_water=4, degree=1)
+    solver = DifferentiableWaveSolver(
+        model, device="cpu", precision="double", n_steps=8, sample_every=2, checkpoint_every=4
+    )
+    dt_lim = float(solver.box_bounds["dt_limit"])
+
+    # ADJ-F002: exceeding dt_limit_box raises StabilityBoundError (both with and without n_steps)
+    with pytest.raises(StabilityBoundError, match="Proposition 1 stability"):
+        DifferentiableWaveSolver(model, device="cpu", dt=dt_lim * 2.0)
+    with pytest.raises(StabilityBoundError, match="Proposition 1 stability"):
+        DifferentiableWaveSolver(model, device="cpu", dt=dt_lim * 2.0, n_steps=4)
+
+    # ADJ-F001: valid control succeeds, while NaN grad_output raises NonFiniteStateError in backward
+    st_ok = torch.tensor([1.0, 1.0], dtype=torch.float64, requires_grad=True)
+    y_ok = solver(stiffness_scale=st_ok)
+    assert bool(torch.isfinite(y_ok).all())
+    y_ok.sum().backward()
+    assert st_ok.grad is not None and bool(torch.isfinite(st_ok.grad).all())
+
+    st_bad = torch.tensor([1.0, 1.0], dtype=torch.float64, requires_grad=True)
+    y_bad = solver(stiffness_scale=st_bad)
+    g_nan = torch.full_like(y_bad, float("nan"))
+    with pytest.raises(NonFiniteStateError):
+        y_bad.backward(g_nan)
+
+    # ADJ-F001: overflow inside CSR forward (finite in-box params, huge finite waveform)
+    # must raise NonFiniteStateError
+    huge_wf = torch.full((solver.n_steps, 4), 1.0e305, dtype=torch.float64)
+    with pytest.raises(NonFiniteStateError):
+        solver(
+            stiffness_scale=torch.tensor([1.0, 1.0], dtype=torch.float64),
+            source_waveform=huge_wf,
+        )

@@ -645,28 +645,43 @@ def _assemble_sensor_matrices(
         dwx = model.sens_dwx
         dwy = model.sens_dwy
     else:
-        sel_rs = next(
-            (rs for rs in model.regions if rs.is_fluid and rs.name == model.sensor_region["name"]),
+        fluid_regions = [rs for rs in model.regions if rs.is_fluid]
+        default_rs = next(
+            (rs for rs in fluid_regions if rs.name == model.sensor_region["name"]),
             None,
-        ) or next(
-            rs
-            for rs in model.regions
-            if rs.is_fluid and rs.node_row_start <= int(model.sens_ybase[0]) <= rs.node_row_end
         )
+        sensor_y_arr = np.broadcast_to(np.asarray(model.sensor_y, dtype=np.float64), (n_sensors,))
         u_x = model.sensor_x / model.hx
         ex_s = np.floor(u_x).astype(np.int64)
         on_x = (ex_s >= 1) & np.isclose(u_x, ex_s, rtol=0.0, atol=1e-12)
         ex_s = np.clip(np.where(on_x, ex_s - 1, ex_s), 0, model.nx - 1)
         xi_s = np.clip((model.sensor_x - ex_s * model.hx) / model.hx, 0.0, 1.0)
-        ey_loc = (int(model.sens_ybase[0]) - sel_rs.node_row_start) // deg
-        eta_val = float(
-            np.clip((model.sensor_y - (sel_rs.y_bot + ey_loc * sel_rs.hy)) / sel_rs.hy, 0.0, 1.0)
-        )
+        eta_s = np.empty(n_sensors, dtype=np.float64)
+        hy_s = np.empty(n_sensors, dtype=np.float64)
+        inv_rho_s = np.empty(n_sensors, dtype=np.float64)
+        for k in range(n_sensors):
+            yb_k = int(model.sens_ybase[k])
+            if (
+                default_rs is not None
+                and default_rs.node_row_start <= yb_k <= default_rs.node_row_end
+            ):
+                sel_rs = default_rs
+            else:
+                sel_rs = next(
+                    rs for rs in fluid_regions if rs.node_row_start <= yb_k <= rs.node_row_end
+                )
+            ey_loc = (yb_k - sel_rs.node_row_start) // deg
+            eta_s[k] = float(
+                np.clip(
+                    (sensor_y_arr[k] - (sel_rs.y_bot + ey_loc * sel_rs.hy)) / sel_rs.hy, 0.0, 1.0
+                )
+            )
+            hy_s[k] = sel_rs.hy
+            inv_rho_s[k] = -1.0 / float(sel_rs.region["rho"])
         _, dwx_ref = _eval_lagrange_1d(deg, xi_s)
-        _, dwy_1 = _eval_lagrange_1d(deg, np.array([eta_val], dtype=np.float64))
-        inv_rho_f = -1.0 / float(model.sensor_region["rho"])
-        dwx = (inv_rho_f / model.hx) * dwx_ref
-        dwy = np.broadcast_to((inv_rho_f / sel_rs.hy) * dwy_1, (n_sensors, p1)).copy()
+        _, dwy_ref = _eval_lagrange_1d(deg, eta_s)
+        dwx = (inv_rho_s[:, None] / model.hx) * dwx_ref
+        dwy = (inv_rho_s[:, None] / hy_s[:, None]) * dwy_ref
 
     S_pvel_x = _build_fluid_s(model.sens_wy[:, :, None] * dwx[:, None, :])
     S_pvel_y = _build_fluid_s(dwy[:, :, None] * model.sens_wx[:, None, :])

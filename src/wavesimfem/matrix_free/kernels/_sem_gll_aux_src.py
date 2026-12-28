@@ -52,7 +52,9 @@ __global__ void sem_gll_wave_rk4_solid_update(
     }
 #endif
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = (
+            ((size_t)d_step[0] + (size_t)step_offset) * 4ULL + (size_t)stage_idx
+        ) * (size_t)src_stride_terms;
         const REAL sf = src_table[s_base + 0];
         if (sf != (REAL)0.0) {
             const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
@@ -147,7 +149,9 @@ __global__ void sem_gll_wave_rk4_fluid_update(
 #endif
     if (H0 != 0) dp += H0[idx];
     if (load_row_lo <= load_row_hi && gj >= load_row_lo && gj <= load_row_hi && src_table != 0) {
-        const size_t s_base = (size_t)((d_step[0] + step_offset) * 4 + stage_idx) * (size_t)src_stride_terms;
+        const size_t s_base = (
+            ((size_t)d_step[0] + (size_t)step_offset) * 4ULL + (size_t)stage_idx
+        ) * (size_t)src_stride_terms;
         const size_t loff = (size_t)(gj - load_row_lo) * (size_t)Nx + (size_t)gi;
         // Impulse-mode table columns: [amp*g, amp*I_g] (2 cols) or [amp*g, amp*I_g, -amp*(g-g0)] (3 cols)
         if (load_p0 != 0 && src_stride_terms >= 2) {
@@ -383,8 +387,7 @@ __global__ void sem_gll_fluid_energy_kernel(
     const REAL* __restrict__ cell_hy,
     const REAL* __restrict__ cell_inv_K,
     const REAL* __restrict__ cell_inv_rho,
-    double* __restrict__ energy_ring,
-    const int* __restrict__ d_row,
+    double* __restrict__ block_sums,
     const int* __restrict__ d_sample_idx,
     int row_offset,
     int Nx, int nx, int ny_f_cells,
@@ -400,12 +403,12 @@ __global__ void sem_gll_fluid_energy_kernel(
     const int iy = nloc / P1;
     const int ix = nloc - iy * P1;
 
-    const int total_cells = nx * ny_f_cells;
-    const int cell_id = blockIdx.x * KC + c;
+    const size_t total_cells = (size_t)nx * (size_t)ny_f_cells;
+    const size_t cell_id = (size_t)blockIdx.x * (size_t)KC + (size_t)c;
     const int active = (cell_id < total_cells);
 
-    const int sidx = (pres_field != 0 && (pres_g_hist != 0 || pres_I_hist != 0))
-        ? (d_sample_idx[0] + row_offset) : 0;
+    const size_t sidx = (pres_field != 0 && (pres_g_hist != 0 || pres_I_hist != 0))
+        ? ((size_t)d_sample_idx[0] + (size_t)row_offset) : 0ULL;
     const REAL g_val = (pres_field != 0 && pres_g_hist != 0) ? pres_g_hist[sidx] : (REAL)0.0;
     const REAL i_val = (pres_field != 0 && pres_I_hist != 0) ? pres_I_hist[sidx] : (REAL)0.0;
 
@@ -414,8 +417,10 @@ __global__ void sem_gll_fluid_energy_kernel(
     const double w_q = (double)GLL_W[ix] * (double)GLL_W[iy];
 
     if (active) {
-        const int ey = cell_id / nx;
-        const int ex = cell_id - ey * nx;
+        const size_t ey_sz = cell_id / (size_t)nx;
+        const size_t ex_sz = cell_id - ey_sz * (size_t)nx;
+        const int ey = (int)ey_sz;
+        const int ex = (int)ex_sz;
         const int gi = ex * DEG + ix;
         const int gj = cell_node_base[ey] + iy;
         const size_t off = (size_t)gj * (size_t)Nx + (size_t)gi;
@@ -461,9 +466,42 @@ __global__ void sem_gll_fluid_energy_kernel(
         __syncthreads();
     }
     if (tid == 0) {
-        const int row = d_row[0] + row_offset;
-        atomicAdd(&energy_ring[row * 2 + 0], sh_ep[0]);
-        atomicAdd(&energy_ring[row * 2 + 1], sh_ek[0]);
+        const size_t bid = (size_t)blockIdx.x;
+        block_sums[bid * 2ULL + 0] = sh_ep[0];
+        block_sums[bid * 2ULL + 1] = sh_ek[0];
+    }
+}
+
+__global__ void fluid_energy_reduce_kernel(
+    const double* __restrict__ block_sums,
+    int n_blocks,
+    double* __restrict__ energy_ring,
+    const int* __restrict__ d_row,
+    int row_offset
+) {
+    __shared__ double sh_ep[256];
+    __shared__ double sh_ek[256];
+    const int tid = threadIdx.x;
+    double sep = 0.0, sek = 0.0;
+    for (size_t i = (size_t)tid; i < (size_t)n_blocks; i += 256ULL) {
+        sep += block_sums[i * 2ULL + 0];
+        sek += block_sums[i * 2ULL + 1];
+    }
+    sh_ep[tid] = sep;
+    sh_ek[tid] = sek;
+    __syncthreads();
+    #pragma unroll
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_ep[tid] += sh_ep[tid + s];
+            sh_ek[tid] += sh_ek[tid + s];
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+        energy_ring[row * 2ULL + 0] = sh_ep[0];
+        energy_ring[row * 2ULL + 1] = sh_ek[0];
     }
 }
 
@@ -495,9 +533,9 @@ __global__ void sample_sensors_kernel(
     if (k >= n_sensors) return;
     const int xb = sens_xbase[k];
     const int yb = sens_ybase[k];
-    const int row = d_row[0] + row_offset;
-    const REAL* wx = sens_wx + k * P1;
-    const REAL* wy = sens_wy + k * P1;
+    const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+    const REAL* wx = sens_wx + (size_t)k * (size_t)P1;
+    const REAL* wy = sens_wy + (size_t)k * (size_t)P1;
 
     if (obs_mode == 0) {
         REAL v1 = (REAL)0.0, v2 = (REAL)0.0;
@@ -513,8 +551,9 @@ __global__ void sample_sensors_kernel(
                 v2 += w * F2[roff + bx];
             }
         }
-        ring[(size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k + 0)] = v1;
-        ring[(size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k + 1)] = v2;
+        const size_t out_off = row * (2ULL * (size_t)n_sensors) + 2ULL * (size_t)k;
+        ring[out_off + 0] = v1;
+        ring[out_off + 1] = v2;
     } else if (obs_mode == 1) {
         REAL vp = (REAL)0.0;
         #pragma unroll
@@ -528,12 +567,12 @@ __global__ void sample_sensors_kernel(
             }
         }
         if (pres_val != 0 && pres_hist != 0) {
-            vp += pres_hist[d_sample_idx[0] + row_offset] * pres_val[k];
+            vp += pres_hist[(size_t)d_sample_idx[0] + (size_t)row_offset] * pres_val[k];
         }
-        ring[(size_t)row * (size_t)n_sensors + (size_t)k] = vp;
+        ring[row * (size_t)n_sensors + (size_t)k] = vp;
     } else {
-        const REAL* dwx = sens_dwx + k * P1;
-        const REAL* dwy = sens_dwy + k * P1;
+        const REAL* dwx = sens_dwx + (size_t)k * (size_t)P1;
+        const REAL* dwy = sens_dwy + (size_t)k * (size_t)P1;
         REAL vx = (REAL)0.0, vy = (REAL)0.0;
         #pragma unroll
         for (int by = 0; by < P1; ++by) {
@@ -550,12 +589,13 @@ __global__ void sample_sensors_kernel(
             }
         }
         if (pres_grad_x != 0 && pres_hist != 0) {
-            const REAL gI = pres_hist[d_sample_idx[0] + row_offset];
+            const REAL gI = pres_hist[(size_t)d_sample_idx[0] + (size_t)row_offset];
             vx += gI * pres_grad_x[k];
             vy += gI * pres_grad_y[k];
         }
-        ring[(size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k + 0)] = vx;
-        ring[(size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k + 1)] = vy;
+        const size_t out_off = row * (2ULL * (size_t)n_sensors) + 2ULL * (size_t)k;
+        ring[out_off + 0] = vx;
+        ring[out_off + 1] = vy;
     }
 }
 
@@ -578,9 +618,9 @@ __global__ void sample_velocity_blend_kernel(
     if (k >= n_sensors) return;
     const int xb = sens_xbase[k];
     const int yb = sens_ybase[k];
-    const int row = d_row[0] + row_offset;
-    const REAL* wx = sens_wx + k * P1;
-    const REAL* wy = sens_wy + k * P1;
+    const size_t row = (size_t)d_row[0] + (size_t)row_offset;
+    const REAL* wx = sens_wx + (size_t)k * (size_t)P1;
+    const REAL* wy = sens_wy + (size_t)k * (size_t)P1;
     REAL v1 = (REAL)0.0, v2 = (REAL)0.0;
     #pragma unroll
     for (int by = 0; by < P1; ++by) {
@@ -601,7 +641,7 @@ __global__ void sample_velocity_blend_kernel(
             v2 += w * s2;
         }
     }
-    const size_t out_off = (size_t)row * (size_t)(2 * n_sensors) + (size_t)(2 * k);
+    const size_t out_off = row * (2ULL * (size_t)n_sensors) + 2ULL * (size_t)k;
     ring[out_off + 0] = v1;
     ring[out_off + 1] = v2;
 }
@@ -710,9 +750,9 @@ __global__ void zero_energy_row_kernel(
 ) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < count) {
-        const int row = d_row[0] + row_offset + k;
-        energy_ring[row * 2 + 0] = 0.0;
-        energy_ring[row * 2 + 1] = 0.0;
+        const size_t row = (size_t)d_row[0] + (size_t)row_offset + (size_t)k;
+        energy_ring[row * 2ULL + 0] = 0.0;
+        energy_ring[row * 2ULL + 1] = 0.0;
     }
 }
 """

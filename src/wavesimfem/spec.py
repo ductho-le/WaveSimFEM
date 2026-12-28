@@ -432,7 +432,7 @@ def resolve_structured_source(
                 direction = (fx / norm, fy / norm, 0.0)
             else:
                 fz = float(cfg["source_fz"])
-                norm = math.sqrt(fx * fx + fy * fy + fz * fz)
+                norm = float(math.hypot(fx, fy, fz))
                 if not math.isfinite(norm) or norm <= 0.0:
                     raise ValueError("source_fx, source_fy, and source_fz must not all be zero")
                 direction = (fx / norm, fy / norm, fz / norm)

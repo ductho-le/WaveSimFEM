@@ -43,7 +43,7 @@ from wavesimfem._plotting import (
 )
 from wavesimfem.analysis import _LIMIT_KEYS, resolve_usetex
 from wavesimfem.numerics import validate_uniform_axis
-from wavesimfem.reporting import log
+from wavesimfem.reporting import log, warn
 from wavesimfem.storage import atomic_output, read_archive
 from wavesimfem.structure_analysis import (
     _scalar,
@@ -59,7 +59,11 @@ from wavesimfem.units import (
     time_unit,
     wavenumber_unit,
 )
-from wavesimfem.wave_spectra import phase_velocity_spectrum, polarization_spectrum
+from wavesimfem.wave_spectra import (
+    phase_velocity_spectrum,
+    polarization_spectrum,
+    polarization_spectrum_3d,
+)
 
 _BLUE, _ORANGE, _PURPLE, _GREEN = "#167D9A", "#D97732", "#7356A6", "#248267"
 _INK, _MUTED = "#233044", "#667085"
@@ -159,7 +163,9 @@ def _frequency_band(
     hi = bound(f_max, "f_max", min(2 * f0, nyquist))
     if not np.isfinite([lo, hi]).all() or not 0 <= lo < hi:
         raise ValueError("Wave report frequency limits require finite 0 <= min < max")
-    hi = min(hi, nyquist)
+    if hi > nyquist:
+        warn(f"f_max exceeds the sampled Nyquist limit; displaying up to {nyquist:g} Hz.")
+        hi = nyquist
     if lo >= hi:
         raise ValueError("Requested report band is outside temporal Nyquist")
     return (lo, hi)
@@ -308,6 +314,7 @@ def _physics_diagnostic(
     pol: Mapping[str, Any],
     decay: Sequence[Mapping[str, Any]],
     fu: Unit,
+    pol3: Mapping[str, Any] | None = None,
 ) -> tuple[str, str]:
     family = profile["family"]
     f, cp = scan["frequencies"], scan["ridge_velocity"]
@@ -407,21 +414,38 @@ def _physics_diagnostic(
             "V/H is a coherent vector-motion ratio, not an A0/S0 fraction. Mixed modes can bias the measured polarization.",
         )
         if not pol["valid"].any():
-            # Show why the ratio is withheld instead of an empty amplitude axis.
-            ax.clear()
-            supported = pol.get("component_support", np.zeros(len(pf), bool)) & (
-                pol.get("relative_power_db", np.full(len(pf), -np.inf)) >= -30
-            )
-            coherence = np.where(supported, pol["coherence"], np.nan)
-            ax.plot(fu(pf), coherence, color=_BLUE, label="Measured")
-            ax.axhline(0.8, color=_ORANGE, ls="--", label="Acceptance threshold")
-            ax.set(
-                ylabel="Component coherence",
-                title="(d) Polarization coherence",
-                ylim=(0, 1.05),
-            )
-            ax.legend(loc="best", frameon=True, framealpha=0.95)
-            note = "V/H withheld. Component coherence must reach 0.8 (0.9 at low spectral contrast), with sufficient power in both components."
+            if pol3 is not None and np.isfinite(pol3["sh_fraction"]).any():
+                ax.clear()
+                pf3 = pol3["frequencies"]
+                supp3 = pol3["supported"]
+                sh_f = np.where(supp3, pol3["sh_fraction"], np.nan)
+                psv_f = np.where(supp3, pol3["psv_fraction"], np.nan)
+                ax.plot(fu(pf3), sh_f, "o-", ms=3, color=_PURPLE, label="SH fraction")
+                ax.plot(fu(pf3), psv_f, "s--", ms=2.5, color=_BLUE, label="P-SV fraction")
+                ax.set(
+                    ylabel="3D power fraction",
+                    title="(d) 3D Polarization",
+                    ylim=(0, 1.05),
+                )
+                ax.legend(loc="best", frameon=True, framealpha=0.95)
+                kind = "polarization_3d"
+                note = "3x3 Welch spectral coherency decomposition into transverse SH (u3) and in-plane P-SV (u1, u2) power fractions."
+            else:
+                # Show why the ratio is withheld instead of an empty amplitude axis.
+                ax.clear()
+                supported = pol.get("component_support", np.zeros(len(pf), bool)) & (
+                    pol.get("relative_power_db", np.full(len(pf), -np.inf)) >= -30
+                )
+                coherence = np.where(supported, pol["coherence"], np.nan)
+                ax.plot(fu(pf), coherence, color=_BLUE, label="Measured")
+                ax.axhline(0.8, color=_ORANGE, ls="--", label="Acceptance threshold")
+                ax.set(
+                    ylabel="Component coherence",
+                    title="(d) Polarization coherence",
+                    ylim=(0, 1.05),
+                )
+                ax.legend(loc="best", frameon=True, framealpha=0.95)
+                note = "V/H withheld. Component coherence must reach 0.8 (0.9 at low spectral contrast), with sufficient power in both components."
     ax.set_xlabel(_label("Frequency", fu))
     _line_axes(ax)
     return kind, note
@@ -432,16 +456,45 @@ def _write_readme(destination: Path, report: Mapping[str, Any], *, usetex: bool 
     profile, summary = report["profile"], report["summary"]
     observable = summary.get("sensor_observable", "displacement")
     scalar = observable == "pressure"
-    wavefield_caption = (
-        "- **(a) Pressure wavefield:** all receivers with a pressure colour scale. "
-        "**(b) Pressure at receivers:** first, middle and last receiver histories. "
-        "Pressure is scalar; no vector polarization is inferred."
-        if scalar
-        else f"- **(a, b) Horizontal and vertical wavefields:** all receivers, with a common physical "
-        f"{observable.replace('_', ' ')} colour scale and one shared colourbar to the right of both panels. "
-        "The flat-ended colourbar saturates beyond the robust display limits; "
-        "the recorded measurements are unchanged."
-    )
+    has_3d = bool(summary.get("has_3d_components")) and not scalar
+    if scalar:
+        wavefield_caption = (
+            "- **(a) Pressure wavefield:** all receivers with a pressure colour scale. "
+            "**(b) Pressure at receivers:** first, middle and last receiver histories. "
+            "Pressure is scalar; no vector polarization is inferred."
+        )
+        spectra_caption = (
+            "- **(c) Component spectra:** array-mean squared Fourier amplitudes with one shared "
+            "reference for the pressure observable. The dotted -30 dB line marks relative support. "
+            "There is no receiver-by-receiver amplitude normalization."
+        )
+        dir_letter = "(d)"
+    elif has_3d:
+        wavefield_caption = (
+            f"- **(a, b, c) Horizontal, vertical and transverse wavefields:** all receivers, with a common physical "
+            f"{observable.replace('_', ' ')} colour scale and one shared colourbar to the right of the panels. "
+            "The flat-ended colourbar saturates beyond the robust display limits; "
+            "the recorded measurements are unchanged."
+        )
+        spectra_caption = (
+            "- **(d) Component spectra:** array-mean squared Fourier amplitudes with one shared "
+            "reference across all three components. The dotted -30 dB line marks relative support. "
+            "There is no receiver-by-receiver amplitude normalization."
+        )
+        dir_letter = "(e)"
+    else:
+        wavefield_caption = (
+            f"- **(a, b) Horizontal and vertical wavefields:** all receivers, with a common physical "
+            f"{observable.replace('_', ' ')} colour scale and one shared colourbar to the right of both panels. "
+            "The flat-ended colourbar saturates beyond the robust display limits; "
+            "the recorded measurements are unchanged."
+        )
+        spectra_caption = (
+            "- **(c) Component spectra:** array-mean squared Fourier amplitudes with one shared "
+            "reference for both components. The dotted -30 dB line marks relative support. "
+            "There is no receiver-by-receiver amplitude normalization."
+        )
+        dir_letter = "(d)"
     lines = [
         f"# {profile['title']}",
         "",
@@ -496,10 +549,8 @@ def _write_readme(destination: Path, report: Mapping[str, Any], *, usetex: bool 
             "File: `propagation_and_components` in each requested format.",
             "",
             wavefield_caption,
-            "- **(c) Component spectra:** array-mean squared Fourier amplitudes with one shared "
-            "reference for both components. The dotted -30 dB line marks relative support. "
-            "There is no receiver-by-receiver amplitude normalization.",
-            "- **(d) Directionality:** opposite-direction squared-observable spectral power as "
+            spectra_caption,
+            f"- **{dir_letter} Directionality:** opposite-direction squared-observable spectral power as "
             "a percentage of resolved bidirectional power. This is not elastic energy flux or "
             "a reflection coefficient. The central two wavenumber bins and ambiguous spatial "
             "Nyquist bin are excluded.",
@@ -637,6 +688,7 @@ def write_structure_report(
         scan["diagnostics"]["ridge_reason_counts"] = {
             "no one-sided aperture": len(scan["frequencies"])
         }
+    pol3: dict[str, Any] | None = None
     if scalar:
         pol = _unavailable_polarization(
             scan["frequencies"],
@@ -651,24 +703,44 @@ def write_structure_report(
             pol = _unavailable_polarization(
                 scan["frequencies"], "No Welch frequency bins in the requested band"
             )
+        if usz is not None:
+            try:
+                pol3 = polarization_spectrum_3d(t, usx, usy, usz, frequency_band=band)
+            except ValueError as exc:
+                if "bins" not in str(exc):
+                    raise
+                pol3 = None
     decay = _decay_spectrum(spectra, xs, direction)
     fu, tu = frequency_unit(band[1]), time_unit(np.max(np.abs(t)))
     offsets = x - float(data.get("source_x", 0.0))
     xu = length_unit(np.max(np.abs(offsets)))
     pitch = x[1] - x[0]
-    klim = np.pi / pitch
+    k_nyquist = np.pi / pitch
+    klim = k_nyquist
     if k_max is not None:
         klim_req = parse_quantity(k_max, "wavenumber")
+        if klim_req > k_nyquist:
+            warn(
+                f"k_max exceeds the sampled spatial Nyquist limit; displaying up to {k_nyquist:g} rad/m."
+            )
         klim = min(klim, klim_req)
     elif "disp_k_max" in data:
         klim_req = float(data["disp_k_max"])
         if not np.isfinite(klim_req):
             raise ValueError("Wave report wavenumber limits require finite 0 <= min < max")
+        if klim_req > k_nyquist:
+            warn(
+                f"disp_k_max exceeds the sampled spatial Nyquist limit; displaying up to {k_nyquist:g} rad/m."
+            )
         klim = min(klim, klim_req)
     elif "k_max_disp" in data:
         klim_req = float(data["k_max_disp"]) * 1000.0
         if not np.isfinite(klim_req):
             raise ValueError("Wave report wavenumber limits require finite 0 <= min < max")
+        if klim_req > k_nyquist:
+            warn(
+                f"k_max_disp exceeds the sampled spatial Nyquist limit; displaying up to {k_nyquist:g} rad/m."
+            )
         klim = min(klim, klim_req)
     if k_min is not None:
         kfloor = parse_quantity(k_min, "wavenumber")
@@ -688,6 +760,7 @@ def write_structure_report(
     paths = []
     summary: dict[str, Any] = dict(
         selected_component="pressure" if scalar else ("x", "y", "z")[component],
+        has_3d_components=bool(uz is not None and not scalar),
         sensor_observable=observable,
         sensor_units=str(_scalar(data, "sensor_units")),
         direction=direction_note,
@@ -703,6 +776,10 @@ def write_structure_report(
         ),
         frequency_band_hz=list(band),
     )
+    if pol3 is not None:
+        supp_sh = pol3["sh_fraction"][pol3["supported"]]
+        fin_sh = supp_sh[np.isfinite(supp_sh)]
+        summary["sh_power_fraction_median"] = float(np.median(fin_sh)) if len(fin_sh) else None
     log(f"  Structure-aware report: {profile['title']}")
     tex = resolve_usetex(usetex)
     with _PLOT_LOCK, matplotlib.rc_context(_rc(tex)):
@@ -809,7 +886,9 @@ def write_structure_report(
         )
         ax.legend(loc="upper right", frameon=True, framealpha=0.95)
         _line_axes(ax)
-        metric_kind, metric_note = _physics_diagnostic(axes[3], profile, scan, pol, decay, fu)
+        metric_kind, metric_note = _physics_diagnostic(
+            axes[3], profile, scan, pol, decay, fu, pol3=pol3
+        )
         axes[3].set_xlim(float(fu(band[0])), float(fu(band[1])))
         summary["structure_diagnostic"] = metric_kind
         for ax in axes:
@@ -817,6 +896,7 @@ def write_structure_report(
             ax.yaxis.set_major_locator(MaxNLocator(nbins=4))
         paths.extend(_save(fig, str(destination / "dispersion_and_modes"), formats, 300))
 
+        has_3d_vec = uz is not None and not scalar
         fig = _figure(145)
         if scalar:
             gs = fig.add_gridspec(
@@ -831,6 +911,31 @@ def write_structure_report(
             )
             axes = [fig.add_subplot(gs[i, j]) for i in range(2) for j in range(2)]
             colour_ax = make_axes_locatable(axes[0]).append_axes("right", size="4.5%", pad=0.06)
+            spec_ax, dir_ax = axes[2], axes[3]
+        elif has_3d_vec:
+            outer = fig.add_gridspec(
+                1,
+                2,
+                left=0.095,
+                right=0.89,
+                top=0.955,
+                bottom=0.085,
+                width_ratios=(1, 0.022),
+                wspace=0.025,
+            )
+            left_rows = outer[0].subgridspec(2, 1, hspace=0.34)
+            top_row = left_rows[0].subgridspec(1, 3, wspace=0.10)
+            bot_row = left_rows[1].subgridspec(1, 2, wspace=0.27)
+            ax_u1 = fig.add_subplot(top_row[0, 0])
+            axes = [
+                ax_u1,
+                fig.add_subplot(top_row[0, 1], sharey=ax_u1),
+                fig.add_subplot(top_row[0, 2], sharey=ax_u1),
+                fig.add_subplot(bot_row[0, 0]),
+                fig.add_subplot(bot_row[0, 1]),
+            ]
+            colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.34)[0])
+            spec_ax, dir_ax = axes[3], axes[4]
         else:
             outer = fig.add_gridspec(
                 1,
@@ -845,6 +950,7 @@ def write_structure_report(
             gs_sub = outer[0].subgridspec(2, 2, hspace=0.32, wspace=0.27)
             axes = [fig.add_subplot(gs_sub[i, j]) for i in range(2) for j in range(2)]
             colour_ax = fig.add_subplot(outer[1].subgridspec(2, 1, hspace=0.32)[0])
+            spec_ax, dir_ax = axes[2], axes[3]
         peak_amp = max(float(np.max(np.abs(ux))), float(np.max(np.abs(uy))))
         if uz is not None:
             peak_amp = max(peak_amp, float(np.max(np.abs(uz))))
@@ -858,13 +964,13 @@ def write_structure_report(
         if scalar:
             limit = _robust_limit(np.asarray(uu(uy)))
             maps = [(axes[0], uy, "Pressure $p$", "a")]
-        elif component == 2 and uz is not None:
-            other_idx = 0 if energy_x > energy_y else 1
-            other_arr = ux if other_idx == 0 else uy
-            limit = _robust_limit(np.stack((uu(other_arr), uu(uz))))
+        elif has_3d_vec:
+            assert uz is not None
+            limit = _robust_limit(np.stack((uu(ux), uu(uy), uu(uz))))
             maps = [
-                (axes[0], other_arr, all_comp_names[other_idx], "a"),
-                (axes[1], uz, all_comp_names[2], "b"),
+                (axes[0], ux, all_comp_names[0], "a"),
+                (axes[1], uy, all_comp_names[1], "b"),
+                (axes[2], uz, all_comp_names[2], "c"),
             ]
         else:
             limit = _robust_limit(np.stack((uu(ux), uu(uy))))
@@ -885,10 +991,16 @@ def write_structure_report(
             )
             ax.set(
                 xlabel=_label("Time", tu),
-                ylabel=_label("Source offset" if "source_x" in data else "Receiver x", xu),
+                ylabel=(
+                    ""
+                    if (has_3d_vec and letter != "a")
+                    else _label("Source offset" if "source_x" in data else "Receiver x", xu)
+                ),
                 title=f"({letter}) {name}",
                 xlim=(tu(t[0]), tu(t[-1])),
             )
+            if has_3d_vec and letter != "a":
+                ax.tick_params(labelleft=False)
         fig.colorbar(
             artist,
             cax=colour_ax,
@@ -912,7 +1024,7 @@ def write_structure_report(
             )
             ax.legend(loc="best")
             _line_axes(ax)
-        ax = axes[2]
+        ax = spec_ax
         n_spec = len(spectra["power"])
         spectral_components = (
             [(1, "Pressure $p$")] if scalar else list(enumerate(all_comp_names[:n_spec]))
@@ -924,13 +1036,13 @@ def write_structure_report(
         ax.set(
             xlabel=_label("Frequency", fu),
             ylabel="Spectral power [dB]",
-            title="(c) Component spectra",
+            title=f"({'d' if has_3d_vec else 'c'}) Component spectra",
             ylim=(-65, 3),
             xlim=fu(np.array(band)),
         )
-        ax.legend()
+        ax.legend(frameon=True, framealpha=0.92)
         _line_axes(ax)
-        ax = axes[3]
+        ax = dir_ax
         k = spectra["wavenumber"]
         # Exclude the central Hann lobe and Nyquist bin, whose sign is ambiguous.
         dk = 2 * np.pi / (len(xs) * pitch)
@@ -947,7 +1059,7 @@ def write_structure_report(
         ax.set(
             xlabel=_label("Frequency", fu),
             ylabel=f"{'Opposite-direction' if known_side else '-x'} power [%]",
-            title="(d) Directionality",
+            title=f"({'e' if has_3d_vec else 'd'}) Directionality",
             ylim=(0, 100),
             xlim=fu(np.array(band)),
         )
@@ -1031,6 +1143,8 @@ def write_structure_report(
         figures=paths,
         interpretation=metric_note,
     )
+    if pol3 is not None:
+        report["polarization_3d_method"] = pol3["diagnostics"]
     with atomic_output(destination / "report.json") as stream:
         json.dump(report, stream, indent=2, allow_nan=False)
         stream.write("\n")

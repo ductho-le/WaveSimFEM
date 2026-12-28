@@ -17,7 +17,7 @@ from tests.verification.oracles._helpers import (
 )
 
 from wavesimfem.config import parse_and_resolve_config
-from wavesimfem.device import select_device
+from wavesimfem.device import CPU_DEVICE
 from wavesimfem.materials import compute_rayleigh_speed
 from wavesimfem.solvers import build_problem, solve_explicit
 
@@ -33,7 +33,7 @@ def test_oracle_rayleigh_halfspace_convergence_order() -> None:
     c_r_prod = compute_rayleigh_speed(c_t, nu=_STEEL["nu"])
     assert (2.0 * math.pi * f0 / k_ref) == pytest.approx(c_r_prod, rel=1e-12)
 
-    dev = select_device("auto", log_func=None)
+    dev = CPU_DEVICE
     hs: list[float] = []
     errs: list[float] = []
     for mult in (2, 3, 4):

@@ -132,7 +132,7 @@ def test_v23_3d_plate_pure_sh0_speed_zero_leakage_and_3d_reports(tmp_path: Path)
                 "step_bound": "certified",
                 "CFL": 0.7,
                 "duration": 42.0e-6,
-                "device": "auto",
+                "device": "cpu",
             },
             "output": {"output_dir": str(out_dir), "write_vtk": False, "quick_plot": True},
             "postprocess": {"run_postprocess": False},
@@ -160,6 +160,7 @@ def test_v23_3d_plate_pure_sh0_speed_zero_leakage_and_3d_reports(tmp_path: Path)
             uy,
             options={"component": "z"},
             uz=uz,
+            as_record=True,
         )
         assert report["summary"]["fit_status"] == "accepted"
         c_meas = abs(float(report["summary"]["velocity"]["signed_m_per_s"]))
@@ -335,13 +336,13 @@ def test_v24_3d_anisotropic_cfrp_slowness_vs_christoffel() -> None:
                     "step_bound": "certified",
                     "CFL": 0.7,
                     "duration": 38.0e-6,
-                    "device": "auto",
+                    "device": "cpu",
                 },
                 "postprocess": {"run_postprocess": False},
             }
         )
         model = build_matrix_free_model_3d(cfg)
-        dev = select_device("auto", log_func=None)
+        dev = select_device("cpu", log_func=None)
         res = solve_matrix_free(model, device=dev, quiet=True)
         ux = px * res.histories["sensor_data_vx"] + pz * res.histories["sensor_data_vz"]
 
@@ -410,6 +411,7 @@ def test_v27_3d_spreading_compensation_validation_and_synthetic() -> None:
             options={"component": "z", "spreading_model": sp_model},
             uz=uz,
             source_position=x_src,
+            as_record=True,
         )
         assert rep["summary"]["fit_status"] == "accepted"
         att = rep["summary"]["apparent_attenuation"]
@@ -420,6 +422,7 @@ def test_v27_3d_spreading_compensation_validation_and_synthetic() -> None:
         )
 
 
+@pytest.mark.gpu
 @pytest.mark.slow
 def test_v27_3d_viscoelastic_sh0_cylindrical_spreading_attenuation() -> None:
     """3D point-excited viscoelastic SH0 plate recovers intrinsic Kelvin-Voigt alpha < 2% after r^(1/2)."""
@@ -500,14 +503,14 @@ def test_v27_3d_viscoelastic_sh0_cylindrical_spreading_attenuation() -> None:
                 "step_bound": "certified",
                 "CFL": 0.7,
                 "duration": 62.0e-6,
-                "device": "auto",
+                "device": "cuda",
             },
             "postprocess": {"run_postprocess": False},
         }
     )
 
     model = build_matrix_free_model_3d(cfg)
-    dev = select_device("auto", log_func=None)
+    dev = select_device("cuda", log_func=None)
     res = solve_matrix_free(model, device=dev, quiet=True)
     ux = res.histories["sensor_data_vx"]
     uy = res.histories["sensor_data_vy"]
@@ -520,6 +523,7 @@ def test_v27_3d_viscoelastic_sh0_cylindrical_spreading_attenuation() -> None:
         uy,
         options={"component": "z", "spreading_model": "none"},
         uz=uz,
+        as_record=True,
     )
     rep_comp, _ = measure_packets(
         res.times,
@@ -529,6 +533,7 @@ def test_v27_3d_viscoelastic_sh0_cylindrical_spreading_attenuation() -> None:
         options={"component": "z", "spreading_model": "3d_guided"},
         uz=uz,
         source_position=src_x,
+        as_record=True,
     )
     assert rep_comp["summary"]["fit_status"] == "accepted"
     alpha_uncomp = float(rep_uncomp["summary"]["apparent_attenuation"]["np_per_m"])
@@ -867,15 +872,20 @@ def test_p1_38_p1_39_p2_18_spectra_and_sh_edge_cases() -> None:
     )
     assert float(np.nanmedian(pol_weak["rectilinearity"])) < 0.8
 
-    # [P1-39] Zero-aperture coords rejected; zero signal gives NaN peaks; np.int64 accepted
+    # [P1-39, POST-F002] Zero-aperture (point or 1D line) coords rejected; 2D planar zero signal gives NaN peaks; np.int64 accepted
     s_grid = np.linspace(-4e-4, 4e-4, 11)
     same_coords = np.zeros((4, 3))
     with pytest.raises(ValueError, match="aperture"):
         slowness_spectrum_3d(times, same_coords, ux, s_grid, s_grid)
     line_coords = np.column_stack([np.linspace(0.0, 0.03, 4), np.zeros(4), np.zeros(4)])
+    with pytest.raises(ValueError, match="aperture"):
+        slowness_spectrum_3d(times, line_coords, ux, s_grid, s_grid)
+    planar_coords = np.array(
+        [[0.0, 0.0, 0.0], [0.03, 0.0, 0.0], [0.0, 0.0, 0.03], [0.03, 0.0, 0.03]]
+    )
     zero_res = slowness_spectrum_3d(
         times,
-        line_coords,
+        planar_coords,
         np.zeros_like(ux),
         s_grid,
         s_grid,
@@ -913,3 +923,80 @@ def test_p1_38_p1_39_p2_18_spectra_and_sh_edge_cases() -> None:
             np.zeros_like(ux),
             options={"spreading_model": "3d_body"},
         )
+
+
+def test_characterisation_z_particle_motion_includes_uz_and_rejects_noise_zoom(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """[POST-F001] component='z' particle_motion plots uz plane and never magnifies 1e-24 noise."""
+    from wavesimfem import characterisation_plots
+
+    nt, nx = 512, 7
+    times = np.arange(nt, dtype=np.float64) * 5.0e-8
+    x_src = 0.010
+    xs = x_src + np.linspace(0.015, 0.045, nx)
+    tau = times[:, None] - (xs[None, :] - x_src) / 3120.0 - 4.0e-6
+    uz = 1.0e-9 * np.exp(-0.5 * (tau / 1.5e-6) ** 2) * np.cos(2.0 * math.pi * 400e3 * tau)
+    rng = np.random.default_rng(7)
+    ux_noise = rng.normal(scale=1.0e-24, size=uz.shape)
+    uy_noise = rng.normal(scale=1.0e-24, size=uz.shape)
+    cfg = {
+        "dimension": 3,
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "al",
+                "thickness": 2e-3,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70e9,
+                "nu": 0.33,
+            },
+        },
+    }
+    arch = _synthetic_3d_plate_archive(
+        tmp_path / "sh0_noise.npz",
+        ux=ux_noise,
+        uy=uy_noise,
+        uz=uz,
+        cfg=cfg,
+        source_x=x_src,
+        f_center=400e3,
+    )
+    pm_figs: list = []
+    real_save = characterisation_plots._save
+
+    def _capture(fig, base, formats, dpi):
+        if Path(base).name == "particle_motion":
+            pm_figs.append(fig)
+        return real_save(fig, base, formats, dpi)
+
+    monkeypatch.setattr(characterisation_plots, "_save", _capture)
+    rep = write_characterisation(
+        arch,
+        tmp_path / "out",
+        options={"enabled": True, "component": "z"},
+        formats=("png",),
+    )
+    assert pm_figs
+    ax0 = pm_figs[0].axes[0]
+    assert "$u_z$" in ax0.get_ylabel()
+    assert ax0.get_ylim()[1] > 500.0  # ~1080 pm driven by 1 nm uz, never 1e-12 pm noise zoom
+    assert "$u_z$" in rep["figure_notes"]["particle_motion"]
+
+
+def test_slowness_spectrum_3d_1d_array_does_not_fabricate_transverse_slowness() -> None:
+    """[POST-F002] slowness_spectrum_3d rejects 1D arrays along x or z instead of fabricating peaks."""
+    nt = 128
+    dt = 1.0e-7
+    times = np.arange(nt, dtype=np.float64) * dt
+    s_grid = np.linspace(-4.0e-4, 4.0e-4, 21)
+    xs = np.linspace(0.0, 0.030, 8)
+    tau = times[:, None] - xs[None, :] / 4000.0 - 4.0e-6
+    sig = np.exp(-0.5 * (tau / 1.5e-6) ** 2) * np.cos(2.0 * math.pi * 400e3 * tau)
+
+    coords_x_only = np.column_stack([xs, np.zeros(8), np.zeros(8)])
+    coords_z_only = np.column_stack([np.zeros(8), np.zeros(8), xs])
+    for coords in (coords_x_only, coords_z_only):
+        with pytest.raises(ValueError, match="aperture"):
+            slowness_spectrum_3d(times, coords, sig, s_grid, s_grid)

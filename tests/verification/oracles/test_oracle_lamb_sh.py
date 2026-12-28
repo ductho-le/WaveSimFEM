@@ -103,7 +103,7 @@ def test_oracle_lamb_a0_plate_convergence_order() -> None:
     thickness = 1.0e-3
     f0 = 150.0e3
     k_ref = independent_lamb_a0_wavenumber(f0, thickness, rho=_RHO, E=_E, nu=_NU)
-    dev = select_device("auto", log_func=None)
+    dev = CPU_DEVICE
 
     hs: list[float] = []
     errs: list[float] = []
@@ -170,7 +170,7 @@ def test_oracle_sh0_3d_plate_convergence_order() -> None:
     f0 = 400.0e3
     k_ref = 2.0 * math.pi * f0 / _C_T
     assert k_ref == pytest.approx(float(sh_wavenumber(f0, thickness, _C_T, mode=0)), rel=1e-13)
-    dev = select_device("auto", log_func=None)
+    dev = CPU_DEVICE
 
     hs: list[float] = []
     errs: list[float] = []

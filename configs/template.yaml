@@ -6,7 +6,7 @@
 # Application: reference A0/S0 dispersion in a free 1 mm aluminium plate.
 # Usage: wavesim -c configs/template.yaml [--dry-run | --device cuda]
 # Conventions: SI units (m, s, Hz, Pa, kg/m^3); null selects documented defaults;
-# unknown keys are rejected immediately. See docs/config_reference.md.
+# unknown keys are rejected immediately. See configs/README.md.
 
 solver:
   type: explicit                  # Explicit lumped-mass or implicit Newmark/Generalized-alpha.

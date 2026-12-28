@@ -191,14 +191,7 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
     if isinstance(c_T, (bool, np.bool_)) or not np.isfinite(float(c_T)) or float(c_T) <= 0.0:
         raise ValueError(f"c_T must be finite and positive, got {c_T!r}")
     c_t_val = float(c_T)
-    if nu is not None:
-        if isinstance(nu, (bool, np.bool_)) or not np.isfinite(float(nu)):
-            raise ValueError(f"nu must be finite and in (-1, 0.5), got {nu!r}")
-        nu_val = float(nu)
-        if not -1.0 < nu_val < 0.5:
-            raise ValueError(f"nu must satisfy -1 < nu < 0.5, got {nu!r}")
-        eta = (1.0 - 2.0 * nu_val) / (2.0 * (1.0 - nu_val))
-    elif c_L is not None:
+    if c_L is not None:
         if isinstance(c_L, (bool, np.bool_)) or not np.isfinite(float(c_L)) or float(c_L) <= 0.0:
             raise ValueError(f"c_L must be finite and positive, got {c_L!r}")
         c_l_val = float(c_L)
@@ -207,6 +200,14 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
                 f"Isotropic Rayleigh speed requires c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5), "
                 f"got c_L={c_L!r}, c_T={c_T!r}"
             )
+    if nu is not None:
+        if isinstance(nu, (bool, np.bool_)) or not np.isfinite(float(nu)):
+            raise ValueError(f"nu must be finite and in (-1, 0.5), got {nu!r}")
+        nu_val = float(nu)
+        if not -1.0 < nu_val < 0.5:
+            raise ValueError(f"nu must satisfy -1 < nu < 0.5, got {nu!r}")
+        eta = (1.0 - 2.0 * nu_val) / (2.0 * (1.0 - nu_val))
+    elif c_L is not None:
         eta = (c_t_val / c_l_val) ** 2
     else:
         return 0.92 * c_t_val
@@ -460,8 +461,15 @@ def _normalize_region(
             c_physical_min=c_T,
         )
         if dim_int == 3:
+            c_iso = isotropic_voigt_3d(E, nu)
+            try:
+                validate_tensor_3d(c_iso, f"Region '{name}' C", positive=True)
+            except ValueError as exc:
+                raise ConfigError(
+                    f"Region '{name}': isotropic stiffness tensor is ill-conditioned for nu={nu!r} ({exc})"
+                ) from exc
             entry.update(
-                C_mat=isotropic_voigt_3d(E, nu),
+                C_mat=c_iso,
                 z_mirror_symmetric=True,
                 x_mirror_symmetric=True,
             )
@@ -543,6 +551,10 @@ def _normalize_region(
         # Bounds from the orthonormal (Kelvin) strain representation.
         scale = np.diag([1.0, 1.0, np.sqrt(2.0)])
         eig = np.linalg.eigvalsh(scale @ C_mat @ scale)
+        if eig[-1] <= 0.0 or eig[0] <= 1e-12 * eig[-1]:
+            raise ValueError(
+                f"Region '{name}' C must be positive definite (min_eig={eig[0]:.3e}, max_eig={eig[-1]:.3e})"
+            )
         c_T = float(np.sqrt(eig[0] / (2 * rho)))
         entry.update(
             C=C,

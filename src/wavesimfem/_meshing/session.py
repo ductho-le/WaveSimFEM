@@ -87,9 +87,17 @@ class UnstructuredMesh:
         return int(self.cells.shape[0])
 
     def physical_tag(self, name: str, *, dim: int | None = None) -> int:
-        """Resolve a Physical Group name (or integer string) to its integer tag."""
+        """Resolve a Physical Group name (or existing numeric tag string) to its integer tag."""
         if dim is not None and (dim, name) in self.physical_groups_by_dim:
             return int(self.physical_groups_by_dim[(dim, name)])
+        if dim is not None and self.physical_groups_by_dim:
+            other_dims = sorted(
+                d for (d, n) in self.physical_groups_by_dim if n == name and d != dim
+            )
+            if other_dims:
+                raise MeshError(
+                    f"Physical Group '{name}' has dimension {other_dims[0]}, expected dimension {dim}"
+                )
         if name in self.physical_groups:
             gdim, gtag = self.physical_groups[name]
             if dim is not None and gdim != dim:
@@ -97,18 +105,44 @@ class UnstructuredMesh:
                     f"Physical Group '{name}' has dimension {gdim}, expected dimension {dim}"
                 )
             return int(gtag)
-        # Allow numeric string fallback
+        # Allow numeric string fallback only when the tag actually exists in the requested dim
+        avail = sorted(
+            {n for (d, n) in self.physical_groups_by_dim if dim is None or d == dim}
+            | {k for k, (d, _) in self.physical_groups.items() if dim is None or d == dim}
+        )
         try:
             tag_int = int(name)
         except ValueError:
-            avail = sorted(
-                {n for (d, n) in self.physical_groups_by_dim if dim is None or d == dim}
-                | {k for k, (d, _) in self.physical_groups.items() if dim is None or d == dim}
-            )
             raise MeshError(
                 f"Unknown Physical Group '{name}' (dim={dim}). Available groups: {avail}"
             ) from None
-        return tag_int
+        tags_by_dim: dict[int, set[int]] = {}
+        for (d, _), t in self.physical_groups_by_dim.items():
+            tags_by_dim.setdefault(int(d), set()).add(int(t))
+        for d, t in self.physical_groups.values():
+            tags_by_dim.setdefault(int(d), set()).add(int(t))
+        if len(self.cell_tags):
+            tags_by_dim.setdefault(int(self.dim), set()).update(
+                int(t) for t in np.unique(self.cell_tags)
+            )
+        if len(self.facet_tags):
+            tags_by_dim.setdefault(int(self.dim) - 1, set()).update(
+                int(t) for t in np.unique(self.facet_tags)
+            )
+        if dim is None:
+            if any(tag_int in tset for tset in tags_by_dim.values()):
+                return tag_int
+            raise MeshError(
+                f"Unknown Physical Group '{name}' (dim={dim}). Available groups: {avail}"
+            )
+        if tag_int in tags_by_dim.get(int(dim), ()):
+            return tag_int
+        wrong_dims = sorted(d for d, tset in tags_by_dim.items() if tag_int in tset and d != dim)
+        if wrong_dims:
+            raise MeshError(
+                f"Physical Group tag '{name}' has dimension {wrong_dims[0]}, expected dimension {dim}"
+            )
+        raise MeshError(f"Unknown Physical Group '{name}' (dim={dim}). Available groups: {avail}")
 
     def facet_indices(self, name: str) -> np.ndarray:
         """Return 0-based indices into ``self.facets`` for (dim-1)D Physical Group ``name``."""

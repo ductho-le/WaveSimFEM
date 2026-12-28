@@ -197,6 +197,8 @@ class StructuredParityCase:
     quadrature: str = "auto"  # auto | exact | gll
     precision: str = "double"  # double | single
     integrator: str = "rk4"  # rk4 | rkl2_split | central_diff
+    step_bound: str = "gershgorin"  # gershgorin | certified
+    subcycling: str | int = "off"  # off | auto | int >= 2
     source_type: str = "tone_burst"  # tone_burst | ricker
     source_orientation: str = "global"  # global | normal | inward_normal
     source_region: str | None = None
@@ -855,7 +857,9 @@ def build_structured_config(
     if solver_type == "explicit":
         solver_cfg["CFL"] = 0.45
         solver_cfg["integrator"] = case.integrator
-        solver_cfg["step_bound"] = "gershgorin"
+        solver_cfg["step_bound"] = case.step_bound
+        if case.subcycling != "off":
+            solver_cfg["subcycling"] = case.subcycling
         if dt is not None:
             solver_cfg["dt"] = float(dt)
     else:
@@ -1204,6 +1208,8 @@ def _build_structured_2d_cases() -> list[StructuredParityCase]:
             case.quadrature,
             case.precision,
             case.integrator,
+            case.step_bound,
+            case.subcycling,
             case.source_type,
             case.source_region,
             case.sensor_region,
@@ -1670,12 +1676,19 @@ def _build_structured_2d_cases() -> list[StructuredParityCase]:
                 quadrature=quad,
                 precision=prec,
                 integrator=integ,
+                step_bound=("certified" if integ == "central_diff" else "gershgorin"),
                 source_type=("ricker" if idx in (1, 8, 17) else "tone_burst"),
                 check_implicit=(
                     quad == "gll" and deg <= 2 and prec == "double" and integ == "rk4" and idx < 5
                 ),
                 is_ci=(idx in (7, 13)),
-                tags=("extra", "2d", prec, integ),
+                tags=(
+                    "extra",
+                    "2d",
+                    prec,
+                    integ,
+                    *(() if integ != "central_diff" else ("certified",)),
+                ),
             )
         )
     return cases
@@ -1712,6 +1725,8 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
             case.degree,
             case.precision,
             case.integrator,
+            case.step_bound,
+            case.subcycling,
             case.source_type,
             case.source_orientation,
             case.source_region,
@@ -1734,6 +1749,7 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
             and c["bc_set"] != "radiation"  # no sponge in flat uhex comparison
             and deg <= 4
         )
+        use_cert = deg >= 3 and not flat_ok and (idx % 3 == 0)
         _add(
             StructuredParityCase(
                 case_id=f"3d_pw_{idx:03d}_{c['layering']}_{c['source_kind']}_{c['face']}_{c['spatial_profile']}_{c['observable']}_{c['bc_set']}_q{deg}",
@@ -1746,11 +1762,12 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
                 bc_set=c["bc_set"],
                 degree=deg,
                 quadrature="gll",
+                step_bound="certified" if use_cert else "gershgorin",
                 anisotropic=(idx % 4 == 0 and c["layering"] != "fluid"),
                 check_implicit=(deg <= 2 and idx % 5 == 0),
                 check_uhex_flat=(flat_ok and idx % 2 == 0),
                 is_slow=(deg >= 4),
-                tags=("pairwise", "3d"),
+                tags=("pairwise", "3d", *(() if not use_cert else ("certified",))),
             )
         )
 
@@ -2251,6 +2268,7 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
     for idx, (lay, sk, face, prof, obs, bc, deg, prec, integ, uhex_flat, ci_flag) in enumerate(
         extra_3d
     ):
+        use_cert_ex = (integ == "central_diff") or (deg >= 3 and not uhex_flat)
         _add(
             StructuredParityCase(
                 case_id=f"3d_ex_{idx:02d}_{lay}_{sk}_{face}_{obs}_q{deg}_{prec}_{integ}",
@@ -2265,6 +2283,7 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
                 quadrature="gll",
                 precision=prec,
                 integrator=integ,
+                step_bound="certified" if use_cert_ex else "gershgorin",
                 source_type=("ricker" if idx in (2, 8, 19) else "tone_burst"),
                 multi_layer_sensors=lay.startswith("multi"),
                 anisotropic=(lay != "fluid" and idx % 2 == 0),
@@ -2272,7 +2291,7 @@ def _build_structured_3d_cases() -> list[StructuredParityCase]:
                 check_uhex_flat=uhex_flat,
                 is_ci=ci_flag,
                 is_slow=(deg >= 4),
-                tags=("extra", "3d", prec, integ),
+                tags=("extra", "3d", prec, integ, *(() if not use_cert_ex else ("certified",))),
             )
         )
 

@@ -98,7 +98,7 @@ rm -rf "$SMOKE_DIR"
 
 ### Continuous Integration
 
-Every push to `main`, pull request, and release tag runs the fast workflow in [`tests.yml`](workflows/tests.yml). The lint job checks Ruff formatting, lint rules, tool version pins, and Mypy on Linux. Core test jobs then run the curated `-m ci` suite across Linux, Windows, and macOS on Python 3.11 and 3.13, with Gmsh installed on Linux and minimal core installs on Windows and macOS. Separate jobs run a two-rank OpenMPI smoke test on Linux, verify `--dry-run` on all bundled examples, build and check the wheel and source archive with `twine check --strict`, and execute `tools/smoke_installed.py` outside the repository checkout. A manual `full-cpu` job is also available through workflow dispatch to run the full non-GPU test suite across all three operating systems.
+Every push to `main`, pull request, and release tag runs the fast workflow in [`tests.yml`](workflows/tests.yml). The lint job checks Ruff formatting, lint rules, tool version pins, and Mypy on Linux. Core test jobs then run the curated `-m ci` suite across Linux, Windows, and macOS on Python 3.11 and 3.13, with Gmsh installed on Linux and minimal core installs on Windows and macOS. Separate jobs run a two-rank OpenMPI smoke test on Linux, verify `--dry-run` on all bundled examples, build and check the wheel and source archive with `twine check --strict`, and execute `tools/smoke_installed.py` outside the repository checkout (testing both wheel and source distributions on Linux for every push/PR, and across Linux, Windows, and macOS during release `workflow_call`). A manual `full-cpu` job is also available through workflow dispatch to run the full non-GPU test suite across all three operating systems.
 
 ## Pull Request Process
 
@@ -112,10 +112,10 @@ Any new example configuration added under [`configs/`](../configs/) should follo
 
 Releases are automated by [`.github/workflows/release.yml`](workflows/release.yml). Pushing a semantic version tag `vX.Y.Z` validates release metadata and tool pins, then runs the full CI workflow across Linux, Windows, and macOS on Python 3.11 and 3.13 with isolated wheel and source-archive smoke checks. Once all checks pass, the workflow publishes to PyPI through OIDC Trusted Publishing and creates a GitHub Release from `CHANGELOG.md` with an attached CycloneDX software bill of materials.
 
-Before pushing a release tag, move finished entries from `## [Unreleased]` into a dated `## [X.Y.Z]` section in [`CHANGELOG.md`](../CHANGELOG.md). Update the version string in [`pyproject.toml`](../pyproject.toml) and [`CITATION.cff`](../CITATION.cff) along with `date-released`. Validate the release metadata locally with `tools/check_release.py --tag vX.Y.Z --check-pins`, then commit, tag, and push so GitHub Actions executes the full release pipeline.
+Before pushing a release tag, move finished entries from `## [Unreleased]` into a dated `## [X.Y.Z]` section in [`CHANGELOG.md`](../CHANGELOG.md). Update the version string in [`pyproject.toml`](../pyproject.toml) and [`CITATION.cff`](../CITATION.cff) along with `date-released`. Validate the release metadata, synchronized pins, and offline Gate G15 reports locally with `tools/check_release.py --tag vX.Y.Z --check-pins --require-reports`, then commit, tag, and push so GitHub Actions executes the full release pipeline.
 
 ```bash
-python tools/check_release.py --tag vX.Y.Z --notes-file /tmp/wavesimfem-notes.md
+python tools/check_release.py --tag vX.Y.Z --check-pins --require-reports --notes-file /tmp/wavesimfem-notes.md
 
 git add CHANGELOG.md pyproject.toml CITATION.cff
 git commit -m "Release vX.Y.Z"

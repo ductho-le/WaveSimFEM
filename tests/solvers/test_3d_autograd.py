@@ -573,7 +573,8 @@ def test_v16_3d_autograd_validation_guards() -> None:
 # ---------------------------------------------------------------------------
 # Gate V1.6: Toy 3D L-BFGS Inverse Recovery (< 1% Modulus & Density Error)
 # ---------------------------------------------------------------------------
-def test_v16_3d_lbfgs_recovers_stiffness_and_density() -> None:
+@pytest.mark.parametrize("device_str", _DEVICE_PARAMS)
+def test_v16_3d_lbfgs_recovers_stiffness_and_density(device_str: str) -> None:
     """Toy 3D FWI with L-BFGS recovers perturbed stiffness_scale and density_scale < 1%."""
     cfg = _coupled_3d_cfg(
         degree=1,
@@ -586,8 +587,9 @@ def test_v16_3d_lbfgs_recovers_stiffness_and_density() -> None:
         nz=4,
     )
     model = build_problem(cfg)
-    dev = select_device("cuda:0", log_func=None) if HAS_CUDA else CPU_DEVICE
-    t_dev = torch.device("cuda:0" if HAS_CUDA else "cpu")
+    is_gpu = device_str.startswith("cuda")
+    dev = select_device(device_str, log_func=None) if is_gpu else CPU_DEVICE
+    t_dev = torch.device(device_str if is_gpu else "cpu")
     solver = DifferentiableWaveSolver(
         model,
         device=dev,

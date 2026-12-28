@@ -1000,8 +1000,10 @@ def parse_irregular_spec(
         )
 
     cad_units = str(cfg.get("cad_units", "M")).strip().upper()
-    if cad_units not in ("M", "MM", "CM", ""):
-        raise ValueError(f"mesh.cad_units must be 'M', 'MM', 'CM', or '', got {cad_units!r}")
+    if cad_units not in ("M", "MM", "CM", "UM", "IN"):
+        raise ValueError(
+            f"mesh.cad_units must be one of ('M', 'MM', 'CM', 'UM', 'IN'), got {cad_units!r}"
+        )
     raw_unit_scale = cfg.get("unit_scale", 1.0)
     unit_scale = _as_finite_float(
         1.0 if raw_unit_scale is None else raw_unit_scale, "mesh.unit_scale", positive=True

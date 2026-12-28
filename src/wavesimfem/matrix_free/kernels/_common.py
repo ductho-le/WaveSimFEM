@@ -534,7 +534,7 @@ SOLID_TWO_PASS_BODY = r"""
 #if HAS_S_GX
                     if (h_gx) {
                         cell_solid_xsp_add(
-                            sh_f1, sh_f2, ly0, lx0, sx_m, sx_k, sx_g, ex * P1 * P1,
+                            sh_f1, sh_f2, ly0, lx0, sx_m, sx_k, sx_g, (size_t)ex * (size_t)(P1 * P1),
                             hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
                             cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
                             cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
@@ -545,7 +545,7 @@ SOLID_TWO_PASS_BODY = r"""
 #if HAS_S_GY
                     if (h_gy) {
                         cell_solid_ysp_add(
-                            sh_f1, sh_f2, ly0, lx0, sy_m, sy_k, sy_g, ey * P1 * P1,
+                            sh_f1, sh_f2, ly0, lx0, sy_m, sy_k, sy_g, (size_t)ey * (size_t)(P1 * P1),
                             hx, hy, alpha_sp * cell_rho[ey] * hx * hy, beta_sp,
                             cell_D[doff + 0], cell_D[doff + 1], cell_D[doff + 2],
                             cell_D[doff + 3], cell_D[doff + 4], cell_D[doff + 5],
@@ -720,13 +720,13 @@ FLUID_TWO_PASS_BODY = r"""
                     }
                     if (h_gx) {
                         cell_fluid_xsp_add(
-                            sh_f, ly0, lx0, sx_m, sx_k, ex * P1 * P1,
+                            sh_f, ly0, lx0, sx_m, sx_k, (size_t)ex * (size_t)(P1 * P1),
                             alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
                         );
                     }
                     if (h_gy) {
                         cell_fluid_ysp_add(
-                            sh_f, ly0, lx0, sy_m, sy_k, ey * P1 * P1,
+                            sh_f, ly0, lx0, sy_m, sy_k, (size_t)ey * (size_t)(P1 * P1),
                             alpha_mass, beta_hy_hx_ir, beta_hx_hy_ir, loc_r
                         );
                     }

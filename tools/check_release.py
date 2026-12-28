@@ -107,6 +107,7 @@ def _validate_report_file(
     label: str,
     expected_src_tree: str,
     expected_tests_tree: str,
+    expected_commit: str | None = None,
     is_hpc: bool = False,
 ) -> None:
     try:
@@ -119,10 +120,59 @@ def _validate_report_file(
         raise ValueError(f"{label} report {path} has passed={data.get('passed')!r} (expected True)")
     if not is_hpc and data.get("quick_selftest") is True:
         raise ValueError(f"{label} report {path} was produced with --quick-selftest")
+    if expected_commit is not None:
+        rep_commit = data.get("git_commit")
+        if not isinstance(rep_commit, str) or rep_commit.strip() != expected_commit:
+            raise ValueError(
+                f"{label} report {path} git commit mismatch: "
+                f"report={rep_commit!r} != HEAD={expected_commit!r}"
+            )
     if is_hpc:
         cfg = data.get("config")
-        if isinstance(cfg, dict) and cfg.get("local_test") is True:
-            raise ValueError(f"{label} report {path} was produced with --local-test, not real HPC")
+        if not isinstance(cfg, dict):
+            raise ValueError(f"{label} report {path} missing required 'config' metadata object")
+        if cfg.get("local_test") is not False:
+            raise ValueError(
+                f"{label} report {path} was produced with --local-test or missing local_test=False, not real HPC"
+            )
+        checks = data.get("checks")
+        if not isinstance(checks, dict) or not checks:
+            raise ValueError(f"{label} report {path} missing required 'checks' results")
+        for req_check in ("parity", "clean_abort"):
+            chk = checks.get(req_check)
+            if not isinstance(chk, dict) or chk.get("passed") is not True:
+                raise ValueError(
+                    f"{label} report {path} missing or failing required HPC check {req_check!r}"
+                )
+    else:
+        pytest_stage = data.get("pytest")
+        if not isinstance(pytest_stage, dict) or pytest_stage.get("passed") is not True:
+            raise ValueError(f"{label} report {path} missing or failing 'pytest' stage")
+        if int(pytest_stage.get("tests", 0)) <= 0:
+            raise ValueError(
+                f"{label} report {path} recorded pytest.tests={pytest_stage.get('tests')!r} (expected > 0)"
+            )
+        if int(pytest_stage.get("failed", 0)) > 0 or int(pytest_stage.get("errors", 0)) > 0:
+            raise ValueError(f"{label} report {path} recorded pytest failures/errors")
+        for stage_name in ("coverage", "benchmarks", "docs"):
+            stage = data.get(stage_name)
+            if not isinstance(stage, dict):
+                raise ValueError(f"{label} report {path} missing required stage {stage_name!r}")
+            if stage.get("skipped") is True:
+                raise ValueError(
+                    f"{label} report {path} skipped required stage {stage_name!r} (not release-grade)"
+                )
+            if stage.get("passed") is not True:
+                raise ValueError(f"{label} report {path} failed required stage {stage_name!r}")
+        cov_stage = data["coverage"]
+        if (
+            cov_stage.get("gate_met") is False
+            or int(cov_stage.get("num_statements", 0)) <= 0
+            or int(cov_stage.get("num_branches", 0)) <= 0
+        ):
+            raise ValueError(
+                f"{label} report {path} coverage stage did not meet non-empty Gate G6 requirements"
+            )
     src_hash, tests_hash = _extract_report_tree_hashes(data)
     if src_hash != expected_src_tree:
         raise ValueError(
@@ -136,16 +186,32 @@ def _validate_report_file(
         )
 
 
+def _report_sort_key(path: Path) -> tuple[str, int, str]:
+    ts = ""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            ts = str(raw.get("timestamp_utc") or raw.get("created_utc") or "")
+    except (OSError, json.JSONDecodeError):
+        ts = ""
+    try:
+        mtime = path.stat().st_mtime_ns
+    except OSError:
+        mtime = 0
+    return (ts, mtime, path.name)
+
+
 def check_release_reports(
     root: Path | str,
     reports_dir: Path | str = "reports",
     *,
     expected_src_tree: str | None = None,
     expected_tests_tree: str | None = None,
+    expected_commit: str | None = None,
 ) -> dict[str, Path]:
     """Verify Gate G15 offline release evidence reports against ``HEAD:src`` & ``HEAD:tests``.
 
-    Requires all four passing reports:
+    Requires all four passing, complete, non-skipped latest reports:
     - ``<reports_dir>/full_suite/windows-*.json``
     - ``<reports_dir>/full_suite/linux-*.json``
     - ``<reports_dir>/full_suite/macos-*.json`` (or ``darwin-*.json``)
@@ -157,6 +223,9 @@ def check_release_reports(
         rep_p = root_p / rep_p
     exp_src = expected_src_tree or _git_tree_hash(root_p, "HEAD:src")
     exp_tests = expected_tests_tree or _git_tree_hash(root_p, "HEAD:tests")
+    exp_commit = expected_commit
+    if exp_commit is None and expected_src_tree is None and expected_tests_tree is None:
+        exp_commit = _git_tree_hash(root_p, "HEAD")
 
     full_dir = rep_p / "full_suite"
     hpc_path = rep_p / "hpc" / "hpc_report.json"
@@ -177,25 +246,18 @@ def check_release_reports(
                 f"Missing Gate G15 {label} full-suite report under {full_dir} "
                 f"(expected {' or '.join(patterns)})"
             )
-        last_err: ValueError | None = None
-        matched: Path | None = None
-        for cand in candidates:
-            try:
-                _validate_report_file(
-                    cand,
-                    label=f"{label} full_suite",
-                    expected_src_tree=exp_src,
-                    expected_tests_tree=exp_tests,
-                    is_hpc=False,
-                )
-                matched = cand
-                break
-            except ValueError as err:
-                last_err = err
-        if matched is None:
-            assert last_err is not None
-            raise last_err
-        verified[label] = matched
+        # Validate the newest report first so an older passing file cannot shadow a newer failure.
+        ordered = sorted(candidates, key=_report_sort_key, reverse=True)
+        latest = ordered[0]
+        _validate_report_file(
+            latest,
+            label=f"{label} full_suite",
+            expected_src_tree=exp_src,
+            expected_tests_tree=exp_tests,
+            expected_commit=exp_commit,
+            is_hpc=False,
+        )
+        verified[label] = latest
 
     if not hpc_path.is_file():
         raise ValueError(f"Missing Gate G15 HPC validation report: {hpc_path}")
@@ -204,6 +266,7 @@ def check_release_reports(
         label="hpc",
         expected_src_tree=exp_src,
         expected_tests_tree=exp_tests,
+        expected_commit=exp_commit,
         is_hpc=True,
     )
     verified["hpc"] = hpc_path
@@ -313,21 +376,43 @@ def check_release(
         changelog = changelog_path.read_text(encoding="utf-8")
     except OSError as exc:
         raise ValueError(f"Unable to read {changelog_path}: {exc}") from exc
-    match = re.search(
-        rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)",
-        changelog,
+
+    target_ver = Version(version)
+    section_rx = re.compile(
+        r"^## \[([^\]]+)\]([^\n]*)\n(.*?)(?=^## \[|^\[[^\]]+\]:|\Z)",
         re.MULTILINE | re.DOTALL,
     )
-    if match is None or not match.group(1).strip():
+    matched_body: str | None = None
+    for sec in section_rx.finditer(changelog):
+        sec_label = sec.group(1).strip()
+        sec_suffix = sec.group(2).strip()
+        sec_body = sec.group(3).strip()
+        if sec_label == version:
+            if "unreleased" in sec_suffix.lower():
+                raise ValueError(f"Version {version} is still marked unreleased in CHANGELOG.md")
+            matched_body = sec_body
+            break
+        if sec_label.lower() == "unreleased":
+            continue
+        try:
+            other_ver = Version(sec_label)
+        except InvalidVersion:
+            continue
+        if other_ver > target_ver and sec_body:
+            raise ValueError(
+                f"CHANGELOG.md contains newer version section [{sec_label}] above [{version}]; "
+                f"bump pyproject.toml/tag or clean CHANGELOG.md before releasing {tag}"
+            )
+    if not matched_body:
         raise ValueError(f"Version {version} has no release notes in CHANGELOG.md")
     if require_reports:
         check_release_reports(root_p, reports_dir)
-    return match.group(1).strip() + "\n"
+    return matched_body + "\n"
 
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.6.0)")
+    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.5.5)")
     parser.add_argument(
         "--check-pins",
         action="store_true",

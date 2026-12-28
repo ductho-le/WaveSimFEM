@@ -39,6 +39,8 @@ def resolution_variants(cfg, refinement_factor, step_factor):
         nx=math.ceil(cfg["nx"] * refinement_factor),
         ny_per_region=[math.ceil(n * refinement_factor) for n in cfg["ny_per_region"]],
     )
+    if int(cfg.get("dimension", 2)) == 3 and cfg.get("nz") is not None:
+        refined["nz"] = math.ceil(cfg["nz"] * refinement_factor)
     refined[control] = tighter
     temporal = dict(cfg)
     temporal[control] = tighter
@@ -55,8 +57,48 @@ def _extract_history(data) -> np.ndarray:
     if observable == "pressure":
         return np.asarray(data["sensor_data_pressure"], dtype=float)[..., None]
     if observable in ("velocity", "particle_velocity"):
-        return np.stack([data["sensor_data_vx"], data["sensor_data_vy"]], axis=-1)
-    return np.stack([data["sensor_data_x"], data["sensor_data_y"]], axis=-1)
+        comps = [data["sensor_data_vx"], data["sensor_data_vy"]]
+        if "sensor_data_vz" in data:
+            comps.append(data["sensor_data_vz"])
+        return np.stack(comps, axis=-1)
+    comps = [data["sensor_data_x"], data["sensor_data_y"]]
+    if "sensor_data_z" in data:
+        comps.append(data["sensor_data_z"])
+    return np.stack(comps, axis=-1)
+
+
+def interpolate_reference(
+    times: np.ndarray, ref_times: np.ndarray, ref_values: np.ndarray
+) -> np.ndarray:
+    """Interpolate reference histories onto ``times`` after verifying full time-span overlap."""
+    t_cand = np.asarray(times, dtype=float)
+    t_ref = np.asarray(ref_times, dtype=float)
+    if (
+        t_cand.ndim != 1
+        or t_ref.ndim != 1
+        or t_cand.size == 0
+        or t_ref.size < 2
+        or not np.isfinite(t_cand).all()
+        or not np.isfinite(t_ref).all()
+    ):
+        raise ValueError("Time grids for resolution comparison must be finite non-empty 1D arrays")
+    if np.any(np.diff(t_ref) <= 0.0) or (t_cand.size > 1 and np.any(np.diff(t_cand) <= 0.0)):
+        raise ValueError("Time grids for resolution comparison must be strictly increasing")
+    span = max(abs(float(t_ref[-1] - t_ref[0])), 1.0)
+    tol = 1e-12 * span
+    if float(t_cand[0]) < float(t_ref[0]) - tol or float(t_cand[-1]) > float(t_ref[-1]) + tol:
+        raise ValueError(
+            "Candidate time grid extends outside reference time span: "
+            f"[{float(t_cand[0]):g}, {float(t_cand[-1]):g}] not within "
+            f"[{float(t_ref[0]):g}, {float(t_ref[-1]):g}]"
+        )
+    interpolated = np.empty((t_cand.size, ref_values.shape[1], ref_values.shape[2]), dtype=float)
+    for sensor in range(ref_values.shape[1]):
+        for component in range(ref_values.shape[2]):
+            interpolated[:, sensor, component] = np.interp(
+                t_cand, t_ref, ref_values[:, sensor, component]
+            )
+    return interpolated
 
 
 def check_resumed_configuration(saved, requested):
@@ -171,6 +213,8 @@ def main():
             ndofs=runtime["ndofs"],
             dt=dt,
         )
+        if int(current.get("dimension", 2)) == 3 and current.get("nz") is not None:
+            report["nz"] = current["nz"]
         reports.append(report)
         print(json.dumps(report), flush=True)
     # Interpolate each reference onto the candidate's sample grid. Sampling is
@@ -178,12 +222,7 @@ def main():
     for index, reference in ((1, 0), (2, 1), (2, 0)):
         times, values = histories[index]
         ref_times, ref_values = histories[reference]
-        interpolated = np.empty_like(values)
-        for sensor in range(values.shape[1]):
-            for component in range(values.shape[2]):
-                interpolated[:, sensor, component] = np.interp(
-                    times, ref_times, ref_values[:, sensor, component]
-                )
+        interpolated = interpolate_reference(times, ref_times, ref_values)
         reports[index][f"versus_{reference}"] = relative_metrics(values, interpolated)
     report = dict(
         config=args.config,

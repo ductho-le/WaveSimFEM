@@ -778,6 +778,7 @@ def test_crack_notch_msh_cad_brep_and_cli_inspect(tmp_path):
     assert cfg_faran["step_bound"] == "certified"
 
 
+@pytest.mark.gpu
 def test_irregular_cuda_gpu_parity_and_lanczos(tmp_path):
     """Verify curved fluid-solid & cracked-solid unstructured solves and Lanczos bounds on CUDA GPU."""
     try:

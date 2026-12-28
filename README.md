@@ -470,6 +470,12 @@ Use the table below to diagnose the most frequent setup, meshing, and plotting i
 | LaTeX or font rendering errors | Pass `--no-usetex` or set `output.usetex: false` so Matplotlib uses its built-in fonts without external TeX binaries. |
 | Unexpected reflections or inaccurate arrivals | Check source placement and orientation, boundary conditions, sponge dimensions, and mesh and time-step convergence. |
 
+## Resource limits, crash recovery, and rollback
+
+Run `wavesim -c <config>.yaml --dry-run` before launching large 2D or 3D jobs to inspect estimated degrees of freedom, explicit stability step limits, host RAM, and GPU VRAM. When long runs with dense receiver arrays approach host RAM limits, set `output.history_storage: disk` to spill receiver histories to temporary memory-mapped storage and use `solver.precision: single` (or `output.vtk_mode: slices` / higher `output.target_snapshots` intervals) to lower VRAM and disk usage.
+
+All archive and metadata writes use atomic temporary files (`os.replace`), so a mid-run crash, out-of-disk error, or `NonFiniteStateError` preserves any previously completed `sensor_data.npz` in the target directory without leaving partial archives. If postprocessing fails or you want updated figures after a completed solve, re-run `wavesim --postprocess <output_dir>/sensor_data.npz` without repeating the finite element solve. To roll back to an earlier release in an existing environment, install the prior pinned version explicitly (for example, `pip install --force-reinstall "wavesimfem==1.5.0"`), as `v1.4.0` and `v1.5.0` configuration and archive schemas remain forward-compatible.
+
 ## Documentation and support
 
 Additional user guides live directly in the repository. Read the [configuration guide](configs/README.md) and the [annotated YAML template](configs/template.yaml) for detailed material, boundary, and solver options, or step through the [interactive quickstart notebook](notebooks/quickstart.ipynb) in JupyterLab. Users running distributed 3D models on Slurm clusters can start from the batch scripts in [tools/hpc/README.md](tools/hpc/README.md). Release history is documented in the [Changelog](CHANGELOG.md), contributor instructions live in the [contributing guide](.github/CONTRIBUTING.md), security reports follow the [security policy](.github/SECURITY.md), and questions or bug reports are welcome in [GitHub Discussions](https://github.com/ductho-le/WaveSimFEM/discussions) and the [issue tracker](https://github.com/ductho-le/WaveSimFEM/issues).
@@ -482,7 +488,7 @@ If WaveSimFEM helps your research, please cite the software record below and rep
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A {GPU}-accelerated finite element framework for coupled acoustic--elastic wave propagation and scattering},
-  version   = {1.5.0},
+  version   = {1.5.5},
   year      = {2026},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},

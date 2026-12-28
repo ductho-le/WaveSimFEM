@@ -408,6 +408,11 @@ def integrate_coupled_rkl2_split(
             if dim == 3:
                 kw["u3"] = u3_h
                 kw["v3"] = v3_h
+            for arr in kw.values():
+                if arr is not None and not np.isfinite(arr).all():
+                    raise NonFiniteStateError(
+                        f"Non-finite CSR RKL2-split state before VTK snapshot at step {step_idx}/{n_steps}"
+                    )
             vtk_writer.write_step(step_idx, step_idx * dt, **kw)
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
@@ -455,6 +460,7 @@ def integrate_coupled_rkl2_split(
             d_row = xp.zeros(1, dtype=xp.int32)
             dummy_vec = backend.zeros(1)
             dummy_i32 = xp.zeros(1, dtype=xp.int32)
+            e_block_sums = backend.zeros((max(1, grid_p_sw[0]), 2)) if want_energy else None
 
             def _csr_args(mat: Any) -> tuple[Any, Any, Any, int]:
                 if mat is None or mat.nnz == 0:
@@ -729,8 +735,7 @@ def integrate_coupled_rkl2_split(
                                 np.int32(n_sensor_rows),
                             ),
                         )
-                    if want_energy and e_ring is not None:
-                        kernels["zero_energy"]((1,), (1,), (d_row, np.int32(row_off), e_ring))
+                    if want_energy and e_ring is not None and e_block_sums is not None:
                         if np_ > 0:
                             kernels["energy_accum"](
                                 grid_p_sw,
@@ -744,14 +749,26 @@ def integrate_coupled_rkl2_split(
                                     kpe_da,
                                     z[2 * ns + np_ :],
                                     z[2 * ns : 2 * ns + np_],
-                                    d_row,
-                                    np.int32(row_off),
                                     np.int32(has_mp),
                                     np.int32(has_kpe),
-                                    e_ring,
+                                    e_block_sums,
                                     np.int32(np_),
                                 ),
                             )
+                            n_e_blocks = grid_p_sw[0]
+                        else:
+                            n_e_blocks = 0
+                        kernels["energy_finalize"](
+                            (1,),
+                            (256,),
+                            (
+                                e_block_sums,
+                                np.int32(n_e_blocks),
+                                d_row,
+                                np.int32(row_off),
+                                e_ring,
+                            ),
+                        )
 
                 def _launch_bump(delta_steps: int, delta_rows: int) -> None:
                     kernels["bump"](
@@ -779,11 +796,16 @@ def integrate_coupled_rkl2_split(
                     1,
                     2 * (s_s + s_p) + 4 * ((1 if ns > 0 else 0) + (1 if np_ > 0 else 0) + 1),
                 )
+                aux_nodes = (
+                    (1 if (n_sensor_rows > 0 and ring is not None) else 0)
+                    + (2 if (want_energy and e_ring is not None) else 0)
+                    + 1
+                )
+                nodes_per_sample = max(1, sample_every * kernels_per_step + aux_nodes)
                 sample_graph = None
                 batch_graph = None
                 batch_samples = 1
-                if total_rec_samples > 0 and sample_every * kernels_per_step <= 4096:
-                    nodes_per_sample = max(1, sample_every * kernels_per_step)
+                if total_rec_samples > 0:
                     max_batch_nodes = max(1, 4096 // nodes_per_sample)
                     target_batch = max(
                         1,
@@ -807,6 +829,7 @@ def integrate_coupled_rkl2_split(
                         est_nodes=nodes_per_sample,
                         max_nodes=4096,
                         warn_prefix="CSR RKL2-split CUDA Graph capture",
+                        warn_on_node_cap=True,
                         fallbacks=fallbacks,
                     )
                     if sample_graph is not None and target_batch > 1:
@@ -922,14 +945,26 @@ def integrate_coupled_rkl2_split(
                                 f"  [{100.0 * step_now / n_steps:5.1f}%]  step {step_now}/{n_steps} "
                                 f"(RKL2 s=({s_s},{s_p}))  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                             )
-                            while next_report <= step_now:
-                                next_report += check_every
+                        while next_report <= step_now:
+                            next_report += check_every
 
                 tail_base = total_rec_samples * sample_every
-                for t_off in range(n_steps - tail_base):
+                tail_steps = n_steps - tail_base
+                for t_off in range(tail_steps):
                     _launch_one_step(t_off)
-                if n_steps - tail_base > 0:
-                    _launch_bump(n_steps - tail_base, 0)
+                    step_cur = tail_base + t_off + 1
+                    if vtk_writer is not None and step_cur == next_vtk_step:
+                        active_stream.synchronize()
+                        if not check_arrays_finite_gpu(z):
+                            raise NonFiniteStateError(
+                                f"Non-finite GPU CSR RKL2-split state at step {step_cur}/{n_steps}"
+                            )
+                        gk_cur = float(pres_g_steps[step_cur]) if pres_g_steps is not None else 0.0
+                        _emit_vtk(step_cur, gk_cur)
+                        last_vtk_step = step_cur
+                        next_vtk_step += save_every_eff
+                if tail_steps > 0:
+                    _launch_bump(tail_steps, 0)
                     active_stream.synchronize()
                     if not check_arrays_finite_gpu(z):
                         raise NonFiniteStateError(
@@ -1039,8 +1074,6 @@ def integrate_coupled_rkl2_split(
             Ik = float(pres_I_steps[step]) if pres_I_steps is not None else 0.0
             if step % sample_every == 0:
                 _record_sample(gk, Ik)
-            if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
-                _emit_vtk(step, gk)
             if step % check_every == 0 or step == n_steps:
                 if not backend.all_finite(z):
                     raise NonFiniteStateError(
@@ -1053,6 +1086,8 @@ def integrate_coupled_rkl2_split(
                         f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps} "
                         f"(RKL2 s=({s_s},{s_p}))  elapsed {elapsed:.1f}s  ETA {eta:.1f}s"
                     )
+            if vtk_writer is not None and (step % save_every == 0 or step == n_steps):
+                _emit_vtk(step, gk)
         _flush()
         backend.synchronize()
         loop_seconds = pytime.perf_counter() - t_loop

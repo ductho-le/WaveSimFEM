@@ -277,10 +277,11 @@ def _normalize_sensor_coords(
     n_s = len(sensor_x)
     if "sensor_coords" in data:
         coords = np.asarray(data["sensor_coords"], dtype=np.float64)
-        if coords.ndim == 2 and coords.shape[0] == n_s and coords.shape[1] in (2, 3):
+        if coords.ndim == 2 and coords.shape == (n_s, dimension):
             return coords
         raise ValueError(
-            f"Archive 'sensor_coords' shape {coords.shape} is incompatible with {n_s} sensors"
+            f"Archive 'sensor_coords' shape {coords.shape} is incompatible with "
+            f"dimension={dimension} and {n_s} sensors"
         )
     y_raw = data.get("sensor_y")
     if y_raw is None:
@@ -372,6 +373,14 @@ def read_archive(
 
     # 2. Resolve observable and verify required core arrays
     observable, (key_x, key_y, key_z), unit = resolve_archive_observable_components(raw)
+    raw_units = _scalar(raw, "sensor_units", None)
+    if raw_units is not None:
+        raw_units_str = str(raw_units).strip()
+        if raw_units_str and raw_units_str != unit:
+            raise ValueError(
+                f"Archive 'sensor_units' {raw_units_str!r} contradicts observable "
+                f"{observable!r} (expected {unit!r})"
+            )
     missing = {"times", "sensor_x", key_y} - raw.keys()
     if missing:
         raise ValueError(f"Archive is missing required key(s): {sorted(missing)}")
@@ -422,6 +431,8 @@ def read_archive(
         dimension = 3 if (z_arr is not None or "sensor_z" in raw or has_3d_coords) else 2
     if dimension not in (2, 3):
         raise ValueError(f"Unsupported archive dimension {dimension!r}; expected 2 or 3")
+    if dimension == 2 and z_arr is not None:
+        raise ValueError(f"Archive declares dimension=2 but contains 3D component '{key_z}'")
 
     sensor_coords = _normalize_sensor_coords(raw, sensor_x, dimension)
 

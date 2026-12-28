@@ -62,6 +62,7 @@ def _write_reports(
     *,
     src_hash: str = "aaaa1111",
     tests_hash: str = "bbbb2222",
+    commit_hash: str = "cccc3333",
     nested_schema: bool = False,
     macos_name: str = "macos-github.json",
 ) -> Path:
@@ -72,7 +73,12 @@ def _write_reports(
     hpc.mkdir(parents=True, exist_ok=True)
 
     def _payload(*, is_hpc: bool = False) -> dict[str, Any]:
-        doc: dict[str, Any] = {"schema_version": 1, "passed": True}
+        doc: dict[str, Any] = {
+            "schema_version": 1,
+            "passed": True,
+            "git_commit": commit_hash,
+            "timestamp_utc": "2026-12-27T12:00:00+00:00",
+        }
         if nested_schema:
             doc["git_trees"] = {"src": src_hash, "tests": tests_hash}
         else:
@@ -80,8 +86,21 @@ def _write_reports(
             doc["git_tests_tree"] = tests_hash
         if is_hpc:
             doc["config"] = {"local_test": False}
+            doc["checks"] = {
+                "parity": {"passed": True},
+                "clean_abort": {"passed": True},
+            }
         else:
             doc["quick_selftest"] = False
+            doc["pytest"] = {"passed": True, "tests": 1200, "failed": 0, "errors": 0}
+            doc["coverage"] = {
+                "passed": True,
+                "gate_met": True,
+                "num_statements": 10000,
+                "num_branches": 4000,
+            }
+            doc["benchmarks"] = {"passed": True, "skipped": False}
+            doc["docs"] = {"passed": True}
         return doc
 
     for fname in ("windows-workstation.json", "linux-hpc01.json", macos_name):
@@ -359,3 +378,174 @@ def test_github_workflows_yaml_valid_and_meet_ws9_contract() -> None:
     assert "--check-pins" in validate_text
     release_text = json.dumps(rel_jobs["release"])
     assert "CycloneDX" in release_text
+
+
+@pytest.mark.ci
+def test_release_rejects_unreleased_changelog_section_above_target_version(
+    release_tree: Path,
+) -> None:
+    """REL-F004 regression: tagging an older version or an unreleased section must fail."""
+    # 1. Newer unreleased version section above target 1.2.3 must reject v1.2.3
+    (release_tree / "CHANGELOG.md").write_text(
+        "## [1.3.0] — unreleased\n### Added\n- New features.\n\n"
+        "## [1.2.3] — 2026-11-21\n### Fixed\n- Patch.\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="newer version section"):
+        check_release(release_tree, "v1.2.3")
+
+    # 2. Tagging a version whose own CHANGELOG heading is still marked unreleased must fail
+    (release_tree / "pyproject.toml").write_text(
+        '[project]\nname = "wavesimfem"\nversion = "1.3.0"\n', encoding="utf-8"
+    )
+    (release_tree / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "WaveSimFEM"\nversion: 1.3.0\n', encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="still marked unreleased"):
+        check_release(release_tree, "v1.3.0")
+
+
+@pytest.mark.ci
+def test_g15_rejects_stubs_skipped_stages_zero_tests_and_shadowed_failures(
+    release_tree: Path,
+) -> None:
+    """QA-F003 regression: Gate G15 rejects minimal stubs, skipped stages, 0 tests, commit drift, and shadowed failures."""
+    rep = _write_reports(
+        release_tree, src_hash="src123", tests_hash="tst456", commit_hash="deadbeef"
+    )
+    win = rep / "full_suite" / "windows-workstation.json"
+    orig_win = json.loads(win.read_text(encoding="utf-8"))
+
+    # 1. Minimal zero-stage stub rejected
+    win.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "passed": True,
+                "quick_selftest": False,
+                "git_commit": "deadbeef",
+                "git_src_tree": "src123",
+                "git_tests_tree": "tst456",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="missing or failing 'pytest' stage"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+
+    # 2. Skipped coverage / benchmarks / docs rejected
+    for stage in ("coverage", "benchmarks", "docs"):
+        bad = json.loads(json.dumps(orig_win))
+        bad[stage] = {"passed": True, "skipped": True}
+        win.write_text(json.dumps(bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=f"skipped required stage '{stage}'"):
+            check_release_reports(
+                release_tree,
+                "reports",
+                expected_src_tree="src123",
+                expected_tests_tree="tst456",
+                expected_commit="deadbeef",
+            )
+
+    # 3. pytest.tests == 0 rejected
+    bad_zero = json.loads(json.dumps(orig_win))
+    bad_zero["pytest"]["tests"] = 0
+    win.write_text(json.dumps(bad_zero), encoding="utf-8")
+    with pytest.raises(ValueError, match="pytest"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+
+    # 4. Wrong git_commit rejected even when tree hashes match
+    bad_commit = json.loads(json.dumps(orig_win))
+    bad_commit["git_commit"] = "00000000"
+    win.write_text(json.dumps(bad_commit), encoding="utf-8")
+    with pytest.raises(ValueError, match="git commit mismatch"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+
+    # Restore valid windows report, then add a NEWER failing report: older file must NOT shadow it
+    win.write_text(json.dumps(orig_win), encoding="utf-8")
+    newer_fail = json.loads(json.dumps(orig_win))
+    newer_fail["timestamp_utc"] = "2026-12-28T00:00:00+00:00"
+    newer_fail["passed"] = False
+    (rep / "full_suite" / "windows-z-latest.json").write_text(
+        json.dumps(newer_fail), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="passed=False"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+    (rep / "full_suite" / "windows-z-latest.json").unlink()
+
+    # 5. HPC report missing config or failing required checks rejected
+    hpc = rep / "hpc" / "hpc_report.json"
+    orig_hpc = json.loads(hpc.read_text(encoding="utf-8"))
+    no_cfg = json.loads(json.dumps(orig_hpc))
+    no_cfg.pop("config")
+    hpc.write_text(json.dumps(no_cfg), encoding="utf-8")
+    with pytest.raises(ValueError, match="config"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+    bad_hpc_chk = json.loads(json.dumps(orig_hpc))
+    bad_hpc_chk["checks"]["clean_abort"] = {"passed": False}
+    hpc.write_text(json.dumps(bad_hpc_chk), encoding="utf-8")
+    with pytest.raises(ValueError, match="clean_abort"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+
+
+@pytest.mark.ci
+def test_release_sbom_excludes_runner_packages_and_enforces_gates() -> None:
+    """REL-F002 regression: SBOM uses isolated venv without runner/self leaks; release workflow smokes cross-OS sdist."""
+    release_wf = yaml.safe_load((REPO / ".github" / "workflows" / "release.yml").read_text("utf-8"))
+    tests_wf = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text("utf-8"))
+
+    sbom_steps = [
+        step
+        for step in release_wf["jobs"]["release"]["steps"]
+        if "sbom" in str(step.get("name", "")).lower()
+    ]
+    assert len(sbom_steps) == 1
+    sbom_run = str(sbom_steps[0]["run"])
+    assert "venv /tmp/sbom-venv" in sbom_run
+    assert "wavesimfem" in sbom_run and "pip" in sbom_run and "setuptools" in sbom_run
+
+    build_steps = tests_wf["jobs"]["build"]["steps"]
+    cross_os_sdist = [
+        s
+        for s in build_steps
+        if "sdist" in str(s.get("name", "")).lower() and "workflow_call" in str(s.get("if", ""))
+    ]
+    assert cross_os_sdist, (
+        "tests.yml build job missing cross-OS sdist smoke on release workflow_call"
+    )

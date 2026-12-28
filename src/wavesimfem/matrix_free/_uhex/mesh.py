@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -700,6 +701,38 @@ def _eval_hex_jacobian_batch(
     invJ[..., 2, 1] = c12 * inv_det
     invJ[..., 2, 2] = c22 * inv_det
     return J, det, invJ
+
+
+@lru_cache(maxsize=8)
+def _hex_interior_gauss_ops(degree: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return read-only ``(L, dL)`` of shape ``(degree+2, degree+1)`` at Gauss-Legendre points."""
+    p = int(degree)
+    xi_gll, _, _ = _gll_1d_m11(p)
+    xi_gl, _ = np.polynomial.legendre.leggauss(p + 2)
+    L, dL = _lagrange_1d_eval(xi_gll, xi_gl)
+    L.setflags(write=False)
+    dL.setflags(write=False)
+    return L, dL
+
+
+def _min_hex_interior_jacobian_batch(xyz: np.ndarray, degree: int) -> float:
+    """Return minimum interior Gauss-Legendre ``det(J)`` over ``xyz (E, P1, P1, P1, 3)``."""
+    L, dL = _hex_interior_gauss_ops(int(degree))
+    tx_L = np.einsum("ai,ekjid->ekjad", L, xyz)
+    tx_dL = np.einsum("ai,ekjid->ekjad", dL, xyz)
+    ty_LL = np.einsum("bj,ekjad->ekbad", L, tx_L)
+    ty_dLL = np.einsum("bj,ekjad->ekbad", dL, tx_L)
+    ty_LdL = np.einsum("bj,ekjad->ekbad", L, tx_dL)
+    dxi = np.einsum("ck,ekbad->ecbad", L, ty_LdL)
+    deta = np.einsum("ck,ekbad->ecbad", L, ty_dLL)
+    dzeta = np.einsum("ck,ekbad->ecbad", dL, ty_LL)
+    c00 = deta[..., 1] * dzeta[..., 2] - deta[..., 2] * dzeta[..., 1]
+    c01 = -(deta[..., 0] * dzeta[..., 2] - deta[..., 2] * dzeta[..., 0])
+    c02 = deta[..., 0] * dzeta[..., 1] - deta[..., 1] * dzeta[..., 0]
+    det = dxi[..., 0] * c00 + dxi[..., 1] * c01 + dxi[..., 2] * c02
+    if not np.isfinite(det).all():
+        return float("nan")
+    return float(np.min(det))
 
 
 def _eval_quad_surface_normal_area(
