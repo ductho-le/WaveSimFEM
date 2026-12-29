@@ -226,6 +226,9 @@ def test_publish_archive_dump_config_enospc_cleans_staging(
 
 
 @pytest.mark.ci
+@pytest.mark.skipif(
+    os.name == "nt", reason="POSIX mode mirroring via os.chmod is skipped on Windows"
+)
 def test_publish_archive_chmod_permission_error_cleans_staging(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -3736,7 +3736,7 @@ def test_poro_explicit_mpi_publishing_and_preflight_regressions(tmp_path: Path) 
         _PoroSensorRecorder,
     )
     from wavesimfem.errors import ConfigError, NonFiniteStateError, StabilityBoundError
-    from wavesimfem.matrix_free import solve_matrix_free_mpi_3d
+    from wavesimfem.matrix_free import LocalMPIComm, solve_matrix_free_mpi_3d
     from wavesimfem.storage import HistoryStore
 
     # 1. _invert_spd_batch empty & sub-mm scale stability (CRIT-3)
@@ -4012,7 +4012,11 @@ def test_poro_explicit_mpi_publishing_and_preflight_regressions(tmp_path: Path) 
         )
     with pytest.raises(ConfigError, match="VTK"):
         solve_matrix_free_mpi_3d(
-            {**cfg_3v, "output": {"write_vtk": True}}, mpi_grid=(1, 1), device="cpu", quiet=True
+            {**cfg_3v, "output": {"write_vtk": True}},
+            comm=LocalMPIComm.create_group(1)[0],
+            mpi_grid=(1, 1),
+            device="cpu",
+            quiet=True,
         )
     m3v_rkl = build_problem({**cfg_3v, "output": {"write_vtk": False}})
     m3v_rkl.cfg["integrator"] = "rkl2_split"
