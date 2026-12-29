@@ -533,6 +533,7 @@ def write_characterisation(
             "pressure": "Pa",
             "velocity": "m/s",
             "particle_velocity": "m/s",
+            "darcy_velocity": "m/s",
         }[observable],
     )
     rows = report["receivers"]

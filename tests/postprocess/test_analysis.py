@@ -596,3 +596,74 @@ def test_plot_quick_overview_transverse_z_observable_label(tmp_path):
     assert os.path.getsize(out) > 0
     readme = (tmp_path / "quick_z_README.md").read_text(encoding="utf-8")
     assert "Recorded transverse wavefield" in readme
+
+
+@pytest.mark.ci
+def test_poroelastic_bscan_biot_speeds_and_darcy_symbol_and_readme_units(tmp_path, monkeypatch):
+    """HIGH-1 & MED-3: Anisotropic poroelastic B-scan plots Biot c_{P1}/c_S/c_{P2} (not c_{qP}),
+    uses 'q' symbol for darcy_velocity, and preserves 'm/s' README units even without sensor_units.
+    """
+    import yaml
+
+    t = np.arange(128) * 1e-7
+    x = 0.005 + np.arange(12) * 0.001
+    sig = np.sin(2 * np.pi * 2.5e5 * t[:, None] - 500.0 * x[None, :])
+    aniso_poro_cfg = {
+        "structure_mode": "1_layer",
+        "single_layer": {
+            "name": "bone_aniso",
+            "thickness": 0.008,
+            "material_model": "poroelastic",
+            "phi": 0.55,
+            "alpha": 1.4,
+            "k0": 1e-10,
+            "rho_s": 2100.0,
+            "rho_f": 1000.0,
+            "eta": 1e-3,
+            "Kf": 2.25e9,
+            "K_grain": 32.0e9,
+            "C": [22.0e9, 6.0e9, 0.0, 14.0e9, 0.0, 5.0e9],
+        },
+        "source_x": 0.002,
+    }
+    arch = tmp_path / "poro_darcy.npz"
+    # Intentionally omit sensor_units to verify MED-3 rec.units fallback ('m/s'),
+    # and include c_fast_m_s / c_shear_m_s fallbacks.
+    np.savez(
+        arch,
+        times=t,
+        sensor_x=x,
+        sensor_data_qx=0.4 * sig,
+        sensor_data_qy=sig,
+        sensor_observable="darcy_velocity",
+        f_center=2.5e5,
+        c_fast_m_s=4304.0,
+        c_shear_m_s=2641.0,
+        c_slow_m_s=1459.0,
+        has_poroelastic=True,
+        simulation_config_yaml=yaml.safe_dump(aniso_poro_cfg),
+    )
+
+    legend_labels: list[str] = []
+    titles: list[str] = []
+
+    def capture(fig, *args, **kwargs):
+        for ax in fig.axes:
+            if ax.get_title():
+                titles.append(ax.get_title())
+            for line in ax.lines:
+                lbl = line.get_label()
+                if lbl and not lbl.startswith("_"):
+                    legend_labels.append(lbl)
+
+    monkeypatch.setattr("matplotlib.figure.Figure.savefig", capture)
+    analysis.plot_full_analysis(str(arch), str(tmp_path), usetex=False, formats=["png"])
+
+    assert any("c_{P1}" in lbl for lbl in legend_labels), legend_labels
+    assert any("c_S" in lbl or "c_{S}" in lbl for lbl in legend_labels), legend_labels
+    assert any("c_{P2}" in lbl for lbl in legend_labels), legend_labels
+    assert not any("c_{qP}" in lbl for lbl in legend_labels), legend_labels
+    assert any("$q_" in title for title in titles), titles
+
+    readme = (tmp_path / "full_analysis_README.md").read_text(encoding="utf-8")
+    assert "units m/s." in readme

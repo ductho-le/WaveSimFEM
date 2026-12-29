@@ -84,10 +84,10 @@ acoustic_boundaries:  # Exterior fluid BCs: rigid | pressure_release | radiation
 
 excitation:
   source_kind: traction           # Physical excitation kind applied to solid or fluid phase.
-  source_amplitude: null          # SI amplitude for acoustic sources (Pa, m/s^2, s^-2, or m^d/s^2).
+  source_amplitude: null          # SI amplitude for acoustic/poroelastic sources (Pa, m/s, m/s^2, s^-1, s^-2, or m^d/s^2).
   source_boundary: auto           # Driven boundary face (layered) or Physical Group fallback.
   source_y: null                  # Vertical source coordinate [m] (required for interface traction).
-  source_region: null             # Target region name (required for acoustic_volume / interface side).
+  source_region: null             # Target region name (required for acoustic_volume / pore_volume / interface side).
   # source_physical_group: null   # Gmsh Physical Group name of driven boundary on custom meshes.
   # source_orientation: global    # Traction orientation frame on curved custom-mesh boundaries.
   # source_center: null           # Source center [x, y] or [x, y, z] [m] on custom meshes.

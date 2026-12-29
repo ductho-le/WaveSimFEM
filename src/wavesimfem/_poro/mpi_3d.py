@@ -17,9 +17,11 @@ from typing import Any
 import numpy as np
 
 from wavesimfem._poro.explicit import (
+    _build_imp_2x2_coeffs,
     _build_source_tables,
     _invert_spd_batch,
     _null_context,
+    _PoroSensorRecorder,
     _StructuredMFBackend,
     _ThermalPoroState,
 )
@@ -31,26 +33,32 @@ from wavesimfem._publishing import (
 )
 from wavesimfem.device import DeviceInfo
 from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu
 from wavesimfem.materials import compute_mesh_layout, sampled_time_grid
 from wavesimfem.matrix_free._mpi.decomp import CartesianDecomp3D
 from wavesimfem.matrix_free._mpi.halo import (
-    _halo_exchange_add_gpu,
     _halo_exchange_add_gpu_many,
     _halo_exchange_add_host,
     _halo_exchange_add_host_many,
 )
 from wavesimfem.reporting import log
-from wavesimfem.storage import HistoryStore, all_finite_history
+from wavesimfem.storage import HISTORY_CHUNK_BYTES, HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
 
 
 def _halo_add_1(
-    arr: Any, decomp: CartesianDecomp3D, comm: Any, *, is_gpu: bool, cuda_aware: bool
+    arr: Any,
+    decomp: CartesianDecomp3D,
+    comm: Any,
+    *,
+    is_gpu: bool,
+    cuda_aware: bool,
+    scratch: dict[tuple[Any, ...], Any] | None = None,
 ) -> None:
     if decomp.size <= 1 or arr.size == 0:
         return
     if is_gpu:
-        _halo_exchange_add_gpu(arr, decomp, comm, cuda_aware=cuda_aware)
+        _halo_exchange_add_gpu_many((arr,), decomp, comm, cuda_aware=cuda_aware, scratch=scratch)
     else:
         _halo_exchange_add_host(arr, decomp, comm)
 
@@ -84,15 +92,12 @@ def _halo_add_vec3_flat(
     cuda_aware: bool,
     scratch: dict[tuple[Any, ...], Any] | None = None,
 ) -> None:
-    """In-place 2-pass additive seam halo exchange on ``(ny*nz*nx, 3)`` array."""
+    """In-place face-only 2-pass additive seam halo exchange on ``(ny*nz*nx, 3)`` array."""
     if decomp.size <= 1 or ny == 0:
         return
     view = arr_flat.reshape(ny, nz, nx, 3)
-    comps = [view[..., 0].copy(), view[..., 1].copy(), view[..., 2].copy()]
+    comps = [view[..., 0], view[..., 1], view[..., 2]]
     _halo_add_many(comps, decomp, comm, is_gpu=is_gpu, cuda_aware=cuda_aware, scratch=scratch)
-    view[..., 0] = comps[0]
-    view[..., 1] = comps[1]
-    view[..., 2] = comps[2]
 
 
 def _global_seeded_field_3d(
@@ -189,22 +194,40 @@ def solve_poro_mpi_3d(
     with ctx:
         bk = _StructuredMFBackend(model, xp, is_gpu=is_gpu, dtype=dtype)
         halo_scratch: dict[tuple[Any, ...], Any] = {}
-        w_mult_s = xp.asarray(
-            np.broadcast_to(w_mult_2d[None, :, :], (Ny_s, Nz_l, Nx_l)).ravel(), dtype=dtype
+        w_mult_s64 = xp.asarray(
+            np.broadcast_to(w_mult_2d[None, :, :], (Ny_s, Nz_l, Nx_l)).ravel(), dtype=xp.float64
         )
-        w_mult_p = xp.asarray(
-            np.broadcast_to(w_mult_2d[None, :, :], (Ny_f, Nz_l, Nx_l)).ravel(), dtype=dtype
+        w_mult_p64 = xp.asarray(
+            np.broadcast_to(w_mult_2d[None, :, :], (Ny_f, Nz_l, Nx_l)).ravel(), dtype=xp.float64
         )
 
         # Halo-exchange additive global masses, damping, forcing, and global seam area weights
         if Ny_s > 0:
             m_u_g = bk.M_u_rho.reshape(Ny_s, Nz_l, Nx_l)
             m_sp_g = bk.M_u_sp.reshape(Ny_s, Nz_l, Nx_l)
-            _halo_add_1(m_u_g, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware)
-            _halo_add_1(m_sp_g, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware)
+            _halo_add_1(
+                m_u_g, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware, scratch=halo_scratch
+            )
+            _halo_add_1(
+                m_sp_g, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware, scratch=halo_scratch
+            )
         if Ny_f > 0:
-            _halo_add_1(bk.M_p_lump, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware)
-            _halo_add_1(bk.D_p_diag, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware)
+            _halo_add_1(
+                bk.M_p_lump,
+                decomp,
+                wcomm,
+                is_gpu=is_gpu,
+                cuda_aware=cuda_aware,
+                scratch=halo_scratch,
+            )
+            _halo_add_1(
+                bk.D_p_diag,
+                decomp,
+                wcomm,
+                is_gpu=is_gpu,
+                cuda_aware=cuda_aware,
+                scratch=halo_scratch,
+            )
             if bk.M_p_th_by_grp is not None:
                 for g_i in range(bk.M_p_th_by_grp.shape[0]):
                     _halo_add_1(
@@ -213,10 +236,13 @@ def solve_poro_mpi_3d(
                         wcomm,
                         is_gpu=is_gpu,
                         cuda_aware=cuda_aware,
+                        scratch=halo_scratch,
                     )
 
         w_area_glob = bk._w_area.reshape(1, Nz_l, Nx_l).copy()
-        _halo_add_1(w_area_glob, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware)
+        _halo_add_1(
+            w_area_glob, decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware, scratch=halo_scratch
+        )
         w_area_glob_flat = w_area_glob.ravel()
 
         F_u = (
@@ -241,22 +267,36 @@ def solve_poro_mpi_3d(
         F_p = xp.asarray(model.F_p_vec, dtype=dtype) if model.F_p_vec is not None else None
         if F_p is not None and Ny_f > 0:
             _halo_add_1(
-                F_p.reshape(Ny_f, Nz_l, Nx_l), decomp, wcomm, is_gpu=is_gpu, cuda_aware=cuda_aware
+                F_p.reshape(Ny_f, Nz_l, Nx_l),
+                decomp,
+                wcomm,
+                is_gpu=is_gpu,
+                cuda_aware=cuda_aware,
+                scratch=halo_scratch,
             )
             F_p = F_p * bk.free_p.ravel()
 
-        # Global MPI power-iteration spectral bounds (exact match to 1-rank)
+        # Global MPI float64 S_up-symmetric power-iteration spectral bounds (exact match to 1-rank)
+        f64 = xp.float64
         n_s = model.n_solid_nodes
         n_p = model.n_pressure_nodes
         free_s_2d = bk.free_s.reshape(n_s, 3)
         free_p_1d = bk.free_p.ravel()
+        free_s_2d64 = free_s_2d.astype(f64, copy=False)
+        free_p_1d64 = free_p_1d.astype(f64, copy=False)
+        mp_lump64 = bk.M_p_lump.ravel().astype(f64, copy=False)
+        p_vol64 = bk._p_vol.astype(f64, copy=False)
         m_cell = bk._expand_p_y(bk._p_m)
         rf_cell = bk._expand_p_y(bk._p_rho_f)
-        inv_m_cell = 1.0 / m_cell
+        m_cell64 = m_cell.astype(f64, copy=False)
+        rf_cell64 = rf_cell.astype(f64, copy=False)
+        inv_m_cell64 = 1.0 / m_cell64
+        has_poro = n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0
 
-        sub_inv_loc = xp.zeros(n_s, dtype=dtype)
-        if n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0:
-            sub_term = (bk._p_vol * (rf_cell * rf_cell) * inv_m_cell).ravel()[bk._poro_pt_idx]
+        sub_inv_loc = xp.zeros(n_s, dtype=f64)
+        if has_poro:
+            sub_flat64 = (p_vol64 * (rf_cell64 * rf_cell64) * inv_m_cell64).ravel()
+            sub_term = sub_flat64 if bk._all_p_poro else sub_flat64[bk._poro_pt_idx]
             bk._scatter_add(sub_inv_loc, bk._poro_s_target, sub_term)
             _halo_add_1(
                 sub_inv_loc.reshape(Ny_s, Nz_l, Nx_l),
@@ -264,48 +304,97 @@ def solve_poro_mpi_3d(
                 wcomm,
                 is_gpu=is_gpu,
                 cuda_aware=cuda_aware,
+                scratch=halo_scratch,
             )
-        M_hat = bk.M_u_rho - sub_inv_loc
-        inv_M_hat = xp.where(M_hat > 0.0, 1.0 / M_hat, 0.0)[:, None] * free_s_2d
-        inv_M_p = xp.where(bk.M_p_lump.ravel() > 0.0, 1.0 / bk.M_p_lump.ravel(), 0.0) * free_p_1d
+        M_hat64 = bk.M_u_rho.astype(f64, copy=False) - sub_inv_loc
+        inv_M_hat64 = xp.where(M_hat64 > 0.0, 1.0 / M_hat64, 0.0)[:, None] * free_s_2d64
+        inv_M_p64 = xp.where(mp_lump64 > 0.0, 1.0 / mp_lump64, 0.0) * free_p_1d64
+
+        w_rf_invm64 = (
+            (p_vol64 * rf_cell64 * inv_m_cell64).ravel()
+            if (has_poro and bk._all_p_poro)
+            else (
+                (p_vol64 * rf_cell64 * inv_m_cell64).ravel()[bk._poro_pt_idx] if has_poro else None
+            )
+        )
+        rf_invm_poro64 = (
+            xp.broadcast_to(rf_cell64 * inv_m_cell64, bk._cell_shape_p()).ravel()
+            if (has_poro and bk._all_p_poro)
+            else (
+                xp.broadcast_to(rf_cell64 * inv_m_cell64, bk._cell_shape_p()).ravel()[
+                    bk._poro_pt_idx
+                ]
+                if has_poro
+                else None
+            )
+        )
 
         u_e = (
-            xp.asarray(_global_seeded_field_3d(Ny_s, decomp, 3, 17), dtype=dtype) * free_s_2d
+            xp.asarray(_global_seeded_field_3d(Ny_s, decomp, 3, 17), dtype=f64) * free_s_2d64
             if n_s > 0
-            else xp.zeros((0, 3), dtype=dtype)
+            else xp.zeros((0, 3), dtype=f64)
         )
         p_e = (
-            xp.asarray(_global_seeded_field_3d(Ny_f, decomp, 1, 91), dtype=dtype) * free_p_1d
+            xp.asarray(_global_seeded_field_3d(Ny_f, decomp, 1, 91), dtype=f64) * free_p_1d64
             if n_p > 0
-            else xp.zeros(0, dtype=dtype)
+            else xp.zeros(0, dtype=f64)
         )
+        if n_s > 0:
+            ku_e = bk._solid_internal_and_biot(
+                u_e, None, None, include_k=True, include_d=False, include_p=False
+            )
+            _halo_add_vec3_flat(
+                ku_e,
+                Ny_s,
+                Nz_l,
+                Nx_l,
+                decomp,
+                wcomm,
+                is_gpu=is_gpu,
+                cuda_aware=cuda_aware,
+                scratch=halo_scratch,
+            )
+        else:
+            ku_e = xp.zeros((0, 3), dtype=f64)
+
+        def _global_sup_dot(ku_a: Any, p_a: Any, u_b: Any, p_b: Any) -> float:
+            loc_v = 0.0
+            if n_s > 0 and ku_a.size > 0 and u_b.size > 0:
+                loc_v += float(xp.sum(w_mult_s64[:, None] * ku_a * u_b))
+            if n_p > 0 and p_a.size > 0 and p_b.size > 0:
+                loc_v += float(xp.sum(w_mult_p64 * mp_lump64 * p_a * p_b))
+            return float(wcomm.allreduce_sum(loc_v))
 
         def _global_dot(u_a: Any, p_a: Any, u_b: Any, p_b: Any) -> float:
             loc_v = 0.0
-            if n_s > 0:
-                loc_v += float(xp.sum((w_mult_s * M_hat)[:, None] * u_a * u_b))
-            if n_p > 0:
-                loc_v += float(xp.sum(w_mult_p * bk.M_p_lump.ravel() * p_a * p_b))
+            if n_s > 0 and u_a.size > 0 and u_b.size > 0:
+                loc_v += float(xp.sum((w_mult_s64 * M_hat64)[:, None] * u_a * u_b))
+            if n_p > 0 and p_a.size > 0 and p_b.size > 0:
+                loc_v += float(xp.sum(w_mult_p64 * mp_lump64 * p_a * p_b))
             return float(wcomm.allreduce_sum(loc_v))
 
-        nrm = math.sqrt(max(_global_dot(u_e, p_e, u_e, p_e), 1e-300))
-        if nrm > 0.0:
-            u_e, p_e = u_e / nrm, p_e / nrm
+        nrm = math.sqrt(max(_global_sup_dot(ku_e, p_e, u_e, p_e), 0.0))
+        if nrm > 1e-300:
+            u_e, ku_e, p_e = u_e / nrm, ku_e / nrm, p_e / nrm
 
         lam_max = 0.0
-        for _ in range(35):
-            fu = -bk._solid_internal_and_biot(
-                u_e, None, p_e, include_k=True, include_d=False, include_p=True
-            )
+        prev_rq = 0.0
+        for it in range(100):
+            if n_s > 0 and n_p > 0:
+                fp_to_u = -bk._solid_internal_and_biot(
+                    u_e, None, p_e, include_k=False, include_d=False, include_p=True
+                )
+            else:
+                fp_to_u = xp.zeros((n_s, 3), dtype=f64)
             gp = bk._grad_scalar_p(p_e) if n_p > 0 else None
-            if n_s > 0 and n_p > 0 and gp is not None and len(bk._poro_pt_idx) > 0:
-                w_rf_invm = (bk._p_vol * rf_cell * inv_m_cell).ravel()[bk._poro_pt_idx]
-                gp_poro = gp.reshape(-1, 3)[bk._poro_pt_idx]
+            if has_poro and gp is not None and w_rf_invm64 is not None:
+                gp_flat = gp.reshape(-1, 3)
+                gp_poro = gp_flat if bk._all_p_poro else gp_flat[bk._poro_pt_idx]
                 for d in range(3):
-                    bk._scatter_add(fu[:, d], bk._poro_s_target, w_rf_invm * gp_poro[:, d])
-            if n_s > 0:
+                    bk._scatter_add(fp_to_u[:, d], bk._poro_s_target, w_rf_invm64 * gp_poro[:, d])
+            if n_s > 0 and n_p > 0:
                 _halo_add_vec3_flat(
-                    fu,
+                    fp_to_u,
                     Ny_s,
                     Nz_l,
                     Nx_l,
@@ -315,49 +404,67 @@ def solve_poro_mpi_3d(
                     cuda_aware=cuda_aware,
                     scratch=halo_scratch,
                 )
-            au = fu * inv_M_hat
+            au = (-ku_e + fp_to_u) * inv_M_hat64 if n_s > 0 else xp.zeros((0, 3), dtype=f64)
             if n_p > 0 and gp is not None:
-                aq = -gp * inv_m_cell[..., None]
-                if n_s > 0 and len(bk._poro_pt_idx) > 0:
+                aq = -gp * inv_m_cell64[..., None]
+                if has_poro and rf_invm_poro64 is not None:
                     au_poro = au[bk._poro_s_target]
-                    rf_invm_poro = xp.broadcast_to(
-                        rf_cell * inv_m_cell, bk._cell_shape_p()
-                    ).ravel()[bk._poro_pt_idx]
                     aq_flat = aq.reshape(-1, 3)
-                    aq_flat[bk._poro_pt_idx] -= rf_invm_poro[:, None] * au_poro
+                    if bk._all_p_poro:
+                        aq_flat -= rf_invm_poro64[:, None] * au_poro
+                    else:
+                        aq_flat[bk._poro_pt_idx] -= rf_invm_poro64[:, None] * au_poro
                     aq = aq_flat.reshape(aq.shape)
-                rp = -bk._biot_div_v_and_if(au) + bk._div_flux_p(bk._p_vol[..., None] * aq)
+                rp = -bk._biot_div_v_and_if(au) + bk._div_flux_p(p_vol64[..., None] * aq)
                 _halo_add_1(
                     rp.reshape(Ny_f, Nz_l, Nx_l),
                     decomp,
                     wcomm,
                     is_gpu=is_gpu,
                     cuda_aware=cuda_aware,
+                    scratch=halo_scratch,
                 )
-                ap = rp * inv_M_p
+                ap = rp * inv_M_p64
             else:
-                ap = xp.zeros(0, dtype=dtype)
+                ap = xp.zeros(0, dtype=f64)
             lu, lp = -au, -ap
-            rq = _global_dot(u_e, p_e, lu, lp)
+            if n_s > 0:
+                k_lu = bk._solid_internal_and_biot(
+                    lu, None, None, include_k=True, include_d=False, include_p=False
+                )
+                _halo_add_vec3_flat(
+                    k_lu,
+                    Ny_s,
+                    Nz_l,
+                    Nx_l,
+                    decomp,
+                    wcomm,
+                    is_gpu=is_gpu,
+                    cuda_aware=cuda_aware,
+                    scratch=halo_scratch,
+                )
+            else:
+                k_lu = xp.zeros((0, 3), dtype=f64)
+            rq = _global_sup_dot(ku_e, p_e, lu, lp)
             lam_max = max(lam_max, rq)
-            nrm = math.sqrt(max(_global_dot(lu, lp, lu, lp), 1e-300))
+            nrm = math.sqrt(max(_global_sup_dot(k_lu, lp, lu, lp), 0.0))
+            if it >= 10 and prev_rq > 0.0 and rq > 0.0 and abs(rq - prev_rq) / rq < 1e-4:
+                break
+            prev_rq = rq
             if nrm <= 1e-300:
                 break
-            u_e, p_e = lu / nrm, lp / nrm
+            u_e, ku_e, p_e = lu / nrm, k_lu / nrm, lp / nrm
 
-        omega_max = math.sqrt(max(lam_max, 0.0)) * 1.02
+        omega_max = math.sqrt(max(lam_max, 0.0)) * 1.03
 
         gamma_D = 0.0
         if n_s > 0 and (bk._s_Cv is not None or (bk.beta_sp > 0.0 and model.has_stiffness_sponge)):
-            v_e = xp.asarray(_global_seeded_field_3d(Ny_s, decomp, 3, 211), dtype=dtype) * free_s_2d
-            vn = math.sqrt(
-                max(
-                    _global_dot(v_e, xp.zeros(0, dtype=dtype), v_e, xp.zeros(0, dtype=dtype)),
-                    1e-300,
-                )
-            )
+            empty_p = xp.zeros(0, dtype=f64)
+            v_e = xp.asarray(_global_seeded_field_3d(Ny_s, decomp, 3, 211), dtype=f64) * free_s_2d64
+            vn = math.sqrt(max(_global_dot(v_e, empty_p, v_e, empty_p), 1e-300))
             v_e = v_e / vn
-            for _ in range(25):
+            prev_gd = 0.0
+            for it_d in range(60):
                 dv_e = bk._solid_internal_and_biot(
                     v_e, v_e, None, include_k=False, include_d=True, include_p=False
                 )
@@ -372,19 +479,22 @@ def solve_poro_mpi_3d(
                     cuda_aware=cuda_aware,
                     scratch=halo_scratch,
                 )
-                lv = dv_e * inv_M_hat
-                rq_d = _global_dot(v_e, xp.zeros(0, dtype=dtype), lv, xp.zeros(0, dtype=dtype))
+                lv = dv_e * inv_M_hat64
+                rq_d = _global_dot(v_e, empty_p, lv, empty_p)
                 gamma_D = max(gamma_D, rq_d)
-                vn = math.sqrt(
-                    max(
-                        _global_dot(lv, xp.zeros(0, dtype=dtype), lv, xp.zeros(0, dtype=dtype)),
-                        1e-300,
-                    )
-                )
+                vn = math.sqrt(max(_global_dot(lv, empty_p, lv, empty_p), 1e-300))
+                if (
+                    it_d >= 10
+                    and prev_gd > 0.0
+                    and rq_d > 0.0
+                    and abs(rq_d - prev_gd) / rq_d < 1e-4
+                ):
+                    break
+                prev_gd = rq_d
                 if vn <= 1e-300:
                     break
                 v_e = lv / vn
-            gamma_D *= 1.02
+            gamma_D *= 1.03
 
         if omega_max <= 0.0 and gamma_D <= 0.0:
             raise StabilityBoundError("MPI poroelastic operator has zero spectral radius")
@@ -453,7 +563,7 @@ def solve_poro_mpi_3d(
                         )
                 if decomp.size > 1:
                     s_comps = [
-                        sub_mat_loc[:, i_d, j_d].reshape(Ny_s, Nz_l, Nx_l).copy()
+                        sub_mat_loc[:, i_d, j_d].reshape(Ny_s, Nz_l, Nx_l)
                         for i_d in range(3)
                         for j_d in range(3)
                     ]
@@ -465,23 +575,18 @@ def solve_poro_mpi_3d(
                         cuda_aware=cuda_aware,
                         scratch=halo_scratch,
                     )
-                    for idx_c, (i_d, j_d) in enumerate((i, j) for i in range(3) for j in range(3)):
-                        sub_mat_loc[:, i_d, j_d] = s_comps[idx_c].ravel()
             eye3 = xp.eye(3, dtype=dtype)
             M_hat_mat = (bk.M_u_rho + half_dt * bk.M_u_sp)[:, None, None] * eye3[
                 None, :, :
             ] - sub_mat_loc
             inv_M_hat_mat = _invert_spd_batch(M_hat_mat, free_s_2d, xp)
-            R_poro = (
-                xp.broadcast_to(R_exp, (*c_sh_p, 3, 3)).reshape(-1, 3, 3)[bk._poro_pt_idx]
-                if (n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0)
-                else None
-            )
-            rf_invm_loc_poro = (
-                xp.broadcast_to(rf_inv_meff_loc, (*c_sh_p, 3)).reshape(-1, 3)[bk._poro_pt_idx]
-                if (n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0)
-                else None
-            )
+            if has_poro:
+                R_bcast = xp.broadcast_to(R_exp, (*c_sh_p, 3, 3)).reshape(-1, 3, 3)
+                rf_loc_bcast = xp.broadcast_to(rf_inv_meff_loc, (*c_sh_p, 3)).reshape(-1, 3)
+                R_poro = R_bcast if bk._all_p_poro else R_bcast[bk._poro_pt_idx]
+                rf_invm_loc_poro = rf_loc_bcast if bk._all_p_poro else rf_loc_bcast[bk._poro_pt_idx]
+            else:
+                R_poro = rf_invm_loc_poro = None
             d_q = dt_inv_meff = rf_inv_meff = inv_M_hat_eff = None
         else:
             b_cell = bk._expand_p_y(bk._p_b)
@@ -506,8 +611,9 @@ def solve_poro_mpi_3d(
             rf_inv_meff = rf_cell * inv_m_eff
 
             sub_eff_loc = xp.zeros(n_s, dtype=dtype)
-            if n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0:
-                sub_eff = (bk._p_vol * (rf_cell * rf_cell) * inv_m_eff).ravel()[bk._poro_pt_idx]
+            if has_poro:
+                sub_eff_all = (bk._p_vol * (rf_cell * rf_cell) * inv_m_eff).ravel()
+                sub_eff = sub_eff_all if bk._all_p_poro else sub_eff_all[bk._poro_pt_idx]
                 bk._scatter_add(sub_eff_loc, bk._poro_s_target, sub_eff)
                 _halo_add_1(
                     sub_eff_loc.reshape(Ny_s, Nz_l, Nx_l),
@@ -515,6 +621,7 @@ def solve_poro_mpi_3d(
                     wcomm,
                     is_gpu=is_gpu,
                     cuda_aware=cuda_aware,
+                    scratch=halo_scratch,
                 )
             M_hat_eff = bk.M_u_rho + half_dt * bk.M_u_sp - sub_eff_loc
             inv_M_hat_eff = xp.where(M_hat_eff > 0.0, 1.0 / M_hat_eff, 0.0)[:, None] * free_s_2d
@@ -531,6 +638,16 @@ def solve_poro_mpi_3d(
         p_decay = xp.where(p_den > 0.0, (mp_1d - half_dt * dp_1d) / p_den, 0.0) * free_p_1d
         p_scale = xp.where(p_den > 0.0, dt_f / p_den, 0.0) * free_p_1d
 
+        pdir_unit_d: Any | None = None
+        if (
+            model.pres_dir_idx is not None
+            and len(model.pres_dir_idx) > 0
+            and model.pres_dir_vals is not None
+        ):
+            pdir_unit_h = np.zeros(n_p, dtype=np.float64)
+            pdir_unit_h[model.pres_dir_idx] = model.pres_dir_vals
+            pdir_unit_d = xp.asarray(pdir_unit_h, dtype=f64)
+
         imp_pairs = []
         if mf.imp_interfaces:
             n_plane = Nz_l * Nx_l
@@ -538,10 +655,20 @@ def solve_poro_mpi_3d(
                 ia = xp.arange(n_plane, dtype=xp.int64) + pa_r * n_plane
                 ib = xp.arange(n_plane, dtype=xp.int64) + pb_r * n_plane
                 wk = ks * w_area_glob_flat
-                aaa = mp_1d[ia] + half_dt * (dp_1d[ia] + wk)
-                abb = mp_1d[ib] + half_dt * (dp_1d[ib] + wk)
-                aab = -half_dt * wk
-                imp_pairs.append((ia, ib, wk, aaa, abb, aab, 1.0 / (aaa * abb - aab * aab)))
+                fa = free_p_1d[ia]
+                fb = free_p_1d[ib]
+                caa, cab, cbb, h_dt, c_pa0, c_pb0 = _build_imp_2x2_coeffs(
+                    mp_1d[ia], mp_1d[ib], dp_1d[ia], dp_1d[ib], wk, fa, fb, half_dt, xp, dtype
+                )
+                lift_a: Any | None = None
+                lift_b: Any | None = None
+                if pdir_unit_d is not None:
+                    la = (half_dt * wk.astype(f64) * (1.0 - fb.astype(f64))) * pdir_unit_d[ib]
+                    lb = (half_dt * wk.astype(f64) * (1.0 - fa.astype(f64))) * pdir_unit_d[ia]
+                    if bool(xp.any(la != 0.0)) or bool(xp.any(lb != 0.0)):
+                        lift_a = la.astype(dtype, copy=False)
+                        lift_b = lb.astype(dtype, copy=False)
+                imp_pairs.append((ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a, lift_b))
 
         pdir_idx = (
             xp.asarray(model.pres_dir_idx, dtype=xp.int64)
@@ -553,16 +680,16 @@ def solve_poro_mpi_3d(
             if pdir_idx is not None and model.pres_dir_vals is not None
             else None
         )
-        w_rf_poro = (
-            (bk._p_vol * rf_cell).ravel()[bk._poro_pt_idx]
-            if (n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0)
-            else None
-        )
-        rf_invm_poro = (
-            xp.broadcast_to(rf_inv_meff, c_sh_p).ravel()[bk._poro_pt_idx]
-            if (not aniso_p and n_s > 0 and n_p > 0 and len(bk._poro_pt_idx) > 0)
-            else None
-        )
+        if has_poro:
+            w_rf_all = (bk._p_vol * rf_cell).ravel()
+            w_rf_poro = w_rf_all if bk._all_p_poro else w_rf_all[bk._poro_pt_idx]
+        else:
+            w_rf_poro = None
+        if not aniso_p and has_poro:
+            rf_invm_all = xp.broadcast_to(rf_inv_meff, c_sh_p).ravel()
+            rf_invm_poro = rf_invm_all if bk._all_p_poro else rf_invm_all[bk._poro_pt_idx]
+        else:
+            rf_invm_poro = None
 
         setup_seconds = pytime.perf_counter() - t_setup
         if rank == 0 and not quiet:
@@ -588,6 +715,8 @@ def solve_poro_mpi_3d(
         v = xp.zeros((n_s, 3), dtype=dtype)
         p = xp.zeros(n_p, dtype=dtype)
         q = xp.zeros(bk.q_shape, dtype=dtype) if n_p > 0 else None
+        q_sum_buf = xp.empty(bk.q_shape, dtype=dtype) if (zeta is not None and n_p > 0) else None
+        h_mem_buf = xp.empty(bk.q_shape, dtype=dtype) if (zeta is not None and n_p > 0) else None
 
         def _kick_vq(
             step_idx: int,
@@ -617,21 +746,42 @@ def solve_poro_mpi_3d(
                 ):
                     gp_loc = xp.sum(R_exp * gp[..., :, None], axis=-2)
                     q_loc = xp.sum(R_exp * q_st[..., :, None], axis=-2)
-                    if zeta_st is not None and b_ac_exp is not None:
-                        h_mem_loc = xp.sum(b_ac_exp * zeta_st, axis=-1)
+                    if zeta_st is not None and b_ac_exp is not None and h_mem_buf is not None:
+                        if not is_gpu:
+                            xp.multiply(b_ac_exp[..., 0], zeta_st[..., 0], out=h_mem_buf)
+                            for k_p in range(1, bk.max_poles):
+                                xp.add(
+                                    h_mem_buf,
+                                    b_ac_exp[..., k_p] * zeta_st[..., k_p],
+                                    out=h_mem_buf,
+                                )
+                            h_mem_loc = h_mem_buf
+                        else:
+                            h_mem_loc = xp.sum(b_ac_exp * zeta_st, axis=-1)
                         dq_star_loc = dt_inv_meff_loc * (-gp_loc - d_q_loc * q_loc + h_mem_loc)
                     else:
                         dq_star_loc = dt_inv_meff_loc * (-gp_loc - d_q_loc * q_loc)
                     dq_star = xp.sum(R_exp * dq_star_loc[..., None, :], axis=-1)
                 else:
                     assert dt_inv_meff is not None and d_q is not None
-                    if zeta_st is not None and b_ac_exp is not None:
-                        h_mem = xp.sum(b_ac_exp * zeta_st, axis=-1)
+                    if zeta_st is not None and b_ac_exp is not None and h_mem_buf is not None:
+                        if not is_gpu:
+                            xp.multiply(b_ac_exp[..., 0], zeta_st[..., 0], out=h_mem_buf)
+                            for k_p in range(1, bk.max_poles):
+                                xp.add(
+                                    h_mem_buf,
+                                    b_ac_exp[..., k_p] * zeta_st[..., k_p],
+                                    out=h_mem_buf,
+                                )
+                            h_mem = h_mem_buf
+                        else:
+                            h_mem = xp.sum(b_ac_exp * zeta_st, axis=-1)
                         dq_star = dt_inv_meff[..., None] * (-gp - d_q[..., None] * q_st + h_mem)
                     else:
                         dq_star = dt_inv_meff[..., None] * (-gp - d_q[..., None] * q_st)
                 if rhs_loc is not None and w_rf_poro is not None:
-                    dqs_poro = dq_star.reshape(-1, 3)[bk._poro_pt_idx]
+                    dqs_flat = dq_star.reshape(-1, 3)
+                    dqs_poro = dqs_flat if bk._all_p_poro else dqs_flat[bk._poro_pt_idx]
                     for d in range(3):
                         bk._scatter_add(
                             rhs_loc[:, d], bk._poro_s_target, -w_rf_poro * dqs_poro[:, d]
@@ -673,7 +823,10 @@ def solve_poro_mpi_3d(
                         dv_poro = dv[bk._poro_s_target]
                         dv_loc = xp.sum(R_poro * dv_poro[:, :, None], axis=-2)
                         dq_lflat = dq_loc.reshape(-1, 3)
-                        dq_lflat[bk._poro_pt_idx] -= rf_invm_loc_poro * dv_loc
+                        if bk._all_p_poro:
+                            dq_lflat -= rf_invm_loc_poro * dv_loc
+                        else:
+                            dq_lflat[bk._poro_pt_idx] -= rf_invm_loc_poro * dv_loc
                         dq_loc = dq_lflat.reshape(dq_loc.shape)
                     q_next_loc = q_loc + dq_loc
                     q_next = xp.sum(R_exp * q_next_loc[..., None, :], axis=-1)
@@ -682,10 +835,17 @@ def solve_poro_mpi_3d(
                         and zeta_st is not None
                         and zeta_a_exp is not None
                         and zeta_b_exp is not None
+                        and q_sum_buf is not None
                     ):
-                        zeta_next = (
-                            zeta_a_exp * zeta_st + zeta_b_exp * (q_next_loc + q_loc)[..., None]
-                        )
+                        xp.add(q_next_loc, q_loc, out=q_sum_buf)
+                        if not is_gpu:
+                            for k_p in range(bk.max_poles):
+                                zeta_st[..., k_p] *= zeta_a_exp[..., k_p]
+                                zeta_st[..., k_p] += zeta_b_exp[..., k_p] * q_sum_buf
+                        else:
+                            zeta_st *= zeta_a_exp
+                            zeta_st += zeta_b_exp * q_sum_buf[..., None]
+                        zeta_next = zeta_st
                     else:
                         zeta_next = zeta_st
                 else:
@@ -693,7 +853,10 @@ def solve_poro_mpi_3d(
                     if dv is not None and rf_invm_poro is not None:
                         dv_poro = dv[bk._poro_s_target]
                         dq_flat = dq.reshape(-1, 3)
-                        dq_flat[bk._poro_pt_idx] -= rf_invm_poro[:, None] * dv_poro
+                        if bk._all_p_poro:
+                            dq_flat -= rf_invm_poro[:, None] * dv_poro
+                        else:
+                            dq_flat[bk._poro_pt_idx] -= rf_invm_poro[:, None] * dv_poro
                         dq = dq_flat.reshape(dq.shape)
                     q_next = q_st + dq
                     if (
@@ -701,8 +864,17 @@ def solve_poro_mpi_3d(
                         and zeta_st is not None
                         and zeta_a_exp is not None
                         and zeta_b_exp is not None
+                        and q_sum_buf is not None
                     ):
-                        zeta_next = zeta_a_exp * zeta_st + zeta_b_exp * (q_next + q_st)[..., None]
+                        xp.add(q_next, q_st, out=q_sum_buf)
+                        if not is_gpu:
+                            for k_p in range(bk.max_poles):
+                                zeta_st[..., k_p] *= zeta_a_exp[..., k_p]
+                                zeta_st[..., k_p] += zeta_b_exp[..., k_p] * q_sum_buf
+                        else:
+                            zeta_st *= zeta_a_exp
+                            zeta_st += zeta_b_exp * q_sum_buf[..., None]
+                        zeta_next = zeta_st
                     else:
                         zeta_next = zeta_st
             else:
@@ -710,9 +882,14 @@ def solve_poro_mpi_3d(
                 zeta_next = zeta_st
             return v_next, q_next, zeta_next
 
+        recorder = _PoroSensorRecorder(
+            model, histories, is_gpu=is_gpu, dtype=dtype, n_samples=n_samples
+        )
+        rep = max(50, n_steps // 10)
+
         if pdir_idx is not None and pdir_vals is not None and s_pdir is not None:
             p[pdir_idx] = pdir_vals * float(s_pdir[0])
-        bk._record_sample(0, u, v, v, p, q, q, histories)
+        recorder.record(0, u, v, v, p, q, q)
 
         t0 = pytime.perf_counter()
         sample_idx = 1
@@ -720,7 +897,7 @@ def solve_poro_mpi_3d(
             v_prev, q_prev = v, q
             v, q, zeta = _kick_vq(step, u, v_prev, p, q_prev, zeta, update_zeta=True)
             if step > 0 and step % stride == 0:
-                bk._record_sample(sample_idx, u, v_prev, v, p, q_prev, q, histories)
+                recorder.record(sample_idx, u, v_prev, v, p, q_prev, q)
                 sample_idx += 1
             if n_s > 0:
                 u = u + dt_f * v
@@ -732,6 +909,7 @@ def solve_poro_mpi_3d(
                     wcomm,
                     is_gpu=is_gpu,
                     cuda_aware=cuda_aware,
+                    scratch=halo_scratch,
                 )
                 if F_p is not None and s_p is not None:
                     sp_n = float(s_p[step])
@@ -742,25 +920,29 @@ def solve_poro_mpi_3d(
                 p_old = p
                 p = p_decay * p_old + p_scale * rp
                 if imp_pairs:
-                    for ia, ib, wk, aaa, abb, aab, inv_det in imp_pairs:
+                    s_pdir_next = float(s_pdir[step + 1]) if s_pdir is not None else 0.0
+                    for ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a, lift_b in imp_pairs:
                         pa0, pb0 = p_old[ia], p_old[ib]
-                        diff0 = pa0 - pb0
-                        ra = (
-                            (mp_1d[ia] - half_dt * dp_1d[ia]) * pa0
-                            + dt_f * rp[ia]
-                            - half_dt * wk * diff0
-                        )
-                        rb = (
-                            (mp_1d[ib] - half_dt * dp_1d[ib]) * pb0
-                            + dt_f * rp[ib]
-                            + half_dt * wk * diff0
-                        )
-                        p[ia] = ((abb * ra - aab * rb) * inv_det) * free_p_1d[ia]
-                        p[ib] = ((aaa * rb - aab * ra) * inv_det) * free_p_1d[ib]
+                        h_diff = h_dt * (pa0 - pb0)
+                        ra = c_pa0 * pa0 + dt_f * rp[ia] - h_diff
+                        rb = c_pb0 * pb0 + dt_f * rp[ib] + h_diff
+                        if lift_a is not None and lift_b is not None and s_pdir_next != 0.0:
+                            ra = ra + s_pdir_next * lift_a
+                            rb = rb + s_pdir_next * lift_b
+                        p[ia] = caa * ra + cab * rb
+                        p[ib] = cab * ra + cbb * rb
                 if pdir_idx is not None and pdir_vals is not None and s_pdir is not None:
                     p[pdir_idx] = pdir_vals * float(s_pdir[step + 1])
                 if th_state.active:
                     th_state.update(p_old, p)
+
+            step_done = step + 1
+            if step_done % rep == 0 or step_done == n_steps:
+                loc_ok = 1.0 if check_arrays_finite_gpu(u, v, p, q) else 0.0
+                if float(wcomm.allreduce_sum(loc_ok)) < size - 0.5:
+                    raise NonFiniteStateError(
+                        f"Non-finite state in 3D MPI poroelastic solver at step {step_done}/{n_steps}"
+                    )
 
         if n_steps > 0 and n_steps % stride == 0:
             if model.observable in ("velocity", "darcy_velocity", "particle_velocity"):
@@ -769,19 +951,28 @@ def solve_poro_mpi_3d(
             else:
                 v_prev = v_end = v
                 q_prev = q_end = q
-            bk._record_sample(sample_idx, u, v_prev, v_end, p, q_prev, q_end, histories)
+            recorder.record(sample_idx, u, v_prev, v_end, p, q_prev, q_end)
 
+        recorder.flush()
         if is_gpu:
             import cupy as cp
 
             cp.cuda.Stream.null.synchronize()
         loop_seconds = pytime.perf_counter() - t0
 
-    # Reduce global sensor histories across ranks (each sensor owned by 1 rank; seam q averaged)
-    glob_histories = [
-        np.asarray(wcomm.allreduce_sum(np.asarray(h, dtype=np.float64)), dtype=np.float64)
-        for h in histories
-    ]
+    # Reduce global sensor histories across ranks in bounded HISTORY_CHUNK_BYTES chunks
+    # directly into the allocated history buffers (preserving rank-0 HistoryStore memmaps).
+    if size > 1 and n_samples > 0 and n_sens > 0:
+        row_bytes = max(1, n_sens * 8)
+        chunk_rows = max(1, min(n_samples, HISTORY_CHUNK_BYTES // row_bytes))
+        for ci in range(n_comp):
+            h_arr = histories[ci]
+            for r0 in range(0, n_samples, chunk_rows):
+                r1 = min(n_samples, r0 + chunk_rows)
+                send_blk = np.array(h_arr[r0:r1], dtype=np.float64, copy=True)
+                sum_blk = np.asarray(wcomm.allreduce_sum(send_blk), dtype=np.float64)
+                h_arr[r0:r1] = sum_blk
+    glob_histories = histories
     if not all(all_finite_history(h) for h in glob_histories):
         raise NonFiniteStateError("Non-finite histories in 3D MPI poroelastic simulation")
 

@@ -18,7 +18,7 @@ import json
 import math
 import os
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -222,10 +222,10 @@ _SECTION_ROWS: dict[str, tuple[tuple[Any, ...], ...]] = {
     ),
     "excitation": (
         ("source_kind", "str", "traction", "Physical excitation kind applied to solid or fluid phase.", {"ch": _SRCS}),
-        ("source_amplitude", "float | null", None, "SI amplitude for acoustic sources (Pa, m/s^2, s^-2, or m^d/s^2).", {}),
+        ("source_amplitude", "float | null", None, "SI amplitude for acoustic/poroelastic sources (Pa, m/s, m/s^2, s^-1, s^-2, or m^d/s^2).", {}),
         ("source_boundary", "str", "auto", "Driven boundary face (layered) or Physical Group fallback.", {"ch": _FACES}),
         ("source_y", "float | null", None, "Vertical source coordinate [m] (required for interface traction).", {}),
-        ("source_region", "str | null", None, "Target region name (required for acoustic_volume / interface side).", {}),
+        ("source_region", "str | null", None, "Target region name (required for acoustic_volume / pore_volume / interface side).", {}),
         ("source_physical_group", "str | null", None, "Gmsh Physical Group name of driven boundary on custom meshes.", {"meshes": _UNS, "sm": "omit", "rm": "commented"}),
         ("source_orientation", "str", "global", "Traction orientation frame on curved custom-mesh boundaries.", {"ch": ("global", "normal", "inward_normal", "tangent"), "meshes": _UNS, "sm": "omit", "rm": "commented"}),
         ("source_center", "list[float] | null", None, "Source center [x, y] or [x, y, z] [m] on custom meshes.", {"meshes": _UNS, "sm": "omit", "rm": "commented"}),
@@ -336,7 +336,7 @@ def _expand_schema() -> tuple[ConfigKeySpec, ...]:
     return tuple(specs)
 
 
-#: Complete machine-readable schema for all 9 sections and 2 top-level boundary blocks (121 entries).
+#: Complete machine-readable schema for all 9 sections and 4 top-level boundary blocks (123 entries).
 CONFIG_SCHEMA: tuple[ConfigKeySpec, ...] = _expand_schema()
 
 
@@ -1357,3 +1357,133 @@ def _validate_solver_options(
         and (gamma < 0.5 or beta < 0.25 * (gamma + 0.5) ** 2 - 1e-12)
     ):
         raise ValueError("Newmark requires gamma >= 0.5 and beta >= (gamma+0.5)^2/4")
+
+
+def _validate_layered_pressure_source(
+    cfg: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    eligible: Sequence[Mapping[str, Any]],
+    *,
+    kind: str,
+    source_face: str,
+    source_y: float,
+    tol: float,
+    dim: int,
+    boundaries: Mapping[str, str],
+    required_bc: str,
+    dirichlet_bc: str,
+    dirichlet_kind: str,
+    bc_error_dirichlet: str,
+    bc_error_flux: str,
+    intersect_error: str,
+) -> None:
+    """Validate 3D lateral source_y and boundary-condition conflicts for fluid/pore face sources."""
+    if (
+        dim == 3
+        and source_face in ("left", "right", "back", "front")
+        and cfg.get("source_y") is not None
+    ):
+        y_lo = min(float(r["y_bot"]) for r in eligible)
+        y_hi = max(float(r["y_top"]) for r in eligible)
+        if not (y_lo - tol <= source_y <= y_hi + tol):
+            raise ValueError(
+                f"source_y={source_y:g} m lies outside eligible lateral region range "
+                f"[{y_lo:g}, {y_hi:g}] m"
+            )
+    if boundaries.get(source_face, required_bc) != required_bc:
+        raise ValueError(bc_error_dirichlet if kind == dirichlet_kind else bc_error_flux)
+    if kind == dirichlet_kind:
+        if source_face in ("top", "bottom"):
+            adj_sides: tuple[str, ...] = (
+                ("left", "right", "back", "front") if dim == 3 else ("left", "right")
+            )
+            intersects = any(boundaries.get(adj, required_bc) == dirichlet_bc for adj in adj_sides)
+        else:
+            horiz_adj: tuple[str, ...] = (
+                ("back", "front") if source_face in ("left", "right") else ("left", "right")
+            )
+            intersects = (
+                dim == 3
+                and any(boundaries.get(adj, required_bc) == dirichlet_bc for adj in horiz_adj)
+            ) or any(
+                boundaries.get(adj, required_bc) == dirichlet_bc
+                and any(
+                    float(r["y_bot"]) - tol <= float(adj_y) <= float(r["y_top"]) + tol
+                    for r in eligible
+                )
+                for adj, adj_y in (
+                    ("bottom", float(summary["y_min"])),
+                    ("top", float(summary["y_max"])),
+                )
+            )
+        if intersects:
+            raise ValueError(intersect_error)
+
+
+def _validate_3d_periodic_boundaries(
+    cfg: Mapping[str, Any],
+    summary: Mapping[str, Any],
+    resolved_fluid: Mapping[str, str],
+    resolved_solid: Mapping[str, str],
+    resolved_pore: Mapping[str, str],
+) -> tuple[bool, bool]:
+    """Validate 3D layered periodic BCs across active solid/acoustic/poroelastic phases."""
+    has_solid = any(not r.get("is_acoustic", False) for r in summary["all_regions"])
+    has_acoustic = bool(summary["has_acoustic"])
+    has_poro = bool(summary.get("has_poroelastic", False))
+    for side in ("top", "bottom", "left", "right", "back", "front"):
+        if not has_acoustic and resolved_fluid[side] == "periodic":
+            raise ValueError(
+                f"acoustic_boundaries['{side}']='periodic' cannot be set when the model "
+                "has no acoustic fluid regions"
+            )
+        if not has_solid and resolved_solid[side] == "periodic":
+            raise ValueError(
+                f"solid_boundaries['{side}']='periodic' cannot be set when the model "
+                "has no solid regions"
+            )
+    for side in ("top", "bottom"):
+        if (
+            resolved_fluid[side] == "periodic"
+            or resolved_solid[side] == "periodic"
+            or (has_poro and resolved_pore.get(side) == "periodic")
+        ):
+            raise ValueError(
+                f"Periodic boundary condition is not allowed on vertical face '{side}'; "
+                "only left/right (x) and back/front (z) may be periodic"
+            )
+    periodic_x = False
+    periodic_z = False
+    for axis, pair, n_key, abs_key in (
+        ("x", ("left", "right"), "nx", "absorb_length"),
+        ("z", ("back", "front"), "nz", "absorb_width"),
+    ):
+        s0, s1 = pair
+        active_vals: list[str] = []
+        if has_acoustic:
+            active_vals.extend([resolved_fluid[s0], resolved_fluid[s1]])
+        if has_solid:
+            active_vals.extend([resolved_solid[s0], resolved_solid[s1]])
+        if has_poro:
+            active_vals.extend([resolved_pore.get(s0, "sealed"), resolved_pore.get(s1, "sealed")])
+        if any(v == "periodic" for v in active_vals):
+            if not all(v == "periodic" for v in active_vals):
+                raise ValueError(
+                    f"Periodic {axis}-axis requires both '{s0}' and '{s1}' to be 'periodic' "
+                    "across all active solid/acoustic/poroelastic phases"
+                )
+            if float(cfg[abs_key]) != 0.0:
+                raise ValueError(
+                    f"Periodic {axis}-axis requires geometry.{abs_key} == 0 (got {cfg[abs_key]:g})"
+                )
+            n_elem = int(cfg[n_key])
+            if n_elem < 2 or n_elem % 2 != 0:
+                raise ValueError(
+                    f"Periodic {axis}-axis requires an even element count mesh.{n_key} >= 2 "
+                    f"for race-free 8-color GPU scatter (got {n_elem})"
+                )
+            if axis == "x":
+                periodic_x = True
+            else:
+                periodic_z = True
+    return periodic_x, periodic_z

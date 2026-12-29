@@ -391,13 +391,13 @@ def plot_full_analysis(
     c_L_resolved: float | None = float(data["c_L"]) if "c_L" in data else None
     c_T_resolved: float | None = float(data["c_T"]) if "c_T" in data else None
     if c_L_resolved is None and top_region is not None:
-        for key in ("c_L_m_s", "c_fluid_m_s", "axial_qP_m_s", "sizing_c_L_m_s"):
+        for key in ("c_L_m_s", "c_fast_m_s", "c_fluid_m_s", "axial_qP_m_s", "sizing_c_L_m_s"):
             val = top_region.get(key)
             if val is not None and np.isfinite(float(val)) and float(val) > 0:
                 c_L_resolved = float(val)
                 break
     if c_T_resolved is None and top_region is not None:
-        for key in ("c_T_m_s", "axial_qSV_m_s", "sizing_c_T_m_s"):
+        for key in ("c_T_m_s", "c_shear_m_s", "axial_qSV_m_s", "sizing_c_T_m_s"):
             val = top_region.get(key)
             if val is not None and np.isfinite(float(val)) and float(val) > 0:
                 c_T_resolved = float(val)
@@ -550,7 +550,9 @@ def plot_full_analysis(
     f_u = frequency_unit(limits["f_max"])
     k_u = wavenumber_unit(length_unit(2.0 * np.pi / limits["k_max"]))
     u_u = observable_unit(float(np.max(np.abs(dy))), observable)
-    base_sym = "u" if observable == "displacement" else "v"
+    base_sym = (
+        "u" if observable == "displacement" else ("q" if observable == "darcy_velocity" else "v")
+    )
     if observable == "pressure":
         amplitude_label = _AMPLITUDE_LABELS[observable]
         symbol_x, symbol_y = f"{base_sym}_1", "p"
@@ -664,9 +666,42 @@ def plot_full_analysis(
             if top_region is not None
             else str(rec.scalar("material_model", ""))
         )
-        is_aniso_top = top_model in ("anisotropic", "viscoelastic") or "C_ij" in data
+        is_poro_top = top_model == "poroelastic"
+        is_aniso_top = not is_poro_top and (
+            top_model in ("anisotropic", "viscoelastic") or "C_ij" in data
+        )
         if is_fluid_top:
             speed_lines.append((c_L, "--", "#167D9A", _speed("c_f", c_L, "fluid")))
+        elif is_poro_top:
+            c_p1 = (
+                float(top_region["c_fast_m_s"])
+                if top_region is not None
+                and top_region.get("c_fast_m_s") is not None
+                and np.isfinite(float(top_region["c_fast_m_s"]))
+                and float(top_region["c_fast_m_s"]) > 0
+                else c_L
+            )
+            c_p2 = (
+                float(top_region["c_slow_m_s"])
+                if top_region is not None
+                and top_region.get("c_slow_m_s") is not None
+                and np.isfinite(float(top_region["c_slow_m_s"]))
+                and float(top_region["c_slow_m_s"]) > 0
+                else None
+            )
+            c_ps = (
+                float(top_region["c_shear_m_s"])
+                if top_region is not None
+                and top_region.get("c_shear_m_s") is not None
+                and np.isfinite(float(top_region["c_shear_m_s"]))
+                and float(top_region["c_shear_m_s"]) > 0
+                else c_T
+            )
+            speed_lines.append((c_p1, "--", "#167D9A", _speed("c_{P1}", c_p1, top_note)))
+            if c_ps is not None and c_ps > 0:
+                speed_lines.append((c_ps, ":", "#D97732", _speed("c_S", c_ps, top_note)))
+            if c_p2 is not None:
+                speed_lines.append((c_p2, "-.", "#2A8C64", _speed("c_{P2}", c_p2, top_note)))
         elif is_aniso_top:
             # Never plot conservative Kelvin eigenvalue sizing bounds as
             # physical P/S arrival guides; use axial Christoffel speeds instead.
@@ -808,7 +843,7 @@ def plot_full_analysis(
         ax4.set_ylabel(_label("Frequency", f_u))
 
         paths = _save(fig, os.path.join(output_dir, "full_analysis"), formats, dpi)
-        units_text = str(rec.scalar("sensor_units", "Pa" if observable == "pressure" else "m"))
+        units_text = str(rec.scalar("sensor_units", rec.units))
         provenance_text = str(rec.scalar("provenance", "Recorded simulation archive"))
         filter_note = (
             f"Time-domain panels use zero-phase{_band_text(filter_band)}; 2D FFT dispersion uses "

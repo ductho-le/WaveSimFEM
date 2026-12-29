@@ -112,8 +112,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="wavesim",
         description=(
-            "WaveSimFEM: A GPU-accelerated finite element framework for "
-            "coupled acoustic-elastic wave propagation and scattering"
+            "WaveSimFEM: A differentiable, GPU-accelerated finite and spectral element "
+            "framework for coupled acoustic, viscoelastic, and poroelastic wave modeling"
         ),
         epilog="Options left unset fall back to the configuration file, then built-in defaults.",
     )
@@ -373,8 +373,12 @@ def _format_verbose_version(prog: str) -> str:
     rows = [
         ("2D/3D structured layered explicit (Q1-Q5 MF & CSR, CPU/CUDA)", "Stable"),
         ("2D/3D unstructured irregular/CAD (Gmsh, CSR & curved-hex Q1-Q4 MF)", "Stable"),
+        ("2D/3D Biot-JKD/JCA poroelasticity (layered & unstructured, CPU/CUDA)", "Stable"),
         ("Implicit Newmark / Generalized-alpha (SuperLU, PCG/MINRES, spilu, AMG)", "Stable"),
-        ("Differentiable inverse / adjoint wave solvers (2D CSR & 3D MF)", "Stable"),
+        (
+            "Differentiable inverse / adjoint wave solvers (2D/3D elastic, acoustic & poro)",
+            "Stable",
+        ),
         ("LTS-RK4 subcycling & Strang RKL2-split damped explicit", "Stable"),
         ("Multi-GPU 3D domain-decomposed MPI (--mpi / CUDA-aware MPI)", "Experimental (HPC)"),
     ]

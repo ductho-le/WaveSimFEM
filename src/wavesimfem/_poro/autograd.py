@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import math
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import scipy.sparse as sp
@@ -27,7 +27,11 @@ import scipy.sparse as sp
 from wavesimfem._autograd.helpers import StabilityBoundError, _import_torch
 from wavesimfem._poro.explicit import _build_source_tables, _SparsePoroBackend, _StructuredMFBackend
 from wavesimfem._poro.model import PoroWaveModel
-from wavesimfem._poro.physics import eval_graded_poro_at_s, eval_poro_params_at_coords
+from wavesimfem._poro.physics import (
+    eval_graded_poro_at_s,
+    eval_poro_params_at_coords,
+    fit_jca_thermal_poles,
+)
 from wavesimfem._unstructured.assembly import (
     build_sponge_evaluator,
     compute_element_lumped_mass,
@@ -35,8 +39,9 @@ from wavesimfem._unstructured.assembly import (
 )
 from wavesimfem._unstructured.types import _DimOps
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
-from wavesimfem.materials import sampled_time_grid
-from wavesimfem.spec import resolve_unstructured_regions
+from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.materials import MeshLayout, sampled_time_grid
+from wavesimfem.spec import resolve_structured_boundaries, resolve_unstructured_regions
 
 # Upper-triangular Voigt index tables matching _voigt6_to_3x3 (2D) & voigt21_to_matrix (3D)
 _VOIGT_PAIRS_2D: tuple[tuple[int, int], ...] = (
@@ -82,17 +87,28 @@ def _spmm_vec(mat_t: Any, vec_t: Any) -> Any:
 
 
 def _invert_spd_batch_t(A: Any, free_2d: Any) -> Any:
-    """Differentiable closed-form 2x2 / 3x3 SPD inverse with Dirichlet projection (cuBLAS-free)."""
+    """Differentiable scale-normalized 2x2 / 3x3 SPD inverse with Dirichlet projection."""
     torch = _import_torch()
+    if A.shape[0] == 0:
+        return torch.zeros_like(A)
     dim = A.shape[-1]
     eye = torch.eye(dim, dtype=A.dtype, device=A.device)
     F = free_2d
-    M = A * (F.unsqueeze(-1) * F.unsqueeze(-2)) + (1.0 - F).unsqueeze(-1) * eye.unsqueeze(0)
+    tiny = float(torch.finfo(A.dtype).tiny)
+    # Rescale each block by detached max free diagonal before projecting constrained DOFs to 1.0:
+    # (s^-1) * (A / s)^-1 == A^-1 identically (exact gradients), keeping det(M) O(1) at all scales.
+    diag_A = torch.diagonal(A, dim1=-2, dim2=-1)
+    s_raw = torch.amax(diag_A * F, dim=-1).detach()
+    has_free = s_raw > 0.0
+    s = torch.where(has_free, torch.clamp(s_raw, min=tiny), torch.ones_like(s_raw))
+    inv_s = torch.where(has_free, 1.0 / s, torch.zeros_like(s_raw))
+    As = A * inv_s.unsqueeze(-1).unsqueeze(-1)
+    M = As * (F.unsqueeze(-1) * F.unsqueeze(-2)) + (1.0 - F).unsqueeze(-1) * eye.unsqueeze(0)
     if dim == 2:
         a00, a01 = M[:, 0, 0], M[:, 0, 1]
         a10, a11 = M[:, 1, 0], M[:, 1, 1]
         det = a00 * a11 - a01 * a10
-        inv_d = torch.where(det > 0.0, 1.0 / torch.clamp(det, min=1e-30), torch.zeros_like(det))
+        inv_d = torch.where(det > 0.0, 1.0 / torch.clamp(det, min=tiny), torch.zeros_like(det))
         row0 = torch.stack([a11 * inv_d, -a01 * inv_d], dim=-1)
         row1 = torch.stack([-a10 * inv_d, a00 * inv_d], dim=-1)
         inv = torch.stack([row0, row1], dim=-2)
@@ -110,12 +126,256 @@ def _invert_spd_batch_t(A: Any, free_2d: Any) -> Any:
         c21 = -(a00 * a12 - a02 * a10)
         c22 = a00 * a11 - a01 * a10
         det = a00 * c00 + a01 * c01 + a02 * c02
-        inv_d = torch.where(det > 0.0, 1.0 / torch.clamp(det, min=1e-30), torch.zeros_like(det))
+        inv_d = torch.where(det > 0.0, 1.0 / torch.clamp(det, min=tiny), torch.zeros_like(det))
         row0 = torch.stack([c00 * inv_d, c10 * inv_d, c20 * inv_d], dim=-1)
         row1 = torch.stack([c01 * inv_d, c11 * inv_d, c21 * inv_d], dim=-1)
         row2 = torch.stack([c02 * inv_d, c12 * inv_d, c22 * inv_d], dim=-1)
         inv = torch.stack([row0, row1, row2], dim=-2)
-    return inv * (F.unsqueeze(-1) * F.unsqueeze(-2))
+    return (inv * inv_s.unsqueeze(-1).unsqueeze(-1)) * (F.unsqueeze(-1) * F.unsqueeze(-2))
+
+
+def _imp_2x2_coeffs_t(
+    mp_a: Any,
+    mp_b: Any,
+    dp_a: Any,
+    dp_b: Any,
+    wk: Any,
+    fa: Any,
+    fb: Any,
+    half_dt: float,
+) -> tuple[Any, Any, Any, Any, Any, Any]:
+    """Differentiable cancellation-free, scale-normalized, Dirichlet-projected 2x2 CN coeffs."""
+    torch = _import_torch()
+    tiny = float(torch.finfo(mp_a.dtype).tiny)
+    da0 = mp_a + half_dt * dp_a
+    db0 = mp_b + half_dt * dp_b
+    h = half_dt * wk
+    aaa = da0 + h
+    abb = db0 + h
+    s = torch.clamp(torch.maximum(aaa, abb).detach(), min=tiny)
+    t_da0 = da0 / s
+    t_db0 = db0 / s
+    t_h = h / s
+    t_aaa = aaa / s
+    t_abb = abb / s
+    fafb = fa * fb
+    t_det = t_da0 * t_db0 + t_h * (t_da0 + t_db0) + (1.0 - fafb) * (t_h * t_h)
+    inv_sd = torch.where(
+        t_det > 0.0, 1.0 / (torch.clamp(t_det, min=tiny) * s), torch.zeros_like(t_det)
+    )
+    caa = t_abb * inv_sd * fa
+    cbb = t_aaa * inv_sd * fb
+    cab = t_h * inv_sd * fafb
+    c_pa0 = mp_a - half_dt * dp_a
+    c_pb0 = mp_b - half_dt * dp_b
+    return caa, cab, cbb, h, c_pa0, c_pb0
+
+
+def _make_oob_sentinel(
+    mode: str,
+    out_shape: tuple[int, ...],
+    dtype: Any,
+    device: Any,
+    tensors: list[Any],
+) -> Any:
+    """Return out-of-box sentinel tensor matching ``wavesimfem._autograd.runtime`` semantics."""
+    torch = _import_torch()
+    fill_val = float("inf") if mode == "inf" else float("nan")
+    g_fill = 0.0 if mode == "inf" else float("nan")
+
+    if TYPE_CHECKING:
+
+        class _OobSentinelBase:
+            @staticmethod
+            def apply(*args: Any, **kwargs: Any) -> Any: ...
+    else:
+        _OobSentinelBase = torch.autograd.Function
+
+    class _OobSentinelFn(_OobSentinelBase):
+        @staticmethod
+        def forward(ctx: Any, *args: Any) -> Any:
+            ctx.arg_meta = [(a.shape, a.dtype, a.device) for a in args]
+            return torch.full(out_shape, fill_val, dtype=dtype, device=device)
+
+        @staticmethod
+        def backward(ctx: Any, _grad_out: Any) -> tuple[Any, ...]:
+            return tuple(
+                torch.full(sh, g_fill, dtype=dt, device=dv) if need else None
+                for (sh, dt, dv), need in zip(ctx.arg_meta, ctx.needs_input_grad, strict=True)
+            )
+
+    grad_inputs = [
+        t for t in tensors if t is not None and isinstance(t, torch.Tensor) and t.requires_grad
+    ]
+    if not grad_inputs:
+        return torch.full(out_shape, fill_val, dtype=dtype, device=device)
+    return _OobSentinelFn.apply(*grad_inputs)
+
+
+def _coo_list_to_csr(
+    chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]],
+    shape: tuple[int, int],
+) -> sp.csr_matrix:
+    """Assemble a list of ``(vals, rows, cols)`` arrays into one CSR matrix in O(nnz)."""
+    if not chunks:
+        return sp.csr_matrix(shape, dtype=np.float64)
+    vals = np.concatenate([v for v, _, _ in chunks])
+    rows = np.concatenate([r for _, r, _ in chunks])
+    cols = np.concatenate([c for _, _, c in chunks])
+    return sp.coo_matrix((vals, (rows, cols)), shape=shape, dtype=np.float64).tocsr()
+
+
+class _LinearCombSparseOp:
+    """Fixed-sparsity union COO combiner for differentiable ``sum_b w_b * M_b`` in one SpMV."""
+
+    def __init__(
+        self,
+        mats: list[sp.csr_matrix],
+        shape: tuple[int, int],
+        device: Any,
+        dtype: Any,
+    ) -> None:
+        torch = _import_torch()
+        self.shape = shape
+        self.device = device
+        self.dtype = dtype
+        self.n_terms = len(mats)
+        active = [(bi, m.tocoo()) for bi, m in enumerate(mats) if m.nnz > 0]
+        if not active or shape[0] == 0 or shape[1] == 0:
+            self.nnz = 0
+            self._indices = torch.zeros((2, 0), dtype=torch.int64, device=device)
+            self._pos_list: list[Any] = [None] * self.n_terms
+            self._data_list: list[Any] = [None] * self.n_terms
+            return
+        all_r = np.concatenate([c.row.astype(np.int64, copy=False) for _, c in active])
+        all_c = np.concatenate([c.col.astype(np.int64, copy=False) for _, c in active])
+        ones = np.ones(len(all_r), dtype=np.float64)
+        union_csr = sp.coo_matrix((ones, (all_r, all_c)), shape=shape).tocsr()
+        union_csr.sort_indices()
+        union_coo = union_csr.tocoo()
+        self.nnz = int(union_coo.nnz)
+        n_cols = int(shape[1])
+        u_keys = union_coo.row.astype(np.int64) * n_cols + union_coo.col.astype(np.int64)
+        self._indices = torch.as_tensor(
+            np.vstack([union_coo.row, union_coo.col]).astype(np.int64, copy=False),
+            dtype=torch.int64,
+            device=device,
+        )
+        self._pos_list = [None] * self.n_terms
+        self._data_list = [None] * self.n_terms
+        for bi, coo in active:
+            keys_b = coo.row.astype(np.int64) * n_cols + coo.col.astype(np.int64)
+            pos_b = np.searchsorted(u_keys, keys_b)
+            self._pos_list[bi] = torch.as_tensor(pos_b, dtype=torch.int64, device=device)
+            self._data_list[bi] = torch.as_tensor(
+                np.array(coo.data, copy=True), dtype=dtype, device=device
+            )
+
+    def combine(self, weights: list[Any]) -> Any | None:
+        if self.nnz == 0:
+            return None
+        torch = _import_torch()
+        vals = torch.zeros((self.nnz,), dtype=self.dtype, device=self.device)
+        for bi, w_t in enumerate(weights):
+            pos_t = self._pos_list[bi]
+            if pos_t is not None:
+                vals = vals.index_add(0, pos_t, w_t * self._data_list[bi])
+        ctx = (
+            torch.sparse.check_sparse_tensor_invariants(False)
+            if hasattr(torch.sparse, "check_sparse_tensor_invariants")
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            return torch.sparse_coo_tensor(
+                self._indices, vals, size=self.shape, dtype=self.dtype, device=self.device
+            ).coalesce()
+
+
+def _eval_poro_primitives_at_coords(
+    reg: dict[str, Any],
+    coords: np.ndarray,
+    dim: int,
+    *,
+    region_bbox: tuple[float, float] | None = None,
+) -> dict[str, np.ndarray]:
+    """Evaluate primitive Biot parameters at ``coords`` of shape ``(..., dim)`` (uniform or graded)."""
+    lead = coords.shape[:-1]
+    if not reg.get("is_graded", False):
+        kg = reg.get("K_grain")
+        inv_kg = (1.0 / float(kg)) if kg is not None else 0.0
+        kb = float(reg["Kb"])
+        ns_val = float(reg["Ns"])
+        lam = kb - (2.0 / 3.0) * ns_val
+        avec = np.asarray(reg.get("alpha_vec", np.full(dim, float(reg["alpha"]))), dtype=np.float64)
+        return {
+            "phi": np.full(lead, float(reg["phi"]), dtype=np.float64),
+            "alpha": np.full(lead, float(reg["alpha"]), dtype=np.float64),
+            "alpha_vec": np.broadcast_to(avec, (*lead, dim)).copy(),
+            "rho_s": np.full(lead, float(reg["rho_s"]), dtype=np.float64),
+            "rho_f": np.full(lead, float(reg["rho_f"]), dtype=np.float64),
+            "Kf": np.full(lead, float(reg["Kf"]), dtype=np.float64),
+            "inv_Kg": np.full(lead, inv_kg, dtype=np.float64),
+            "Kb": np.full(lead, kb, dtype=np.float64),
+            "lam": np.full(lead, lam, dtype=np.float64),
+            "mu": np.full(lead, ns_val, dtype=np.float64),
+            "c_th": np.full(lead, float(reg.get("c_th", 0.0)), dtype=np.float64),
+            "inv_omega_t": np.full(lead, float(reg.get("inv_omega_t", 0.0)), dtype=np.float64),
+        }
+
+    g = reg["graded_spec"]
+    axis = int(g["axis_idx"])
+    c_bot = float(g["coord_bot"])
+    c_top = float(g["coord_top"])
+    if c_top <= c_bot and region_bbox is not None:
+        c_bot, c_top = region_bbox
+    span = max(c_top - c_bot, 1e-30)
+    flat_c = coords.reshape(-1, coords.shape[-1])
+    s_vals = np.clip((c_top - flat_c[:, axis]) / span, 0.0, 1.0)
+    u_s, inv_idx = np.unique(np.round(s_vals, 12), return_inverse=True)
+    n_u = len(u_s)
+    phi_u = np.empty(n_u, dtype=np.float64)
+    alpha_u = np.empty(n_u, dtype=np.float64)
+    rhos_u = np.empty(n_u, dtype=np.float64)
+    rhof_u = np.empty(n_u, dtype=np.float64)
+    kf_u = np.empty(n_u, dtype=np.float64)
+    inv_kg_u = np.empty(n_u, dtype=np.float64)
+    kb_u = np.empty(n_u, dtype=np.float64)
+    lam_u = np.empty(n_u, dtype=np.float64)
+    mu_u = np.empty(n_u, dtype=np.float64)
+    cth_u = np.empty(n_u, dtype=np.float64)
+    iwt_u = np.empty(n_u, dtype=np.float64)
+    for i, sv in enumerate(u_s):
+        ev = eval_graded_poro_at_s(reg, float(sv))
+        kg_v = ev.get("K_grain")
+        phi_u[i] = float(ev["phi"])
+        alpha_u[i] = float(ev["alpha"])
+        rhos_u[i] = float(ev["rho_s"])
+        rhof_u[i] = float(ev["rho_f"])
+        kf_u[i] = float(ev["Kf"])
+        inv_kg_u[i] = (1.0 / float(kg_v)) if kg_v is not None else 0.0
+        kb_v = float(ev["Kb"])
+        mu_v = float(ev["Ns"])
+        kb_u[i] = kb_v
+        mu_u[i] = mu_v
+        lam_u[i] = kb_v - (2.0 / 3.0) * mu_v
+        cth_u[i] = float(ev.get("c_th", 0.0))
+        iwt_u[i] = float(ev.get("inv_omega_t", 0.0))
+
+    alpha_arr = alpha_u[inv_idx].reshape(lead)
+    return {
+        "phi": phi_u[inv_idx].reshape(lead),
+        "alpha": alpha_arr,
+        "alpha_vec": np.repeat(alpha_arr[..., None], dim, axis=-1),
+        "rho_s": rhos_u[inv_idx].reshape(lead),
+        "rho_f": rhof_u[inv_idx].reshape(lead),
+        "Kf": kf_u[inv_idx].reshape(lead),
+        "inv_Kg": inv_kg_u[inv_idx].reshape(lead),
+        "Kb": kb_u[inv_idx].reshape(lead),
+        "lam": lam_u[inv_idx].reshape(lead),
+        "mu": mu_u[inv_idx].reshape(lead),
+        "c_th": cth_u[inv_idx].reshape(lead),
+        "inv_omega_t": iwt_u[inv_idx].reshape(lead),
+    }
 
 
 def _lame_to_voigt_t(lam: Any, mu: Any, dim: int) -> Any:
@@ -218,6 +478,10 @@ class PoroDifferentiableDelegate:
         self.nv = 3 if self.dim == 2 else 6
         self.n_voigt = 6 if self.dim == 2 else 21
         self.precision = str(precision).strip().lower()
+        if out_of_box_mode not in ("raise", "nan", "inf"):
+            raise ValueError(
+                f"out_of_box_mode must be 'raise', 'nan', or 'inf', got {out_of_box_mode!r}"
+            )
         self.out_of_box_mode = out_of_box_mode
         self.parameterization = str(parameterization).strip().lower()
         if self.parameterization == "auto":
@@ -292,11 +556,32 @@ class PoroDifferentiableDelegate:
         self._sreg_C0 = torch.as_tensor(
             s_C0_reg[: self.n_solid_regions], dtype=self.t_dtype, device=self.t_device
         )
+        self._sreg_C0_np = s_C0_reg[: self.n_solid_regions].copy()
+        self._sreg_C0_inv_sqrt: list[np.ndarray] = []
+        for ri in range(self.n_solid_regions):
+            evals_c, evecs_c = np.linalg.eigh(0.5 * (self._sreg_C0_np[ri] + self._sreg_C0_np[ri].T))
+            inv_sq = evecs_c @ np.diag(1.0 / np.sqrt(np.maximum(evals_c, 1e-30))) @ evecs_c.T
+            self._sreg_C0_inv_sqrt.append(inv_sq)
         self._sreg_lam0 = torch.as_tensor(
             s_lam0_reg[: self.n_solid_regions], dtype=self.t_dtype, device=self.t_device
         )
         self._sreg_mu0 = torch.as_tensor(
             s_mu0_reg[: self.n_solid_regions], dtype=self.t_dtype, device=self.t_device
+        )
+        self._sreg_lam0_np = s_lam0_reg[: self.n_solid_regions].copy()
+        self._sreg_mu0_np = s_mu0_reg[: self.n_solid_regions].copy()
+        self._freg_is_po_host = [bool(r.get("is_poroelastic", False)) for r in self.fluid_regions]
+        self._freg_phi0_max_np = np.array(
+            [
+                max(
+                    float(r["graded_spec"]["top"]["phi"]),
+                    float(r["graded_spec"]["bottom"]["phi"]),
+                )
+                if r.get("is_graded", False)
+                else (float(r["phi"]) if r.get("is_poroelastic", False) else 0.0)
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
         )
 
         # Compute conservative box-safe explicit stability limit
@@ -307,12 +592,18 @@ class PoroDifferentiableDelegate:
                 model, model.ensure_sparse_operators(), np, is_gpu=False, dtype=np.float64
             )
         omega_0, gamma_0 = bk_cpu.compute_stability_bounds()
+        self._omega_0 = float(omega_0)
+        self._gamma_0 = float(gamma_0)
         speed_boost = math.sqrt(
             max(max_stiffness_scale, max_fluid_bulk_scale, 1.0)
             / max(min(min_density_scale, min_fluid_density_scale, 1.0), 1e-12)
         )
         omega_box = omega_0 * speed_boost
-        gamma_box = gamma_0 * (max(max_damping_scale, 1.0) / max(min_density_scale, 1e-12))
+        # Stiffness ALID sponge scales with stiffness_scale; bulk density scales with min(rho_s, rho_f)
+        gamma_box = gamma_0 * (
+            max(max_damping_scale, max_stiffness_scale, 1.0)
+            / max(min(min_density_scale, min_fluid_density_scale, 1.0), 1e-12)
+        )
         self.dt_limit = 4.0 / (
             math.sqrt(gamma_box * gamma_box + 4.0 * omega_box * omega_box) + gamma_box
         )
@@ -347,6 +638,8 @@ class PoroDifferentiableDelegate:
             self.dt = float(dt_g)
             self.n_steps = int(ns_g)
             self.sample_every = int(sample_every) if sample_every is not None else int(str_g)
+        if self.n_steps < 1 or self.sample_every < 1:
+            raise ValueError("n_steps and sample_every must be positive integers")
         self.n_samples = self.n_steps // self.sample_every + 1
         self.times = np.arange(self.n_samples, dtype=np.float64) * (self.sample_every * self.dt)
         self.checkpoint_every = (
@@ -391,6 +684,9 @@ class PoroDifferentiableDelegate:
             if model.S_q_pts is not None
             else None
         )
+        self._sensor_is_poro_any = bool(
+            model.sensor_is_poro is not None and np.any(model.sensor_is_poro)
+        )
         self._sensor_is_poro_t = (
             torch.as_tensor(model.sensor_is_poro, dtype=torch.bool, device=self.t_device)
             if model.sensor_is_poro is not None
@@ -415,10 +711,147 @@ class PoroDifferentiableDelegate:
             for g in model.thermal_groups
         ]
 
+        # Per-fluid-region baseline Biot/acoustic scalars for differentiable radiation BC admittance
+        f_is_po_0 = np.array(
+            [bool(r.get("is_poroelastic", False)) for r in self.fluid_regions], dtype=bool
+        )
+        f_phi0_0 = np.array(
+            [
+                float(r["phi"]) if r.get("is_poroelastic", False) else 1.0
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_alpha0_0 = np.array(
+            [
+                float(r["alpha"]) if r.get("is_poroelastic", False) else 1.0
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_rhof0_0 = np.array(
+            [
+                float(r["rho_f"]) if r.get("is_poroelastic", False) else float(r["rho"])
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_Kf0_0 = np.array(
+            [
+                float(r["Kf"]) if r.get("is_poroelastic", False) else float(r["K"])
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_Kb0_0 = np.array(
+            [float(r["Kb"]) if r.get("is_poroelastic", False) else 0.0 for r in self.fluid_regions],
+            dtype=np.float64,
+        )
+        f_invKg0_0 = np.array(
+            [
+                (1.0 / float(r["K_grain"]))
+                if (r.get("is_poroelastic", False) and r.get("K_grain") is not None)
+                else 0.0
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_invM0_0 = np.array(
+            [
+                (1.0 / float(r["M"])) if r.get("is_poroelastic", False) else (1.0 / float(r["K"]))
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        f_m0_0 = np.array(
+            [
+                float(r["m_biot"]) if r.get("is_poroelastic", False) else float(r["rho"])
+                for r in self.fluid_regions
+            ],
+            dtype=np.float64,
+        )
+        self._rad_f_is_po = torch.as_tensor(f_is_po_0, dtype=torch.bool, device=self.t_device)
+        self._rad_f_phi0 = torch.as_tensor(f_phi0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_alpha0 = torch.as_tensor(f_alpha0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_rhof0 = torch.as_tensor(f_rhof0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_Kf0 = torch.as_tensor(f_Kf0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_Kb0 = torch.as_tensor(f_Kb0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_invKg0 = torch.as_tensor(f_invKg0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_invM0 = torch.as_tensor(f_invM0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_f_m0 = torch.as_tensor(f_m0_0, dtype=self.t_dtype, device=self.t_device)
+        self._rad_freg_to_sreg_safe = torch.as_tensor(
+            [max(i, 0) for i in self._freg_to_sreg], dtype=torch.int64, device=self.t_device
+        )
+
         if self.is_structured:
             self._init_structured()
         else:
             self._init_unstructured()
+
+    def _match_thermal_group(
+        self, inv_omega_t: float, n_tpoles: int, gamma_r: float, f_band: Any
+    ) -> int:
+        """Return 0-based index into ``model.thermal_groups`` matching a thermal pole fit, else -1."""
+        if inv_omega_t <= 0.0 or n_tpoles <= 0 or self.n_th_groups == 0:
+            return -1
+        f_c = float(self.cfg["f_center"])
+        max_f = float(getattr(self.model.layout, "max_freq", 3.0 * f_c))
+        if f_band is not None:
+            f_lo, f_hi = float(f_band[0]), float(f_band[1])
+        else:
+            f_lo = max(0.1 * f_c, 1.0)
+            f_hi = max(1.5 * max_f, 4.0 * f_c)
+        omega_t = 1.0 / inv_omega_t
+        q_bin = round(math.log10(omega_t) * 100.0)
+        w_rep = 10.0 ** (q_bin / 100.0)
+        fit = fit_jca_thermal_poles(w_rep, f_lo, f_hi, n_poles=n_tpoles, gamma=gamma_r)
+        if len(fit.poles) == 0:
+            return -1
+        for g_i, grp in enumerate(self.model.thermal_groups):
+            if (
+                len(grp.poles) == len(fit.poles)
+                and np.allclose(grp.poles, fit.poles, rtol=1e-9, atol=1e-12)
+                and np.allclose(grp.weights, fit.weights, rtol=1e-9, atol=1e-12)
+            ):
+                return g_i
+        return -1
+
+    def _rad_scale_by_freg(
+        self,
+        s_fbulk: Any,
+        s_fdens: Any,
+        s_phi: Any,
+        s_alpha: Any,
+        s_kgrain: Any,
+        s_Kb_reg: Any | None,
+    ) -> Any:
+        """Differentiable per-fluid-region radiation admittance multiplier matching ``model.py``."""
+        torch = _import_torch()
+        if self.n_fluid_regions == 0:
+            return torch.zeros((0,), dtype=self.t_dtype, device=self.t_device)
+        tiny = float(torch.finfo(self.t_dtype).tiny)
+        ac_scale = 1.0 / torch.sqrt(torch.clamp(s_fdens * s_fbulk, min=tiny))
+        phi_r = self._rad_f_phi0 * s_phi
+        kf_r = self._rad_f_Kf0 * s_fbulk
+        inv_kg_r = self._rad_f_invKg0 / s_kgrain
+        if s_Kb_reg is not None and self.n_solid_regions > 0:
+            kb_r = torch.where(
+                self._rad_f_is_po, s_Kb_reg[self._rad_freg_to_sreg_safe], self._rad_f_Kb0
+            )
+        else:
+            kb_r = self._rad_f_Kb0
+        inv_M_r = (1.0 - phi_r - kb_r * inv_kg_r) * inv_kg_r + phi_r / torch.clamp(kf_r, min=tiny)
+        m_r = (
+            (self._rad_f_alpha0 * s_alpha)
+            * (self._rad_f_rhof0 * s_fdens)
+            / torch.clamp(phi_r, min=tiny)
+        )
+        base_ratio = torch.clamp(
+            self._rad_f_invM0 / torch.clamp(self._rad_f_m0, min=tiny), min=tiny
+        )
+        po_ratio = torch.clamp(inv_M_r / torch.clamp(m_r, min=tiny), min=tiny)
+        po_scale = torch.sqrt(po_ratio / base_ratio)
+        return torch.where(self._rad_f_is_po, po_scale, ac_scale)
 
     # ------------------------------------------------------------------
     # Structured initialization
@@ -636,24 +1069,42 @@ class PoroDifferentiableDelegate:
                 p_to_s_row[ip] = s_base_to_row[sb]
         self._p_to_s_row = torch.as_tensor(p_to_s_row, dtype=torch.int64, device=dev)
 
+        self._s_flat_idx = torch.as_tensor(bk._s_flat_idx, dtype=torch.int64, device=dev)
+        self._p_flat_idx = torch.as_tensor(bk._p_flat_idx, dtype=torch.int64, device=dev)
+        self._ps_flat_idx = torch.as_tensor(bk._ps_flat_idx, dtype=torch.int64, device=dev)
+        self._sp_flat_idx = torch.as_tensor(bk._sp_flat_idx, dtype=torch.int64, device=dev)
+        self._poro_pt_idx = torch.as_tensor(bk._poro_pt_idx, dtype=torch.int64, device=dev)
+        self._poro_s_target = torch.as_tensor(bk._poro_s_target, dtype=torch.int64, device=dev)
+
         # Thermal relaxation per-(group, fluid_region) lumped mass weights for differentiable scaling
+        # Mask strictly by each region's matched thermal group (th_idx == g_i + 1) to prevent cross-group leakage.
         self._s_th_by_gf: list[list[tuple[int, Any]]] = [[] for _ in range(self.n_th_groups)]
         if self.n_th_groups > 0 and mf.M_p_th_by_grp is not None:
-            # Build per-fluid-region thermal mass weights by reusing GLL weights on rows
-            # (matches M_p_th_by_grp identically at unit scale while scaling as s_phi / s_fbulk!)
+            freg_th_grp: dict[int, int] = {}
+            for fi, reg in enumerate(self.fluid_regions):
+                if reg.get("is_gas_jca", False):
+                    g_match = self._match_thermal_group(
+                        float(reg.get("inv_omega_t", 0.0)),
+                        int(reg.get("jkd_thermal_poles", 0)),
+                        float(reg.get("gamma") or 1.4),
+                        reg.get("jkd_f_band"),
+                    )
+                    if g_match >= 0:
+                        freg_th_grp[fi] = g_match
+            tiny_th = float(torch.finfo(dt).tiny)
             for g_i in range(self.n_th_groups):
                 m_g_full = torch.as_tensor(mf.M_p_th_by_grp[g_i], dtype=dt, device=dev)
-                # Find contributing gas fluid region(s)
-                gas_fregs = [
-                    fi for fi, r in enumerate(self.fluid_regions) if r.get("is_gas_jca", False)
-                ]
-                if len(gas_fregs) == 1:
-                    self._s_th_by_gf[g_i].append((gas_fregs[0], m_g_full))
-                else:
-                    # Partition exact node mass across gas regions using per-region c_th
+                grp_fregs = [fi for fi, gm in freg_th_grp.items() if gm == g_i]
+                if not grp_fregs:
+                    grp_fregs = [
+                        fi for fi, r in enumerate(self.fluid_regions) if r.get("is_gas_jca", False)
+                    ]
+                if len(grp_fregs) == 1:
+                    self._s_th_by_gf[g_i].append((grp_fregs[0], m_g_full))
+                elif len(grp_fregs) > 1:
                     w_tot = torch.zeros_like(m_g_full)
                     per_r: list[tuple[int, Any]] = []
-                    for fi in gas_fregs:
+                    for fi in grp_fregs:
                         reg = self.fluid_regions[fi]
                         mask_r = (self._p_row_freg == fi).to(dt)[:, None]
                         cth_r = mask_r * float(reg.get("c_th", 0.0))
@@ -662,35 +1113,115 @@ class PoroDifferentiableDelegate:
                         w_tot = w_tot + m_r
                     scale_fix = torch.where(
                         w_tot > 0.0,
-                        m_g_full / torch.clamp(w_tot, min=1e-30),
+                        m_g_full / torch.clamp(w_tot, min=tiny_th),
                         torch.zeros_like(m_g_full),
                     )
                     for fi, m_r in per_r:
                         self._s_th_by_gf[g_i].append((fi, m_r * scale_fix))
-
-        self._s_flat_idx = torch.as_tensor(bk._s_flat_idx, dtype=torch.int64, device=dev)
-        self._p_flat_idx = torch.as_tensor(bk._p_flat_idx, dtype=torch.int64, device=dev)
-        self._ps_flat_idx = torch.as_tensor(bk._ps_flat_idx, dtype=torch.int64, device=dev)
-        self._sp_flat_idx = torch.as_tensor(bk._sp_flat_idx, dtype=torch.int64, device=dev)
-        self._poro_pt_idx = torch.as_tensor(bk._poro_pt_idx, dtype=torch.int64, device=dev)
-        self._poro_s_target = torch.as_tensor(bk._poro_s_target, dtype=torch.int64, device=dev)
 
         self._free_s_2d = torch.as_tensor(
             mf.free_s_grid.reshape(self.model.n_solid_nodes, self.dim), dtype=dt, device=dev
         )
         self._free_p_1d = torch.as_tensor(mf.free_p_grid.ravel(), dtype=dt, device=dev)
         self._w_area_flat = torch.as_tensor(bk._w_area.ravel(), dtype=dt, device=dev)
-        self._D_p_rad_extra = torch.as_tensor(
-            np.maximum(
-                mf.D_p_diag_grid.ravel()
-                - bk._scatter_p_scalar(
-                    mf.alpha_sp * bk._p_gsp * bk._p_vol * bk._expand_p_y(mf.p_row_inv_M)
-                ),
-                0.0,
+        D_p_rad_tot_h = np.maximum(
+            mf.D_p_diag_grid.ravel()
+            - bk._scatter_p_scalar(
+                mf.alpha_sp * bk._p_gsp * bk._p_vol * bk._expand_p_y(mf.p_row_inv_M)
             ),
-            dtype=dt,
-            device=dev,
+            0.0,
         )
+        # Partition radiation damping across fluid/poro regions for differentiable admittance scaling
+        n_p_s = self.model.n_pressure_nodes
+        self._s_has_rad = bool(np.any(D_p_rad_tot_h > 0.0))
+        rad_by_freg_h = np.zeros((self.n_fluid_regions, n_p_s), dtype=np.float64)
+        if self._s_has_rad and self.n_fluid_regions > 0:
+            raw_rad = np.zeros((self.n_fluid_regions, n_p_s), dtype=np.float64)
+            assert isinstance(self.model.layout, MeshLayout)
+            bc_spec = resolve_structured_boundaries(self.cfg, self.model.summary, self.model.layout)
+            pb = dict(self.cfg.get("pore_boundaries") or {})
+            ab = dict(bc_spec.fluid_boundaries or {})
+            p_grid_sh = (mf.Ny_f, mf.Nz, mf.Nx) if self.dim == 3 else (mf.Ny_f, mf.Nx)
+            w_xz_h = np.asarray(bk._w_area, dtype=np.float64)
+            wx_1d = np.zeros(mf.Nx, dtype=np.float64)
+            for ix in range(mf.nx):
+                for a in range(self.p1):
+                    gid = (ix * mf.degree + a) % mf.Nx if mf.periodic_x else (ix * mf.degree + a)
+                    wx_1d[gid] += float(mf.hx) * float(mf.gll_weights[a])
+            wz_1d = np.zeros(mf.Nz, dtype=np.float64)
+            if self.dim == 3:
+                for iz in range(mf.nz):
+                    for a in range(self.p1):
+                        gid = (
+                            (iz * mf.degree + a) % mf.Nz if mf.periodic_z else (iz * mf.degree + a)
+                        )
+                        wz_1d[gid] += float(mf.hz) * float(mf.gll_weights[a])
+
+            def _fbc(reg_m: dict[str, Any], face: str) -> str:
+                if reg_m.get("is_poroelastic", False):
+                    val = str(pb.get(face, "sealed")).strip().lower()
+                    return (
+                        "pressure_release"
+                        if val == "open"
+                        else ("rigid" if val == "sealed" else val)
+                    )
+                return str(ab.get(face, "rigid")).strip().lower()
+
+            # Reconstruct exact pressure row ranges per fluid/poro layer from p_row_node_base
+            row_cursor = 0
+            for idx_reg, (reg, ny_r, hy_r) in enumerate(
+                zip(all_regs, ny_list, hy_list, strict=True)
+            ):
+                if not (reg.get("is_acoustic", False) or reg.get("is_poroelastic", False)):
+                    continue
+                fi = self._fluid_reg_idx[str(reg["name"])]
+                pr0 = int(mf.p_row_node_base[row_cursor])
+                pr1 = int(mf.p_row_node_base[row_cursor + int(ny_r) - 1]) + mf.degree
+                row_cursor += int(ny_r)
+                inv_Z = (
+                    1.0 / math.sqrt(float(reg["m_biot"]) * float(reg["M"]))
+                    if reg.get("is_poroelastic", False)
+                    else 1.0 / (float(reg["rho"]) * float(reg["c_fluid"]))
+                )
+                rg = raw_rad[fi].reshape(p_grid_sh)
+                if idx_reg == 0 and _fbc(reg, "bottom") == "radiation":
+                    rg[pr0] += inv_Z * w_xz_h
+                if idx_reg == len(all_regs) - 1 and _fbc(reg, "top") == "radiation":
+                    rg[pr1] += inv_Z * w_xz_h
+                wy_reg = np.zeros(pr1 - pr0 + 1, dtype=np.float64)
+                for iy in range(int(ny_r)):
+                    for a in range(self.p1):
+                        wy_reg[iy * mf.degree + a] += float(hy_r) * float(mf.gll_weights[a])
+                lat_faces: tuple[tuple[str, Any, Any], ...] = (
+                    ("left", 0, slice(None)),
+                    ("right", -1, slice(None)),
+                ) + (
+                    (("back", slice(None), 0), ("front", slice(None), -1)) if self.dim == 3 else ()
+                )
+                for face, sl_x, sl_z in lat_faces:
+                    if _fbc(reg, face) == "radiation":
+                        if self.dim == 3:
+                            if face in ("left", "right"):
+                                rg[pr0 : pr1 + 1, :, sl_x] += (
+                                    inv_Z * wy_reg[:, None] * wz_1d[None, :]
+                                )
+                            else:
+                                rg[pr0 : pr1 + 1, sl_z, :] += (
+                                    inv_Z * wy_reg[:, None] * wx_1d[None, :]
+                                )
+                        else:
+                            rg[pr0 : pr1 + 1, sl_x] += inv_Z * wy_reg
+            raw_sum = np.sum(raw_rad, axis=0)
+            s_fix = np.where(
+                raw_sum > 0.0, D_p_rad_tot_h / np.where(raw_sum > 0.0, raw_sum, 1.0), 0.0
+            )
+            rad_by_freg_h = raw_rad * s_fix[None, :]
+            # Fallback if any nonzero node wasn't captured by face reconstruction
+            rem = D_p_rad_tot_h - np.sum(rad_by_freg_h, axis=0)
+            if np.any(rem > 0.0):
+                rad_by_freg_h[0] += np.maximum(rem, 0.0)
+        self._s_D_p_rad_by_freg = torch.as_tensor(rad_by_freg_h, dtype=dt, device=dev)
+        self._D_p_rad_extra = torch.as_tensor(D_p_rad_tot_h, dtype=dt, device=dev)
 
         self.max_poles = bk.max_poles
         self._jkd_w_tab = torch.as_tensor(bk._jkd_w_tab, dtype=dt, device=dev)
@@ -719,6 +1250,12 @@ class PoroDifferentiableDelegate:
             if self._pdir_idx is not None and self.model.pres_dir_vals is not None
             else None
         )
+        if self._pdir_idx is not None and self._pdir_vals is not None:
+            pdir_u = torch.zeros((self.model.n_pressure_nodes,), dtype=dt, device=dev)
+            pdir_u[self._pdir_idx] = self._pdir_vals
+            self._s_pdir_unit_t: Any | None = pdir_u
+        else:
+            self._s_pdir_unit_t = None
         self._cell_shape_s = bk._cell_shape_s()
         self._cell_shape_p = bk._cell_shape_p()
         self.q_shape = bk.q_shape
@@ -789,9 +1326,77 @@ class PoroDifferentiableDelegate:
         self._jkd_w_tab = torch.as_tensor(w_tab, dtype=dt, device=dev)
         self._jkd_th_tab = torch.as_tensor(th_tab, dtype=dt, device=dev)
 
-        self._imp_ia = torch.as_tensor(ops.imp_idx_a, dtype=torch.int64, device=dev)
-        self._imp_ib = torch.as_tensor(ops.imp_idx_b, dtype=torch.int64, device=dev)
-        self._imp_wk = torch.as_tensor(ops.imp_w_kappa, dtype=dt, device=dev)
+        # Partition imperfect membrane pairs into disjoint 2x2 pairs and multi-pair components
+        self._imp_pair_ia: Any | None = None
+        self._imp_pair_ib: Any | None = None
+        self._imp_pair_wk: Any | None = None
+        self._imp_comp_groups: list[tuple[Any, Any]] = []
+        if len(ops.imp_idx_a) > 0:
+            edge_map: dict[tuple[int, int], float] = {}
+            for a_raw, b_raw, w_raw in zip(
+                ops.imp_idx_a, ops.imp_idx_b, ops.imp_w_kappa, strict=True
+            ):
+                a_i, b_i, w_f = int(a_raw), int(b_raw), float(w_raw)
+                if a_i == b_i or w_f <= 0.0:
+                    continue
+                key = (a_i, b_i) if a_i < b_i else (b_i, a_i)
+                edge_map[key] = edge_map.get(key, 0.0) + w_f
+            adj_imp: dict[int, list[tuple[int, float]]] = {}
+            for (a_i, b_i), w_f in edge_map.items():
+                adj_imp.setdefault(a_i, []).append((b_i, w_f))
+                adj_imp.setdefault(b_i, []).append((a_i, w_f))
+            pair_a_l: list[int] = []
+            pair_b_l: list[int] = []
+            pair_w_l: list[float] = []
+            vis_imp: set[int] = set()
+            comps_sz: dict[int, list[list[int]]] = {}
+            for nd_i in sorted(adj_imp):
+                if nd_i in vis_imp:
+                    continue
+                comp: list[int] = []
+                stk = [nd_i]
+                vis_imp.add(nd_i)
+                while stk:
+                    cur = stk.pop()
+                    comp.append(cur)
+                    for nb, _ in adj_imp[cur]:
+                        if nb not in vis_imp:
+                            vis_imp.add(nb)
+                            stk.append(nb)
+                if len(comp) == 2:
+                    u0, u1 = (comp[0], comp[1]) if comp[0] < comp[1] else (comp[1], comp[0])
+                    pair_a_l.append(u0)
+                    pair_b_l.append(u1)
+                    pair_w_l.append(edge_map[(u0, u1)])
+                elif len(comp) >= 3:
+                    comp.sort()
+                    comps_sz.setdefault(len(comp), []).append(comp)
+            if pair_a_l:
+                self._imp_pair_ia = torch.as_tensor(pair_a_l, dtype=torch.int64, device=dev)
+                self._imp_pair_ib = torch.as_tensor(pair_b_l, dtype=torch.int64, device=dev)
+                self._imp_pair_wk = torch.as_tensor(pair_w_l, dtype=dt, device=dev)
+            for m_sz, clist in sorted(comps_sz.items()):
+                n_c = len(clist)
+                nodes_m = np.asarray(clist, dtype=np.int64)
+                L_m = np.zeros((n_c, m_sz, m_sz), dtype=np.float64)
+                for ci, nodes in enumerate(clist):
+                    loc = {nid: idx for idx, nid in enumerate(nodes)}
+                    for u_n in nodes:
+                        lu = loc[u_n]
+                        for v_n, w_f in adj_imp[u_n]:
+                            if u_n < v_n:
+                                lv = loc[v_n]
+                                L_m[ci, lu, lu] += w_f
+                                L_m[ci, lv, lv] += w_f
+                                L_m[ci, lu, lv] -= w_f
+                                L_m[ci, lv, lu] -= w_f
+                self._imp_comp_groups.append(
+                    (
+                        torch.as_tensor(nodes_m, dtype=torch.int64, device=dev),
+                        torch.as_tensor(L_m, dtype=dt, device=dev),
+                    )
+                )
+
         self._F_u = (
             torch.as_tensor(self.model.F_u_vec, dtype=dt, device=dev)
             if self.model.F_u_vec is not None
@@ -812,8 +1417,14 @@ class PoroDifferentiableDelegate:
             if self._pdir_idx is not None and self.model.pres_dir_vals is not None
             else None
         )
+        if self._pdir_idx is not None and self._pdir_vals is not None:
+            pdir_u_t = torch.zeros((N_p,), dtype=dt, device=dev)
+            pdir_u_t[self._pdir_idx] = self._pdir_vals
+            self._u_pdir_unit_t: Any | None = pdir_u_t
+        else:
+            self._u_pdir_unit_t = None
 
-        # Assemble exact per-region unstructured operator decomposition (K_u, D_u, Q_unit, C_if, M_u_vol, M_p_vol, q_freg/sreg)
+        # Assemble exact per-region unstructured operator decomposition (supports uniform & graded)
         mesh = self.model.mesh
         spec = self.model.spec
         assert mesh is not None and spec is not None
@@ -846,6 +1457,19 @@ class PoroDifferentiableDelegate:
         assert p_cell_conn is not None
         global_to_solid = self.model.global_to_solid
 
+        # Precompute per-tag graded axis bounding boxes (defensive fallback if coord_top <= coord_bot)
+        tag_bboxes: dict[int, tuple[float, float]] = {}
+        for tag, reg in cell_tag_to_reg.items():
+            if reg.get("is_graded", False):
+                c_list = tag_to_cells.get(tag, [])
+                if c_list:
+                    ax_i = int(reg["graded_spec"]["axis_idx"])
+                    pts_tag = mesh.nodes[mesh.cells[np.asarray(c_list, dtype=np.int64)]]
+                    tag_bboxes[tag] = (
+                        float(np.min(pts_tag[..., ax_i])),
+                        float(np.max(pts_tag[..., ax_i])),
+                    )
+
         K_sreg_list: list[sp.csr_matrix] = [
             sp.csr_matrix((N_u, N_u), dtype=np.float64) for _ in range(self.n_solid_regions)
         ]
@@ -858,11 +1482,44 @@ class PoroDifferentiableDelegate:
         Q_unit_sreg_list: list[sp.csr_matrix] = [
             sp.csr_matrix((N_u, N_p), dtype=np.float64) for _ in range(self.n_solid_regions)
         ]
-        Q_alpha0_total = sp.csr_matrix((N_u, N_p), dtype=np.float64)
-        M_u_vol_sreg = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
-        M_u_spvol_sreg = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
-        M_p_vol_freg = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
-        M_p_spvol_freg = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        Q_lamkg_sreg_list: list[sp.csr_matrix] = [
+            sp.csr_matrix((N_u, N_p), dtype=np.float64) for _ in range(self.n_solid_regions)
+        ]
+        Q_23mukg_sreg_list: list[sp.csr_matrix] = [
+            sp.csr_matrix((N_u, N_p), dtype=np.float64) for _ in range(self.n_solid_regions)
+        ]
+        Q_invkg_sreg_list: list[sp.csr_matrix] = [
+            sp.csr_matrix((N_u, N_p), dtype=np.float64) for _ in range(self.n_solid_regions)
+        ]
+        qa_total_chunks: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+
+        # Exact affine nodal solid & pressure mass decomposition (machine-exact for uniform & graded!)
+        M_u_rhos = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+        M_u_phirhos = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+        M_u_phirhof = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+        M_u_sp_rhos = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+        M_u_sp_phirhos = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+        M_u_sp_phirhof = np.zeros((self.n_solid_regions, N_u), dtype=np.float64)
+
+        M_p_invKg0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_phi_invKg0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_lam_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_23mu_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_phi_invKf0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+
+        M_p_sp_invKg0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_sp_phi_invKg0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_sp_lam_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_sp_23mu_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_sp_invKg2 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        M_p_sp_phi_invKf0 = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+
+        M_p_th_gf_raw = (
+            np.zeros((self.n_th_groups, self.n_fluid_regions, N_p), dtype=np.float64)
+            if self.n_th_groups > 0
+            else None
+        )
 
         n_q = len(ops.q_vol)
         q_freg = np.zeros(n_q, dtype=np.int64)
@@ -876,7 +1533,7 @@ class PoroDifferentiableDelegate:
         q_inv_Kg0 = np.zeros(n_q, dtype=np.float64)
         q_rho_f0_u = np.zeros(n_q, dtype=np.float64)
 
-        # Save mesh geometry handles for optional lazy Voigt basis construction
+        # Save mesh geometry handles for optional lazy Voigt/Lame basis construction
         self._u_mesh_ctx = (
             mesh,
             dim_ops,
@@ -889,11 +1546,22 @@ class PoroDifferentiableDelegate:
             beta_sp,
             p_cell_pos,
             p_cell_conn,
+            tag_bboxes,
         )
-        self._u_voigt_basis: list[list[Any]] | None = None
-        self._u_voigt_sp_basis: list[list[Any]] | None = None
-        self._u_q_voigt_basis: list[list[Any]] | None = None
-        self._u_q_voigt_T_basis: list[list[Any]] | None = None
+        self._u_voigt_k_comb: _LinearCombSparseOp | None = None
+        self._u_voigt_d_comb: _LinearCombSparseOp | None = None
+        self._u_vscale_k_comb: _LinearCombSparseOp | None = None
+        self._u_vscale_d_comb: _LinearCombSparseOp | None = None
+        self._u_lame_k_comb: _LinearCombSparseOp | None = None
+        self._u_lame_d_comb: _LinearCombSparseOp | None = None
+        self._u_B_voigt_comb: _LinearCombSparseOp | None = None
+        self._u_BT_voigt_comb: _LinearCombSparseOp | None = None
+        self._u_Dcv_sreg_csr = D_cv_sreg_list
+        self._u_Cif_csr_ref: sp.csr_matrix = sp.csr_matrix((N_u, N_p), dtype=np.float64)
+        self._u_Qunit_sreg_csr = Q_unit_sreg_list
+        self._u_Qlamkg_sreg_csr = Q_lamkg_sreg_list
+        self._u_Q23mukg_sreg_csr = Q_23mukg_sreg_list
+        self._u_Qinvkg_sreg_csr = Q_invkg_sreg_list
 
         # Solid-active cells per region
         for tag, reg in sorted(cell_tag_to_reg.items()):
@@ -905,9 +1573,16 @@ class PoroDifferentiableDelegate:
             rname = str(reg["name"])
             sr = self._solid_reg_idx[rname]
             is_po = bool(reg.get("is_poroelastic", False))
+            is_gr = bool(reg.get("is_graded", False))
             in_sp = (not sponge_region_tags) or (tag in sponge_region_tags)
             chunk = max(1, dim_ops.solid_chunk_size(n_loc))
-            k_ch, dcv_ch, dsp_ch, qu_ch, qa_ch = [], [], [], [], []
+            k_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            dcv_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            dsp_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            qu_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            qlk_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            qmk_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+            qik_ch: list[tuple[np.ndarray, np.ndarray, np.ndarray]] = []
             for st in range(0, len(c_idx), chunk):
                 sub = c_idx[st : st + chunk]
                 E = len(sub)
@@ -939,29 +1614,60 @@ class PoroDifferentiableDelegate:
                 rr = np.repeat(s_dofs, nd, axis=1).ravel()
                 cc = np.tile(s_dofs, (1, nd)).ravel()
 
-                vol_rep = np.broadcast_to(vol_nod[:, :, None], (E, n_loc, dim)).reshape(E, nd)
-                np.add.at(M_u_vol_sreg[sr], s_dofs.ravel(), vol_rep.ravel())
-                if alpha_sp > 0.0 and in_sp:
-                    spv_rep = np.broadcast_to(
-                        (alpha_sp * g_nod * vol_nod)[:, :, None], (E, n_loc, dim)
-                    ).reshape(E, nd)
-                    np.add.at(M_u_spvol_sreg[sr], s_dofs.ravel(), spv_rep.ravel())
-
                 if is_po:
+                    prim_n = _eval_poro_primitives_at_coords(
+                        reg, coords_e, dim, region_bbox=tag_bboxes.get(tag)
+                    )
+                    rs_nod = vol_nod * prim_n["rho_s"]
+                    prs_nod = vol_nod * prim_n["phi"] * prim_n["rho_s"]
+                    prf_nod = vol_nod * prim_n["phi"] * prim_n["rho_f"]
+                    np.add.at(
+                        M_u_rhos[sr],
+                        s_dofs.ravel(),
+                        np.broadcast_to(rs_nod[:, :, None], (E, n_loc, dim)).ravel(),
+                    )
+                    np.add.at(
+                        M_u_phirhos[sr],
+                        s_dofs.ravel(),
+                        np.broadcast_to(prs_nod[:, :, None], (E, n_loc, dim)).ravel(),
+                    )
+                    np.add.at(
+                        M_u_phirhof[sr],
+                        s_dofs.ravel(),
+                        np.broadcast_to(prf_nod[:, :, None], (E, n_loc, dim)).ravel(),
+                    )
+                    if alpha_sp > 0.0 and in_sp:
+                        ag = alpha_sp * g_nod
+                        np.add.at(
+                            M_u_sp_rhos[sr],
+                            s_dofs.ravel(),
+                            np.broadcast_to((ag * rs_nod)[:, :, None], (E, n_loc, dim)).ravel(),
+                        )
+                        np.add.at(
+                            M_u_sp_phirhos[sr],
+                            s_dofs.ravel(),
+                            np.broadcast_to((ag * prs_nod)[:, :, None], (E, n_loc, dim)).ravel(),
+                        )
+                        np.add.at(
+                            M_u_sp_phirhof[sr],
+                            s_dofs.ravel(),
+                            np.broadcast_to((ag * prf_nod)[:, :, None], (E, n_loc, dim)).ravel(),
+                        )
+
                     ev_q = eval_poro_params_at_coords(reg, pts_q)
                     C_q = ev_q["C_mat"]
                     Ke = np.einsum("eq,eqia,eqij,eqjb->eab", wdet, B, C_q, B, optimize=True)
-                    k_ch.append(sp.csr_matrix((Ke.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                    k_ch.append((Ke.ravel(), rr, cc))
                     if "Cv_mat" in ev_q and np.any(ev_q["Cv_mat"] != 0.0):
                         De_cv = np.einsum(
                             "eq,eqia,eqij,eqjb->eab", wdet, B, ev_q["Cv_mat"], B, optimize=True
                         )
-                        dcv_ch.append(sp.csr_matrix((De_cv.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                        dcv_ch.append((De_cv.ravel(), rr, cc))
                     if beta_sp > 0.0 and np.any(g_q > 0.0):
                         De_sp = np.einsum(
                             "eq,eqia,eqij,eqjb->eab", beta_sp * g_q * wdet, B, C_q, B, optimize=True
                         )
-                        dsp_ch.append(sp.csr_matrix((De_sp.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                        dsp_ch.append((De_sp.ravel(), rr, cc))
                     p_nodes = np.array(
                         [p_cell_conn[p_cell_pos[int(ci)]] for ci in sub], dtype=np.int64
                     )
@@ -971,7 +1677,33 @@ class PoroDifferentiableDelegate:
                     for d_i in range(dim):
                         div_u[:, :, d_i::dim] = grads[d_i]
                     Qu_e = np.einsum("eq,eqa,qb->eab", wdet, div_u, vquad.N, optimize=True)
-                    qu_ch.append(sp.csr_matrix((Qu_e.ravel(), (qr, qc)), shape=(N_u, N_p)))
+                    qu_ch.append((Qu_e.ravel(), qr, qc))
+                    if is_gr:
+                        prim_q = _eval_poro_primitives_at_coords(
+                            reg, pts_q, dim, region_bbox=tag_bboxes.get(tag)
+                        )
+                        ikg_q = prim_q["inv_Kg"]
+                        if np.any(ikg_q != 0.0):
+                            Qlk_e = np.einsum(
+                                "eq,eqa,qb->eab",
+                                wdet * prim_q["lam"] * ikg_q,
+                                div_u,
+                                vquad.N,
+                                optimize=True,
+                            )
+                            Qmk_e = np.einsum(
+                                "eq,eqa,qb->eab",
+                                wdet * ((2.0 / 3.0) * prim_q["mu"] * ikg_q),
+                                div_u,
+                                vquad.N,
+                                optimize=True,
+                            )
+                            Qik_e = np.einsum(
+                                "eq,eqa,qb->eab", wdet * ikg_q, div_u, vquad.N, optimize=True
+                            )
+                            qlk_ch.append((Qlk_e.ravel(), qr, qc))
+                            qmk_ch.append((Qmk_e.ravel(), qr, qc))
+                            qik_ch.append((Qik_e.ravel(), qr, qc))
                     if reg.get("has_aniso_alpha_B", False):
                         b_ab = np.einsum("eqi,eqia->eqa", ev_q["alpha_B_voigt"], B)
                         Qa_e = np.einsum("eq,eqa,qb->eab", wdet, b_ab, vquad.N, optimize=True)
@@ -979,41 +1711,67 @@ class PoroDifferentiableDelegate:
                         Qa_e = np.einsum(
                             "eq,eqa,qb->eab", wdet * ev_q["alpha_B"], div_u, vquad.N, optimize=True
                         )
-                    qa_ch.append(sp.csr_matrix((Qa_e.ravel(), (qr, qc)), shape=(N_u, N_p)))
+                    qa_total_chunks.append((Qa_e.ravel(), qr, qc))
                 else:
-                    C_r = self._sreg_C0[sr].cpu().numpy()
+                    rho_r = float(reg["rho"])
+                    np.add.at(
+                        M_u_rhos[sr],
+                        s_dofs.ravel(),
+                        np.broadcast_to((vol_nod * rho_r)[:, :, None], (E, n_loc, dim)).ravel(),
+                    )
+                    if alpha_sp > 0.0 and in_sp:
+                        np.add.at(
+                            M_u_sp_rhos[sr],
+                            s_dofs.ravel(),
+                            np.broadcast_to(
+                                (alpha_sp * g_nod * vol_nod * rho_r)[:, :, None], (E, n_loc, dim)
+                            ).ravel(),
+                        )
+                    C_r = self._sreg_C0_np[sr]
                     Ke = np.einsum("eq,eqia,ij,eqjb->eab", wdet, B, C_r, B, optimize=True)
-                    k_ch.append(sp.csr_matrix((Ke.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                    k_ch.append((Ke.ravel(), rr, cc))
                     Cv_r = reg.get("Cv_mat")
                     if Cv_r is not None and np.any(Cv_r != 0.0):
                         De_cv = np.einsum("eq,eqia,ij,eqjb->eab", wdet, B, Cv_r, B, optimize=True)
-                        dcv_ch.append(sp.csr_matrix((De_cv.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                        dcv_ch.append((De_cv.ravel(), rr, cc))
                     if beta_sp > 0.0 and np.any(g_q > 0.0):
                         De_sp = np.einsum(
                             "eq,eqia,ij,eqjb->eab", beta_sp * g_q * wdet, B, C_r, B, optimize=True
                         )
-                        dsp_ch.append(sp.csr_matrix((De_sp.ravel(), (rr, cc)), shape=(N_u, N_u)))
+                        dsp_ch.append((De_sp.ravel(), rr, cc))
 
             if k_ch:
-                K_sreg_list[sr] = (K_sreg_list[sr] + sum(k_ch, sp.csr_matrix((N_u, N_u)))).tocsr()
+                K_sreg_list[sr] = (K_sreg_list[sr] + _coo_list_to_csr(k_ch, (N_u, N_u))).tocsr()
             if dcv_ch:
                 D_cv_sreg_list[sr] = (
-                    D_cv_sreg_list[sr] + sum(dcv_ch, sp.csr_matrix((N_u, N_u)))
+                    D_cv_sreg_list[sr] + _coo_list_to_csr(dcv_ch, (N_u, N_u))
                 ).tocsr()
             if dsp_ch:
                 D_sp_sreg_list[sr] = (
-                    D_sp_sreg_list[sr] + sum(dsp_ch, sp.csr_matrix((N_u, N_u)))
+                    D_sp_sreg_list[sr] + _coo_list_to_csr(dsp_ch, (N_u, N_u))
                 ).tocsr()
             if qu_ch:
                 Q_unit_sreg_list[sr] = (
-                    Q_unit_sreg_list[sr] + sum(qu_ch, sp.csr_matrix((N_u, N_p)))
+                    Q_unit_sreg_list[sr] + _coo_list_to_csr(qu_ch, (N_u, N_p))
                 ).tocsr()
-            if qa_ch:
-                Q_alpha0_total = (Q_alpha0_total + sum(qa_ch, sp.csr_matrix((N_u, N_p)))).tocsr()
+            if qlk_ch:
+                Q_lamkg_sreg_list[sr] = (
+                    Q_lamkg_sreg_list[sr] + _coo_list_to_csr(qlk_ch, (N_u, N_p))
+                ).tocsr()
+            if qmk_ch:
+                Q_23mukg_sreg_list[sr] = (
+                    Q_23mukg_sreg_list[sr] + _coo_list_to_csr(qmk_ch, (N_u, N_p))
+                ).tocsr()
+            if qik_ch:
+                Q_invkg_sreg_list[sr] = (
+                    Q_invkg_sreg_list[sr] + _coo_list_to_csr(qik_ch, (N_u, N_p))
+                ).tocsr()
 
+        Q_alpha0_total = _coo_list_to_csr(qa_total_chunks, (N_u, N_p))
         # Geometric interface matrix C_if = Q_alpha0 - B_tot (exact!)
         C_if_csr = (Q_alpha0_total - ops.B_tot).tocsr()
         C_if_csr.eliminate_zeros()
+        self._u_Cif_csr_ref = C_if_csr
 
         # Pressure-active cells per fluid/poro region
         for tag, reg in sorted(cell_tag_to_reg.items()):
@@ -1027,6 +1785,16 @@ class PoroDifferentiableDelegate:
             is_po = bool(reg.get("is_poroelastic", False))
             sr_m = self._solid_reg_idx[rname] if is_po else -1
             in_sp = (not sponge_region_tags) or (tag in sponge_region_tags)
+            n_tpoles = int(reg.get("jkd_thermal_poles", 0)) if is_po else 0
+            gamma_r = float(reg.get("gamma") or 1.4) if is_po else 1.4
+            f_band = reg.get("jkd_f_band") if is_po else None
+            g_match_reg = (
+                self._match_thermal_group(
+                    float(reg.get("inv_omega_t", 0.0)), n_tpoles, gamma_r, f_band
+                )
+                if (is_po and not reg.get("is_graded", False) and n_tpoles > 0)
+                else -1
+            )
             chunk = max(1, dim_ops.fluid_chunk_size(n_loc))
             for st in range(0, len(c_idx), chunk):
                 sub = c_idx[st : st + chunk]
@@ -1050,11 +1818,7 @@ class PoroDifferentiableDelegate:
                     phase_label="fluid",
                 )
                 g_nod = sponge_eval(coords_e) if in_sp else np.zeros((E, n_loc))
-                np.add.at(M_p_vol_freg[fr], p_nodes.ravel(), vol_nod.ravel())
-                if alpha_sp > 0.0 and in_sp:
-                    np.add.at(
-                        M_p_spvol_freg[fr], p_nodes.ravel(), (alpha_sp * g_nod * vol_nod).ravel()
-                    )
+                pn_flat = p_nodes.ravel()
 
                 pt_idx = (
                     pos_arr[:, None] * n_loc + np.arange(n_loc, dtype=np.int64)[None, :]
@@ -1063,44 +1827,81 @@ class PoroDifferentiableDelegate:
                 q_sreg[pt_idx] = sr_m
                 q_is_po[pt_idx] = is_po
                 if is_po:
-                    kg = reg.get("K_grain")
-                    q_phi0[pt_idx] = float(reg["phi"])
-                    q_alpha0[pt_idx] = float(reg["alpha"])
-                    q_alpha_vec0[pt_idx] = np.asarray(
-                        reg.get("alpha_vec", np.full(dim, float(reg["alpha"]))), dtype=np.float64
+                    prim_n = _eval_poro_primitives_at_coords(
+                        reg, coords_e, dim, region_bbox=tag_bboxes.get(tag)
                     )
-                    q_Kf0[pt_idx] = float(reg["Kf"])
-                    q_Kb0[pt_idx] = float(reg["Kb"])
-                    q_inv_Kg0[pt_idx] = (1.0 / float(kg)) if kg is not None else 0.0
-                    q_rho_f0_u[pt_idx] = float(reg["rho_f"])
+                    phi_n = prim_n["phi"]
+                    kf_n = prim_n["Kf"]
+                    ikg_n = prim_n["inv_Kg"]
+                    ikg2_n = ikg_n * ikg_n
+                    lam_n = prim_n["lam"]
+                    mu_n = prim_n["mu"]
+
+                    v_ikg = vol_nod * ikg_n
+                    v_p_ikg = vol_nod * phi_n * ikg_n
+                    v_lam_ikg2 = vol_nod * lam_n * ikg2_n
+                    v_23mu_ikg2 = vol_nod * ((2.0 / 3.0) * mu_n) * ikg2_n
+                    v_ikg2 = vol_nod * ikg2_n
+                    v_p_ikf = vol_nod * (phi_n / kf_n)
+
+                    np.add.at(M_p_invKg0[fr], pn_flat, v_ikg.ravel())
+                    np.add.at(M_p_phi_invKg0[fr], pn_flat, v_p_ikg.ravel())
+                    np.add.at(M_p_lam_invKg2[fr], pn_flat, v_lam_ikg2.ravel())
+                    np.add.at(M_p_23mu_invKg2[fr], pn_flat, v_23mu_ikg2.ravel())
+                    np.add.at(M_p_invKg2[fr], pn_flat, v_ikg2.ravel())
+                    np.add.at(M_p_phi_invKf0[fr], pn_flat, v_p_ikf.ravel())
+                    if alpha_sp > 0.0 and in_sp:
+                        ag = alpha_sp * g_nod
+                        np.add.at(M_p_sp_invKg0[fr], pn_flat, (ag * v_ikg).ravel())
+                        np.add.at(M_p_sp_phi_invKg0[fr], pn_flat, (ag * v_p_ikg).ravel())
+                        np.add.at(M_p_sp_lam_invKg2[fr], pn_flat, (ag * v_lam_ikg2).ravel())
+                        np.add.at(M_p_sp_23mu_invKg2[fr], pn_flat, (ag * v_23mu_ikg2).ravel())
+                        np.add.at(M_p_sp_invKg2[fr], pn_flat, (ag * v_ikg2).ravel())
+                        np.add.at(M_p_sp_phi_invKf0[fr], pn_flat, (ag * v_p_ikf).ravel())
+
+                    if M_p_th_gf_raw is not None and n_tpoles > 0:
+                        if g_match_reg >= 0:
+                            np.add.at(
+                                M_p_th_gf_raw[g_match_reg, fr],
+                                pn_flat,
+                                (vol_nod * prim_n["c_th"]).ravel(),
+                            )
+                        else:
+                            cth_e = prim_n["c_th"]
+                            iwt_e = prim_n["inv_omega_t"]
+                            for e_i in range(E):
+                                for a_i in range(n_loc):
+                                    if cth_e[e_i, a_i] > 0.0 and iwt_e[e_i, a_i] > 0.0:
+                                        gm_pt = self._match_thermal_group(
+                                            float(iwt_e[e_i, a_i]), n_tpoles, gamma_r, f_band
+                                        )
+                                        if gm_pt >= 0:
+                                            M_p_th_gf_raw[gm_pt, fr, p_nodes[e_i, a_i]] += float(
+                                                vol_nod[e_i, a_i] * cth_e[e_i, a_i]
+                                            )
+
+                    q_phi0[pt_idx] = phi_n.ravel()
+                    q_alpha0[pt_idx] = prim_n["alpha"].ravel()
+                    q_alpha_vec0[pt_idx] = prim_n["alpha_vec"].reshape(-1, dim)
+                    q_Kf0[pt_idx] = kf_n.ravel()
+                    q_Kb0[pt_idx] = prim_n["Kb"].ravel()
+                    q_inv_Kg0[pt_idx] = ikg_n.ravel()
+                    q_rho_f0_u[pt_idx] = prim_n["rho_f"].ravel()
                 else:
+                    inv_K0 = 1.0 / float(reg["K"])
+                    np.add.at(M_p_phi_invKf0[fr], pn_flat, (vol_nod * inv_K0).ravel())
+                    if alpha_sp > 0.0 and in_sp:
+                        np.add.at(
+                            M_p_sp_phi_invKf0[fr],
+                            pn_flat,
+                            (alpha_sp * g_nod * vol_nod * inv_K0).ravel(),
+                        )
                     q_Kf0[pt_idx] = float(reg["K"])
                     q_rho_f0_u[pt_idx] = float(reg["rho"])
 
-        # Per-region baseline solid/fluid scalar params for vectorized region evaluation
+        # Per-region baseline solid/fluid scalar params & host-side branch flags (zero GPU sync!)
         s_is_po_r = np.array(
             [bool(r.get("is_poroelastic", False)) for r in self.solid_regions], dtype=bool
-        )
-        s_phi0_r = np.array(
-            [
-                float(r["phi"]) if r.get("is_poroelastic", False) else 0.0
-                for r in self.solid_regions
-            ],
-            dtype=np.float64,
-        )
-        s_rhos0_r = np.array(
-            [
-                float(r["rho_s"]) if r.get("is_poroelastic", False) else float(r["rho"])
-                for r in self.solid_regions
-            ],
-            dtype=np.float64,
-        )
-        s_rhof0_r = np.array(
-            [
-                float(r["rho_f"]) if r.get("is_poroelastic", False) else 0.0
-                for r in self.solid_regions
-            ],
-            dtype=np.float64,
         )
         s_Kb0_r = np.array(
             [float(r["Kb"]) if r.get("is_poroelastic", False) else 0.0 for r in self.solid_regions],
@@ -1118,91 +1919,141 @@ class PoroDifferentiableDelegate:
         s_abw_r = np.array(
             [bool(r.get("has_aniso_alpha_B", False)) for r in self.solid_regions], dtype=bool
         )
+        self._u_s_abw_host: list[bool] = [bool(x) for x in s_abw_r]
+        self._u_s_is_graded_host: list[bool] = [
+            bool(r.get("is_graded", False)) for r in self.solid_regions
+        ]
+        self._u_f_is_po_host: list[bool] = [
+            bool(r.get("is_poroelastic", False)) for r in self.fluid_regions
+        ]
+        self._u_f_is_graded_host: list[bool] = [
+            bool(r.get("is_graded", False)) for r in self.fluid_regions
+        ]
 
-        f_is_po_r = np.array(
-            [bool(r.get("is_poroelastic", False)) for r in self.fluid_regions], dtype=bool
-        )
-        f_phi0_r = np.array(
-            [
-                float(r["phi"]) if r.get("is_poroelastic", False) else 1.0
-                for r in self.fluid_regions
-            ],
-            dtype=np.float64,
-        )
-        f_Kf0_r = np.array(
-            [
-                float(r["Kf"]) if r.get("is_poroelastic", False) else float(r["K"])
-                for r in self.fluid_regions
-            ],
-            dtype=np.float64,
-        )
-        f_Kb0_r = np.array(
-            [float(r["Kb"]) if r.get("is_poroelastic", False) else 0.0 for r in self.fluid_regions],
-            dtype=np.float64,
-        )
-        f_invKg0_r = np.array(
-            [
-                (1.0 / float(r["K_grain"]))
-                if (r.get("is_poroelastic", False) and r.get("K_grain") is not None)
-                else 0.0
-                for r in self.fluid_regions
-            ],
-            dtype=np.float64,
-        )
-        f_invM0_r = np.array(
-            [
-                (1.0 / float(r["M"])) if r.get("is_poroelastic", False) else (1.0 / float(r["K"]))
-                for r in self.fluid_regions
-            ],
-            dtype=np.float64,
-        )
-
-        # Residual radiation BC damping on pressure nodes (independent of sponge scaling)
+        # Residual radiation BC damping on pressure nodes, partitioned per fluid/poro region
         D_p_sp_base = (
-            np.sum(M_p_spvol_freg * f_invM0_r[:, None], axis=0)
+            np.sum(
+                M_p_sp_invKg0
+                - M_p_sp_phi_invKg0
+                - M_p_sp_lam_invKg2
+                - M_p_sp_23mu_invKg2
+                + M_p_sp_phi_invKf0,
+                axis=0,
+            )
             if self.n_fluid_regions > 0
-            else np.zeros(N_p)
+            else np.zeros(N_p, dtype=np.float64)
         )
-        self._u_D_p_rad_extra = torch.as_tensor(
-            np.maximum(ops.D_p_diag - D_p_sp_base, 0.0), dtype=dt, device=dev
+        D_p_rad_tot_u = np.maximum(ops.D_p_diag - D_p_sp_base, 0.0)
+        self._u_has_rad = bool(np.any(D_p_rad_tot_u > 0.0))
+        u_rad_by_freg_h = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+        if self._u_has_rad and self.n_fluid_regions > 0:
+            raw_rad_u = np.zeros((self.n_fluid_regions, N_p), dtype=np.float64)
+            p_bc_entries: list[tuple[str, str]] = [
+                (bnd.physical_group, bnd.kind) for bnd in spec.fluid_boundaries
+            ]
+            for grp_n, pkind in (self.cfg.get("pore_boundaries") or {}).items():
+                mapped = (
+                    "pressure_release"
+                    if pkind == "open"
+                    else ("rigid" if pkind == "sealed" else pkind)
+                )
+                p_bc_entries.append((str(grp_n), mapped))
+            bquad = dim_ops.boundary_quad(mesh)
+            pres_cells = self.model.fluid_cells
+            for pg_name, bkind in p_bc_entries:
+                if bkind != "radiation":
+                    continue
+                f_idx = mesh.facet_indices(pg_name)
+                if len(f_idx) == 0:
+                    continue
+                f_nodes = mesh.facets[f_idx]
+                adj_f = dim_ops.facet_adjacent_cells(mesh, f_nodes, pres_cells)
+                meas = dim_ops.facet_measure(bquad, mesh.nodes[f_nodes])
+                w_nod = np.einsum("fq,qa->fa", meas * bquad.w[None, :], bquad.N)
+                for fi_f in range(len(f_nodes)):
+                    ci_f = int(adj_f[fi_f])
+                    if ci_f < 0:
+                        continue
+                    t_c = int(mesh.cell_tags[ci_f])
+                    reg_c = cell_tag_to_reg[t_c]
+                    fr_c = self._fluid_reg_idx[str(reg_c["name"])]
+                    inv_Z = (
+                        1.0 / math.sqrt(float(reg_c["m_biot"]) * float(reg_c["M"]))
+                        if reg_c.get("is_poroelastic", False)
+                        else 1.0 / (float(reg_c["rho"]) * float(reg_c["c_fluid"]))
+                    )
+                    pos_c = p_cell_pos[ci_f]
+                    g_to_p_c = dict(
+                        zip(mesh.cells[ci_f].tolist(), p_cell_conn[pos_c].tolist(), strict=True)
+                    )
+                    for a_f, gn_f in enumerate(f_nodes[fi_f]):
+                        lid_f = g_to_p_c.get(int(gn_f))
+                        if lid_f is not None:
+                            raw_rad_u[fr_c, lid_f] += inv_Z * float(w_nod[fi_f, a_f])
+            rsum_u = np.sum(raw_rad_u, axis=0)
+            sfix_u = np.where(
+                rsum_u > 0.0, D_p_rad_tot_u / np.where(rsum_u > 0.0, rsum_u, 1.0), 0.0
+            )
+            u_rad_by_freg_h = raw_rad_u * sfix_u[None, :]
+            rem_u = D_p_rad_tot_u - np.sum(u_rad_by_freg_h, axis=0)
+            if np.any(rem_u > 0.0):
+                u_rad_by_freg_h[0] += np.maximum(rem_u, 0.0)
+        self._u_D_p_rad_by_freg = torch.as_tensor(u_rad_by_freg_h, dtype=dt, device=dev)
+        self._u_D_p_rad_extra = torch.as_tensor(D_p_rad_tot_u, dtype=dt, device=dev)
+
+        # Pre-built union sparse combiners for single-SpMV unstructured forward (K_u, D_u, B_tot, B_tot^T)
+        self._u_K_stiff_comb = _LinearCombSparseOp(K_sreg_list, (N_u, N_u), dev, dt)
+        self._u_D_stiff_comb = _LinearCombSparseOp(
+            D_sp_sreg_list + D_cv_sreg_list, (N_u, N_u), dev, dt
+        )
+        # B_tot terms: [-C_if] + [Q_unit_sr, Q_lamkg_sr, Q_23mukg_sr, Q_invkg_sr for sr in solid_regions]
+        b_terms: list[sp.csr_matrix] = [C_if_csr]
+        for sr in range(self.n_solid_regions):
+            b_terms.extend(
+                [
+                    Q_unit_sreg_list[sr],
+                    Q_lamkg_sreg_list[sr],
+                    Q_23mukg_sreg_list[sr],
+                    Q_invkg_sreg_list[sr],
+                ]
+            )
+        self._u_B_scalar_comb = _LinearCombSparseOp(b_terms, (N_u, N_p), dev, dt)
+        self._u_BT_scalar_comb = _LinearCombSparseOp(
+            [m.T.tocsr() for m in b_terms], (N_p, N_u), dev, dt
         )
 
-        # Upload per-region unstructured operators to PyTorch
-        self._u_K_sreg_t = [_csr_to_torch_coo(m, dev, dt) for m in K_sreg_list]
-        self._u_Dcv_sreg_t = [_csr_to_torch_coo(m, dev, dt) for m in D_cv_sreg_list]
         self._u_Dcv_has = [m.nnz > 0 for m in D_cv_sreg_list]
-        self._u_Dsp_sreg_t = [_csr_to_torch_coo(m, dev, dt) for m in D_sp_sreg_list]
         self._u_Dsp_has = [m.nnz > 0 for m in D_sp_sreg_list]
-        self._u_Qunit_sreg_t = [_csr_to_torch_coo(m, dev, dt) for m in Q_unit_sreg_list]
-        self._u_Qunit_T_sreg_t = [_csr_to_torch_coo(m.T.tocsr(), dev, dt) for m in Q_unit_sreg_list]
         self._u_Qunit_has = [m.nnz > 0 for m in Q_unit_sreg_list]
-        self._u_Cif_t = _csr_to_torch_coo(C_if_csr, dev, dt)
-        self._u_Cif_T_t = _csr_to_torch_coo(C_if_csr.T.tocsr(), dev, dt)
         self._u_Cif_has = C_if_csr.nnz > 0
-        self._u_Btot0_t = _csr_to_torch_coo(ops.B_tot, dev, dt)
-        self._u_Btot0_T_t = _csr_to_torch_coo(ops.B_tot.T.tocsr(), dev, dt)
 
-        self._u_Mu_vol = torch.as_tensor(M_u_vol_sreg, dtype=dt, device=dev)
-        self._u_Mu_spvol = torch.as_tensor(M_u_spvol_sreg, dtype=dt, device=dev)
-        self._u_Mp_vol = torch.as_tensor(M_p_vol_freg, dtype=dt, device=dev)
-        self._u_Mp_spvol = torch.as_tensor(M_p_spvol_freg, dtype=dt, device=dev)
+        self._u_Mu_rhos = torch.as_tensor(M_u_rhos, dtype=dt, device=dev)
+        self._u_Mu_phirhos = torch.as_tensor(M_u_phirhos, dtype=dt, device=dev)
+        self._u_Mu_phirhof = torch.as_tensor(M_u_phirhof, dtype=dt, device=dev)
+        self._u_Mu_sp_rhos = torch.as_tensor(M_u_sp_rhos, dtype=dt, device=dev)
+        self._u_Mu_sp_phirhos = torch.as_tensor(M_u_sp_phirhos, dtype=dt, device=dev)
+        self._u_Mu_sp_phirhof = torch.as_tensor(M_u_sp_phirhof, dtype=dt, device=dev)
+
+        self._u_Mp_invKg0 = torch.as_tensor(M_p_invKg0, dtype=dt, device=dev)
+        self._u_Mp_phi_invKg0 = torch.as_tensor(M_p_phi_invKg0, dtype=dt, device=dev)
+        self._u_Mp_lam_invKg2 = torch.as_tensor(M_p_lam_invKg2, dtype=dt, device=dev)
+        self._u_Mp_23mu_invKg2 = torch.as_tensor(M_p_23mu_invKg2, dtype=dt, device=dev)
+        self._u_Mp_invKg2 = torch.as_tensor(M_p_invKg2, dtype=dt, device=dev)
+        self._u_Mp_phi_invKf0 = torch.as_tensor(M_p_phi_invKf0, dtype=dt, device=dev)
+
+        self._u_Mp_sp_invKg0 = torch.as_tensor(M_p_sp_invKg0, dtype=dt, device=dev)
+        self._u_Mp_sp_phi_invKg0 = torch.as_tensor(M_p_sp_phi_invKg0, dtype=dt, device=dev)
+        self._u_Mp_sp_lam_invKg2 = torch.as_tensor(M_p_sp_lam_invKg2, dtype=dt, device=dev)
+        self._u_Mp_sp_23mu_invKg2 = torch.as_tensor(M_p_sp_23mu_invKg2, dtype=dt, device=dev)
+        self._u_Mp_sp_invKg2 = torch.as_tensor(M_p_sp_invKg2, dtype=dt, device=dev)
+        self._u_Mp_sp_phi_invKf0 = torch.as_tensor(M_p_sp_phi_invKf0, dtype=dt, device=dev)
 
         self._u_s_is_po = torch.as_tensor(s_is_po_r, dtype=torch.bool, device=dev)
-        self._u_s_phi0 = torch.as_tensor(s_phi0_r, dtype=dt, device=dev)
-        self._u_s_rhos0 = torch.as_tensor(s_rhos0_r, dtype=dt, device=dev)
-        self._u_s_rhof0 = torch.as_tensor(s_rhof0_r, dtype=dt, device=dev)
         self._u_s_Kb0 = torch.as_tensor(s_Kb0_r, dtype=dt, device=dev)
         self._u_s_invKg0 = torch.as_tensor(s_invKg0_r, dtype=dt, device=dev)
-        self._u_s_abw = torch.as_tensor(s_abw_r, dtype=torch.bool, device=dev)
         self._u_sreg_to_freg_safe = torch.as_tensor(
             [max(i, 0) for i in self._sreg_to_freg], dtype=torch.int64, device=dev
         )
-
-        self._u_f_is_po = torch.as_tensor(f_is_po_r, dtype=torch.bool, device=dev)
-        self._u_f_phi0 = torch.as_tensor(f_phi0_r, dtype=dt, device=dev)
-        self._u_f_Kf0 = torch.as_tensor(f_Kf0_r, dtype=dt, device=dev)
-        self._u_f_Kb0 = torch.as_tensor(f_Kb0_r, dtype=dt, device=dev)
-        self._u_f_invKg0 = torch.as_tensor(f_invKg0_r, dtype=dt, device=dev)
         self._u_freg_to_sreg_safe = torch.as_tensor(
             [max(i, 0) for i in self._freg_to_sreg], dtype=torch.int64, device=dev
         )
@@ -1215,34 +2066,41 @@ class PoroDifferentiableDelegate:
         self._u_q_alpha_vec0 = torch.as_tensor(q_alpha_vec0, dtype=dt, device=dev)
         self._u_q_rho_f0 = torch.as_tensor(q_rho_f0_u, dtype=dt, device=dev)
 
-        # Unstructured thermal relaxation per-(group, fluid_region) mass weights
+        # Unstructured thermal relaxation per-(group, fluid_region) mass weights (strictly masked by th_idx == g_i + 1)
         self._u_th_by_gf: list[list[tuple[int, Any]]] = [[] for _ in range(self.n_th_groups)]
-        if self.n_th_groups > 0 and ops.M_p_th_by_grp is not None:
-            gas_fregs = [
-                fi for fi, r in enumerate(self.fluid_regions) if r.get("is_gas_jca", False)
-            ]
+        if self.n_th_groups > 0 and ops.M_p_th_by_grp is not None and M_p_th_gf_raw is not None:
+            tiny_th = float(torch.finfo(dt).tiny)
             for g_i in range(self.n_th_groups):
                 m_g_full = torch.as_tensor(ops.M_p_th_by_grp[g_i], dtype=dt, device=dev)
-                if len(gas_fregs) == 1:
-                    self._u_th_by_gf[g_i].append((gas_fregs[0], m_g_full))
-                else:
+                active_fregs = [
+                    fi
+                    for fi in range(self.n_fluid_regions)
+                    if bool(np.any(M_p_th_gf_raw[g_i, fi] > 0.0))
+                ]
+                if not active_fregs:
+                    active_fregs = [
+                        fi for fi, r in enumerate(self.fluid_regions) if r.get("is_gas_jca", False)
+                    ]
+                if len(active_fregs) == 1:
+                    self._u_th_by_gf[g_i].append((active_fregs[0], m_g_full))
+                elif len(active_fregs) > 1:
                     w_tot = torch.zeros_like(m_g_full)
                     per_r_u: list[tuple[int, Any]] = []
-                    for fi in gas_fregs:
-                        m_r = self._u_Mp_vol[fi] * float(self.fluid_regions[fi].get("c_th", 0.0))
+                    for fi in active_fregs:
+                        m_r = torch.as_tensor(M_p_th_gf_raw[g_i, fi], dtype=dt, device=dev)
                         per_r_u.append((fi, m_r))
                         w_tot = w_tot + m_r
                     sf = torch.where(
                         w_tot > 0.0,
-                        m_g_full / torch.clamp(w_tot, min=1e-30),
+                        m_g_full / torch.clamp(w_tot, min=tiny_th),
                         torch.zeros_like(m_g_full),
                     )
                     for fi, m_r in per_r_u:
                         self._u_th_by_gf[g_i].append((fi, m_r * sf))
 
     def _ensure_unstructured_voigt_basis(self) -> None:
-        """Lazily assemble per-region Voigt stiffness (and sponge) sparse bases for Lame/Voigt inversion."""
-        if self._u_voigt_basis is not None:
+        """Lazily assemble pre-combined per-region Voigt/Lame sparse union operators (single COO concat)."""
+        if self._u_voigt_k_comb is not None:
             return
         (
             mesh,
@@ -1256,6 +2114,7 @@ class PoroDifferentiableDelegate:
             beta_sp,
             p_cell_pos,
             p_cell_conn,
+            tag_bboxes,
         ) = self._u_mesh_ctx
         dim = self.dim
         nv = self.nv
@@ -1266,24 +2125,43 @@ class PoroDifferentiableDelegate:
         n_loc = mesh.cells.shape[1]
         dev, dt = self.t_device, self.t_dtype
 
-        k_acc = [
-            [sp.csr_matrix((N_u, N_u), dtype=np.float64) for _ in range(n_v)]
-            for _ in range(self.n_solid_regions)
+        k_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[] for _ in range(n_v)] for _ in range(self.n_solid_regions)
         ]
-        dsp_acc = [
-            [sp.csr_matrix((N_u, N_u), dtype=np.float64) for _ in range(n_v)]
-            for _ in range(self.n_solid_regions)
+        dsp_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[] for _ in range(n_v)] for _ in range(self.n_solid_regions)
         ]
-        qv_acc = [
-            [sp.csr_matrix((N_u, N_p), dtype=np.float64) for _ in range(nv)]
-            for _ in range(self.n_solid_regions)
+        kvsc_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[] for _ in range(n_v)] for _ in range(self.n_solid_regions)
+        ]
+        dvsc_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[] for _ in range(n_v)] for _ in range(self.n_solid_regions)
+        ]
+        klame_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[], []] for _ in range(self.n_solid_regions)
+        ]
+        dlame_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[], []] for _ in range(self.n_solid_regions)
+        ]
+        qv_chunks: list[list[list[tuple[np.ndarray, np.ndarray, np.ndarray]]]] = [
+            [[] for _ in range(nv)] for _ in range(self.n_solid_regions)
         ]
 
-        # Unit symmetric basis tensors E_k (nv, nv) for upper-triangular Voigt entry k
         E_basis = np.zeros((n_v, nv, nv), dtype=np.float64)
         for k, (i, j) in enumerate(pairs):
             E_basis[k, i, j] = 1.0
             E_basis[k, j, i] = 1.0
+        # Unit isotropic Lame basis matrices E_lam and E_mu
+        E_lam = np.zeros((nv, nv), dtype=np.float64)
+        E_mu = np.zeros((nv, nv), dtype=np.float64)
+        for i_d in range(dim):
+            for j_d in range(dim):
+                E_lam[i_d, j_d] = 1.0
+            E_mu[i_d, i_d] = 2.0
+        for s_d in range(dim, nv):
+            E_mu[s_d, s_d] = 1.0
+
+        any_graded = any(self._u_s_is_graded_host)
 
         for tag, reg in sorted(cell_tag_to_reg.items()):
             if reg.get("is_acoustic", False):
@@ -1293,6 +2171,7 @@ class PoroDifferentiableDelegate:
                 continue
             sr = self._solid_reg_idx[str(reg["name"])]
             is_po = bool(reg.get("is_poroelastic", False))
+            is_gr = bool(reg.get("is_graded", False))
             in_sp = (not sponge_region_tags) or (tag in sponge_region_tags)
             chunk = max(1, dim_ops.solid_chunk_size(n_loc))
             for st in range(0, len(c_idx), chunk):
@@ -1312,23 +2191,67 @@ class PoroDifferentiableDelegate:
                 ).reshape(E, nd)
                 rr = np.repeat(s_dofs, nd, axis=1).ravel()
                 cc = np.tile(s_dofs, (1, nd)).ravel()
+                has_g = beta_sp > 0.0 and bool(np.any(g_q > 0.0))
+                wdet_sp = beta_sp * g_q * wdet if has_g else None
+
                 for k in range(n_v):
                     Ke = np.einsum("eq,eqia,ij,eqjb->eab", wdet, B, E_basis[k], B, optimize=True)
-                    k_acc[sr][k] = (
-                        k_acc[sr][k] + sp.csr_matrix((Ke.ravel(), (rr, cc)), shape=(N_u, N_u))
-                    ).tocsr()
-                    if beta_sp > 0.0 and np.any(g_q > 0.0):
+                    k_chunks[sr][k].append((Ke.ravel(), rr, cc))
+                    if wdet_sp is not None:
                         De = np.einsum(
-                            "eq,eqia,ij,eqjb->eab",
-                            beta_sp * g_q * wdet,
-                            B,
-                            E_basis[k],
-                            B,
-                            optimize=True,
+                            "eq,eqia,ij,eqjb->eab", wdet_sp, B, E_basis[k], B, optimize=True
                         )
-                        dsp_acc[sr][k] = (
-                            dsp_acc[sr][k] + sp.csr_matrix((De.ravel(), (rr, cc)), shape=(N_u, N_u))
-                        ).tocsr()
+                        dsp_chunks[sr][k].append((De.ravel(), rr, cc))
+
+                if any_graded:
+                    if is_gr:
+                        ev_q = eval_poro_params_at_coords(reg, pts_q)
+                        C_q = ev_q["C_mat"]
+                        prim_q = _eval_poro_primitives_at_coords(
+                            reg, pts_q, dim, region_bbox=tag_bboxes.get(tag)
+                        )
+                        lam_q = prim_q["lam"]
+                        mu_q = prim_q["mu"]
+                    else:
+                        C_q = np.broadcast_to(self._sreg_C0_np[sr], (E, len(vquad.w), nv, nv))
+                        lam_q = np.full((E, len(vquad.w)), self._sreg_lam0_np[sr], dtype=np.float64)
+                        mu_q = np.full((E, len(vquad.w)), self._sreg_mu0_np[sr], dtype=np.float64)
+                    for k, (vi, vj) in enumerate(pairs):
+                        ck_q = C_q[..., vi, vj]
+                        if np.any(ck_q != 0.0):
+                            Ke_s = np.einsum(
+                                "eq,eqia,ij,eqjb->eab", wdet * ck_q, B, E_basis[k], B, optimize=True
+                            )
+                            kvsc_chunks[sr][k].append((Ke_s.ravel(), rr, cc))
+                            if wdet_sp is not None:
+                                De_s = np.einsum(
+                                    "eq,eqia,ij,eqjb->eab",
+                                    wdet_sp * ck_q,
+                                    B,
+                                    E_basis[k],
+                                    B,
+                                    optimize=True,
+                                )
+                                dvsc_chunks[sr][k].append((De_s.ravel(), rr, cc))
+                    if self._sreg_iso[sr]:
+                        Kl = np.einsum(
+                            "eq,eqia,ij,eqjb->eab", wdet * lam_q, B, E_lam, B, optimize=True
+                        )
+                        Km = np.einsum(
+                            "eq,eqia,ij,eqjb->eab", wdet * mu_q, B, E_mu, B, optimize=True
+                        )
+                        klame_chunks[sr][0].append((Kl.ravel(), rr, cc))
+                        klame_chunks[sr][1].append((Km.ravel(), rr, cc))
+                        if wdet_sp is not None:
+                            Dl = np.einsum(
+                                "eq,eqia,ij,eqjb->eab", wdet_sp * lam_q, B, E_lam, B, optimize=True
+                            )
+                            Dm = np.einsum(
+                                "eq,eqia,ij,eqjb->eab", wdet_sp * mu_q, B, E_mu, B, optimize=True
+                            )
+                            dlame_chunks[sr][0].append((Dl.ravel(), rr, cc))
+                            dlame_chunks[sr][1].append((Dm.ravel(), rr, cc))
+
                 if is_po and reg.get("has_aniso_alpha_B", False):
                     p_nodes = np.array(
                         [p_cell_conn[p_cell_pos[int(ci)]] for ci in sub], dtype=np.int64
@@ -1339,17 +2262,72 @@ class PoroDifferentiableDelegate:
                         Qe_i = np.einsum(
                             "eq,eqa,qb->eab", wdet, B[:, :, vi, :], vquad.N, optimize=True
                         )
-                        qv_acc[sr][vi] = (
-                            qv_acc[sr][vi]
-                            + sp.csr_matrix((Qe_i.ravel(), (qr, qc)), shape=(N_u, N_p))
-                        ).tocsr()
+                        qv_chunks[sr][vi].append((Qe_i.ravel(), qr, qc))
 
-        self._u_voigt_basis = [[_csr_to_torch_coo(m, dev, dt) for m in row] for row in k_acc]
-        self._u_voigt_sp_basis = [[_csr_to_torch_coo(m, dev, dt) for m in row] for row in dsp_acc]
-        self._u_q_voigt_basis = [[_csr_to_torch_coo(m, dev, dt) for m in row] for row in qv_acc]
-        self._u_q_voigt_T_basis = [
-            [_csr_to_torch_coo(m.T.tocsr(), dev, dt) for m in row] for row in qv_acc
+        k_mats = [
+            _coo_list_to_csr(k_chunks[sr][k], (N_u, N_u))
+            for sr in range(self.n_solid_regions)
+            for k in range(n_v)
         ]
+        dsp_mats = [
+            _coo_list_to_csr(dsp_chunks[sr][k], (N_u, N_u))
+            for sr in range(self.n_solid_regions)
+            for k in range(n_v)
+        ]
+        self._u_voigt_k_comb = _LinearCombSparseOp(k_mats, (N_u, N_u), dev, dt)
+        self._u_voigt_d_comb = _LinearCombSparseOp(
+            dsp_mats + self._u_Dcv_sreg_csr, (N_u, N_u), dev, dt
+        )
+
+        if any_graded:
+            kvsc_mats = [
+                _coo_list_to_csr(kvsc_chunks[sr][k], (N_u, N_u))
+                for sr in range(self.n_solid_regions)
+                for k in range(n_v)
+            ]
+            dvsc_mats = [
+                _coo_list_to_csr(dvsc_chunks[sr][k], (N_u, N_u))
+                for sr in range(self.n_solid_regions)
+                for k in range(n_v)
+            ]
+            klame_mats = [
+                _coo_list_to_csr(klame_chunks[sr][c], (N_u, N_u))
+                for sr in range(self.n_solid_regions)
+                for c in range(2)
+            ]
+            dlame_mats = [
+                _coo_list_to_csr(dlame_chunks[sr][c], (N_u, N_u))
+                for sr in range(self.n_solid_regions)
+                for c in range(2)
+            ]
+            self._u_vscale_k_comb = _LinearCombSparseOp(kvsc_mats, (N_u, N_u), dev, dt)
+            self._u_vscale_d_comb = _LinearCombSparseOp(
+                dvsc_mats + self._u_Dcv_sreg_csr, (N_u, N_u), dev, dt
+            )
+            self._u_lame_k_comb = _LinearCombSparseOp(klame_mats, (N_u, N_u), dev, dt)
+            self._u_lame_d_comb = _LinearCombSparseOp(
+                dlame_mats + self._u_Dcv_sreg_csr, (N_u, N_u), dev, dt
+            )
+
+        if self.has_aniso_ab:
+            bv_terms: list[sp.csr_matrix] = [self._u_Cif_csr_ref]
+            for sr in range(self.n_solid_regions):
+                if self._u_s_abw_host[sr]:
+                    for vi in range(nv):
+                        bv_terms.append(_coo_list_to_csr(qv_chunks[sr][vi], (N_u, N_p)))
+                else:
+                    bv_terms.extend(
+                        [
+                            self._u_Qunit_sreg_csr[sr],
+                            self._u_Qlamkg_sreg_csr[sr],
+                            self._u_Q23mukg_sreg_csr[sr],
+                            self._u_Qinvkg_sreg_csr[sr],
+                        ]
+                    )
+            self._u_B_voigt_comb = _LinearCombSparseOp(bv_terms, (N_u, N_p), dev, dt)
+            self._u_BT_voigt_comb = _LinearCombSparseOp(
+                [m.T.tocsr() for m in bv_terms], (N_p, N_u), dev, dt
+            )
 
     # ------------------------------------------------------------------
     # Structured tensor-product helpers in PyTorch (cuBLAS-free on CUDA)
@@ -1575,7 +2553,7 @@ class PoroDifferentiableDelegate:
         q_s = torch.stack([_spmm_vec(self._S_q_t, qf[:, d]) for d in range(dim)], dim=-1)
         if obs == "darcy_velocity":
             return q_s
-        if self._sensor_is_poro_t is not None and bool(self._sensor_is_poro_t.any()):
+        if self._sensor_is_poro_any and self._sensor_is_poro_t is not None:
             assert self._S_u_t is not None and phi_sens is not None
             v_s = _spmm_vec(self._S_u_t, v_avg.reshape(-1)).reshape(self.n_sensors, dim)
             return torch.where(
@@ -1672,6 +2650,137 @@ class PoroDifferentiableDelegate:
             groups_t.append((m_g, wt_c, a_k, b_k))
         return D_th, groups_t
 
+    def _validate_poro_trial(
+        self,
+        el_mode: str,
+        el_val: Any,
+        s_dens: Any,
+        s_damp: Any,
+        s_fbulk: Any,
+        s_fdens: Any,
+        s_phi: Any,
+        s_alpha: Any,
+        s_kgrain: Any,
+        src_tensors: tuple[Any | None, ...],
+    ) -> str | None:
+        """Return error message if trial parameters violate positivity, SPD, or stability bounds."""
+        import torch
+
+        def _np(t: Any) -> np.ndarray:
+            return np.asarray(t.detach().to(device="cpu", dtype=torch.float64).numpy())
+
+        for st in src_tensors:
+            if st is not None and not np.all(np.isfinite(_np(st))):
+                return "Non-finite source_waveform"
+
+        dens_np = _np(s_dens)
+        damp_np = _np(s_damp)
+        fbulk_np = _np(s_fbulk)
+        fdens_np = _np(s_fdens)
+        phi_np = _np(s_phi)
+        alpha_np = _np(s_alpha)
+        kg_np = _np(s_kgrain)
+
+        for label, arr, strict_pos in (
+            ("density_scale", dens_np, True),
+            ("damping_scale", damp_np, False),
+            ("fluid_bulk_scale", fbulk_np, True),
+            ("fluid_density_scale", fdens_np, True),
+            ("porosity_scale", phi_np, True),
+            ("tortuosity_scale", alpha_np, True),
+            ("grain_bulk_scale", kg_np, True),
+        ):
+            if arr.size > 0:
+                if not np.all(np.isfinite(arr)):
+                    return f"Non-finite {label}"
+                if strict_pos and np.any(arr <= 0.0):
+                    return f"{label} must be strictly positive"
+                if not strict_pos and np.any(arr < 0.0):
+                    return f"{label} must be non-negative"
+
+        # Check physical porosity < 1 on poroelastic regions
+        for fi, is_po in enumerate(self._freg_is_po_host):
+            if is_po and float(self._freg_phi0_max_np[fi]) * float(phi_np[fi]) >= 1.0 - 1e-12:
+                return f"Trial porosity in region {fi} must remain strictly < 1.0"
+
+        el_np = _np(el_val)
+        if el_np.size > 0 and not np.all(np.isfinite(el_np)):
+            return f"Non-finite {el_mode}"
+
+        eff_stiff_max = 1.0
+        pairs = _VOIGT_PAIRS_2D if self.dim == 2 else _VOIGT_PAIRS_3D
+        for ri in range(self.n_solid_regions):
+            if el_mode == "stiffness_scale":
+                sc_r = float(el_np[ri])
+                if sc_r <= 0.0:
+                    return f"Non-positive stiffness_scale in solid region {ri}"
+                eff_stiff_max = max(eff_stiff_max, sc_r)
+            elif el_mode == "lame_scale":
+                lam_r = float(self._sreg_lam0_np[ri]) * float(el_np[ri, 0])
+                mu_r = float(self._sreg_mu0_np[ri]) * float(el_np[ri, 1])
+                if mu_r <= 0.0 or (3.0 * lam_r + 2.0 * mu_r) <= 0.0:
+                    return f"Non-positive-definite Lame parameters in solid region {ri}"
+                eff_stiff_max = max(eff_stiff_max, float(el_np[ri, 0]), float(el_np[ri, 1]))
+            elif el_mode == "lame_params":
+                lam_r = float(el_np[ri, 0])
+                mu_r = float(el_np[ri, 1])
+                if mu_r <= 0.0 or (3.0 * lam_r + 2.0 * mu_r) <= 0.0:
+                    return f"Non-positive-definite Lame parameters in solid region {ri}"
+                C_tr = np.zeros((self.nv, self.nv), dtype=np.float64)
+                for i_d in range(self.dim):
+                    for j_d in range(self.dim):
+                        C_tr[i_d, j_d] = lam_r + (2.0 * mu_r if i_d == j_d else 0.0)
+                for s_d in range(self.dim, self.nv):
+                    C_tr[s_d, s_d] = mu_r
+                inv_sq = self._sreg_C0_inv_sqrt[ri]
+                gen_ev = np.linalg.eigvalsh(inv_sq @ C_tr @ inv_sq)
+                eff_stiff_max = max(eff_stiff_max, float(gen_ev[-1]))
+            else:
+                C_tr = np.zeros((self.nv, self.nv), dtype=np.float64)
+                C0_r = self._sreg_C0_np[ri]
+                for k_i, (vi, vj) in enumerate(pairs):
+                    val_k = (
+                        float(C0_r[vi, vj]) * float(el_np[ri, k_i])
+                        if el_mode == "voigt_scale"
+                        else float(el_np[ri, k_i])
+                    )
+                    C_tr[vi, vj] = val_k
+                    C_tr[vj, vi] = val_k
+                if float(np.linalg.eigvalsh(C_tr)[0]) <= 0.0:
+                    return f"Non-positive-definite Voigt tensor in solid region {ri}"
+                inv_sq = self._sreg_C0_inv_sqrt[ri]
+                gen_ev = np.linalg.eigvalsh(inv_sq @ C_tr @ inv_sq)
+                eff_stiff_max = max(eff_stiff_max, float(gen_ev[-1]))
+
+        min_dens_s = float(np.min(dens_np)) if dens_np.size > 0 else 1.0
+        max_damp_s = float(np.max(damp_np)) if damp_np.size > 0 else 1.0
+        max_fbulk_f = float(np.max(fbulk_np)) if fbulk_np.size > 0 else 1.0
+        min_fdens_f = float(np.min(fdens_np)) if fdens_np.size > 0 else 1.0
+
+        po_fidx = [fi for fi, is_po in enumerate(self._freg_is_po_host) if is_po]
+        min_phi_po = min((float(phi_np[fi]) for fi in po_fidx), default=1.0)
+        min_alpha_po = min((float(alpha_np[fi]) for fi in po_fidx), default=1.0)
+        max_kg_po = max((float(kg_np[fi]) for fi in po_fidx), default=1.0)
+        min_fdens_po = min((float(fdens_np[fi]) for fi in po_fidx), default=1.0)
+
+        min_dens_all = min(min_dens_s, min_fdens_f, 1.0)
+        stiff_boost = max(eff_stiff_max, max_fbulk_f / min(min_phi_po, 1.0), max_kg_po, 1.0)
+        dens_drop = max(min(min_dens_all, min_alpha_po * min_fdens_po, 1.0), 1e-12)
+        omega_trial = self._omega_0 * math.sqrt(stiff_boost / dens_drop)
+        gamma_trial = self._gamma_0 * (
+            max(max_damp_s, eff_stiff_max, 1.0) / max(min_dens_all, 1e-12)
+        )
+        if omega_trial > 0.0 or gamma_trial > 0.0:
+            dt_lim_trial = 4.0 / (
+                math.sqrt(gamma_trial * gamma_trial + 4.0 * omega_trial * omega_trial) + gamma_trial
+            )
+            if self.dt > dt_lim_trial * (1.0 + 1e-12):
+                return (
+                    f"Trial parameters violate poroelastic explicit stability: "
+                    f"fixed dt={self.dt:.4e} > trial dt_limit={dt_lim_trial:.4e}"
+                )
+        return None
+
     def forward(
         self,
         *,
@@ -1710,16 +2819,14 @@ class PoroDifferentiableDelegate:
             if override is not None:
                 t = override if isinstance(override, torch.Tensor) else torch.as_tensor(override)
                 t = t.to(device=self.t_device, dtype=self.t_dtype).reshape(-1)
+                if t.numel() < self.n_steps:
+                    raise ValueError(
+                        f"source_waveform length {t.numel()} is shorter than n_steps={self.n_steps}"
+                    )
                 if t.numel() >= length:
                     return t[:length]
-                return torch.cat(
-                    [
-                        t,
-                        torch.zeros(
-                            (length - t.numel(),), dtype=self.t_dtype, device=self.t_device
-                        ),
-                    ]
-                )
+                # length == n_steps + 1 with exact n_steps waveform: hold final sample for half-kick
+                return torch.cat([t, t[-1:]])
             return torch.as_tensor(base, dtype=self.t_dtype, device=self.t_device)
 
         s_u_t = _src_t(
@@ -1738,8 +2845,43 @@ class PoroDifferentiableDelegate:
             self.n_steps + 1,
         )
 
+        err_msg = self._validate_poro_trial(
+            el_mode,
+            el_val,
+            s_dens,
+            s_damp,
+            s_fbulk,
+            s_fdens,
+            s_phi,
+            s_alpha,
+            s_kgrain,
+            (s_u_t, s_p_t, s_pdir_t),
+        )
+        if err_msg is not None:
+            if self.out_of_box_mode == "raise":
+                raise StabilityBoundError(err_msg)
+            return _make_oob_sentinel(
+                self.out_of_box_mode,
+                self._out_shape,
+                self.t_dtype,
+                self.t_device,
+                [
+                    el_val,
+                    s_dens,
+                    s_damp,
+                    s_fbulk,
+                    s_fdens,
+                    s_phi,
+                    s_alpha,
+                    s_kgrain,
+                    s_u_t,
+                    s_p_t,
+                    s_pdir_t,
+                ],
+            )
+
         if not self.is_structured:
-            return self._forward_unstructured(
+            out = self._forward_unstructured(
                 el_mode,
                 el_val,
                 s_dens,
@@ -1754,22 +2896,25 @@ class PoroDifferentiableDelegate:
                 s_pdir_t,
                 checkpoint,
             )
-
-        return self._forward_structured(
-            el_mode,
-            el_val,
-            s_dens,
-            s_damp,
-            s_fbulk,
-            s_fdens,
-            s_phi,
-            s_alpha,
-            s_kgrain,
-            s_u_t,
-            s_p_t,
-            s_pdir_t,
-            checkpoint,
-        )
+        else:
+            out = self._forward_structured(
+                el_mode,
+                el_val,
+                s_dens,
+                s_damp,
+                s_fbulk,
+                s_fdens,
+                s_phi,
+                s_alpha,
+                s_kgrain,
+                s_u_t,
+                s_p_t,
+                s_pdir_t,
+                checkpoint,
+            )
+        if not bool(torch.isfinite(out).all()):
+            raise NonFiniteStateError("Non-finite output in poroelastic autograd forward pass")
+        return out
 
     # ------------------------------------------------------------------
     # Structured forward pass (2D & 3D, isotropic/anisotropic/graded/JCA)
@@ -1791,18 +2936,22 @@ class PoroDifferentiableDelegate:
         checkpoint: Any,
     ) -> Any:
         torch = _import_torch()
+        tiny = float(torch.finfo(self.t_dtype).tiny)
         dt_f = float(self.dt)
         half_dt = 0.5 * dt_f
         n_s = self.model.n_solid_nodes
         n_p = self.model.n_pressure_nodes
 
-        # Build per-(s_row, a_y, nv, nv) drained elasticity tensor s_C and per-(row, a_y) Kb
+        # Build per-(s_row, a_y, nv, nv) drained elasticity tensor s_C, per-row Kb, and per-region Kb
+        s_Kb_reg_for_rad: Any | None = None
         if el_mode == "stiffness_scale":
             s_st_r = el_val[self._s_row_sreg]
             s_C = self._s_C0 * s_st_r[:, None, None, None]
             s_Kb = self._s_Kb0 * s_st_r[:, None]
             p_sreg_safe = torch.clamp(self._p_row_sreg, min=0)
             p_Kb = self._p_Kb0 * el_val[p_sreg_safe][:, None]
+            if self.n_solid_regions > 0:
+                s_Kb_reg_for_rad = _kb_from_C_t(self._sreg_C0 * el_val[:, None, None], self.dim)
         elif el_mode == "lame_scale":
             ls_r = el_val[self._s_row_sreg]  # (n_s_rows, 2)
             lam_s = self._s_lam0 * ls_r[:, 0:1]
@@ -1811,6 +2960,10 @@ class PoroDifferentiableDelegate:
             s_Kb = lam_s + (2.0 / 3.0) * mu_s
             p_s_idx = torch.clamp(self._p_to_s_row, min=0)
             p_Kb = torch.where(self._p_to_s_row[:, None] >= 0, s_Kb[p_s_idx], self._p_Kb0)
+            if self.n_solid_regions > 0:
+                s_Kb_reg_for_rad = (
+                    self._sreg_lam0 * el_val[:, 0] + (2.0 / 3.0) * self._sreg_mu0 * el_val[:, 1]
+                )
         elif el_mode == "lame_params":
             lp_r = el_val[self._s_row_sreg]  # (n_s_rows, 2)
             lam_s = lp_r[:, 0:1].expand_as(self._s_lam0)
@@ -1819,6 +2972,8 @@ class PoroDifferentiableDelegate:
             s_Kb = lam_s + (2.0 / 3.0) * mu_s
             p_s_idx = torch.clamp(self._p_to_s_row, min=0)
             p_Kb = torch.where(self._p_to_s_row[:, None] >= 0, s_Kb[p_s_idx], self._p_Kb0)
+            if self.n_solid_regions > 0:
+                s_Kb_reg_for_rad = el_val[:, 0] + (2.0 / 3.0) * el_val[:, 1]
         elif el_mode == "voigt_scale":
             vs_r = el_val[self._s_row_sreg]  # (n_s_rows, n_voigt)
             v0 = _mat_to_voigt_vec_t(self._s_C0, self.dim)  # (n_s_rows, p1, n_voigt)
@@ -1826,6 +2981,11 @@ class PoroDifferentiableDelegate:
             s_Kb = _kb_from_C_t(s_C, self.dim)
             p_s_idx = torch.clamp(self._p_to_s_row, min=0)
             p_Kb = torch.where(self._p_to_s_row[:, None] >= 0, s_Kb[p_s_idx], self._p_Kb0)
+            if self.n_solid_regions > 0:
+                v0_reg = _mat_to_voigt_vec_t(self._sreg_C0, self.dim)
+                s_Kb_reg_for_rad = _kb_from_C_t(
+                    _voigt_vec_to_mat_t(v0_reg * el_val, self.dim), self.dim
+                )
         else:  # voigt_C
             vc_r = el_val[self._s_row_sreg]  # (n_s_rows, n_voigt)
             s_C = _voigt_vec_to_mat_t(
@@ -1834,6 +2994,8 @@ class PoroDifferentiableDelegate:
             s_Kb = _kb_from_C_t(s_C, self.dim)
             p_s_idx = torch.clamp(self._p_to_s_row, min=0)
             p_Kb = torch.where(self._p_to_s_row[:, None] >= 0, s_Kb[p_s_idx], self._p_Kb0)
+            if self.n_solid_regions > 0:
+                s_Kb_reg_for_rad = _kb_from_C_t(_voigt_vec_to_mat_t(el_val, self.dim), self.dim)
 
         s_dn_r = s_dens[self._s_row_sreg]
         s_dp_r = s_damp[self._s_row_sreg]
@@ -1867,7 +3029,7 @@ class PoroDifferentiableDelegate:
         inv_Kg_p = self._p_inv_Kg0 / p_kg_r[:, None]
         rho_f_p = self._p_rho_f0 * p_fd_r[:, None]
 
-        inv_M_po = (1.0 - phi_p - p_Kb * inv_Kg_p) * inv_Kg_p + phi_p / torch.clamp(Kf_p, min=1e-30)
+        inv_M_po = (1.0 - phi_p - p_Kb * inv_Kg_p) * inv_Kg_p + phi_p / torch.clamp(Kf_p, min=tiny)
         inv_M_fl = self._p_inv_M0 / p_fb_r[:, None]
         p_inv_M = torch.where(is_po_p, inv_M_po, inv_M_fl)
         p_alpha_B = torch.where(is_po_p, 1.0 - p_Kb * inv_Kg_p, self._p_alphaB_row0)
@@ -1901,7 +3063,14 @@ class PoroDifferentiableDelegate:
         D_th_diag, th_groups_t = self._build_thermal_t(
             self._s_th_by_gf, s_phi, s_fbulk, half_dt, n_p
         )
-        D_p_diag = D_p_sp + self._D_p_rad_extra + D_th_diag
+        if self._s_has_rad and self.n_fluid_regions > 0:
+            rad_sc = self._rad_scale_by_freg(
+                s_fbulk, s_fdens, s_phi, s_alpha, s_kgrain, s_Kb_reg_for_rad
+            )
+            D_p_rad = torch.sum(self._s_D_p_rad_by_freg * rad_sc.unsqueeze(-1), dim=0)
+        else:
+            D_p_rad = self._D_p_rad_extra
+        D_p_diag = D_p_sp + D_p_rad + D_th_diag
 
         rf_cell = self._expand_y(p_rho_f)
         aniso_p = (
@@ -1921,7 +3090,7 @@ class PoroDifferentiableDelegate:
             alpha_vp = self._p_alpha_vec0 * p_al_r[:, None, None]
             p_m_vec = torch.where(
                 is_po_p.unsqueeze(-1),
-                alpha_vp * rho_f_p.unsqueeze(-1) / torch.clamp(phi_p.unsqueeze(-1), min=1e-30),
+                alpha_vp * rho_f_p.unsqueeze(-1) / torch.clamp(phi_p.unsqueeze(-1), min=tiny),
                 self._p_m_vec0 * p_fd_r[:, None, None],
             )
             p_b_vec = torch.where(
@@ -1980,7 +3149,7 @@ class PoroDifferentiableDelegate:
         else:
             p_m = torch.where(
                 is_po_p,
-                alpha_p * rho_f_p / torch.clamp(phi_p, min=1e-30),
+                alpha_p * rho_f_p / torch.clamp(phi_p, min=tiny),
                 self._p_m0 * p_fd_r[:, None],
             )
             p_b = torch.where(is_po_p, self._p_b0 * p_dp_r[:, None], self._p_b0)
@@ -2020,7 +3189,7 @@ class PoroDifferentiableDelegate:
             inv_M_hat_eff = (
                 torch.where(
                     M_hat_eff > 0.0,
-                    1.0 / torch.clamp(M_hat_eff, min=1e-30),
+                    1.0 / torch.clamp(M_hat_eff, min=tiny),
                     torch.zeros_like(M_hat_eff),
                 ).unsqueeze(-1)
                 * self._free_s_2d
@@ -2036,13 +3205,13 @@ class PoroDifferentiableDelegate:
         p_decay = (
             torch.where(
                 p_den > 0.0,
-                (M_p_lump - half_dt * D_p_diag) / torch.clamp(p_den, min=1e-30),
+                (M_p_lump - half_dt * D_p_diag) / torch.clamp(p_den, min=tiny),
                 torch.zeros_like(p_den),
             )
             * self._free_p_1d
         )
         p_scale = (
-            torch.where(p_den > 0.0, dt_f / torch.clamp(p_den, min=1e-30), torch.zeros_like(p_den))
+            torch.where(p_den > 0.0, dt_f / torch.clamp(p_den, min=tiny), torch.zeros_like(p_den))
             * self._free_p_1d
         )
 
@@ -2053,10 +3222,17 @@ class PoroDifferentiableDelegate:
                 ia = torch.arange(n_plane, dtype=torch.int64, device=self.t_device) + pa_r * n_plane
                 ib = torch.arange(n_plane, dtype=torch.int64, device=self.t_device) + pb_r * n_plane
                 wk = ks * self._w_area_flat
-                aaa = M_p_lump[ia] + half_dt * (D_p_diag[ia] + wk)
-                abb = M_p_lump[ib] + half_dt * (D_p_diag[ib] + wk)
-                aab = -half_dt * wk
-                imp_pairs.append((ia, ib, wk, aaa, abb, aab, 1.0 / (aaa * abb - aab * aab)))
+                fa = self._free_p_1d[ia]
+                fb = self._free_p_1d[ib]
+                caa, cab, cbb, h_dt, c_pa0, c_pb0 = _imp_2x2_coeffs_t(
+                    M_p_lump[ia], M_p_lump[ib], D_p_diag[ia], D_p_diag[ib], wk, fa, fb, half_dt
+                )
+                lift_a: Any | None = None
+                lift_b: Any | None = None
+                if self._s_pdir_unit_t is not None:
+                    lift_a = (h_dt * (1.0 - fb)) * self._s_pdir_unit_t[ib]
+                    lift_b = (h_dt * (1.0 - fa)) * self._s_pdir_unit_t[ia]
+                imp_pairs.append((ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a, lift_b))
 
         w_rf_poro = (
             (self._p_vol * rf_cell).reshape(-1)[self._poro_pt_idx]
@@ -2205,21 +3381,16 @@ class PoroDifferentiableDelegate:
                     p_s = p_decay * p_old + p_scale * rp
                     if imp_pairs:
                         p_upd = p_s.clone()
-                        for ia, ib, wk, aaa, abb, aab, inv_det in imp_pairs:
+                        for ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a, lift_b in imp_pairs:
                             pa0, pb0 = p_old[ia], p_old[ib]
-                            diff0 = pa0 - pb0
-                            ra = (
-                                (M_p_lump[ia] - half_dt * D_p_diag[ia]) * pa0
-                                + dt_f * rp[ia]
-                                - half_dt * wk * diff0
-                            )
-                            rb = (
-                                (M_p_lump[ib] - half_dt * D_p_diag[ib]) * pb0
-                                + dt_f * rp[ib]
-                                + half_dt * wk * diff0
-                            )
-                            p_upd[ia] = ((abb * ra - aab * rb) * inv_det) * self._free_p_1d[ia]
-                            p_upd[ib] = ((aaa * rb - aab * ra) * inv_det) * self._free_p_1d[ib]
+                            h_diff = h_dt * (pa0 - pb0)
+                            ra = c_pa0 * pa0 + dt_f * rp[ia] - h_diff
+                            rb = c_pb0 * pb0 + dt_f * rp[ib] + h_diff
+                            if lift_a is not None and lift_b is not None and s_pdir_t is not None:
+                                ra = ra + s_pdir_t[st + 1] * lift_a
+                                rb = rb + s_pdir_t[st + 1] * lift_b
+                            p_upd[ia] = caa * ra + cab * rb
+                            p_upd[ib] = cab * ra + cbb * rb
                         p_s = p_upd
                     if (
                         self._pdir_idx is not None
@@ -2320,6 +3491,7 @@ class PoroDifferentiableDelegate:
         checkpoint: Any,
     ) -> Any:
         torch = _import_torch()
+        tiny = float(torch.finfo(self.t_dtype).tiny)
         dt_f = float(self.dt)
         half_dt = 0.5 * dt_f
         dim = self.dim
@@ -2361,61 +3533,108 @@ class PoroDifferentiableDelegate:
             s_Kb_reg = _kb_from_C_t(s_C_reg, dim)
             s_stiff = None
 
-        # Per-solid-region Biot-Gassmann rho_bulk, alpha_B (scalar & optional Voigt)
-        s_phi_r = self._u_s_phi0 * s_phi[self._u_sreg_to_freg_safe]
-        s_rhof_r = self._u_s_rhof0 * s_fdens[self._u_sreg_to_freg_safe]
-        s_rho_r = torch.where(
-            self._u_s_is_po,
-            (1.0 - s_phi_r) * (self._u_s_rhos0 * s_dens) + s_phi_r * s_rhof_r,
-            self._u_s_rhos0 * s_dens,
-        )
+        # Per-solid-region Biot-Willis scalar & optional Voigt tensor
         s_invKg_r = self._u_s_invKg0 / s_kgrain[self._u_sreg_to_freg_safe]
         s_ab_r = torch.where(
             self._u_s_is_po, 1.0 - s_Kb_reg * s_invKg_r, torch.zeros_like(s_Kb_reg)
         )
         s_ab_voigt_r = _alpha_B_voigt_t(s_C_reg, s_invKg_r, dim) if self.has_aniso_ab else None
 
-        # Per-fluid-region Biot-Gassmann 1/M
-        f_phi_r = self._u_f_phi0 * s_phi
-        f_Kf_r = self._u_f_Kf0 * s_fbulk
-        f_Kb_r = torch.where(
-            self._u_f_is_po,
-            s_Kb_reg[self._u_freg_to_sreg_safe] if self.n_solid_regions > 0 else self._u_f_Kb0,
-            self._u_f_Kb0,
-        )
-        f_invKg_r = self._u_f_invKg0 / s_kgrain
-        f_invM_r = torch.where(
-            self._u_f_is_po,
-            (1.0 - f_phi_r - f_Kb_r * f_invKg_r) * f_invKg_r
-            + f_phi_r / torch.clamp(f_Kf_r, min=1e-30),
-            1.0 / torch.clamp(f_Kf_r, min=1e-30),
-        )
+        # Exact affine lumped solid & pressure masses (supports both uniform & spatially graded!)
+        if self.n_solid_regions > 0:
+            s_phi_s = s_phi[self._u_sreg_to_freg_safe]
+            s_fd_s = s_fdens[self._u_sreg_to_freg_safe]
+            w_rs = s_dens.unsqueeze(-1)
+            w_prs = (s_phi_s * s_dens).unsqueeze(-1)
+            w_prf = (s_phi_s * s_fd_s).unsqueeze(-1)
+            M_u_l = torch.sum(
+                w_rs * self._u_Mu_rhos - w_prs * self._u_Mu_phirhos + w_prf * self._u_Mu_phirhof,
+                dim=0,
+            )
+            M_u_sp = torch.sum(
+                w_rs * self._u_Mu_sp_rhos
+                - w_prs * self._u_Mu_sp_phirhos
+                + w_prf * self._u_Mu_sp_phirhof,
+                dim=0,
+            )
+        else:
+            M_u_l = torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
+            M_u_sp = torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
 
-        # Exact per-region lumped solid & pressure masses
-        M_u_l = (
-            torch.sum(self._u_Mu_vol * s_rho_r.unsqueeze(-1), dim=0)
-            if self.n_solid_regions > 0
-            else torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
-        )
-        M_u_sp = (
-            torch.sum(self._u_Mu_spvol * s_rho_r.unsqueeze(-1), dim=0)
-            if self.n_solid_regions > 0
-            else torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
-        )
-        M_p_l = (
-            torch.sum(self._u_Mp_vol * f_invM_r.unsqueeze(-1), dim=0)
-            if self.n_fluid_regions > 0
-            else torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
-        )
-        D_p_sp = (
-            torch.sum(self._u_Mp_spvol * f_invM_r.unsqueeze(-1), dim=0)
-            if self.n_fluid_regions > 0
-            else torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
-        )
+        if self.n_fluid_regions > 0:
+            inv_kg_s = 1.0 / s_kgrain
+            inv_kg2_s = inv_kg_s * inv_kg_s
+            phi_inv_kf_s = s_phi / s_fbulk
+            M_p_l = torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
+            D_p_sp = torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
+            for fr in range(self.n_fluid_regions):
+                if not self._u_f_is_po_host[fr]:
+                    inv_fb = 1.0 / s_fbulk[fr]
+                    M_p_l = M_p_l + inv_fb * self._u_Mp_phi_invKf0[fr]
+                    D_p_sp = D_p_sp + inv_fb * self._u_Mp_sp_phi_invKf0[fr]
+                    continue
+                sr_m = self._freg_to_sreg[fr]
+                ikg_f = inv_kg_s[fr]
+                ikg2_f = inv_kg2_s[fr]
+                ph_f = s_phi[fr]
+                if el_mode == "stiffness_scale":
+                    assert s_stiff is not None
+                    st_f = s_stiff[sr_m]
+                    kb_mp = st_f * (self._u_Mp_lam_invKg2[fr] + self._u_Mp_23mu_invKg2[fr])
+                    kb_sp = st_f * (self._u_Mp_sp_lam_invKg2[fr] + self._u_Mp_sp_23mu_invKg2[fr])
+                elif el_mode == "lame_scale":
+                    kb_mp = (
+                        el_val[sr_m, 0] * self._u_Mp_lam_invKg2[fr]
+                        + el_val[sr_m, 1] * self._u_Mp_23mu_invKg2[fr]
+                    )
+                    kb_sp = (
+                        el_val[sr_m, 0] * self._u_Mp_sp_lam_invKg2[fr]
+                        + el_val[sr_m, 1] * self._u_Mp_sp_23mu_invKg2[fr]
+                    )
+                elif el_mode == "voigt_scale" and self._u_f_is_graded_host[fr]:
+                    kb_ratio = s_Kb_reg[sr_m] / torch.clamp(self._u_s_Kb0[sr_m], min=tiny)
+                    kb_mp = kb_ratio * (self._u_Mp_lam_invKg2[fr] + self._u_Mp_23mu_invKg2[fr])
+                    kb_sp = kb_ratio * (
+                        self._u_Mp_sp_lam_invKg2[fr] + self._u_Mp_sp_23mu_invKg2[fr]
+                    )
+                else:
+                    # lame_params / voigt_C (uniform tensor) or uniform voigt_scale
+                    kb_mp = s_Kb_reg[sr_m] * self._u_Mp_invKg2[fr]
+                    kb_sp = s_Kb_reg[sr_m] * self._u_Mp_sp_invKg2[fr]
+                M_p_l = (
+                    M_p_l
+                    + ikg_f * self._u_Mp_invKg0[fr]
+                    - (ph_f * ikg_f) * self._u_Mp_phi_invKg0[fr]
+                    - ikg2_f * kb_mp
+                    + phi_inv_kf_s[fr] * self._u_Mp_phi_invKf0[fr]
+                )
+                D_p_sp = (
+                    D_p_sp
+                    + ikg_f * self._u_Mp_sp_invKg0[fr]
+                    - (ph_f * ikg_f) * self._u_Mp_sp_phi_invKg0[fr]
+                    - ikg2_f * kb_sp
+                    + phi_inv_kf_s[fr] * self._u_Mp_sp_phi_invKf0[fr]
+                )
+        else:
+            M_p_l = torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
+            D_p_sp = torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
+
         D_th_diag, th_groups_t = self._build_thermal_t(
             self._u_th_by_gf, s_phi, s_fbulk, half_dt, N_p
         )
-        D_p_d = D_p_sp + self._u_D_p_rad_extra + D_th_diag
+        if self._u_has_rad and self.n_fluid_regions > 0:
+            rad_sc_u = self._rad_scale_by_freg(
+                s_fbulk,
+                s_fdens,
+                s_phi,
+                s_alpha,
+                s_kgrain,
+                s_Kb_reg if self.n_solid_regions > 0 else None,
+            )
+            D_p_rad_u = torch.sum(self._u_D_p_rad_by_freg * rad_sc_u.unsqueeze(-1), dim=0)
+        else:
+            D_p_rad_u = self._u_D_p_rad_extra
+        D_p_d = D_p_sp + D_p_rad_u + D_th_diag
 
         # Per-q-point differentiable Biot Darcy/JKD parameters
         q_fd = s_fdens[self._u_q_freg]
@@ -2448,7 +3667,7 @@ class PoroDifferentiableDelegate:
                 self._u_q_is_po.unsqueeze(-1),
                 (self._u_q_alpha_vec0 * q_al.unsqueeze(-1))
                 * q_rf_full.unsqueeze(-1)
-                / torch.clamp(q_phi_pt.unsqueeze(-1), min=1e-30),
+                / torch.clamp(q_phi_pt.unsqueeze(-1), min=tiny),
                 self._q_m_vec0 * q_fd.unsqueeze(-1),
             )
             q_b_vec = torch.where(
@@ -2499,7 +3718,7 @@ class PoroDifferentiableDelegate:
         else:
             q_m = torch.where(
                 self._u_q_is_po,
-                (self._u_q_alpha0 * q_al) * q_rf_full / torch.clamp(q_phi_pt, min=1e-30),
+                (self._u_q_alpha0 * q_al) * q_rf_full / torch.clamp(q_phi_pt, min=tiny),
                 self._q_m0 * q_fd,
             )
             q_b = torch.where(self._u_q_is_po, self._q_b0 * q_dp, self._q_b0)
@@ -2525,7 +3744,7 @@ class PoroDifferentiableDelegate:
             inv_M_hat = (
                 torch.where(
                     M_hat_eff > 0.0,
-                    1.0 / torch.clamp(M_hat_eff, min=1e-30),
+                    1.0 / torch.clamp(M_hat_eff, min=tiny),
                     torch.zeros_like(M_hat_eff),
                 )
                 * self._free_s_u
@@ -2537,25 +3756,56 @@ class PoroDifferentiableDelegate:
         p_decay = (
             torch.where(
                 p_den > 0.0,
-                (M_p_l - half_dt * D_p_d) / torch.clamp(p_den, min=1e-30),
+                (M_p_l - half_dt * D_p_d) / torch.clamp(p_den, min=tiny),
                 torch.zeros_like(p_den),
             )
             * self._free_p_u
         )
         p_scale = (
-            torch.where(p_den > 0.0, dt_f / torch.clamp(p_den, min=1e-30), torch.zeros_like(p_den))
+            torch.where(p_den > 0.0, dt_f / torch.clamp(p_den, min=tiny), torch.zeros_like(p_den))
             * self._free_p_u
         )
 
-        has_imp = self._imp_ia.numel() > 0
-        if has_imp:
-            ia, ib, wk = self._imp_ia, self._imp_ib, self._imp_wk
-            imp_aaa = M_p_l[ia] + half_dt * (D_p_d[ia] + wk)
-            imp_abb = M_p_l[ib] + half_dt * (D_p_d[ib] + wk)
-            imp_aab = -half_dt * wk
-            imp_inv_det = 1.0 / (imp_aaa * imp_abb - imp_aab * imp_aab)
-        else:
-            ia = ib = wk = imp_aaa = imp_abb = imp_aab = imp_inv_det = None
+        # Differentiable Dirichlet-projected imperfect membrane coefficients (2x2 + multi-pair components)
+        imp_pair_plan: tuple[Any, ...] | None = None
+        if (
+            self._imp_pair_ia is not None
+            and self._imp_pair_ib is not None
+            and self._imp_pair_wk is not None
+        ):
+            ia, ib, wk = self._imp_pair_ia, self._imp_pair_ib, self._imp_pair_wk
+            fa = self._free_p_u[ia]
+            fb = self._free_p_u[ib]
+            caa, cab, cbb, h_dt, c_pa0, c_pb0 = _imp_2x2_coeffs_t(
+                M_p_l[ia], M_p_l[ib], D_p_d[ia], D_p_d[ib], wk, fa, fb, half_dt
+            )
+            lift_a_u: Any | None = None
+            lift_b_u: Any | None = None
+            if self._u_pdir_unit_t is not None:
+                lift_a_u = (h_dt * (1.0 - fb)) * self._u_pdir_unit_t[ib]
+                lift_b_u = (h_dt * (1.0 - fa)) * self._u_pdir_unit_t[ia]
+            imp_pair_plan = (ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a_u, lift_b_u)
+
+        imp_comp_plans: list[tuple[Any, ...]] = []
+        for nodes_t, L_t in self._imp_comp_groups:
+            h_L = half_dt * L_t
+            mp_c = M_p_l[nodes_t]
+            dp_c = D_p_d[nodes_t]
+            f_c = self._free_p_u[nodes_t]
+            c_p0_c = mp_c - half_dt * dp_c
+            A_c = torch.diag_embed(mp_c + half_dt * dp_c) + h_L
+            diag_free = torch.diagonal(A_c, dim1=-2, dim2=-1) * f_c
+            d_eq = torch.where(
+                f_c > 0.0,
+                1.0 / torch.sqrt(torch.clamp(diag_free.detach(), min=tiny)),
+                torch.zeros_like(f_c),
+            )
+            A_eq = (d_eq.unsqueeze(-1) * A_c * d_eq.unsqueeze(-2)) + torch.diag_embed(1.0 - f_c)
+            lift_c: Any | None = None
+            if self._u_pdir_unit_t is not None:
+                pdir_c = (1.0 - f_c) * self._u_pdir_unit_t[nodes_t]
+                lift_c = -torch.sum(h_L * pdir_c.unsqueeze(-2), dim=-1) * f_c
+            imp_comp_plans.append((nodes_t, h_L, c_p0_c, d_eq, A_eq, lift_c))
 
         w_rf_p = (self._q_vol * q_rf)[self._u_poro_pt] if self._u_poro_pt.numel() > 0 else None
         phi_sens_u = None
@@ -2567,76 +3817,102 @@ class PoroDifferentiableDelegate:
             )
             phi_sens_u = self._sensor_phi_base * s_phi[sens_freg]
 
-        def _apply_Ku_Du(u_s: Any, v_s: Any) -> Any:
-            acc = torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
-            if use_voigt_basis:
-                assert (
-                    self._u_voigt_basis is not None
-                    and self._u_voigt_sp_basis is not None
-                    and s_voigt_w is not None
-                )
-                for sr in range(self.n_solid_regions):
-                    for k in range(self.n_voigt):
-                        acc = acc - s_voigt_w[sr, k] * _spmm_vec(self._u_voigt_basis[sr][k], u_s)
-                        if self._u_Dsp_has[sr]:
-                            acc = acc - s_voigt_w[sr, k] * _spmm_vec(
-                                self._u_voigt_sp_basis[sr][k], v_s
-                            )
-                    if self._u_Dcv_has[sr]:
-                        acc = acc - s_damp[sr] * _spmm_vec(self._u_Dcv_sreg_t[sr], v_s)
-            else:
+        # Pre-combine unstructured sparse operators ONCE per forward pass (1 SpMV per step!)
+        any_graded_s = any(self._u_s_is_graded_host)
+        if el_mode == "stiffness_scale":
+            assert s_stiff is not None
+            k_weights = [s_stiff[sr] for sr in range(self.n_solid_regions)]
+            d_weights = k_weights + [s_damp[sr] for sr in range(self.n_solid_regions)]
+            K_u_comb = self._u_K_stiff_comb.combine(k_weights)
+            D_u_comb = self._u_D_stiff_comb.combine(d_weights)
+        elif el_mode == "lame_scale" and any_graded_s and self._u_lame_k_comb is not None:
+            assert self._u_lame_d_comb is not None
+            k_weights = [el_val[sr, c] for sr in range(self.n_solid_regions) for c in range(2)]
+            d_weights = k_weights + [s_damp[sr] for sr in range(self.n_solid_regions)]
+            K_u_comb = self._u_lame_k_comb.combine(k_weights)
+            D_u_comb = self._u_lame_d_comb.combine(d_weights)
+        elif el_mode == "voigt_scale" and any_graded_s and self._u_vscale_k_comb is not None:
+            assert self._u_vscale_d_comb is not None
+            k_weights = [
+                el_val[sr, k] for sr in range(self.n_solid_regions) for k in range(self.n_voigt)
+            ]
+            d_weights = k_weights + [s_damp[sr] for sr in range(self.n_solid_regions)]
+            K_u_comb = self._u_vscale_k_comb.combine(k_weights)
+            D_u_comb = self._u_vscale_d_comb.combine(d_weights)
+        else:
+            assert (
+                self._u_voigt_k_comb is not None
+                and self._u_voigt_d_comb is not None
+                and s_voigt_w is not None
+            )
+            k_weights = [
+                s_voigt_w[sr, k] for sr in range(self.n_solid_regions) for k in range(self.n_voigt)
+            ]
+            d_weights = k_weights + [s_damp[sr] for sr in range(self.n_solid_regions)]
+            K_u_comb = self._u_voigt_k_comb.combine(k_weights)
+            D_u_comb = self._u_voigt_d_comb.combine(d_weights)
+
+        z_scalar = torch.zeros((), dtype=self.t_dtype, device=self.t_device)
+        one_scalar = torch.ones((), dtype=self.t_dtype, device=self.t_device)
+        neg_one_scalar = -one_scalar
+
+        def _scalar_q_weights(sr: int) -> list[Any]:
+            if not self._u_Qunit_has[sr]:
+                return [z_scalar, z_scalar, z_scalar, z_scalar]
+            if not self._u_s_is_graded_host[sr]:
+                return [s_ab_r[sr], z_scalar, z_scalar, z_scalar]
+            fr_m = self._sreg_to_freg[sr]
+            inv_kg_sc = 1.0 / s_kgrain[fr_m]
+            if el_mode == "stiffness_scale":
                 assert s_stiff is not None
-                for sr in range(self.n_solid_regions):
-                    acc = acc - s_stiff[sr] * _spmm_vec(self._u_K_sreg_t[sr], u_s)
-                    if self._u_Dsp_has[sr]:
-                        acc = acc - s_stiff[sr] * _spmm_vec(self._u_Dsp_sreg_t[sr], v_s)
-                    if self._u_Dcv_has[sr]:
-                        acc = acc - s_damp[sr] * _spmm_vec(self._u_Dcv_sreg_t[sr], v_s)
-            return acc
+                w_kb = -s_stiff[sr] * inv_kg_sc
+                return [one_scalar, w_kb, w_kb, z_scalar]
+            if el_mode == "lame_scale":
+                return [
+                    one_scalar,
+                    -el_val[sr, 0] * inv_kg_sc,
+                    -el_val[sr, 1] * inv_kg_sc,
+                    z_scalar,
+                ]
+            if el_mode == "voigt_scale":
+                w_kb = -(s_Kb_reg[sr] / torch.clamp(self._u_s_Kb0[sr], min=tiny)) * inv_kg_sc
+                return [one_scalar, w_kb, w_kb, z_scalar]
+            return [one_scalar, z_scalar, z_scalar, -s_Kb_reg[sr] * inv_kg_sc]
 
-        def _apply_Btot(p_s: Any) -> Any:
-            acc = (
-                -_spmm_vec(self._u_Cif_t, p_s)
-                if self._u_Cif_has
-                else torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
-            )
+        if (
+            self.has_aniso_ab
+            and self._u_B_voigt_comb is not None
+            and self._u_BT_voigt_comb is not None
+        ):
+            assert s_ab_voigt_r is not None
+            b_weights: list[Any] = [neg_one_scalar]
             for sr in range(self.n_solid_regions):
-                if not self._u_Qunit_has[sr]:
-                    continue
-                if bool(self._u_s_abw[sr]) and s_ab_voigt_r is not None:
-                    assert self._u_q_voigt_basis is not None
-                    for vi in range(self.nv):
-                        acc = acc + s_ab_voigt_r[sr, vi] * _spmm_vec(
-                            self._u_q_voigt_basis[sr][vi], p_s
-                        )
+                if self._u_s_abw_host[sr]:
+                    b_weights.extend([s_ab_voigt_r[sr, vi] for vi in range(self.nv)])
                 else:
-                    acc = acc + s_ab_r[sr] * _spmm_vec(self._u_Qunit_sreg_t[sr], p_s)
-            return acc
-
-        def _apply_Btot_T(v_s: Any) -> Any:
-            acc = (
-                -_spmm_vec(self._u_Cif_T_t, v_s)
-                if self._u_Cif_has
-                else torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
-            )
+                    b_weights.extend(_scalar_q_weights(sr))
+            B_tot_comb = self._u_B_voigt_comb.combine(b_weights)
+            B_tot_T_comb = self._u_BT_voigt_comb.combine(b_weights)
+        else:
+            b_weights = [neg_one_scalar]
             for sr in range(self.n_solid_regions):
-                if not self._u_Qunit_has[sr]:
-                    continue
-                if bool(self._u_s_abw[sr]) and s_ab_voigt_r is not None:
-                    assert self._u_q_voigt_T_basis is not None
-                    for vi in range(self.nv):
-                        acc = acc + s_ab_voigt_r[sr, vi] * _spmm_vec(
-                            self._u_q_voigt_T_basis[sr][vi], v_s
-                        )
-                else:
-                    acc = acc + s_ab_r[sr] * _spmm_vec(self._u_Qunit_T_sreg_t[sr], v_s)
-            return acc
+                b_weights.extend(_scalar_q_weights(sr))
+            B_tot_comb = self._u_B_scalar_comb.combine(b_weights)
+            B_tot_T_comb = self._u_BT_scalar_comb.combine(b_weights)
 
         def _kick_u(
             st: int, u_s: Any, v_s: Any, p_s: Any, q_s: Any, z_s: Any, upd_z: bool
         ) -> tuple[Any, Any, Any]:
             if N_u > 0:
-                ru = _apply_Ku_Du(u_s, v_s) + _apply_Btot(p_s)
+                ru = (
+                    -_spmm_vec(K_u_comb, u_s)
+                    if K_u_comb is not None
+                    else torch.zeros((N_u,), dtype=self.t_dtype, device=self.t_device)
+                )
+                if D_u_comb is not None:
+                    ru = ru - _spmm_vec(D_u_comb, v_s)
+                if B_tot_comb is not None and N_p > 0:
+                    ru = ru + _spmm_vec(B_tot_comb, p_s)
                 if self._F_u is not None and s_u_t is not None:
                     ru = ru + s_u_t[st] * self._F_u
                 rhs_v = dt_f * (ru - M_u_sp * v_s)
@@ -2758,8 +4034,8 @@ class PoroDifferentiableDelegate:
                     u_s = u_s + dt_f * v_s
                 if N_p > 0:
                     rp = (
-                        -_apply_Btot_T(v_s)
-                        if N_u > 0
+                        -_spmm_vec(B_tot_T_comb, v_s)
+                        if (N_u > 0 and B_tot_T_comb is not None)
                         else torch.zeros((N_p,), dtype=self.t_dtype, device=self.t_device)
                     )
                     for d in range(dim):
@@ -2772,26 +4048,35 @@ class PoroDifferentiableDelegate:
                             rp = rp + m_g * torch.sum(wt_c.unsqueeze(-1) * xi_s[a0:a1], dim=0)
                     p_old = p_s
                     p_s = p_decay * p_old + p_scale * rp
-                    if has_imp and ia is not None and ib is not None and wk is not None:
-                        pa0, pb0 = p_old[ia], p_old[ib]
-                        diff0 = pa0 - pb0
-                        ra = (
-                            (M_p_l[ia] - half_dt * D_p_d[ia]) * pa0
-                            + dt_f * rp[ia]
-                            - half_dt * wk * diff0
-                        )
-                        rb = (
-                            (M_p_l[ib] - half_dt * D_p_d[ib]) * pb0
-                            + dt_f * rp[ib]
-                            + half_dt * wk * diff0
-                        )
+                    if imp_pair_plan is not None or imp_comp_plans:
                         p_upd = p_s.clone()
-                        p_upd[ia] = ((imp_abb * ra - imp_aab * rb) * imp_inv_det) * self._free_p_u[
-                            ia
-                        ]
-                        p_upd[ib] = ((imp_aaa * rb - imp_aab * ra) * imp_inv_det) * self._free_p_u[
-                            ib
-                        ]
+                        if imp_pair_plan is not None:
+                            ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a_u, lift_b_u = (
+                                imp_pair_plan
+                            )
+                            pa0, pb0 = p_old[ia], p_old[ib]
+                            h_diff = h_dt * (pa0 - pb0)
+                            ra = c_pa0 * pa0 + dt_f * rp[ia] - h_diff
+                            rb = c_pb0 * pb0 + dt_f * rp[ib] + h_diff
+                            if (
+                                lift_a_u is not None
+                                and lift_b_u is not None
+                                and s_pdir_t is not None
+                            ):
+                                ra = ra + s_pdir_t[st + 1] * lift_a_u
+                                rb = rb + s_pdir_t[st + 1] * lift_b_u
+                            p_upd[ia] = caa * ra + cab * rb
+                            p_upd[ib] = cab * ra + cbb * rb
+                        for nodes_t, h_L, c_p0_c, d_eq, A_eq, lift_c in imp_comp_plans:
+                            p0_c = p_old[nodes_t]
+                            r_c = (
+                                c_p0_c * p0_c
+                                + dt_f * rp[nodes_t]
+                                - torch.sum(h_L * p0_c.unsqueeze(-2), dim=-1)
+                            )
+                            if lift_c is not None and s_pdir_t is not None:
+                                r_c = r_c + s_pdir_t[st + 1] * lift_c
+                            p_upd[nodes_t] = d_eq * torch.linalg.solve(A_eq, d_eq * r_c)
                         p_s = p_upd
                     if (
                         self._pdir_idx is not None

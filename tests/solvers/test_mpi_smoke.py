@@ -20,11 +20,14 @@ stays continuously verified on hosts without ``mpi4py``.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -38,6 +41,13 @@ from wavesimfem.matrix_free import (
     solve_matrix_free_mpi_3d,
 )
 from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper
+from wavesimfem.solvers import build_problem
+from wavesimfem.storage import HistoryStore
+
+HAS_REAL_MPI = (
+    importlib.util.find_spec("mpi4py") is not None
+    and (shutil.which("mpiexec") or shutil.which("mpirun")) is not None
+)
 
 INJECTED_ABORT_MARKER = "injected_mpi_smoke_abort_rank1"
 MPI_ENV_STRIP_PREFIXES = ("PMIX_", "PMI_", "OPAL_", "SLURM_", "I_MPI_", "MPIR_", "HYDRA_")
@@ -201,9 +211,89 @@ def build_smoke_configs() -> dict[str, dict[str, Any]]:
         "output": {"quick_plot": False},
     }
 
+    poro_raw: dict[str, Any] = {
+        "solver": {
+            "type": "explicit",
+            "CFL": 0.5,
+            "duration": 5.0e-7,
+            "device": "cpu",
+            "precision": "double",
+        },
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 6.0e-3,
+            "absorb_length": 2.0e-3,
+            "sensing_width": 6.0e-3,
+            "absorb_width": 2.0e-3,
+        },
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "qf20",
+                "thickness": 2.0e-3,
+                "material_model": "poroelastic",
+                "phi": 0.402,
+                "alpha": 1.89,
+                "k0": 16.8e-12,
+                "m_pore": 1.75,
+                "johnson_convention": "zhang",
+                "rho_s": 2760.0,
+                "rho_f": 1000.0,
+                "eta": 1.0e-3,
+                "Kf": 2.22e9,
+                "K_grain": 36.6e9,
+                "Kb": 9.47e9,
+                "Ns": 7.63e9,
+                "jkd_poles": 3,
+            },
+        },
+        "solid_boundaries": {
+            "top": "free",
+            "bottom": "free",
+            "left": "free",
+            "right": "free",
+            "front": "free",
+            "back": "free",
+        },
+        "pore_boundaries": {
+            "top": "open",
+            "bottom": "sealed",
+            "left": "sealed",
+            "right": "sealed",
+            "front": "sealed",
+            "back": "sealed",
+        },
+        "absorbing_boundaries": {"alpha": 2.0e5, "beta": 5.0e-9},
+        "excitation": {
+            "source_kind": "traction",
+            "source_type": "ricker",
+            "source_boundary": "top",
+            "f_center": 500.0e3,
+            "traction_max": 1.0e5,
+            "source_x": 5.0e-3,
+            "source_z": 5.0e-3,
+            "excitation_width": 2.0e-3,
+            "source_fx": 0.3,
+            "source_fy": -1.0,
+            "source_fz": 0.2,
+        },
+        "mesh": {"nx": 4, "nz": 4, "ny_per_region": [1], "degree": 2, "quadrature": "gll"},
+        "sensors": {
+            "observable": "darcy_velocity",
+            "n_sensors": 3,
+            "sensor_y": 1.0e-3,
+            "sensor_z": 5.0e-3,
+            "sensor_offset": -1.5e-3,
+            "sensor_pitch": 1.5e-3,
+        },
+        "postprocess": {"run_postprocess": False},
+        "output": {"quick_plot": False},
+    }
+
     return {
         "solid_plate_3d": parse_and_resolve_config(custom_cfg=solid_raw),
         "coupled_layered_3d": parse_and_resolve_config(custom_cfg=coupled_raw),
+        "poroelastic_sponge_3d": parse_and_resolve_config(custom_cfg=poro_raw),
     }
 
 
@@ -289,7 +379,59 @@ def _run_injected_abort_worker() -> int:
     return 0
 
 
-def _run_real_mpi_suite() -> int:
+def _run_poro_mpi_disk_check(comm: Any, disk_dir: str | None) -> bool:
+    """Run 2-rank 3D MPI poroelastic + ALID sponge + disk memmap parity check."""
+    rank = int(comm.Get_rank())
+    cfg = build_smoke_configs()["poroelastic_sponge_3d"]
+    tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+    store: HistoryStore | None = None
+    if rank == 0:
+        if disk_dir is not None:
+            store_dir = Path(disk_dir)
+            store_dir.mkdir(parents=True, exist_ok=True)
+        else:
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="mpi_poro_disk_")
+            store_dir = Path(tmp_ctx.name)
+        store = HistoryStore(mode="disk", directory=store_dir)
+    ok = True
+    try:
+        res_mpi = solve_matrix_free_mpi_3d(
+            cfg,
+            comm=comm,
+            mpi_grid=(2, 1),
+            device="cpu",
+            history_store=store,
+            quiet=True,
+        )
+        if rank == 0:
+            is_memmap = bool(
+                res_mpi.histories
+                and all(isinstance(arr, np.memmap) for arr in res_mpi.histories.values())
+            )
+            res_ref = solve_matrix_free(build_problem(cfg), device="cpu", quiet=True)
+            rel_err, peak = compare_mpi_against_reference(res_mpi, res_ref)
+            print(
+                f"[mpi-smoke] poroelastic_sponge_3d: peak={peak:.3e}, max_rel_err={rel_err:.3e}, "
+                f"is_memmap={is_memmap}",
+                flush=True,
+            )
+            if not is_memmap or peak <= 0.0 or rel_err > 1e-12:
+                print(
+                    f"[mpi-smoke] FAIL poroelastic_sponge_3d: peak={peak:.3e}, "
+                    f"max_rel_err={rel_err:.3e}, is_memmap={is_memmap}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                ok = False
+    finally:
+        if store is not None:
+            store.close()
+        if tmp_ctx is not None:
+            tmp_ctx.cleanup()
+    return bool(comm.bcast(ok, root=0))
+
+
+def _run_real_mpi_suite(*, poro_only: bool = False, disk_dir: str | None = None) -> int:
     from mpi4py import MPI
 
     comm = MPI.COMM_WORLD
@@ -300,9 +442,15 @@ def _run_real_mpi_suite() -> int:
             print(f"Expected exactly 2 MPI ranks, got {size}", file=sys.stderr)
         return 2
 
+    if poro_only:
+        ok = _run_poro_mpi_disk_check(comm, disk_dir)
+        comm.Barrier()
+        return 0 if ok else 1
+
     configs = build_smoke_configs()
     ok = True
-    for name, cfg in configs.items():
+    for name in ("solid_plate_3d", "coupled_layered_3d"):
+        cfg = configs[name]
         res_mpi = solve_matrix_free_mpi_3d(
             cfg, comm=comm, mpi_grid=(2, 1), device="cpu", quiet=True
         )
@@ -321,6 +469,9 @@ def _run_real_mpi_suite() -> int:
                     flush=True,
                 )
                 ok = False
+
+    if not _run_poro_mpi_disk_check(comm, disk_dir):
+        ok = False
 
     comm.Barrier()
     if rank == 0 and ok:
@@ -384,25 +535,77 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Internal worker flag: trigger rank-1 exception and verify clean COMM_WORLD.Abort",
     )
+    parser.add_argument(
+        "--poro-only",
+        action="store_true",
+        help="Run only the 2-rank 3D MPI poroelastic + ALID sponge + disk memmap parity check",
+    )
+    parser.add_argument(
+        "--disk-dir",
+        default=None,
+        help="Directory for rank-0 HistoryStore(mode='disk') memmap buffers",
+    )
     args = parser.parse_args(argv)
     if args.inject_abort:
         return _run_injected_abort_worker()
-    return _run_real_mpi_suite()
+    return _run_real_mpi_suite(poro_only=args.poro_only, disk_dir=args.disk_dir)
 
 
 # ---------------------------------------------------------------------------
 # Fast in-process CI tests (run in PR CI without mpi4py via LocalMPIComm)
 # ---------------------------------------------------------------------------
 @pytest.mark.ci
-@pytest.mark.parametrize("case_name", ["solid_plate_3d", "coupled_layered_3d"])
-def test_mpi_smoke_configs_match_single_rank_via_local_mpi(case_name: str) -> None:
-    """Both real-MPI smoke configs match single-rank reference <= 1e-12 on LocalMPIComm (2x1)."""
+@pytest.mark.parametrize(
+    "case_name", ["solid_plate_3d", "coupled_layered_3d", "poroelastic_sponge_3d"]
+)
+def test_mpi_smoke_configs_match_single_rank_via_local_mpi(case_name: str, tmp_path: Path) -> None:
+    """All real-MPI smoke configs match single-rank reference <= 1e-12 on LocalMPIComm (2x1)."""
     cfg = build_smoke_configs()[case_name]
-    res_mpi = run_local_mpi_3d(cfg, mpi_grid=(2, 1), device="cpu", quiet=True)
-    res_ref = solve_matrix_free(build_matrix_free_model_3d(cfg), device="cpu", quiet=True)
-    rel_err, peak = compare_mpi_against_reference(res_mpi, res_ref)
+    if case_name == "poroelastic_sponge_3d":
+        with HistoryStore(mode="disk", directory=tmp_path) as store:
+            res_mpi = run_local_mpi_3d(
+                cfg, mpi_grid=(2, 1), device="cpu", history_store=store, quiet=True
+            )
+            assert res_mpi.histories and all(
+                isinstance(arr, np.memmap) for arr in res_mpi.histories.values()
+            )
+            res_ref = solve_matrix_free(build_problem(cfg), device="cpu", quiet=True)
+            rel_err, peak = compare_mpi_against_reference(res_mpi, res_ref)
+    else:
+        res_mpi = run_local_mpi_3d(cfg, mpi_grid=(2, 1), device="cpu", quiet=True)
+        res_ref = solve_matrix_free(build_matrix_free_model_3d(cfg), device="cpu", quiet=True)
+        rel_err, peak = compare_mpi_against_reference(res_mpi, res_ref)
     assert peak > 0.0
     assert rel_err <= 1e-12
+
+
+@pytest.mark.skipif(not HAS_REAL_MPI, reason="mpi4py and mpiexec/mpirun required")
+def test_real_mpi_poroelastic_sponge_disk_memmap_smoke(tmp_path: Path) -> None:
+    """LOW-4: Real 2-rank mpiexec 3D poroelastic + ALID sponge + HistoryStore('disk') parity."""
+    mpiexec = shutil.which("mpiexec") or shutil.which("mpirun")
+    assert mpiexec is not None
+    cmd = [
+        mpiexec,
+        "--oversubscribe",
+        "-n",
+        "2",
+        sys.executable,
+        __file__,
+        "--poro-only",
+        "--disk-dir",
+        str(tmp_path),
+    ]
+    proc = subprocess.run(
+        cmd,
+        env=sanitize_mpi_subprocess_env(),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    combined = f"{proc.stdout}\n{proc.stderr}"
+    assert proc.returncode == 0, f"Real 2-rank MPI poro smoke failed:\n{combined}"
+    assert "is_memmap=True" in combined, f"Expected disk memmap verification:\n{combined}"
 
 
 @pytest.mark.ci

@@ -199,16 +199,35 @@ def solve_matrix_free_mpi_3d(
     size = wcomm.Get_size()
 
     summary = structure_from_config(cfg_dict)
+    has_poro = bool(summary.get("has_poroelastic", False))
+    if has_poro:
+        if integrator == "rkl2_split":
+            raise ConfigError(
+                "MPI 3D poroelastic solver uses coupled leapfrog-Crank-Nicolson and does not "
+                "support integrator='rkl2_split'; omit solver.integrator or use the default."
+            )
+        if vtk_writer is not None or bool(
+            cfg_dict.get("write_vtk", False) or cfg_dict.get("write_vtx", False)
+        ):
+            raise ConfigError(
+                "3D MPI VTK export (write_vtk / ParallelStructuredVTKWriter) is not supported "
+                "for poroelastic models; disable write_vtk under --mpi or run single-rank."
+            )
     layout = compute_mesh_layout(cfg_dict, summary)
     has_solid = any(not r.get("is_acoustic", False) for r in summary["all_regions"])
     has_acoustic = bool(summary.get("has_acoustic", False))
     sbcs = cfg_dict.get("solid_boundaries") or {}
     abcs = cfg_dict.get("acoustic_boundaries") or {}
-    periodic_x = (has_solid and sbcs.get("left") == "periodic") or (
-        has_acoustic and abcs.get("left") == "periodic"
+    pbcs = cfg_dict.get("pore_boundaries") or {}
+    periodic_x = (
+        (has_solid and sbcs.get("left") == "periodic")
+        or (has_acoustic and abcs.get("left") == "periodic")
+        or (has_poro and pbcs.get("left") == "periodic")
     )
-    periodic_z = (has_solid and sbcs.get("back") == "periodic") or (
-        has_acoustic and abcs.get("back") == "periodic"
+    periodic_z = (
+        (has_solid and sbcs.get("back") == "periodic")
+        or (has_acoustic and abcs.get("back") == "periodic")
+        or (has_poro and pbcs.get("back") == "periodic")
     )
     if periodic_x and (int(layout.nx) < 2 or int(layout.nx) % 2 != 0):
         raise ConfigError(

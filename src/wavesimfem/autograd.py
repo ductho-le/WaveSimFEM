@@ -1078,8 +1078,11 @@ class DifferentiableWaveSolver:
         fluid_bulk_scale: Any | None = None,
         fluid_density_scale: Any | None = None,
         source_waveform: Any | None = None,
+        porosity_scale: Any | None = None,
+        tortuosity_scale: Any | None = None,
+        grain_bulk_scale: Any | None = None,
     ) -> Any:
-        """Evaluate differentiable sensor histories with exact checkpointed RK4 adjoint."""
+        """Evaluate differentiable sensor histories with exact checkpointed adjoint."""
         if getattr(self, "_poro", None) is not None:
             return self._poro.forward(
                 stiffness_scale=stiffness_scale,
@@ -1092,6 +1095,18 @@ class DifferentiableWaveSolver:
                 fluid_bulk_scale=fluid_bulk_scale,
                 fluid_density_scale=fluid_density_scale,
                 source_waveform=source_waveform,
+                porosity_scale=porosity_scale,
+                tortuosity_scale=tortuosity_scale,
+                grain_bulk_scale=grain_bulk_scale,
+            )
+        if (
+            porosity_scale is not None
+            or tortuosity_scale is not None
+            or grain_bulk_scale is not None
+        ):
+            raise ValueError(
+                "porosity_scale, tortuosity_scale, and grain_bulk_scale apply only to "
+                "poroelastic models"
             )
         return forward_differentiable(
             self,

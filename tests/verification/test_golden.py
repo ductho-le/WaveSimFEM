@@ -187,9 +187,10 @@ def test_golden_manifest_integrity() -> None:
 
     # Verify every NPZ hash, stored config hash, and frozen mesh hash
     for entry in cases:
+        assert not entry.get("local_only"), (
+            f"Golden case {entry['id']} must not be marked local_only"
+        )
         npz_path = GOLDEN_DIR / entry["npz_file"]
-        if entry.get("local_only") and not npz_path.is_file():
-            continue
         assert npz_path.is_file(), f"Missing golden archive {npz_path}"
         assert _sha256_file(npz_path) == entry["npz_sha256"], (
             f"SHA-256 mismatch for {entry['npz_file']}"
@@ -265,16 +266,6 @@ def test_golden_regression(entry: dict[str, Any]) -> None:
     """Re-run one CPU FP64 golden case and verify exact (or cross-platform <=1e-12) agreement."""
     manifest = _load_manifest()
     npz_path = GOLDEN_DIR / entry["npz_file"]
-    if entry.get("local_only") and not npz_path.is_file():
-        got = _run_golden_case(entry)
-        hist_keys = [k for k in got if k.startswith("sensor_data_")]
-        assert hist_keys, f"{entry['id']}: no sensor_data_* arrays produced"
-        assert all(np.isfinite(got[k]).all() for k in hist_keys)
-        assert max(float(np.max(np.abs(got[k]))) for k in hist_keys if got[k].size) > 0.0
-        pytest.skip(
-            f"{entry['id']}: local-only golden archive {entry['npz_file']} not present "
-            "(smoke solve passed; offline golden comparison skipped)"
-        )
     with np.load(npz_path, allow_pickle=False) as z:
         expected = {k: z[k] for k in z.files if k != "resolved_config_yaml"}
 

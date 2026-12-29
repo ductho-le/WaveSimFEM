@@ -169,27 +169,62 @@ def resolve_structured_boundaries(
     sides = _SIDES_3D if dim == 3 else _SIDES_2D
     raw_sb = cfg.get("solid_boundaries") or {}
     raw_ab = cfg.get("acoustic_boundaries") or {}
+    raw_pb = cfg.get("pore_boundaries") or {}
     solid_boundaries = MappingProxyType({s: str(raw_sb.get(s, "free")) for s in sides})
     fluid_boundaries = MappingProxyType({s: str(raw_ab.get(s, "rigid")) for s in sides})
+    pore_boundaries = {s: str(raw_pb.get(s, "sealed")).strip().lower() for s in sides}
 
     regions_raw = summary["all_regions"]
     has_solid = any(reg.get("fluid_formulation") != "acoustic" for reg in regions_raw)
     has_fluid = any(reg.get("fluid_formulation") == "acoustic" for reg in regions_raw)
+    has_poro = bool(summary.get("has_poroelastic", False)) or any(
+        bool(reg.get("is_poroelastic", False)) for reg in regions_raw
+    )
 
     if dim == 3:
         periodic_x = (
-            has_solid
-            and (solid_boundaries["left"] == "periodic" or solid_boundaries["right"] == "periodic")
-        ) or (
-            has_fluid
-            and (fluid_boundaries["left"] == "periodic" or fluid_boundaries["right"] == "periodic")
+            (
+                has_solid
+                and (
+                    solid_boundaries["left"] == "periodic"
+                    or solid_boundaries["right"] == "periodic"
+                )
+            )
+            or (
+                has_fluid
+                and (
+                    fluid_boundaries["left"] == "periodic"
+                    or fluid_boundaries["right"] == "periodic"
+                )
+            )
+            or (
+                has_poro
+                and (
+                    pore_boundaries["left"] == "periodic" or pore_boundaries["right"] == "periodic"
+                )
+            )
         )
         periodic_z = (
-            has_solid
-            and (solid_boundaries["back"] == "periodic" or solid_boundaries["front"] == "periodic")
-        ) or (
-            has_fluid
-            and (fluid_boundaries["back"] == "periodic" or fluid_boundaries["front"] == "periodic")
+            (
+                has_solid
+                and (
+                    solid_boundaries["back"] == "periodic"
+                    or solid_boundaries["front"] == "periodic"
+                )
+            )
+            or (
+                has_fluid
+                and (
+                    fluid_boundaries["back"] == "periodic"
+                    or fluid_boundaries["front"] == "periodic"
+                )
+            )
+            or (
+                has_poro
+                and (
+                    pore_boundaries["back"] == "periodic" or pore_boundaries["front"] == "periodic"
+                )
+            )
         )
         nx, nz = int(layout.nx), int(layout.nz)
         if periodic_x and (nx < 2 or nx % 2 != 0):

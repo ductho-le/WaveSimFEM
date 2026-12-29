@@ -51,7 +51,9 @@ from wavesimfem.config_schema import (
     _int,
     _resolve_dispersion_limits,
     _source_units_map,
+    _validate_3d_periodic_boundaries,
     _validate_common_numerics,
+    _validate_layered_pressure_source,
     _validate_output_options,
     _validate_solver_options,
     dump_config,
@@ -177,10 +179,10 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             )
         cfg["spatial_profile"] = profile
         if profile == "piston":
-            if kind == "acoustic_volume":
+            if kind in ("acoustic_volume", "pore_volume"):
                 raise ValueError(
-                    "spatial_profile='piston' is a 2D face profile and does not apply to "
-                    "source_kind='acoustic_volume'; use 'gaussian', 'line_z', or 'uniform'"
+                    f"spatial_profile='piston' is a 2D face profile and does not apply to "
+                    f"source_kind={kind!r}; use 'gaussian', 'line_z', or 'uniform'"
                 )
             if cfg.get("piston_radius") is None:
                 raise ValueError("spatial_profile='piston' requires excitation.piston_radius > 0")
@@ -315,55 +317,10 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
 
         # Enforce periodic boundary invariants (even-n, matching opposite faces, zero sponge)
         has_solid = any(not r.get("is_acoustic", False) for r in summary["all_regions"])
-        has_acoustic = bool(summary["has_acoustic"])
-        for side in _SIDES_3D:
-            if not has_acoustic and resolved[side] == "periodic":
-                raise ValueError(
-                    f"acoustic_boundaries['{side}']='periodic' cannot be set when the model "
-                    "has no acoustic fluid regions"
-                )
-            if not has_solid and resolved_solid[side] == "periodic":
-                raise ValueError(
-                    f"solid_boundaries['{side}']='periodic' cannot be set when the model "
-                    "has no solid regions"
-                )
-        for side in ("top", "bottom"):
-            if resolved[side] == "periodic" or resolved_solid[side] == "periodic":
-                raise ValueError(
-                    f"Periodic boundary condition is not allowed on vertical face '{side}'; "
-                    "only left/right (x) and back/front (z) may be periodic"
-                )
-        for axis, pair, n_key, abs_key in (
-            ("x", ("left", "right"), "nx", "absorb_length"),
-            ("z", ("back", "front"), "nz", "absorb_width"),
-        ):
-            s0, s1 = pair
-            active_vals: list[str] = []
-            if has_acoustic:
-                active_vals.extend([resolved[s0], resolved[s1]])
-            if has_solid:
-                active_vals.extend([resolved_solid[s0], resolved_solid[s1]])
-            if any(v == "periodic" for v in active_vals):
-                if not all(v == "periodic" for v in active_vals):
-                    raise ValueError(
-                        f"Periodic {axis}-axis requires both '{s0}' and '{s1}' to be 'periodic' "
-                        "across all active solid/acoustic phases"
-                    )
-                if float(cfg[abs_key]) != 0.0:
-                    raise ValueError(
-                        f"Periodic {axis}-axis requires geometry.{abs_key} == 0 "
-                        f"(got {cfg[abs_key]:g})"
-                    )
-                n_elem = int(cfg[n_key])
-                if n_elem < 2 or n_elem % 2 != 0:
-                    raise ValueError(
-                        f"Periodic {axis}-axis requires an even element count mesh.{n_key} >= 2 "
-                        f"for race-free 8-color GPU scatter (got {n_elem})"
-                    )
-                if axis == "x":
-                    periodic_x = True
-                else:
-                    periodic_z = True
+        resolved_pore: dict[str, str] = cfg.get("pore_boundaries") or {}
+        periodic_x, periodic_z = _validate_3d_periodic_boundaries(
+            cfg, summary, resolved, resolved_solid, resolved_pore
+        )
 
         # Warn if symmetry-plane roller_x/roller_z BCs are paired with non-mirror-symmetric solids
         if has_solid:
@@ -513,53 +470,58 @@ def _validate_acoustic_options(cfg: dict[str, Any], summary: dict[str, Any]) -> 
             ]
             if not eligible:
                 raise ValueError(f"source_kind '{kind}' does not touch a poroelastic region")
+            resolved_pore_src: dict[str, str] = cfg.get("pore_boundaries") or {}
+            pore_bc = resolved_pore_src.get(source_face, "sealed")
+            _validate_layered_pressure_source(
+                cfg,
+                summary,
+                eligible,
+                kind=kind,
+                source_face=source_face,
+                source_y=source_y,
+                tol=tol,
+                dim=dim,
+                boundaries=resolved_pore_src,
+                required_bc="sealed",
+                dirichlet_bc="open",
+                dirichlet_kind="pore_pressure",
+                bc_error_dirichlet=(
+                    f"A driven pore-pressure face ('{source_face}') must not also specify "
+                    f"pore_boundaries['{source_face}']={pore_bc!r} (must be 'sealed')"
+                ),
+                bc_error_flux=(
+                    f"A prescribed pore-flux face ('{source_face}') cannot also specify "
+                    f"pore_boundaries['{source_face}']={pore_bc!r} (must be 'sealed')"
+                ),
+                intersect_error=(
+                    "Driven pore_pressure intersects an open-pore boundary; "
+                    "prescribe compatible boundary data on shared nodes"
+                ),
+            )
         elif kind in ("acoustic_pressure", "acoustic_normal_acceleration"):
             eligible = touching(fluid=True)
             if not eligible:
                 raise ValueError("Acoustic boundary source does not touch an acoustic fluid")
-            if (
-                dim == 3
-                and source_face in ("left", "right", "back", "front")
-                and cfg.get("source_y") is not None
-            ):
-                y_lo = min(r["y_bot"] for r in eligible)
-                y_hi = max(r["y_top"] for r in eligible)
-                if not (y_lo - tol <= source_y <= y_hi + tol):
-                    raise ValueError(
-                        f"source_y={source_y:g} m lies outside eligible lateral region range "
-                        f"[{y_lo:g}, {y_hi:g}] m"
-                    )
-            if resolved[source_face] != "rigid":
-                raise ValueError(
-                    "A driven pressure face must not also specify pressure_release, radiation, or periodic"
-                    if kind == "acoustic_pressure"
-                    else "A prescribed normal-acceleration face cannot also specify pressure release, radiation, or periodic"
-                )
-            if kind == "acoustic_pressure":
-                if source_face in ("top", "bottom"):
-                    adj_sides = (
-                        ("left", "right", "back", "front") if dim == 3 else ("left", "right")
-                    )
-                    intersects = any(resolved[adj] == "pressure_release" for adj in adj_sides)
-                else:
-                    horiz_adj = (
-                        ("back", "front") if source_face in ("left", "right") else ("left", "right")
-                    )
-                    intersects = (
-                        dim == 3 and any(resolved[adj] == "pressure_release" for adj in horiz_adj)
-                    ) or any(
-                        resolved[adj] == "pressure_release"
-                        and any(r["y_bot"] - tol <= adj_y <= r["y_top"] + tol for r in eligible)
-                        for adj, adj_y in (
-                            ("bottom", summary["y_min"]),
-                            ("top", summary["y_max"]),
-                        )
-                    )
-                if intersects:
-                    raise ValueError(
-                        "Driven pressure intersects a pressure-release boundary; "
-                        "prescribe compatible boundary data on shared nodes"
-                    )
+            _validate_layered_pressure_source(
+                cfg,
+                summary,
+                eligible,
+                kind=kind,
+                source_face=source_face,
+                source_y=source_y,
+                tol=tol,
+                dim=dim,
+                boundaries=resolved,
+                required_bc="rigid",
+                dirichlet_bc="pressure_release",
+                dirichlet_kind="acoustic_pressure",
+                bc_error_dirichlet="A driven pressure face must not also specify pressure_release, radiation, or periodic",
+                bc_error_flux="A prescribed normal-acceleration face cannot also specify pressure release, radiation, or periodic",
+                intersect_error=(
+                    "Driven pressure intersects a pressure-release boundary; "
+                    "prescribe compatible boundary data on shared nodes"
+                ),
+            )
 
         # Periodic seam decay check for 3D boundary sources
         if dim == 3:
@@ -1120,7 +1082,12 @@ def _validate_simulation(
             _float(cfg, key, positive=True)
 
     summary = structure_from_config(cfg)
-    if dim == 2 and not summary["has_acoustic"] and cfg["absorb_length"] == 0:
+    if (
+        dim == 2
+        and not summary["has_acoustic"]
+        and not summary.get("has_poroelastic", False)
+        and cfg["absorb_length"] == 0
+    ):
         raise ValueError("absorb_length must be positive for the elastic solver")
     cfg["nx"], cfg["ny_per_region"] = mesh_resolution(cfg, summary)
     if dim == 3 and cfg.get("vtk_slices") is not None:

@@ -177,3 +177,27 @@ def test_compare_resolution_3d_refines_nz_extracts_uz_and_rejects_disjoint_times
         comparison.interpolate_reference(np.linspace(0.0, 1.2, 11), ref_t, ref_v)
     with pytest.raises(ValueError, match="outside reference time span"):
         comparison.interpolate_reference(np.linspace(-0.1, 0.9, 11), ref_t, ref_v)
+
+
+@pytest.mark.ci
+def test_compare_resolution_extracts_darcy_velocity_2d_and_3d():
+    """MED-3: _extract_history supports sensor_data_qx/qy (2D) and qx/qy/qz (3D)."""
+    import numpy as np
+
+    nt, ns = 12, 4
+    arch_2d = {
+        "sensor_observable": np.array("darcy_velocity"),
+        "sensor_data_qx": np.ones((nt, ns)) * 1.5,
+        "sensor_data_qy": np.ones((nt, ns)) * -2.0,
+    }
+    h2 = comparison._extract_history(arch_2d)
+    assert h2.shape == (nt, ns, 2)
+    assert np.allclose(h2[..., 0], 1.5) and np.allclose(h2[..., 1], -2.0)
+
+    arch_3d = {
+        **arch_2d,
+        "sensor_data_qz": np.ones((nt, ns)) * 3.0,
+    }
+    h3 = comparison._extract_history(arch_3d)
+    assert h3.shape == (nt, ns, 3)
+    assert np.allclose(h3[..., 2], 3.0)

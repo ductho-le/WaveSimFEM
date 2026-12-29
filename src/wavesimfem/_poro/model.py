@@ -28,6 +28,7 @@ from wavesimfem._materials.layout import (
 from wavesimfem._poro.physics import (
     JCAThermalPoleFit,
     JKDPoleFit,
+    eval_graded_poro_at_s,
     eval_poro_params_at_coords,
     fit_jca_thermal_poles,
     fit_jkd_poles,
@@ -39,7 +40,7 @@ from wavesimfem._unstructured.assembly import (
     resolve_lumping,
 )
 from wavesimfem._unstructured.types import UnstructuredLayout, _DimOps
-from wavesimfem.errors import MeshError
+from wavesimfem.errors import ConfigError, MeshError
 from wavesimfem.matrix_free.model import (
     SlabSlice,
     _cell_gll_coords_1d,
@@ -683,6 +684,11 @@ def _build_structured_poro_model(
         gy_r = eval_vertical_sponge_1d(y_cell_q, bc_spec)
 
         if is_po:
+            if reg.get("is_graded", False) and int(reg["graded_spec"]["axis_idx"]) != 1:
+                raise ConfigError(
+                    f"Poroelastic region '{reg['name']}': structured layered meshes only support "
+                    "graded.axis='y' (depth grading); use an unstructured mesh for x/z grading"
+                )
             coords_y = np.zeros((ny_r, p1, dim), dtype=np.float64)
             coords_y[..., 1] = y_cell_q
             ev = eval_poro_params_at_coords(reg, coords_y)
@@ -887,31 +893,44 @@ def _build_structured_poro_model(
             return "pressure_release" if val == "open" else ("rigid" if val == "sealed" else val)
         return str(ab.get(face, "rigid")).strip().lower()
 
-    def _face_rad_admittance(reg: Mapping[str, Any]) -> float:
+    def _face_rad_admittance_y(reg: Mapping[str, Any], y_vals: np.ndarray) -> np.ndarray:
         if reg.get("is_poroelastic", False):
+            if reg.get("is_graded", False):
+                c_lat = np.zeros((len(y_vals), dim), dtype=np.float64)
+                c_lat[:, 1] = y_vals
+                ev_lat = eval_poro_params_at_coords(reg, c_lat)
+                return np.asarray(1.0 / np.sqrt(ev_lat["m_biot"] * ev_lat["M"]), dtype=np.float64)
             # Poroelastic high-frequency pore impedance 1 / sqrt(m * M)
-            return 1.0 / math.sqrt(float(reg["m_biot"]) * float(reg["M"]))
-        return 1.0 / (float(reg["rho"]) * float(reg["c_fluid"]))
+            return np.full(
+                len(y_vals),
+                1.0 / math.sqrt(float(reg["m_biot"]) * float(reg["M"])),
+                dtype=np.float64,
+            )
+        return np.full(
+            len(y_vals),
+            1.0 / (float(reg["rho"]) * float(reg["c_fluid"])),
+            dtype=np.float64,
+        )
 
     for i, (reg, ny_r, hy_r) in enumerate(zip(regions, ny_list, hy_list, strict=True)):
         pr = p_reg_ranges[i]
         if pr is None:
             continue
         pr0, pr1 = pr
-        inv_Z = _face_rad_admittance(reg)
+        inv_Z_y = _face_rad_admittance_y(reg, y_fluid[pr0 : pr1 + 1])
         # Vertical outer faces
         if i == 0:
             bc_b = _face_bc_for_region(reg, "bottom")
             if bc_b == "pressure_release":
                 free_p_grid[pr0] = 0.0
             elif bc_b == "radiation":
-                D_p_diag_grid[pr0] += inv_Z * w_xz
+                D_p_diag_grid[pr0] += float(inv_Z_y[0]) * w_xz
         if i == len(regions) - 1:
             bc_t = _face_bc_for_region(reg, "top")
             if bc_t == "pressure_release":
                 free_p_grid[pr1] = 0.0
             elif bc_t == "radiation":
-                D_p_diag_grid[pr1] += inv_Z * w_xz
+                D_p_diag_grid[pr1] += float(inv_Z_y[-1]) * w_xz
         # Lateral faces (left, right [, back, front])
         wy_reg = np.zeros(pr1 - pr0 + 1, dtype=np.float64)
         for iy in range(ny_r):
@@ -936,15 +955,15 @@ def _build_structured_poro_model(
             elif bc_lat == "radiation":
                 if dim == 3:
                     if face in ("left", "right"):
-                        D_p_diag_grid[pr0 : pr1 + 1, :, sl_x] += (
-                            inv_Z * wy_reg[:, None] * wz_1d[None, :]
-                        )
+                        D_p_diag_grid[pr0 : pr1 + 1, :, sl_x] += (inv_Z_y * wy_reg)[
+                            :, None
+                        ] * wz_1d[None, :]
                     else:
-                        D_p_diag_grid[pr0 : pr1 + 1, sl_z, :] += (
-                            inv_Z * wy_reg[:, None] * wx_1d[None, :]
-                        )
+                        D_p_diag_grid[pr0 : pr1 + 1, sl_z, :] += (inv_Z_y * wy_reg)[
+                            :, None
+                        ] * wx_1d[None, :]
                 else:
-                    D_p_diag_grid[pr0 : pr1 + 1, sl_x] += inv_Z * wy_reg
+                    D_p_diag_grid[pr0 : pr1 + 1, sl_x] += inv_Z_y * wy_reg
 
     # Pass 4: Forcing vectors (traction, pore_flux, pore_pressure, acoustic_*)
     N_u_all = int(free_s_grid.size)
@@ -955,28 +974,47 @@ def _build_structured_poro_model(
     pres_dir_idx: np.ndarray | None = None
     pres_dir_vals: np.ndarray | None = None
 
-    def _gauss_1d(coords_1d: np.ndarray, center: float, sigma: float, profile: str) -> np.ndarray:
+    per_x_len = float(bc_spec.plate_length) if glob_per_x else None
+    per_z_len = float(bc_spec.plate_width) if (dim == 3 and glob_per_z) else None
+
+    def _gauss_1d(
+        coords_1d: np.ndarray,
+        center: float,
+        sigma: float,
+        profile: str,
+        *,
+        period: float | None = None,
+    ) -> np.ndarray:
         if profile == "uniform":
             return np.ones_like(coords_1d, dtype=np.float64)
-        return np.asarray(np.exp(-0.5 * ((coords_1d - center) / sigma) ** 2), dtype=np.float64)
+        diff = coords_1d - center
+        if period is not None and period > 0.0:
+            diff = ((diff + 0.5 * period) % period) - 0.5 * period
+        return np.asarray(np.exp(-0.5 * (diff / sigma) ** 2), dtype=np.float64)
 
     def _spatial_2d_xz(profile: str) -> np.ndarray:
         if dim == 2:
-            return _gauss_1d(x_coords, src_spec.source_x, src_spec.sigma, profile)
+            return _gauss_1d(x_coords, src_spec.source_x, src_spec.sigma, profile, period=per_x_len)
         assert z_coords is not None
         if profile == "uniform":
             return np.ones((Nz, Nx), dtype=np.float64)
         if profile == "line_z":
             return np.broadcast_to(
-                _gauss_1d(x_coords, src_spec.source_x, src_spec.sigma, "gaussian")[None, :],
+                _gauss_1d(
+                    x_coords, src_spec.source_x, src_spec.sigma, "gaussian", period=per_x_len
+                )[None, :],
                 (Nz, Nx),
             ).copy()
         if profile == "piston":
             dx = x_coords[None, :] - src_spec.source_x
+            if per_x_len is not None and per_x_len > 0.0:
+                dx = ((dx + 0.5 * per_x_len) % per_x_len) - 0.5 * per_x_len
             dz = z_coords[:, None] - src_spec.source_z
+            if per_z_len is not None and per_z_len > 0.0:
+                dz = ((dz + 0.5 * per_z_len) % per_z_len) - 0.5 * per_z_len
             return np.asarray((dx * dx + dz * dz) <= src_spec.piston_radius**2, dtype=np.float64)
-        gx = _gauss_1d(x_coords, src_spec.source_x, src_spec.sigma, "gaussian")
-        gz = _gauss_1d(z_coords, src_spec.source_z, src_spec.sigma, "gaussian")
+        gx = _gauss_1d(x_coords, src_spec.source_x, src_spec.sigma, "gaussian", period=per_x_len)
+        gz = _gauss_1d(z_coords, src_spec.source_z, src_spec.sigma, "gaussian", period=per_z_len)
         return np.asarray(gz[:, None] * gx[None, :], dtype=np.float64)
 
     def _find_row_near(
@@ -1041,13 +1079,48 @@ def _build_structured_poro_model(
                         if dim == 3:
                             assert z_coords is not None
                             gz_p = _gauss_1d(
-                                z_coords, src_spec.source_z, src_spec.sigma, src_spec.profile
+                                z_coords,
+                                src_spec.source_z,
+                                src_spec.sigma,
+                                src_spec.profile,
+                                period=per_z_len,
                             )
                             F_grid[sr[0] : sr[1] + 1, :, ix_f, c] += (
                                 dvec[c] * (wy_r * gy_p)[:, None] * (wz_1d * gz_p)[None, :]
                             )
                         else:
                             F_grid[sr[0] : sr[1] + 1, ix_f, c] += dvec[c] * wy_r * gy_p
+        elif dim == 3 and face in ("back", "front"):
+            if (face == "back" and owns_back) or (face == "front" and owns_front):
+                iz_f = 0 if face == "back" else Nz - 1
+                gx_p = _gauss_1d(
+                    x_coords,
+                    src_spec.source_x,
+                    src_spec.sigma,
+                    src_spec.profile,
+                    period=per_x_len,
+                )
+                for i, (r, ny_r, hy_r) in enumerate(zip(regions, ny_list, hy_list, strict=True)):
+                    sr = s_reg_ranges[i]
+                    if sr is None:
+                        continue
+                    if src_spec.region_name is not None and str(r["name"]) != src_spec.region_name:
+                        continue
+                    wy_r = np.zeros(sr[1] - sr[0] + 1, dtype=np.float64)
+                    for iy in range(ny_r):
+                        for a in range(p1):
+                            wy_r[iy * deg + a] += hy_r * gll_w[a]
+                    gy_p = _gauss_1d(
+                        y_solid[sr[0] : sr[1] + 1],
+                        src_spec.load_y,
+                        src_spec.sigma,
+                        src_spec.profile,
+                    )
+                    for c in range(dim):
+                        if dvec[c] != 0.0:
+                            F_grid[sr[0] : sr[1] + 1, iz_f, :, c] += (
+                                dvec[c] * (wy_r * gy_p)[:, None] * (wx_1d * gx_p)[None, :]
+                            )
         F_u_vec = (F_grid * free_s_grid).ravel()
     elif kind in ("pore_flux", "acoustic_normal_acceleration"):
         F_pg = np.zeros(grid_shape_p, dtype=np.float64)
@@ -1077,13 +1150,46 @@ def _build_structured_poro_model(
                     if dim == 3:
                         assert z_coords is not None
                         gz_p = _gauss_1d(
-                            z_coords, src_spec.source_z, src_spec.sigma, src_spec.profile
+                            z_coords,
+                            src_spec.source_z,
+                            src_spec.sigma,
+                            src_spec.profile,
+                            period=per_z_len,
                         )
                         F_pg[pr[0] : pr[1] + 1, :, ix_f] += (wy_r * gy_p)[:, None] * (wz_1d * gz_p)[
                             None, :
                         ]
                     else:
                         F_pg[pr[0] : pr[1] + 1, ix_f] += wy_r * gy_p
+        elif dim == 3 and face in ("back", "front"):
+            if (face == "back" and owns_back) or (face == "front" and owns_front):
+                iz_f = 0 if face == "back" else Nz - 1
+                gx_p = _gauss_1d(
+                    x_coords,
+                    src_spec.source_x,
+                    src_spec.sigma,
+                    src_spec.profile,
+                    period=per_x_len,
+                )
+                for i, (r, ny_r, hy_r) in enumerate(zip(regions, ny_list, hy_list, strict=True)):
+                    pr = p_reg_ranges[i]
+                    if pr is None:
+                        continue
+                    if src_spec.region_name is not None and str(r["name"]) != src_spec.region_name:
+                        continue
+                    wy_r = np.zeros(pr[1] - pr[0] + 1, dtype=np.float64)
+                    for iy in range(ny_r):
+                        for a in range(p1):
+                            wy_r[iy * deg + a] += hy_r * gll_w[a]
+                    gy_p = _gauss_1d(
+                        y_fluid[pr[0] : pr[1] + 1],
+                        src_spec.load_y,
+                        src_spec.sigma,
+                        src_spec.profile,
+                    )
+                    F_pg[pr[0] : pr[1] + 1, iz_f, :] += (wy_r * gy_p)[:, None] * (wx_1d * gx_p)[
+                        None, :
+                    ]
         F_p_vec = (F_pg * free_p_grid).ravel()
     elif kind in ("pore_pressure", "acoustic_pressure"):
         # Essential Dirichlet pressure drive p(x, t) = A * prof(x) * g(t) on boundary face
@@ -1111,13 +1217,41 @@ def _build_structured_poro_model(
                     if dim == 3:
                         assert z_coords is not None
                         gz_p = _gauss_1d(
-                            z_coords, src_spec.source_z, src_spec.sigma, src_spec.profile
+                            z_coords,
+                            src_spec.source_z,
+                            src_spec.sigma,
+                            src_spec.profile,
+                            period=per_z_len,
                         )
                         p_dir_grid[pr[0] : pr[1] + 1, :, ix_f] = gy_p[:, None] * gz_p[None, :]
                         dir_mask[pr[0] : pr[1] + 1, :, ix_f] = True
                     else:
                         p_dir_grid[pr[0] : pr[1] + 1, ix_f] = gy_p
                         dir_mask[pr[0] : pr[1] + 1, ix_f] = True
+        elif dim == 3 and face in ("back", "front"):
+            if (face == "back" and owns_back) or (face == "front" and owns_front):
+                iz_f = 0 if face == "back" else Nz - 1
+                gx_p = _gauss_1d(
+                    x_coords,
+                    src_spec.source_x,
+                    src_spec.sigma,
+                    src_spec.profile,
+                    period=per_x_len,
+                )
+                for i, r in enumerate(regions):
+                    pr = p_reg_ranges[i]
+                    if pr is None:
+                        continue
+                    if src_spec.region_name is not None and str(r["name"]) != src_spec.region_name:
+                        continue
+                    gy_p = _gauss_1d(
+                        y_fluid[pr[0] : pr[1] + 1],
+                        src_spec.load_y,
+                        src_spec.sigma,
+                        src_spec.profile,
+                    )
+                    p_dir_grid[pr[0] : pr[1] + 1, iz_f, :] = gy_p[:, None] * gx_p[None, :]
+                    dir_mask[pr[0] : pr[1] + 1, iz_f, :] = True
         free_p_grid[dir_mask] = 0.0
         pres_dir_idx = np.flatnonzero(dir_mask.ravel()).astype(np.int64)
         pres_dir_vals = p_dir_grid.ravel()[pres_dir_idx]
@@ -1125,9 +1259,22 @@ def _build_structured_poro_model(
         F_pg = np.zeros(grid_shape_p, dtype=np.float64)
         p_source_integrate = kind == "acoustic_volume"
         target_name = src_spec.region_name
+        vol_scale = (
+            1.0 / ((2.0 * math.pi * src_spec.sigma * src_spec.sigma) ** (0.5 * dim))
+            if (
+                kind == "acoustic_volume"
+                and src_spec.profile == "gaussian"
+                and src_spec.sigma > 0.0
+            )
+            else 1.0
+        )
         for i, (r, ny_r, hy_r) in enumerate(zip(regions, ny_list, hy_list, strict=True)):
             pr = p_reg_ranges[i]
             if pr is None or (target_name is not None and str(r["name"]) != target_name):
+                continue
+            if kind == "acoustic_volume" and not bool(r.get("is_acoustic", False)):
+                continue
+            if kind == "pore_volume" and not bool(r.get("is_poroelastic", False)):
                 continue
             wy_r = np.zeros(pr[1] - pr[0] + 1, dtype=np.float64)
             for iy in range(ny_r):
@@ -1137,13 +1284,17 @@ def _build_structured_poro_model(
                 y_fluid[pr[0] : pr[1] + 1], src_spec.load_y, src_spec.sigma, src_spec.profile
             )
             if dim == 3:
-                F_pg[pr[0] : pr[1] + 1] += (wy_r * gy_p)[:, None, None] * (
-                    _spatial_2d_xz(src_spec.profile) * w_xz
-                )[None, :, :]
+                F_pg[pr[0] : pr[1] + 1] += (
+                    vol_scale
+                    * (wy_r * gy_p)[:, None, None]
+                    * (_spatial_2d_xz(src_spec.profile) * w_xz)[None, :, :]
+                )
             else:
-                F_pg[pr[0] : pr[1] + 1] += (wy_r * gy_p)[:, None] * (
-                    _spatial_2d_xz(src_spec.profile) * w_xz
-                )[None, :]
+                F_pg[pr[0] : pr[1] + 1] += (
+                    vol_scale
+                    * (wy_r * gy_p)[:, None]
+                    * (_spatial_2d_xz(src_spec.profile) * w_xz)[None, :]
+                )
         F_p_vec = (F_pg * free_p_grid).ravel()
 
     # Pass 5: Exact sparse sensor interpolation operators
@@ -1372,46 +1523,81 @@ def _build_structured_sensors(
                         1.0,
                     )
                 )
-                from wavesimfem._poro.physics import eval_graded_poro_at_s
-
                 sensor_phi[k] = float(eval_graded_poro_at_s(reg, sv)["phi"])
             else:
                 sensor_phi[k] = float(reg["phi"])
 
-        # Horizontal local coordinates & MPI rank ownership
-        x_val = float(coords[k, 0]) - x_origin
-        z_val = (float(coords[k, 2]) - z_origin) if dim == 3 else 0.0
+        # Horizontal local coordinates & MPI rank ownership (with periodic wrap support)
         Lx_span = nx * hx
         Lz_span = nz * hz
         tol_m = 1e-9 * max(hx, hz)
+        x_glob = float(coords[k, 0])
+        z_glob = float(coords[k, 2]) if dim == 3 else 0.0
 
         if decomp is not None:
-            on_xm = decomp.nbr_xm >= 0 and abs(x_val) <= tol_m
-            on_xp = decomp.nbr_xp >= 0 and abs(x_val - Lx_span) <= tol_m
+            glob_px = bool(decomp.periodic_x)
+            glob_pz = bool(decomp.periodic_z) and dim == 3
+            if glob_px:
+                Lx_glob = float(decomp.nx_global) * hx
+                x_glob = x_glob % Lx_glob
+                if abs(x_glob - Lx_glob) <= tol_m:
+                    x_glob = 0.0
+            if glob_pz:
+                Lz_glob = float(decomp.nz_global) * hz
+                z_glob = z_glob % Lz_glob
+                if abs(z_glob - Lz_glob) <= tol_m:
+                    z_glob = 0.0
+
+            x_val = x_glob - x_origin
+            z_val = (z_glob - z_origin) if dim == 3 else 0.0
+
+            wrap_xp = (
+                glob_px and decomp.px > 1 and decomp.rx == decomp.px - 1 and abs(x_glob) <= tol_m
+            )
+            x_val_q = Lx_span if wrap_xp else x_val
+            on_xm = (decomp.px > 1) and (decomp.nbr_xm >= 0) and abs(x_val_q) <= tol_m
+            on_xp = (decomp.px > 1) and (decomp.nbr_xp >= 0) and abs(x_val_q - Lx_span) <= tol_m
             in_x_own = (x_val >= -tol_m) and (
                 (x_val < Lx_span - tol_m)
-                or (decomp.rx == decomp.px - 1 and x_val <= Lx_span + tol_m)
+                or ((not glob_px) and decomp.rx == decomp.px - 1 and x_val <= Lx_span + tol_m)
             )
-            in_x_touch = (x_val >= -tol_m) and (x_val <= Lx_span + tol_m)
+            in_x_touch = (x_val_q >= -tol_m) and (x_val_q <= Lx_span + tol_m)
 
-            on_zm = decomp.nbr_zm >= 0 and abs(z_val) <= tol_m
-            on_zp = decomp.nbr_zp >= 0 and abs(z_val - Lz_span) <= tol_m
+            wrap_zp = (
+                glob_pz and decomp.pz > 1 and decomp.rz == decomp.pz - 1 and abs(z_glob) <= tol_m
+            )
+            z_val_q = Lz_span if wrap_zp else z_val
+            on_zm = (decomp.pz > 1) and (decomp.nbr_zm >= 0) and abs(z_val_q) <= tol_m
+            on_zp = (decomp.pz > 1) and (decomp.nbr_zp >= 0) and abs(z_val_q - Lz_span) <= tol_m
             in_z_own = (z_val >= -tol_m) and (
                 (z_val < Lz_span - tol_m)
-                or (decomp.rz == decomp.pz - 1 and z_val <= Lz_span + tol_m)
+                or ((not glob_pz) and decomp.rz == decomp.pz - 1 and z_val <= Lz_span + tol_m)
             )
-            in_z_touch = (z_val >= -tol_m) and (z_val <= Lz_span + tol_m)
+            in_z_touch = (z_val_q >= -tol_m) and (z_val_q <= Lz_span + tol_m)
+
             owns_u_p = in_x_own and in_z_own
             touches_q = in_x_touch and in_z_touch
             if not owns_u_p and not touches_q:
                 continue
             q_rank_scale = (0.5 if (on_xm or on_xp) else 1.0) * (0.5 if (on_zm or on_zp) else 1.0)
         else:
+            x_val = x_glob - x_origin
+            if per_x:
+                x_val = x_val % Lx_span
+                if abs(x_val - Lx_span) <= tol_m:
+                    x_val = 0.0
+            z_val = (z_glob - z_origin) if dim == 3 else 0.0
+            if dim == 3 and per_z:
+                z_val = z_val % Lz_span
+                if abs(z_val - Lz_span) <= tol_m:
+                    z_val = 0.0
+            x_val_q = x_val
+            z_val_q = z_val
             owns_u_p = True
             touches_q = True
             q_rank_scale = 1.0
 
-        # x cell & local coordinate
+        # x cell & local coordinate (u/p uses x_val; Darcy q uses x_val_q for wrapped seams)
         ix = min(max(math.floor(x_val / hx), 0), nx - 1)
         xi_x = float(np.clip((x_val - ix * hx) / hx, 0.0, 1.0))
         Lx, _ = _eval_lagrange_1d(deg, np.array([xi_x]))
@@ -1465,16 +1651,30 @@ def _build_structured_sensors(
                                 p_vals.append(w)
 
             if touches_q:
+                ix_q = min(max(math.floor(x_val_q / hx), 0), nx - 1)
+                xi_xq = float(np.clip((x_val_q - ix_q * hx) / hx, 0.0, 1.0))
+                Lx_q, _ = _eval_lagrange_1d(deg, np.array([xi_xq]))
+                Lx_q = Lx_q[0]
+                if dim == 3:
+                    iz_q = min(max(math.floor(z_val_q / hz), 0), nz - 1)
+                    xi_zq = float(np.clip((z_val_q - iz_q * hz) / hz, 0.0, 1.0))
+                    Lz_q, _ = _eval_lagrange_1d(deg, np.array([xi_zq]))
+                    Lz_q = Lz_q[0]
+                else:
+                    iz_q = 0
+                    xi_zq = 0.0
+                    Lz_q = np.array([1.0], dtype=np.float64)
+
                 # Element-local Darcy velocity q: average across incident cells of the same region
                 # when a sensor lies on an inter-element boundary (and across MPI seams via q_rank_scale).
                 tol_b = 1e-9
-                cx_list: list[tuple[int, np.ndarray]] = [(ix, Lx)]
-                if xi_x <= tol_b and (ix > 0 or per_x):
+                cx_list: list[tuple[int, np.ndarray]] = [(ix_q, Lx_q)]
+                if xi_xq <= tol_b and (ix_q > 0 or per_x):
                     Lx_m, _ = _eval_lagrange_1d(deg, np.array([1.0]))
-                    cx_list.append(((ix - 1) % nx, Lx_m[0]))
-                elif xi_x >= 1.0 - tol_b and (ix < nx - 1 or per_x):
+                    cx_list.append(((ix_q - 1) % nx, Lx_m[0]))
+                elif xi_xq >= 1.0 - tol_b and (ix_q < nx - 1 or per_x):
                     Lx_p, _ = _eval_lagrange_1d(deg, np.array([0.0]))
-                    cx_list.append(((ix + 1) % nx, Lx_p[0]))
+                    cx_list.append(((ix_q + 1) % nx, Lx_p[0]))
 
                 ny_r = ny_list[ri]
                 cy_list: list[tuple[int, np.ndarray]] = [(iy, Ly)]
@@ -1485,14 +1685,14 @@ def _build_structured_sensors(
                     Ly_p, _ = _eval_lagrange_1d(deg, np.array([0.0]))
                     cy_list.append((iy + 1, Ly_p[0]))
 
-                cz_list: list[tuple[int, np.ndarray]] = [(iz, Lz)]
+                cz_list: list[tuple[int, np.ndarray]] = [(iz_q, Lz_q)]
                 if dim == 3:
-                    if xi_z <= tol_b and (iz > 0 or per_z):
+                    if xi_zq <= tol_b and (iz_q > 0 or per_z):
                         Lz_m, _ = _eval_lagrange_1d(deg, np.array([1.0]))
-                        cz_list.append(((iz - 1) % nz, Lz_m[0]))
-                    elif xi_z >= 1.0 - tol_b and (iz < nz - 1 or per_z):
+                        cz_list.append(((iz_q - 1) % nz, Lz_m[0]))
+                    elif xi_zq >= 1.0 - tol_b and (iz_q < nz - 1 or per_z):
                         Lz_p, _ = _eval_lagrange_1d(deg, np.array([0.0]))
-                        cz_list.append(((iz + 1) % nz, Lz_p[0]))
+                        cz_list.append(((iz_q + 1) % nz, Lz_p[0]))
 
                 inv_n_inc = q_rank_scale / float(len(cx_list) * len(cy_list) * len(cz_list))
                 for iy_c, Ly_c in cy_list:
@@ -1587,12 +1787,18 @@ def _assemble_sparse_from_structured(model: PoroWaveModel) -> PoroSparseOperator
     else:
         gz_cells = np.zeros((1, n_loc), dtype=np.int64)
 
-    # 1. Assemble Solid K_u, D_u_visc, Q_alpha, M_u_lump, M_u_sp_diag
+    # 1. Assemble Solid K_u, D_u_visc, Q_alpha, M_u_lump, M_u_sp_diag (single-COO CSR build)
     M_u_lump = np.zeros(N_u_all, dtype=np.float64)
     M_u_sp_diag = np.zeros(N_u_all, dtype=np.float64)
-    K_blocks: list[sp.csr_matrix] = []
-    D_blocks: list[sp.csr_matrix] = []
-    Q_blocks: list[sp.csr_matrix] = []
+    k_rows_l: list[np.ndarray] = []
+    k_cols_l: list[np.ndarray] = []
+    k_vals_l: list[np.ndarray] = []
+    d_rows_l: list[np.ndarray] = []
+    d_cols_l: list[np.ndarray] = []
+    d_vals_l: list[np.ndarray] = []
+    q_rows_l: list[np.ndarray] = []
+    q_cols_l: list[np.ndarray] = []
+    q_vals_l: list[np.ndarray] = []
 
     n_s_rows = len(mf.s_row_node_base)
     nv = 6 if dim == 3 else 3
@@ -1687,7 +1893,9 @@ def _assemble_sparse_from_structured(model: PoroWaveModel) -> PoroSparseOperator
         rr = np.repeat(s_dofs, nd, axis=1).ravel()
         cc = np.tile(s_dofs, (1, nd)).ravel()
         vv = np.broadcast_to(Ke_base[None, :, :], (n_hz, nd, nd)).ravel()
-        K_blocks.append(sp.csr_matrix((vv, (rr, cc)), shape=(N_u_all, N_u_all)))
+        k_rows_l.append(rr)
+        k_cols_l.append(cc)
+        k_vals_l.append(vv)
 
         # Scatter D_u_visc (Kelvin-Voigt + beta_sp * g * K_dr)
         if De_visc_base is not None or (mf.beta_sp > 0.0 and np.any(g_sp_cells > 0.0)):
@@ -1701,7 +1909,9 @@ def _assemble_sparse_from_structured(model: PoroWaveModel) -> PoroSparseOperator
                     De_all[sp_mask] += np.einsum(
                         "eq,qia,qij,qjb->eab", W_sp, B, C_q, B, optimize=True
                     )
-            D_blocks.append(sp.csr_matrix((De_all.ravel(), (rr, cc)), shape=(N_u_all, N_u_all)))
+            d_rows_l.append(rr)
+            d_cols_l.append(cc)
+            d_vals_l.append(De_all.ravel())
 
         # Scatter Q_alpha
         if Qe_base is not None:
@@ -1716,11 +1926,37 @@ def _assemble_sparse_from_structured(model: PoroWaveModel) -> PoroSparseOperator
             qr = np.repeat(s_dofs, n_loc, axis=1).ravel()
             qc = np.tile(p_nodes, (1, nd)).ravel()
             qv = np.broadcast_to(Qe_base[None, :, :], (n_hz, nd, n_loc)).ravel()
-            Q_blocks.append(sp.csr_matrix((qv, (qr, qc)), shape=(N_u_all, N_p_all)))
+            q_rows_l.append(qr)
+            q_cols_l.append(qc)
+            q_vals_l.append(qv)
 
-    K_u = sum(K_blocks, sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)).tocsr()
-    D_u_visc = sum(D_blocks, sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)).tocsr()
-    Q_alpha = sum(Q_blocks, sp.csr_matrix((N_u_all, N_p_all), dtype=np.float64)).tocsr()
+    K_u = (
+        sp.coo_matrix(
+            (np.concatenate(k_vals_l), (np.concatenate(k_rows_l), np.concatenate(k_cols_l))),
+            shape=(N_u_all, N_u_all),
+            dtype=np.float64,
+        ).tocsr()
+        if k_vals_l
+        else sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)
+    )
+    D_u_visc = (
+        sp.coo_matrix(
+            (np.concatenate(d_vals_l), (np.concatenate(d_rows_l), np.concatenate(d_cols_l))),
+            shape=(N_u_all, N_u_all),
+            dtype=np.float64,
+        ).tocsr()
+        if d_vals_l
+        else sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)
+    )
+    Q_alpha = (
+        sp.coo_matrix(
+            (np.concatenate(q_vals_l), (np.concatenate(q_rows_l), np.concatenate(q_cols_l))),
+            shape=(N_u_all, N_p_all),
+            dtype=np.float64,
+        ).tocsr()
+        if q_vals_l
+        else sp.csr_matrix((N_u_all, N_p_all), dtype=np.float64)
+    )
 
     # 2. Assemble Solid-Fluid Interface Coupling C_if
     C_if = sp.csr_matrix((N_u_all, N_p_all), dtype=np.float64)
@@ -2013,10 +2249,10 @@ def _nodal_ref_coords_and_dN(cell_type: str, dim: int) -> tuple[np.ndarray, tupl
                 [0.0, 0.0, 0.5],
                 [0.0, 0.5, 0.5],
                 [0.5, 0.0, 0.5],
-                [1.0 / 3.0, 1.0 / 3.0, 0.0],
-                [1.0 / 3.0, 0.0, 1.0 / 3.0],
-                [0.0, 1.0 / 3.0, 1.0 / 3.0],
                 [1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0],
+                [0.0, 1.0 / 3.0, 1.0 / 3.0],
+                [1.0 / 3.0, 0.0, 1.0 / 3.0],
+                [1.0 / 3.0, 1.0 / 3.0, 0.0],
                 [0.25, 0.25, 0.25],
             ]
         ),
@@ -2067,21 +2303,37 @@ def _nodal_ref_coords_and_dN(cell_type: str, dim: int) -> tuple[np.ndarray, tupl
         ),
     }
     if cell_type in ("hex64", "hex125"):
-        from wavesimfem.matrix_free._uhex.mesh import hex_gmsh_to_vtk72_perm
+        from wavesimfem.matrix_free._uhex.mesh import HEX_TENSOR_TO_GMSH
 
         deg_h = 3 if cell_type == "hex64" else 4
-        gn, _, _ = _gll_1d(deg_h)
+        p1_h = deg_h + 1
+        gn, _, D1_01 = _gll_1d(deg_h)
         gn_m11 = 2.0 * gn - 1.0
-        # Tensor order (k, j, i) -> Gmsh order via inverse of gmsh_to_vtk72 perm
-        perm = hex_gmsh_to_vtk72_perm(deg_h)
-        kk, jj, ii = np.meshgrid(gn_m11, gn_m11, gn_m11, indexing="ij")
-        pts_tensor = np.column_stack([ii.ravel(), jj.ravel(), kk.ravel()])
-        pts = np.empty_like(pts_tensor)
-        pts[perm] = pts_tensor
-        _, dN_xi, dN_eta, dN_zeta = eval_reference_basis_3d(
-            cell_type, pts[:, 0], pts[:, 1], pts[:, 2]
+        D1_m11 = 0.5 * D1_01  # d/d(xi in [-1, 1]) = 0.5 * d/d(u in [0, 1])
+        # Tensor index: t = iz * p1^2 + iy * p1 + ix (x fastest, z slowest)
+        iz_g, iy_g, ix_g = np.meshgrid(
+            np.arange(p1_h), np.arange(p1_h), np.arange(p1_h), indexing="ij"
         )
-        return pts, (dN_xi, dN_eta, dN_zeta)
+        iz_f, iy_f, ix_f = iz_g.ravel(), iy_g.ravel(), ix_g.ravel()
+        pts_tensor = np.column_stack([gn_m11[ix_f], gn_m11[iy_f], gn_m11[iz_f]])
+        same_yz = (iy_f[:, None] == iy_f[None, :]) & (iz_f[:, None] == iz_f[None, :])
+        same_xz = (ix_f[:, None] == ix_f[None, :]) & (iz_f[:, None] == iz_f[None, :])
+        same_xy = (ix_f[:, None] == ix_f[None, :]) & (iy_f[:, None] == iy_f[None, :])
+        dxi_t = same_yz.astype(np.float64) * D1_m11[ix_f[:, None], ix_f[None, :]]
+        deta_t = same_xz.astype(np.float64) * D1_m11[iy_f[:, None], iy_f[None, :]]
+        dzeta_t = same_xy.astype(np.float64) * D1_m11[iz_f[:, None], iz_f[None, :]]
+        t2g = np.asarray(HEX_TENSOR_TO_GMSH[deg_h], dtype=np.int64)
+        g2t = np.argsort(t2g)
+        pts = np.ascontiguousarray(pts_tensor[g2t], dtype=np.float64)
+        idx_2d = np.ix_(g2t, g2t)
+        return (
+            pts,
+            (
+                np.ascontiguousarray(dxi_t[idx_2d], dtype=np.float64),
+                np.ascontiguousarray(deta_t[idx_2d], dtype=np.float64),
+                np.ascontiguousarray(dzeta_t[idx_2d], dtype=np.float64),
+            ),
+        )
 
     pts = ref_map_3d[cell_type]
     _, dN_xi, dN_eta, dN_zeta = eval_reference_basis_3d(cell_type, pts[:, 0], pts[:, 1], pts[:, 2])
@@ -2140,6 +2392,28 @@ def _discover_region_pair_facets(
     )
 
 
+def _lumped_facet_weights(bquad: Any, meas: np.ndarray, cell_type: str, dim: int) -> np.ndarray:
+    """Return strictly positive nodal boundary weights ``(F, n_fn)`` on curved/flat facets.
+
+    On 3D ``tet10`` meshes, boundary facets are ``tri6`` where the linear integral
+    ``int N_corner dGamma`` vanishes on flat faces and turns negative on curved faces;
+    uses strictly positive HRZ boundary mass lumping there (and as a fallback whenever
+    severe curvature would make linear row-sum weights non-positive).
+    """
+    w_q = meas * bquad.w[None, :]  # (F, Q)
+    if dim == 3 and cell_type == "tet10":
+        area = np.sum(w_q, axis=1)
+        m_diag = np.einsum("fq,qa->fa", w_q, bquad.N * bquad.N)
+        return np.asarray(m_diag * (area / np.sum(m_diag, axis=1))[:, None], dtype=np.float64)
+    w_nod = np.asarray(np.einsum("fq,qa->fa", w_q, bquad.N), dtype=np.float64)
+    bad = np.any(w_nod <= 0.0, axis=1)
+    if np.any(bad):
+        area_b = np.sum(w_q[bad], axis=1)
+        m_diag_b = np.einsum("fq,qa->fa", w_q[bad], bquad.N * bquad.N)
+        w_nod[bad] = m_diag_b * (area_b / np.sum(m_diag_b, axis=1))[:, None]
+    return w_nod
+
+
 def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any]) -> PoroWaveModel:
     from wavesimfem.geometry_spec import parse_irregular_spec
     from wavesimfem.meshing import build_mesh_from_spec
@@ -2193,22 +2467,16 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
     global_to_solid = np.full(n_mesh_nodes, -1, dtype=np.int64)
     global_to_solid[solid_node_ids] = np.arange(len(solid_node_ids), dtype=np.int64)
 
-    # Pressure node allocation with automatic splitting across sealed/imperfect interfaces
+    # Pressure node allocation with per-vertex local cell-star splitting across sealed/imperfect
+    # interfaces (so 3-region open/sealed/imperfect cycles split cleanly without merging barriers).
     raw_pi = cfg.get("pore_interfaces")
     p_tags = sorted(
         t
         for t, r in cell_tag_to_region.items()
         if r.get("is_acoustic", False) or r.get("is_poroelastic", False)
     )
-    # Union-Find over pressure tags that share open interfaces
-    parent = {t: t for t in p_tags}
-
-    def _find(x: int) -> int:
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]
-            x = parent[x]
-        return x
-
+    open_pair_nodes: dict[tuple[int, int], set[int]] = {}
+    has_split_interface = False
     imp_facet_specs: list[tuple[int, int, np.ndarray, float]] = []
     for idx_a in range(len(p_tags)):
         for idx_b in range(idx_a + 1, len(p_tags)):
@@ -2229,29 +2497,85 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
                 is_fluid_b=bool(rb.get("is_acoustic")),
             )
             if mode_if == "open":
-                parent[_find(tb)] = _find(ta)
-            elif mode_if == "imperfect" and kappa_s > 0.0:
-                imp_facet_specs.append((ta, tb, f_nodes, float(kappa_s)))
+                open_pair_nodes[(ta, tb)] = set(int(v) for v in f_nodes.ravel())
+            else:
+                has_split_interface = True
+                if mode_if == "imperfect" and kappa_s > 0.0:
+                    imp_facet_specs.append((ta, tb, f_nodes, float(kappa_s)))
 
-    # Assign compact local pressure DOF IDs per connected open component
-    comp_node_maps: dict[int, dict[int, int]] = {}
+    # Map (region_tag -> {global_mesh_node: local_pressure_dof}) via per-node local open connectivity
+    tag_node_to_lid: dict[int, dict[int, int]] = {t: {} for t in p_tags}
     fluid_node_ids_list: list[int] = []
-    tag_to_comp = {t: _find(t) for t in p_tags}
     p_cell_conn = np.empty((len(pres_cells), mesh.cells.shape[1]), dtype=np.int64)
     p_cell_pos = {int(ci): pos for pos, ci in enumerate(pres_cells)}
-    for t in p_tags:
-        comp = tag_to_comp[t]
-        nmap = comp_node_maps.setdefault(comp, {})
-        for ci in tag_to_cells.get(t, []):
-            pos = p_cell_pos[ci]
-            for j, gnode in enumerate(mesh.cells[ci]):
-                gn = int(gnode)
-                lid = nmap.get(gn)
-                if lid is None:
-                    lid = len(fluid_node_ids_list)
-                    nmap[gn] = lid
-                    fluid_node_ids_list.append(gn)
-                p_cell_conn[pos, j] = lid
+
+    if not has_split_interface:
+        # Fast path: all interfaces are open -> 1 pressure DOF per unique mesh node
+        gn_to_lid: dict[int, int] = {}
+        for t in p_tags:
+            tmap = tag_node_to_lid[t]
+            for ci in tag_to_cells.get(t, []):
+                pos = p_cell_pos[ci]
+                for j, gnode in enumerate(mesh.cells[ci]):
+                    gn = int(gnode)
+                    lid = gn_to_lid.get(gn)
+                    if lid is None:
+                        lid = len(fluid_node_ids_list)
+                        gn_to_lid[gn] = lid
+                        fluid_node_ids_list.append(gn)
+                    tmap[gn] = lid
+                    p_cell_conn[pos, j] = lid
+    else:
+        # Collect distinct pressure tags touching each global mesh node
+        node_tags: dict[int, list[int]] = {}
+        for t in p_tags:
+            c_list = tag_to_cells.get(t, [])
+            if not c_list:
+                continue
+            uniq_gn = np.unique(mesh.cells[np.asarray(c_list, dtype=np.int64)].ravel())
+            for gnode in uniq_gn:
+                node_tags.setdefault(int(gnode), []).append(t)
+
+        def _loc_find(parent: dict[int, int], x: int) -> int:
+            while parent[x] != x:
+                parent[x] = parent[parent[x]]
+                x = parent[x]
+            return x
+
+        for gn, tags_at_gn in node_tags.items():
+            if len(tags_at_gn) == 1:
+                lid = len(fluid_node_ids_list)
+                fluid_node_ids_list.append(gn)
+                tag_node_to_lid[tags_at_gn[0]][gn] = lid
+            else:
+                # Per-vertex Union-Find merging two incident tags ONLY if they share an "open" facet at gn
+                loc_parent = {t: t for t in tags_at_gn}
+
+                for ia_t in range(len(tags_at_gn)):
+                    ta = tags_at_gn[ia_t]
+                    for ib_t in range(ia_t + 1, len(tags_at_gn)):
+                        tb = tags_at_gn[ib_t]
+                        pair_key = (ta, tb) if ta < tb else (tb, ta)
+                        op_set = open_pair_nodes.get(pair_key)
+                        if op_set is not None and gn in op_set:
+                            loc_parent[_loc_find(loc_parent, tb)] = _loc_find(loc_parent, ta)
+
+                root_to_lid: dict[int, int] = {}
+                for t in tags_at_gn:
+                    rt = _loc_find(loc_parent, t)
+                    lid = root_to_lid.get(rt)
+                    if lid is None:
+                        lid = len(fluid_node_ids_list)
+                        fluid_node_ids_list.append(gn)
+                        root_to_lid[rt] = lid
+                    tag_node_to_lid[t][gn] = lid
+
+        for t in p_tags:
+            tmap = tag_node_to_lid[t]
+            for ci in tag_to_cells.get(t, []):
+                pos = p_cell_pos[ci]
+                for j, gnode in enumerate(mesh.cells[ci]):
+                    p_cell_conn[pos, j] = tmap[int(gnode)]
 
     fluid_node_ids = np.asarray(fluid_node_ids_list, dtype=np.int64)
     n_s_nodes = len(solid_node_ids)
@@ -2279,9 +2603,15 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
     M_p_lump = np.zeros(N_p_all, dtype=np.float64)
     D_p_diag = np.zeros(N_p_all, dtype=np.float64)
 
-    K_chunks: list[sp.csr_matrix] = []
-    D_chunks: list[sp.csr_matrix] = []
-    Q_chunks: list[sp.csr_matrix] = []
+    k_rows_u: list[np.ndarray] = []
+    k_cols_u: list[np.ndarray] = []
+    k_vals_u: list[np.ndarray] = []
+    d_rows_u: list[np.ndarray] = []
+    d_cols_u: list[np.ndarray] = []
+    d_vals_u: list[np.ndarray] = []
+    q_rows_u: list[np.ndarray] = []
+    q_cols_u: list[np.ndarray] = []
+    q_vals_u: list[np.ndarray] = []
 
     jkd_reg = _JKDRegistry(float(cfg["f_center"]), cfg.get("max_frequency"))
     th_reg = _ThermalRegistry(float(cfg["f_center"]), cfg.get("max_frequency"))
@@ -2368,7 +2698,9 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
                     ).reshape(E, nd)
                     qr = np.repeat(s_dofs, n_loc, axis=1).ravel()
                     qc = np.tile(p_nodes, (1, nd)).ravel()
-                    Q_chunks.append(sp.csr_matrix((Qe.ravel(), (qr, qc)), shape=(N_u_all, N_p_all)))
+                    q_rows_u.append(qr)
+                    q_cols_u.append(qc)
+                    q_vals_u.append(Qe.ravel())
                     Cv_q = ev_q.get("Cv_mat")
                 else:
                     C_r = _region_C_mat(reg, dim)
@@ -2397,7 +2729,9 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
 
                 rr = np.repeat(s_dofs, nd, axis=1).ravel()
                 cc = np.tile(s_dofs, (1, nd)).ravel()
-                K_chunks.append(sp.csr_matrix((Ke.ravel(), (rr, cc)), shape=(N_u_all, N_u_all)))
+                k_rows_u.append(rr)
+                k_cols_u.append(cc)
+                k_vals_u.append(Ke.ravel())
 
                 has_d_sub = (Cv_q is not None and bool(np.any(Cv_q != 0.0))) or (
                     beta_sp > 0.0 and bool(np.any(g_q > 0.0))
@@ -2425,11 +2759,37 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
                                 B,
                                 optimize=True,
                             )
-                    D_chunks.append(sp.csr_matrix((De.ravel(), (rr, cc)), shape=(N_u_all, N_u_all)))
+                    d_rows_u.append(rr)
+                    d_cols_u.append(cc)
+                    d_vals_u.append(De.ravel())
 
-    K_u = sum(K_chunks, sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)).tocsr()
-    D_u_visc = sum(D_chunks, sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)).tocsr()
-    Q_alpha = sum(Q_chunks, sp.csr_matrix((N_u_all, N_p_all), dtype=np.float64)).tocsr()
+    K_u = (
+        sp.coo_matrix(
+            (np.concatenate(k_vals_u), (np.concatenate(k_rows_u), np.concatenate(k_cols_u))),
+            shape=(N_u_all, N_u_all),
+            dtype=np.float64,
+        ).tocsr()
+        if k_vals_u
+        else sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)
+    )
+    D_u_visc = (
+        sp.coo_matrix(
+            (np.concatenate(d_vals_u), (np.concatenate(d_rows_u), np.concatenate(d_cols_u))),
+            shape=(N_u_all, N_u_all),
+            dtype=np.float64,
+        ).tocsr()
+        if d_vals_u
+        else sp.csr_matrix((N_u_all, N_u_all), dtype=np.float64)
+    )
+    Q_alpha = (
+        sp.coo_matrix(
+            (np.concatenate(q_vals_u), (np.concatenate(q_rows_u), np.concatenate(q_cols_u))),
+            shape=(N_u_all, N_p_all),
+            dtype=np.float64,
+        ).tocsr()
+        if q_vals_u
+        else sp.csr_matrix((N_u_all, N_p_all), dtype=np.float64)
+    )
 
     # Element-local Darcy/fluid arrays & gradient operator G_p over all pressure-active cells
     n_p_cells = len(pres_cells)
@@ -2627,8 +2987,7 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
             c_rows, c_cols, c_vals = [], [], []
             n_fn = if_facets.shape[1]
             for fi in range(len(if_facets)):
-                f_comp = tag_to_comp[int(mesh.cell_tags[if_f_cells[fi]])]
-                f_map = comp_node_maps[f_comp]
+                f_map = tag_node_to_lid[int(mesh.cell_tags[if_f_cells[fi]])]
                 s_loc_n = global_to_solid[if_facets[fi]]
                 p_loc_n = np.array([f_map[int(gn)] for gn in if_facets[fi]], dtype=np.int64)
                 # Ce[a, d, b] = int (N_a * n_d) N_b dGamma
@@ -2649,17 +3008,20 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
                 )
     B_tot = (Q_alpha - C_if).tocsr()
 
-    # Imperfect membrane node pairs on unstructured interfaces
+    # Imperfect membrane node pairs on unstructured interfaces (strictly positive facet weights;
+    # skips triple-junction vertices where both sides are forced equal via open neighbors).
     if imp_facet_specs:
         pair_accum: dict[tuple[int, int], float] = {}
         for ta, tb, f_nodes, ks in imp_facet_specs:
-            map_a = comp_node_maps[tag_to_comp[ta]]
-            map_b = comp_node_maps[tag_to_comp[tb]]
+            map_a = tag_node_to_lid[ta]
+            map_b = tag_node_to_lid[tb]
             meas = ops.facet_measure(bquad, mesh.nodes[f_nodes])
-            w_nod = np.einsum("fq,qa->fa", meas * bquad.w[None, :], bquad.N)
+            w_nod = _lumped_facet_weights(bquad, meas, mesh.cell_type, dim)
             for fi in range(len(f_nodes)):
                 for a, gn in enumerate(f_nodes[fi]):
                     la, lb = map_a[int(gn)], map_b[int(gn)]
+                    if la == lb:
+                        continue
                     key = (la, lb) if la < lb else (lb, la)
                     pair_accum[key] = pair_accum.get(key, 0.0) + ks * float(w_nod[fi, a])
         imp_idx_a = np.array([k[0] for k in pair_accum], dtype=np.int64)
@@ -2714,31 +3076,38 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
                 ci = int(adj[fi])
                 if ci < 0:
                     continue
-                comp = tag_to_comp[int(mesh.cell_tags[ci])]
-                nmap = comp_node_maps[comp]
+                nmap = tag_node_to_lid[int(mesh.cell_tags[ci])]
                 for gn in f_nodes[fi]:
                     lid = nmap.get(int(gn))
                     if lid is not None:
                         free_p_mask[lid] = 0.0
         elif bkind == "radiation":
             meas = ops.facet_measure(bquad, mesh.nodes[f_nodes])
-            w_nod = np.einsum("fq,qa->fa", meas * bquad.w[None, :], bquad.N)
+            w_nod = _lumped_facet_weights(bquad, meas, mesh.cell_type, dim)
             for fi in range(len(f_nodes)):
                 ci = int(adj[fi])
                 if ci < 0:
                     continue
                 t = int(mesh.cell_tags[ci])
                 reg = cell_tag_to_region[t]
-                inv_Z = (
-                    1.0 / math.sqrt(float(reg["m_biot"]) * float(reg["M"]))
-                    if reg.get("is_poroelastic", False)
-                    else 1.0 / (float(reg["rho"]) * float(reg["c_fluid"]))
-                )
-                nmap = comp_node_maps[tag_to_comp[t]]
-                for a, gn in enumerate(f_nodes[fi]):
-                    lid = nmap.get(int(gn))
-                    if lid is not None:
-                        D_p_diag[lid] += inv_Z * float(w_nod[fi, a])
+                nmap = tag_node_to_lid[t]
+                if reg.get("is_poroelastic", False) and reg.get("is_graded", False):
+                    ev_f = eval_poro_params_at_coords(reg, mesh.nodes[f_nodes[fi]])
+                    inv_Z_f = 1.0 / np.sqrt(ev_f["m_biot"] * ev_f["M"])
+                    for a, gn in enumerate(f_nodes[fi]):
+                        lid = nmap.get(int(gn))
+                        if lid is not None:
+                            D_p_diag[lid] += float(inv_Z_f[a]) * float(w_nod[fi, a])
+                else:
+                    inv_Z = (
+                        1.0 / math.sqrt(float(reg["m_biot"]) * float(reg["M"]))
+                        if reg.get("is_poroelastic", False)
+                        else 1.0 / (float(reg["rho"]) * float(reg["c_fluid"]))
+                    )
+                    for a, gn in enumerate(f_nodes[fi]):
+                        lid = nmap.get(int(gn))
+                        if lid is not None:
+                            D_p_diag[lid] += inv_Z * float(w_nod[fi, a])
 
     # Source forcing on unstructured meshes
     kind = str(cfg.get("source_kind", "traction")).strip().lower()
@@ -2802,6 +3171,7 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
         elif orient == "inward_normal":
             t_vec = -normals
         else:
+            assert dim == 2, f"source_orientation={orient!r} is only supported in 2D, got dim={dim}"
             t_vec = np.stack([-normals[..., 1], normals[..., 0]], axis=-1)
         fe = np.einsum("fq,qa,fqd->fad", w_q, bquad.N, t_vec, optimize=True)
         for fi in range(len(f_nodes)):
@@ -2853,7 +3223,7 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
             ci = int(adj_p[fi])
             if ci < 0:
                 continue
-            nmap = comp_node_maps[tag_to_comp[int(mesh.cell_tags[ci])]]
+            nmap = tag_node_to_lid[int(mesh.cell_tags[ci])]
             for a, gn in enumerate(f_nodes[fi]):
                 lid = nmap.get(int(gn))
                 if lid is not None:
@@ -2868,7 +3238,7 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
             ci = int(adj_p[fi])
             if ci < 0:
                 continue
-            nmap = comp_node_maps[tag_to_comp[int(mesh.cell_tags[ci])]]
+            nmap = tag_node_to_lid[int(mesh.cell_tags[ci])]
             for gn in f_nodes[fi]:
                 lid = nmap.get(int(gn))
                 if lid is not None:
@@ -2904,9 +3274,8 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
         pts_q = np.einsum("qa,ead->eqd", vquad.N, coords_e)
         wdet = detJ * vquad.w[None, :]
         w_raw = _eval_src_weight(pts_q)
-        if kind == "acoustic_volume":
-            norm_val = float(np.sum(wdet * w_raw))
-            scale = 1.0 / norm_val if norm_val > 0.0 else 1.0
+        if kind == "acoustic_volume" and profile == "gaussian" and sigma > 0.0:
+            scale = 1.0 / ((2.0 * math.pi * sigma * sigma) ** (0.5 * dim))
         else:
             scale = 1.0
         fe = np.einsum("eq,qa->ea", wdet * w_raw * scale, vquad.N)
@@ -2995,7 +3364,19 @@ def _build_unstructured_poro_model(cfg: dict[str, Any], summary: dict[str, Any])
         is_po = bool(reg.get("is_poroelastic", False))
         sensor_is_poro[k] = is_po
         if is_po:
-            sensor_phi[k] = float(reg["phi"])
+            if reg.get("is_graded", False):
+                g = reg["graded_spec"]
+                sv = float(
+                    np.clip(
+                        (g["coord_top"] - s_coords[k, g["axis_idx"]])
+                        / max(g["coord_top"] - g["coord_bot"], 1e-30),
+                        0.0,
+                        1.0,
+                    )
+                )
+                sensor_phi[k] = float(eval_graded_poro_at_s(reg, sv)["phi"])
+            else:
+                sensor_phi[k] = float(reg["phi"])
         g_n = mesh.cells[ci]
         if not reg.get("is_acoustic", False):
             sn = global_to_solid[g_n]

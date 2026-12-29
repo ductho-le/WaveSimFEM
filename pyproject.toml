@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "wavesimfem"
-version = "1.5.5"
-description = "A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering"
+version = "1.6.0"
+description = "A differentiable, GPU-accelerated finite and spectral element framework for coupled acoustic, viscoelastic, and poroelastic wave modeling"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
@@ -19,11 +19,15 @@ keywords = [
     "sh-waves",
     "ultrasonics",
     "finite-element-method",
+    "spectral-element-method",
     "matrix-free",
     "3d-fem",
     "cuda",
     "gpu",
     "acoustics",
+    "poroelasticity",
+    "biot-theory",
+    "differentiable-physics",
     "scattering",
     "dispersion-analysis",
 ]

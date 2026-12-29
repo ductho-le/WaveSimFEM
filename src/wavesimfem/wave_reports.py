@@ -955,7 +955,11 @@ def write_structure_report(
         if uz is not None:
             peak_amp = max(peak_amp, float(np.max(np.abs(uz))))
         uu = observable_unit(peak_amp, observable)
-        base_sym = "u" if observable == "displacement" else "v"
+        base_sym = (
+            "u"
+            if observable == "displacement"
+            else ("q" if observable == "darcy_velocity" else "v")
+        )
         all_comp_names = (
             f"Horizontal ${base_sym}_1$",
             f"Vertical ${base_sym}_2$",

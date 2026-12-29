@@ -1,13 +1,13 @@
 {
   "schema_version": 1,
-  "baseline_version": "1.5.0",
+  "baseline_version": "1.6.0",
   "platform": "Windows-10-10.0.19044-SP0",
   "python": "3.11.15",
   "numpy": "2.4.4",
   "scipy": "1.17.1",
   "gmsh": "4.15.2",
   "n_cases": 56,
-  "total_data_bytes": 529091,
+  "total_data_bytes": 518987,
   "cases": [
     {
       "id": "cfg_01_plate_aluminum_lamb",
@@ -353,13 +353,13 @@
       "requires_gmsh": false,
       "decimate_max_samples": 64,
       "npz_file": "data/cfg_09_plate_poroelastic_bone.npz",
-      "npz_sha256": "ae4c4aaf34170fbb6ac3e5284e3b2e3aae849b6c8d011e355f6c69348632704e",
-      "npz_bytes": 24019,
-      "config_sha256": "b14104de6532eea0938894a2bf11ff49cdf95013e370d7adebd179d146aaf818",
-      "dt": 1.5873015873015874e-07,
-      "n_steps": 63,
-      "n_samples_raw": 64,
-      "n_samples_stored": 64,
+      "npz_sha256": "171844eff01e401e6d48b12ccac95019044cfe1aeec8c976fa2c04ec35c33d20",
+      "npz_bytes": 13915,
+      "config_sha256": "7ac19e3701b1130c7a78768c6377c28f4285ab04f617b4b61e2abcf8b444edd2",
+      "dt": 1.5625e-07,
+      "n_steps": 64,
+      "n_samples_raw": 65,
+      "n_samples_stored": 33,
       "history_keys": [
         "sensor_data_x",
         "sensor_data_y"
@@ -369,8 +369,7 @@
       "rtol": 0.0,
       "tolerance_reason": null,
       "markers": [],
-      "local_only": true,
-      "baseline_wall_s": 0.113
+      "baseline_wall_s": 0.134
     },
     {
       "id": "cfg_10_cylinder_faran_scattering",

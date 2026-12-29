@@ -36,7 +36,7 @@ from wavesimfem._publishing import (
 )
 from wavesimfem.config import normalize_subcycling, parse_and_resolve_config
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
-from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
+from wavesimfem.errors import ConfigError, NonFiniteStateError, StabilityBoundError
 from wavesimfem.implicit import solve_implicit as _solve_implicit_native
 from wavesimfem.materials import (
     AUTO_SAMPLES_PER_MESH_PERIOD,
@@ -305,6 +305,21 @@ def solve_implicit(
         )
 
 
+def _validate_poro_explicit_options(cfg: Mapping[str, Any]) -> None:
+    """Reject unsupported explicit integrator/subcycling options for poroelastic models."""
+    integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+    if integrator in ("rkl2_split", "central_diff"):
+        raise ConfigError(
+            "Poroelastic explicit solver uses coupled leapfrog-Crank-Nicolson and does not "
+            f"support integrator={integrator!r}; omit solver.integrator or use the default."
+        )
+    if normalize_subcycling(cfg.get("subcycling", "off")) != "off":
+        raise ConfigError(
+            "Poroelastic explicit solver does not support solver.subcycling; "
+            "set solver.subcycling='off'."
+        )
+
+
 def solve_explicit_csr(
     model: Any,
     ops: SparseWaveOperators | None = None,
@@ -316,6 +331,7 @@ def solve_explicit_csr(
 ) -> SolveResult | AcousticSolveResult:
     """Solve a structured or unstructured model using pure-SciPy/CuPy explicit CSR RK4."""
     if getattr(model, "is_poroelastic", False):
+        _validate_poro_explicit_options(model.cfg)
         from wavesimfem._poro.explicit import solve_poro_explicit
 
         return solve_poro_explicit(
@@ -725,6 +741,7 @@ def solve_explicit(
 ) -> SolveResult | AcousticSolveResult:
     """Solve a :class:`StructuredWaveModel` explicitly (matrix-free or pure-SciPy/CuPy CSR)."""
     if getattr(problem, "is_poroelastic", False):
+        _validate_poro_explicit_options(problem.cfg)
         from wavesimfem._poro.explicit import solve_poro_explicit
 
         return solve_poro_explicit(
@@ -835,6 +852,13 @@ def run_simulation(
             raise ValueError(
                 "MPI execution (--mpi) does not support solver.subcycling; set subcycling='off'"
             )
+        if summary.get("has_poroelastic", False):
+            _validate_poro_explicit_options(resolved)
+            if bool(resolved.get("write_vtk", False) or resolved.get("write_vtx", False)):
+                raise ConfigError(
+                    "3D MPI VTK export (write_vtk / ParallelStructuredVTKWriter) is not supported "
+                    "for poroelastic models; disable write_vtk under --mpi or run single-rank."
+                )
         from wavesimfem.matrix_free.mpi_3d import _wrap_comm, solve_matrix_free_mpi_3d
 
         wcomm = _wrap_comm(None, cuda_aware=resolved.get("cuda_aware_mpi", "auto"))
@@ -888,6 +912,9 @@ def run_simulation(
         if err_msg is not None:
             raise RuntimeError(f"Rank 0 failed during archive publishing: {err_msg}")
         return sensor_file, out_dir
+
+    if stype == "explicit" and summary.get("has_poroelastic", False):
+        _validate_poro_explicit_options(resolved)
 
     device = _resolve_device(resolved, stype)
     engine = _resolve_explicit_engine(resolved, stype, device)
@@ -963,6 +990,11 @@ def run_simulation(
                 )
     os.makedirs(out_dir, exist_ok=True)
 
+    phase_tag = (
+        ", poroelastic"
+        if getattr(model, "is_poroelastic", False)
+        else (", acoustic" if model.field_layout else "")
+    )
     with HistoryStore(resolved["history_storage"], directory=out_dir) as histories:
         if stype == "implicit":
             result = solve_implicit(model, device=device, history_store=histories)
@@ -971,23 +1003,21 @@ def run_simulation(
                 if resolved.get("rho_inf") is not None
                 else "SciPy Newmark"
             )
-            label = f"IMPLICIT, {imp_name}" + (", acoustic" if model.field_layout else "")
+            label = f"IMPLICIT, {imp_name}{phase_tag}"
             setup_label = "Assembly / setup "
         elif engine == "matrix_free":
             if getattr(model, "is_unstructured", False) and hasattr(model, "s_color_cells"):
                 from wavesimfem.matrix_free.unstructured_hex3d import solve_unstructured_hex_3d
 
                 result = solve_unstructured_hex_3d(model, device=device, history_store=histories)
-                label = f"EXPLICIT, matrix-free curved hex (Q{model.degree})" + (
-                    ", acoustic" if model.field_layout else ""
-                )
+                label = f"EXPLICIT, matrix-free curved hex (Q{model.degree}){phase_tag}"
             else:
                 result = solve_matrix_free(model, device=device, history_store=histories)
-                label = "EXPLICIT, matrix-free" + (", acoustic" if model.field_layout else "")
+                label = f"EXPLICIT, matrix-free{phase_tag}"
             setup_label = "Setup / bounds   "
         else:
             result = solve_explicit_csr(model, device=device, history_store=histories)
-            label = f"EXPLICIT, CSR ({dev_label})" + (", acoustic" if model.field_layout else "")
+            label = f"EXPLICIT, CSR ({dev_label}){phase_tag}"
             setup_label = "Assembly / setup "
         result.setup_seconds += build_seconds
         return publish_simulation_result(

@@ -299,6 +299,7 @@ def archive_fields(model: Any) -> dict[str, Any]:
             [r.get("fluid_formulation", "") for r in regions], dtype="U"
         ),
         "has_acoustic": s.get("has_acoustic", False),
+        "has_poroelastic": s.get("has_poroelastic", False),
         "has_legacy_fluid": s.get("has_legacy_fluid", s["has_fluid"]),
         "has_bottom_halfspace": s["has_bottom_halfspace"],
         "has_top_halfspace": s["has_top_halfspace"],
@@ -405,8 +406,9 @@ def publish_archive(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str) 
         with atomic_output(staged_npz, binary=True) as stream:
             writer = np.savez_compressed if cfg["compress_output"] else np.savez
             writer(stream, **complete)
-        os.chmod(staged_npz, _output_mode(Path(saved_npz)))
-        os.chmod(staged_cfg, _output_mode(Path(saved_cfg)))
+        if os.name != "nt":
+            os.chmod(staged_npz, _output_mode(Path(saved_npz)))
+            os.chmod(staged_cfg, _output_mode(Path(saved_cfg)))
         os.replace(staged_npz, saved_npz)
         try:
             os.replace(staged_cfg, saved_cfg)
@@ -532,6 +534,7 @@ def publish_simulation_result(
         "displacement": "m",
         "velocity": "m/s",
         "particle_velocity": "m/s",
+        "darcy_velocity": "m/s",
     }[model.observable]
     # Preserve the original selection on irregular meshes. Writing the first
     # material here would restrict every receiver to it on replay.
@@ -601,6 +604,22 @@ def publish_simulation_result(
                 plot_obs = f"{model.observable}_z"
         elif "sensor_data_vy" in result.histories:
             plot_field = result.histories["sensor_data_vy"]
+            if (
+                "sensor_data_vz" in result.histories
+                and float(np.max(np.abs(plot_field))) == 0.0
+                and float(np.max(np.abs(result.histories["sensor_data_vz"]))) > 0.0
+            ):
+                plot_field = result.histories["sensor_data_vz"]
+                plot_obs = f"{model.observable}_z"
+        elif "sensor_data_qy" in result.histories:
+            plot_field = result.histories["sensor_data_qy"]
+            if (
+                "sensor_data_qz" in result.histories
+                and float(np.max(np.abs(plot_field))) == 0.0
+                and float(np.max(np.abs(result.histories["sensor_data_qz"]))) > 0.0
+            ):
+                plot_field = result.histories["sensor_data_qz"]
+                plot_obs = f"{model.observable}_z"
         else:
             plot_field = list(result.histories.values())[-1]
         _emit_quick_overview(

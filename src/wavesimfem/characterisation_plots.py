@@ -73,7 +73,9 @@ def render_characterisation(
     if uz_arr is not None:
         peak_amp = max(peak_amp, float(np.max(np.abs(uz_arr))))
     uu = observable_unit(peak_amp, observable)
-    symbol = "u" if observable == "displacement" else "v"
+    symbol = (
+        "u" if observable == "displacement" else ("q" if observable == "darcy_velocity" else "v")
+    )
     component_label = "$p$" if observable == "pressure" else f"${symbol}_{component}$"
     td, xd = np.asarray(tu(t)), np.asarray(xu(x))
     selected = np.unique(np.linspace(0, len(x) - 1, min(4, len(x)), dtype=int))

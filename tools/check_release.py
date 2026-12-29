@@ -412,7 +412,7 @@ def check_release(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.5.5)")
+    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.6.0)")
     parser.add_argument(
         "--check-pins",
         action="store_true",

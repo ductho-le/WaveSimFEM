@@ -1,4 +1,4 @@
-"""WaveSimFEM: A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering.
+"""WaveSimFEM: A differentiable, GPU-accelerated finite and spectral element framework for coupled acoustic, viscoelastic, and poroelastic wave modeling.
 
 Public symbols are resolved lazily so that ``import wavesimfem`` remains fast
 and optional GPU / plotting dependencies (CuPy, Matplotlib) are loaded only

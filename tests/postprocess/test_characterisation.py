@@ -294,3 +294,25 @@ def test_measure_packets_tolerates_ulp_rounding_on_time_window():
     assert result["summary"]["velocity"]["signed_m_per_s"] == pytest.approx(200, rel=0.02)
     with pytest.raises(ValueError, match="time_window"):
         measure_packets(t_shifted, x, ux, uy, {"time_window": [t_shifted[0], t_shifted[-1] + 1e-3]})
+
+
+@pytest.mark.ci
+def test_darcy_velocity_characterisation_units_and_q_symbol(tmp_path):
+    """HIGH-2 & MED-3: darcy_velocity archive writes metrics.json with m/s units and 'q' plots."""
+    t, x, qx, qy = packet()
+    archive = tmp_path / "darcy.npz"
+    np.savez(
+        archive,
+        times=t,
+        sensor_x=x,
+        sensor_data_qx=qx,
+        sensor_data_qy=qy,
+        sensor_observable="darcy_velocity",
+    )
+    report = write_characterisation(archive, tmp_path / "darcy_out", formats=("png",))
+    assert report["observable"] == "darcy_velocity"
+    assert report["amplitude_units"] == "m/s"
+    assert len(report["figures"]) == 4
+    saved = json.loads((tmp_path / "darcy_out" / "characterisation" / "metrics.json").read_text())
+    assert saved["amplitude_units"] == "m/s"
+    assert saved["summary"]["velocity"]["signed_m_per_s"] == pytest.approx(200, rel=0.02)

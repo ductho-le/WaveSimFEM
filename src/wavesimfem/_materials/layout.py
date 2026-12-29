@@ -775,6 +775,7 @@ def _axis_is_periodic(
     *,
     has_solid: bool = True,
     has_acoustic: bool = True,
+    has_poroelastic: bool = False,
 ) -> bool:
     if not cfg:
         return False
@@ -784,6 +785,8 @@ def _axis_is_periodic(
         keys.append("solid_boundaries")
     if has_acoustic:
         keys.append("acoustic_boundaries")
+    if has_poroelastic:
+        keys.append("pore_boundaries")
     for key in keys:
         bcs = cfg.get(key)
         if isinstance(bcs, Mapping) and any(
@@ -820,12 +823,33 @@ def restricted_field_dof_counts(
         prev_pres = has_p
     if layout.dim == 3:
         has_solid = row_counts["displacement"] > 0
-        has_acoustic = row_counts["pressure"] > 0
+        has_acoustic = bool(summary.get("has_acoustic", False)) or any(
+            bool(r.get("is_acoustic", False)) for r in summary["all_regions"]
+        )
+        has_poro = bool(summary.get("has_poroelastic", False)) or any(
+            bool(r.get("is_poroelastic", False)) for r in summary["all_regions"]
+        )
         nx_nodes = degree * layout.nx + (
-            0 if _axis_is_periodic(cfg, "x", has_solid=has_solid, has_acoustic=has_acoustic) else 1
+            0
+            if _axis_is_periodic(
+                cfg,
+                "x",
+                has_solid=has_solid,
+                has_acoustic=has_acoustic,
+                has_poroelastic=has_poro,
+            )
+            else 1
         )
         nz_nodes = degree * layout.nz + (
-            0 if _axis_is_periodic(cfg, "z", has_solid=has_solid, has_acoustic=has_acoustic) else 1
+            0
+            if _axis_is_periodic(
+                cfg,
+                "z",
+                has_solid=has_solid,
+                has_acoustic=has_acoustic,
+                has_poroelastic=has_poro,
+            )
+            else 1
         )
         return {
             "displacement": 3 * nx_nodes * nz_nodes * row_counts["displacement"],

@@ -61,6 +61,11 @@ def _extract_history(data) -> np.ndarray:
         if "sensor_data_vz" in data:
             comps.append(data["sensor_data_vz"])
         return np.stack(comps, axis=-1)
+    if observable == "darcy_velocity":
+        comps = [data["sensor_data_qx"], data["sensor_data_qy"]]
+        if "sensor_data_qz" in data:
+            comps.append(data["sensor_data_qz"])
+        return np.stack(comps, axis=-1)
     comps = [data["sensor_data_x"], data["sensor_data_y"]]
     if "sensor_data_z" in data:
         comps.append(data["sensor_data_z"])

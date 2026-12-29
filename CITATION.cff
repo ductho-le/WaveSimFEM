@@ -1,33 +1,36 @@
 cff-version: 1.2.0
 message: "If you use WaveSimFEM in academic research or industrial applications, please cite it as below."
-title: "WaveSimFEM: A GPU-accelerated finite element framework for coupled acoustic-elastic wave propagation and scattering"
+title: "WaveSimFEM: A differentiable, GPU-accelerated finite and spectral element framework for coupled acoustic, viscoelastic, and poroelastic wave modeling"
 type: software
 abstract: >-
-  WaveSimFEM is a Python finite element framework for linear coupled
-  acoustic-elastic wave propagation and scattering. Core execution relies on
-  NumPy and SciPy, while optional extras add CuPy GPU acceleration, Gmsh
-  meshing, PyTorch adjoint inversion, PyAMG preconditioning, and mpi4py
-  multi-GPU support. The solver models isotropic, anisotropic, and Kelvin-Voigt
-  viscoelastic solids coupled to inviscid scalar-pressure fluids. Supported
-  geometries range from flat layered waveguides to curved scatterers, CAD
-  parts, and zero-thickness cracks. Structured layered grids use a matrix-free
-  CPU and CUDA engine supporting high-order spectral elements up to Q5 via
-  deterministic CUDA Graphs and Cartesian MPI decomposition. Unstructured
-  meshes use isoparametric sparse operators with bubble-enriched Tri7 and Tet15
-  mass lumping, plus a curved matrix-free engine for hexahedral elements up to
-  degree 4. Time integration covers certified explicit RK4, two-level local
-  time stepping, central differences, Proposition 2 RKL2 splitting for stiff
-  damping, and consistent-mass implicit Newmark and Generalized-alpha solvers
-  with adaptive Krylov preconditioning. The package also provides checkpointed
-  PyTorch RK4 adjoints, native ParaView export, guided-wave dispersion and
-  slowness analysis, and exact Faran scattering references.
+  WaveSimFEM is a Python finite and spectral element framework for linear
+  coupled acoustic, viscoelastic, and poroelastic wave modeling in two and
+  three dimensions. Core execution relies on NumPy and SciPy. Optional extras
+  add CuPy GPU acceleration, Gmsh meshing, PyTorch differentiable inversion,
+  PyAMG preconditioning, and mpi4py multi-GPU execution. Arbitrary combinations
+  of isotropic, anisotropic, Kelvin-Voigt viscoelastic, Biot-JKD/JCA
+  poroelastic, functionally graded, and inviscid acoustic regions can be
+  coupled across open, sealed, or imperfect interfaces. Supported domains span
+  general 2D and 3D geometries, arbitrary multi-material assemblies, and
+  diverse structural defects or heterogeneities, including layered waveguides,
+  curved scatterers, voids, inclusions, imported CAD parts, and cracks as
+  representative cases. Structured grids use a matrix-free CPU and CUDA
+  spectral element engine up to degree five with deterministic CUDA Graphs
+  and Cartesian MPI decomposition. Unstructured meshes pair isoparametric
+  sparse operators with bubble-enriched Tri7 and Tet15 mass lumping and a
+  curved matrix-free hexahedral engine up to degree four. Time integrators
+  cover certified RK4, coupled damped leapfrog-Crank-Nicolson, two-level
+  local time stepping, central differences, Proposition 2 RKL2 splitting, and
+  implicit Newmark or Chung-Hulbert Generalized-alpha solvers. Checkpointed
+  PyTorch adjoints supply exact material sensitivities alongside ParaView
+  export, dispersion analysis, and analytical Faran references.
 authors:
   - family-names: "Le"
     given-names: "Ductho"
     orcid: "https://orcid.org/0000-0002-3073-1416"
-    affiliation: "School of Biomedical Engineering, International University, Viet Nam National University Ho Chi Minh City"
-version: 1.5.5
-date-released: 2026-12-27
+    affiliation: "School of Biomedical Engineering, International University, VNU-HCM; Viet Nam National University Ho Chi Minh City"
+version: 1.6.0
+date-released: 2026-12-28
 doi: "10.5281/zenodo.24423592"
 license: MIT
 repository-code: "https://github.com/ductho-le/WaveSimFEM"
@@ -36,10 +39,14 @@ keywords:
   - "wavesim"
   - "guided-waves"
   - "finite-element-method"
+  - "spectral-element-method"
   - "matrix-free"
   - "cuda"
   - "ultrasonics"
   - "acoustics"
+  - "viscoelasticity"
+  - "poroelasticity"
+  - "biot-theory"
   - "scattering"
   - "acoustic-structure-interaction"
   - "rayleigh-waves"

@@ -29,7 +29,7 @@ solver:
   device: cpu
   precision: double
   dt: null
-  duration: 120.0e-6           # [s]
+  duration: 130.0e-6           # [s] (captures P1 ~31 us, S ~50 us, P2 ~90-110 us across 130 mm)
 
 geometry:
   sensing_length: 0.14          # [m]
@@ -43,8 +43,8 @@ structure:
     material_model: "poroelastic"
     phi: 0.83                   # Porosity
     alpha: 1.05                 # High-frequency tortuosity
-    Rf: 10000.0                 # [Pa*s/m^2] Flow resistivity (eta / k0)
-    Lv: 10.0e-6                 # [m] Viscous characteristic length (JKD)
+    Rf: 1.0e6                   # [Pa*s/m^2] Flow resistivity (k0 = eta/Rf = 1e-9 m^2)
+    Lv: 100.0e-6                # [m] Viscous characteristic length (JKD, M_JKD = 1.01)
     eta: 1.0e-3                 # [Pa*s] Pore fluid dynamic viscosity
     rho_s: 1960.0               # [kg/m^3] Solid skeletal grain density
     rho_f: 1000.0               # [kg/m^3] Pore fluid density
@@ -74,8 +74,8 @@ excitation:
   source_x: null
 
 mesh:
-  nx: 220                       # Full 180 mm domain (dx = 0.82 mm, Q2 GLL)
-  ny_per_region: [12]           # 12 vertical Q2 elements across 10 mm plate
+  nx: 260                       # Full 180 mm domain (dx = 0.69 mm, Q2 GLL; >= 10.4 PPW on P2 at 400 kHz)
+  ny_per_region: [14]           # 14 vertical Q2 elements across 10 mm plate (dy = 0.71 mm; >= 10.1 PPW)
   degree: 2
   max_frequency: 400.0e3        # [Hz]
 

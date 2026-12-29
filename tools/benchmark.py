@@ -54,7 +54,18 @@ def _windows_peak_working_set_bytes() -> int:
 
     pmc = _ProcessMemoryCounters()
     pmc.cb = ctypes.sizeof(pmc)
-    kernel32 = ctypes.windll.kernel32
+    windll_cls = getattr(ctypes, "WinDLL", None)
+    if windll_cls is None:
+        raise RuntimeError("WinDLL is unavailable on this platform")
+    kernel32 = windll_cls("kernel32", use_last_error=True)
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.K32GetProcessMemoryInfo.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+    ]
+    kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
     handle = kernel32.GetCurrentProcess()
     if not kernel32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
         raise RuntimeError("K32GetProcessMemoryInfo failed while querying Windows peak RSS")

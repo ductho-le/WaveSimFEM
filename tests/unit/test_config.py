@@ -999,3 +999,203 @@ def test_source_amplitude_units_and_piston_rejection_on_body_sources():
         }
         with pytest.raises(ValueError, match="spatial_profile='piston'"):
             parse_and_resolve_config(custom_cfg=cfg)
+
+
+@pytest.mark.ci
+def test_poroelastic_periodic_pore_sources_explicit_options_and_zero_absorb_regressions():
+    """Regressions for HIGH-4, HIGH-5, MED-2, and LOW-2 in config validation."""
+
+    def _poro_3d(**overrides):
+        cfg = {
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 2e-6},
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.02,
+                "absorb_length": 0.0,
+                "sensing_width": 0.02,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "poro",
+                    "thickness": 0.006,
+                    "material_model": "poroelastic",
+                    "phi": 0.4,
+                    "alpha": 1.5,
+                    "k0": 1e-10,
+                    "rho_s": 2500.0,
+                    "rho_f": 1000.0,
+                    "eta": 1e-3,
+                    "Kf": 2.2e9,
+                    "K_grain": 36.0e9,
+                    "Kb": 8.0e9,
+                    "Ns": 5.0e9,
+                },
+            },
+            "mesh": {"nx": 4, "nz": 4, "ny_per_region": [2], "degree": 2},
+            "excitation": {
+                "f_center": 200e3,
+                "source_x": 0.01,
+                "source_z": 0.01,
+                "excitation_width": 0.004,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.003,
+                "sensor_z": 0.01,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+        for k, v in overrides.items():
+            cfg[k] = v
+        return cfg
+
+    # HIGH-4: 3D periodic pore_boundaries invariants
+    with pytest.raises(ValueError, match="periodic"):
+        parse_and_resolve_config(custom_cfg=_poro_3d(pore_boundaries={"top": "periodic"}))
+    # Cross-phase periodic mismatch (solid periodic, pore sealed)
+    with pytest.raises(ValueError, match="periodic"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                solid_boundaries={"left": "periodic", "right": "periodic"},
+                pore_boundaries={"left": "sealed", "right": "sealed"},
+            )
+        )
+    # Non-zero sponge along periodic axis
+    with pytest.raises(ValueError, match=r"absorb_length|sponge|periodic"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                geometry={
+                    "dimension": 3,
+                    "sensing_length": 0.02,
+                    "absorb_length": 0.004,
+                    "sensing_width": 0.02,
+                    "absorb_width": 0.0,
+                },
+                solid_boundaries={"left": "periodic", "right": "periodic"},
+                pore_boundaries={"left": "periodic", "right": "periodic"},
+            )
+        )
+    # Odd nx with periodic x
+    with pytest.raises(ValueError, match="even"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                mesh={"nx": 3, "nz": 4, "ny_per_region": [2], "degree": 2},
+                solid_boundaries={"left": "periodic", "right": "periodic"},
+                pore_boundaries={"left": "periodic", "right": "periodic"},
+            )
+        )
+    # Valid 3D periodic both phases
+    ok_per = parse_and_resolve_config(
+        custom_cfg=_poro_3d(
+            solid_boundaries={"left": "periodic", "right": "periodic"},
+            pore_boundaries={"left": "periodic", "right": "periodic"},
+        )
+    )
+    assert ok_per["pore_boundaries"]["left"] == "periodic"
+
+    # HIGH-5: 3D pore_volume + piston rejected; pore_pressure/pore_flux require sealed face;
+    # pore_pressure cannot intersect adjacent open face; valid 3D lateral pore_flux accepted.
+    with pytest.raises(ValueError, match="piston"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                excitation={
+                    "f_center": 200e3,
+                    "source_kind": "pore_volume",
+                    "source_amplitude": 1e3,
+                    "spatial_profile": "piston",
+                    "piston_radius": 0.002,
+                    "source_x": 0.01,
+                    "source_z": 0.01,
+                }
+            )
+        )
+    with pytest.raises(ValueError, match="sealed"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                pore_boundaries={"top": "open"},
+                excitation={
+                    "f_center": 200e3,
+                    "source_kind": "pore_pressure",
+                    "source_boundary": "top",
+                    "source_amplitude": 1e3,
+                    "source_x": 0.01,
+                    "source_z": 0.01,
+                },
+            )
+        )
+    with pytest.raises(ValueError, match=r"open|adjacent|conflict"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                pore_boundaries={"top": "sealed", "left": "open"},
+                excitation={
+                    "f_center": 200e3,
+                    "source_kind": "pore_pressure",
+                    "source_boundary": "top",
+                    "source_amplitude": 1e3,
+                    "source_x": 0.01,
+                    "source_z": 0.01,
+                },
+            )
+        )
+    with pytest.raises(ValueError, match="source_y"):
+        parse_and_resolve_config(
+            custom_cfg=_poro_3d(
+                excitation={
+                    "f_center": 200e3,
+                    "source_kind": "pore_flux",
+                    "source_boundary": "left",
+                    "source_amplitude": 1e-3,
+                    "source_y": 0.05,
+                    "source_z": 0.01,
+                }
+            )
+        )
+    ok_lat = parse_and_resolve_config(
+        custom_cfg=_poro_3d(
+            excitation={
+                "f_center": 200e3,
+                "source_kind": "pore_flux",
+                "source_boundary": "front",
+                "source_amplitude": 1e-3,
+                "source_x": 0.01,
+                "source_y": 0.003,
+            }
+        )
+    )
+    assert ok_lat["source_boundary"] == "front"
+
+    # MED-2: Reject rkl2_split, central_diff, and subcycling != 'off' on poroelastic
+    for bad_solver in (
+        {"type": "explicit", "CFL": 0.5, "integrator": "rkl2_split", "duration": 2e-6},
+        {"type": "explicit", "CFL": 0.5, "integrator": "central_diff", "duration": 2e-6},
+        {"type": "explicit", "CFL": 0.5, "subcycling": 2, "duration": 2e-6},
+        {"type": "explicit", "CFL": 0.5, "subcycling": "auto", "duration": 2e-6},
+    ):
+        with pytest.raises(ValueError, match=r"poroelastic|integrator|subcycling"):
+            parse_and_resolve_config(custom_cfg=_poro_3d(solver=bad_solver))
+
+    # LOW-2: absorb_length == 0 allowed for 2D pure poroelastic, still rejected for 2D pure elastic
+    poro_2d_no_abs = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 2e-6},
+        "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.0},
+        "structure": _poro_3d()["structure"],
+        "mesh": {"nx": 8, "ny_per_region": [2], "degree": 2},
+        "excitation": {"f_center": 200e3, "source_x": 0.01},
+        "sensors": {
+            "observable": "pressure",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.002,
+            "sensor_y": 0.003,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    res_p2 = parse_and_resolve_config(custom_cfg=poro_2d_no_abs)
+    assert res_p2["absorb_length"] == 0.0
+    with pytest.raises(ValueError, match="absorb_length"):
+        parse_and_resolve_config(custom_cfg=_base(geometry__absorb_length=0.0))

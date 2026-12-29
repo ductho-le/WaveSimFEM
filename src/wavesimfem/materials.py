@@ -215,6 +215,7 @@ def preflight_estimate(
     requested_engine = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     requested_device = str(cfg.get("device", "auto")).lower().strip()
     precision = str(cfg.get("precision", "double")).lower().strip()
+    has_poro = bool(summary.get("has_poroelastic", False))
     mf_eligible = degree in (1, 2, 3, 4, 5)
     if stype == "implicit":
         engine_est = "scipy"
@@ -222,13 +223,19 @@ def preflight_estimate(
         step_bound = "not_applicable"
         effective_precision = "double"
     else:
-        integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        raw_integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        integrator = (
+            "poro_leapfrog_cn"
+            if has_poro and raw_integrator in ("rk4", "auto", "poro_leapfrog_cn")
+            else raw_integrator
+        )
         step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
         effective_precision = precision if precision in ("single", "double") else "double"
         if requested_engine in ("csr", "matrix_free"):
             engine_est = requested_engine
         elif mf_eligible and (
-            dim == 3
+            has_poro
+            or dim == 3
             or degree >= 3
             or quadrature == "gll"
             or requested_device.startswith("cuda")
@@ -258,7 +265,23 @@ def preflight_estimate(
             if integrator == "central_diff"
             else ("rkl2_split element bound" if integrator == "rkl2_split" else "element bound")
         )
-        if summary["has_acoustic"] or summary.get("has_poroelastic", False):
+        if has_poro:
+            dt_status = "advisory_uncoupled_requires_assembled_check"
+            dt_est = requested_dt or conservative_dt
+            dt_note = "advisory poroelastic estimate; coupled assembly required"
+            if summary["has_acoustic"]:
+                dt_caveat_warnings.append(
+                    "Coupled acoustic/poroelastic preflight omits interface and Biot phase "
+                    "coupling and does not certify explicit stability or a conservative step "
+                    "count. The assembled coupled operator determines the actual timestep."
+                )
+            else:
+                dt_caveat_warnings.append(
+                    "Poroelastic preflight omits coupled Biot phase and interface dynamics and "
+                    "does not certify explicit stability or a conservative step count. The "
+                    "assembled coupled operator determines the actual timestep."
+                )
+        elif summary["has_acoustic"]:
             dt_status = "advisory_uncoupled_requires_assembled_check"
             dt_est = requested_dt or conservative_dt
             dt_note = (
@@ -326,7 +349,7 @@ def preflight_estimate(
         mat_mem_mb = ndofs_est * nnz_per_row * (8 + 4) / 1024**2
         n_mats = (
             (5 if stype == "implicit" else 6)
-            if summary["has_acoustic"]
+            if (summary["has_acoustic"] or has_poro)
             else (1 if stype == "implicit" else 2)
         )
         total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)

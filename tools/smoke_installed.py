@@ -188,8 +188,7 @@ def _check_python_api() -> str:
     if wavelet.shape != (32,) or not np.all(np.isfinite(wavelet)):
         raise RuntimeError("ricker() returned unexpected waveform")
 
-    devices = {d.name for d in wavesimfem.detect_available_devices()}
-    has_cuda = any(name.startswith("cuda") for name in devices)
+    has_cuda = any(d.is_gpu for d in wavesimfem.detect_available_devices())
     exec_device = "cuda" if has_cuda else "cpu"
 
     with tempfile.TemporaryDirectory(prefix="wavesim-smoke-") as tmp:
@@ -273,6 +272,68 @@ def _check_python_api() -> str:
                 raise RuntimeError("3D structured Q2 smoke run produced invalid sensor data")
         if not list(exp_3d_dir.glob("*.pvd")) or not list(exp_3d_dir.rglob("*.vtr")):
             raise RuntimeError(f"Expected 3D .pvd and .vtr snapshots in {exp_3d_dir}")
+
+        # 6. 2D Biot-JKD poroelastic explicit smoke run (darcy_velocity observable)
+        poro_dir = tmp_path / "poro_2d"
+        cfg_poro = wavesimfem.parse_and_resolve_config(
+            custom_cfg={
+                "solver": {
+                    "type": "explicit",
+                    "CFL": 0.7,
+                    "device": exec_device,
+                    "duration": 2.0e-6,
+                },
+                "geometry": {"sensing_length": 0.02, "absorb_length": 0.005},
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "bone",
+                        "thickness": 0.006,
+                        "material_model": "poroelastic",
+                        "phi": 0.83,
+                        "alpha": 1.05,
+                        "Rf": 10000.0,
+                        "Lv": 10.0e-6,
+                        "eta": 1.0e-3,
+                        "rho_s": 1960.0,
+                        "rho_f": 1000.0,
+                        "Kf": 2.28e9,
+                        "Kb": 3.3e9,
+                        "Ns": 2.6e9,
+                    },
+                },
+                "pore_boundaries": {"top": "open", "bottom": "open"},
+                "mesh": {"nx": 10, "ny_per_region": [2], "degree": 2},
+                "excitation": {"f_center": 200.0e3, "source_boundary": "top"},
+                "sensors": {
+                    "observable": "darcy_velocity",
+                    "n_sensors": 3,
+                    "sensor_offset": 0.005,
+                    "sensor_pitch": 0.003,
+                    "sample_rate": "5 MHz",
+                },
+                "postprocess": {
+                    "run_postprocess": False,
+                    "structure_analysis": False,
+                    "lamb_modes": False,
+                    "wave_characterisation": {"enabled": False},
+                },
+                "output": {
+                    "output_dir": str(poro_dir),
+                    "write_vtk": False,
+                    "quick_plot": False,
+                    "usetex": False,
+                },
+            }
+        )
+        archive_poro, _ = wavesimfem.run_simulation(cfg=cfg_poro)
+        with np.load(archive_poro, allow_pickle=False) as d:
+            if (
+                d["sensor_data_qy"].size == 0
+                or not np.all(np.isfinite(d["sensor_data_qy"]))
+                or not np.all(np.isfinite(d["sensor_data_qx"]))
+            ):
+                raise RuntimeError("2D poroelastic smoke run produced invalid Darcy velocity data")
 
         # Optional Gmsh installation must exercise the packaged irregular path,
         # not merely import its modules. The base wheel remains Gmsh-free.
