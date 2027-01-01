@@ -1219,6 +1219,7 @@ def _plot_fig2_vram_and_setup(
     """Fig 2: Peak GPU VRAM scaling vs DOFs (a) and warm setup time comparison (b)."""
     import matplotlib.pyplot as plt
     import numpy as np
+    from matplotlib.ticker import NullFormatter
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(8.0, 3.45), constrained_layout=True)
     try:
@@ -1312,7 +1313,7 @@ def _plot_fig2_vram_and_setup(
         if major_ticks:
             ax1.set_xticks(major_ticks)
             ax1.set_xticklabels([f"{t:g}" for t in major_ticks])
-        ax1.xaxis.set_minor_formatter(plt.NullFormatter())
+        ax1.xaxis.set_minor_formatter(NullFormatter())
         ax1.set_xlabel("Degrees of freedom (millions)")
         ax1.set_ylabel("Peak GPU VRAM pool (MB)")
         ax1.set_title("(a) Peak GPU VRAM Scaling")

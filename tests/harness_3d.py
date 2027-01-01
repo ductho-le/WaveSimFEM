@@ -1,6 +1,6 @@
 """Reusable 3D verification & validation (V&V) assertion utilities for WaveSimFEM tests.
 
-Provides standardized checks across Tiers 0, 1, and 2 of the v1.5.5 3D test harness:
+Provides standardized checks across Tiers 0, 1, and 2 of the WaveSimFEM 3D test harness:
   - Log-log convergence-order verification
   - Proposition 1/2 discrete energy monotonicity
   - Cross-engine / cross-backend relative L-infinity waveform parity

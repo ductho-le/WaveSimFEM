@@ -9,3 +9,4 @@ recursive-include tools/hpc *.md *.sbatch
 recursive-include tests *.py
 recursive-include tests/fixtures *
 recursive-include tests/golden *
+global-exclude __pycache__ *.py[cod] .DS_Store Thumbs.db

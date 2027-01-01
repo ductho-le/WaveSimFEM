@@ -92,7 +92,7 @@ output:
   write_vtk: false
   vtk_mode: slices
   target_snapshots: 30
-  quick_plot: true
+  quick_plot: false
 
 postprocess:
   run_postprocess: false

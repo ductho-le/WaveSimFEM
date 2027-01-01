@@ -466,6 +466,19 @@ def test_g15_rejects_stubs_skipped_stages_zero_tests_and_shadowed_failures(
             expected_commit="deadbeef",
         )
 
+    # 3b. pytest.failures > 0 (real full_suite.py parse_junit_xml key) rejected
+    bad_failures = json.loads(json.dumps(orig_win))
+    bad_failures["pytest"] = {"passed": True, "tests": 1200, "failures": 2, "errors": 0}
+    win.write_text(json.dumps(bad_failures), encoding="utf-8")
+    with pytest.raises(ValueError, match="pytest failures/errors"):
+        check_release_reports(
+            release_tree,
+            "reports",
+            expected_src_tree="src123",
+            expected_tests_tree="tst456",
+            expected_commit="deadbeef",
+        )
+
     # 4. Wrong git_commit rejected even when tree hashes match
     bad_commit = json.loads(json.dumps(orig_win))
     bad_commit["git_commit"] = "00000000"
@@ -539,13 +552,109 @@ def test_release_sbom_excludes_runner_packages_and_enforces_gates() -> None:
     sbom_run = str(sbom_steps[0]["run"])
     assert "venv /tmp/sbom-venv" in sbom_run
     assert "wavesimfem" in sbom_run and "pip" in sbom_run and "setuptools" in sbom_run
+    assert "RELEASE_VERSION" in sbom_steps[0].get("env", {})
+
+    # release.yml must explicitly pass release=true to reusable tests.yml (github.event_name
+    # inside workflow_call inherits the caller's 'push' event, never 'workflow_call').
+    assert release_wf["jobs"]["checks"].get("with", {}).get("release") is True
+    tests_text = (REPO / ".github" / "workflows" / "tests.yml").read_text(encoding="utf-8")
+    assert "github.event_name == 'workflow_call'" not in tests_text
 
     build_steps = tests_wf["jobs"]["build"]["steps"]
     cross_os_sdist = [
         s
         for s in build_steps
-        if "sdist" in str(s.get("name", "")).lower() and "workflow_call" in str(s.get("if", ""))
+        if "sdist" in str(s.get("name", "")).lower() and "inputs.release" in str(s.get("if", ""))
     ]
     assert cross_os_sdist, (
-        "tests.yml build job missing cross-OS sdist smoke on release workflow_call"
+        "tests.yml build job missing cross-OS sdist smoke gated on inputs.release"
     )
+
+
+@pytest.mark.ci
+def test_release_rejects_readme_bibtex_version_mismatch(release_tree: Path) -> None:
+    """check_release rejects mismatched BibTeX version blocks in README.md."""
+    (release_tree / "README.md").write_text(
+        "```bibtex\n@software{le2026wavesimfem,\n"
+        "  title = {{WaveSimFEM}: test},\n"
+        "  version = {1.2.2},\n}\n```\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"README\.md BibTeX version"):
+        check_release(release_tree, "v1.2.3")
+
+    (release_tree / "README.md").write_text(
+        "```bibtex\n@software{le2026wavesimfem,\n"
+        "  title = {{WaveSimFEM}: test},\n"
+        "  version = {1.2.3},\n}\n```\n",
+        encoding="utf-8",
+    )
+    assert check_release(release_tree, "v1.2.3") == "### Added\n- Automated releases.\n"
+
+
+@pytest.mark.ci
+def test_hypothesis_cache_ignored_blocked_and_cleaned(tmp_path: Path) -> None:
+    """Hypothesis cache directories are gitignored, blocked by forbid-junk, and cleaned."""
+    import re
+
+    assert ".hypothesis/" in (REPO / ".gitignore").read_text(encoding="utf-8")
+
+    pc = yaml.safe_load((REPO / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    forbid = next(
+        hook for repo in pc["repos"] for hook in repo["hooks"] if hook["id"] == "forbid-junk"
+    )
+    assert re.search(forbid["files"], ".hypothesis/constants/abc123")
+
+    cj = runpy.run_path(str(REPO / "tools" / "clean_junk.py"))
+    hyp = tmp_path / ".hypothesis" / "constants" / "abc123"
+    hyp.parent.mkdir(parents=True)
+    hyp.write_text("x", encoding="utf-8")
+    assert cj["main"](["--root", str(tmp_path), "--allow-non-git", "-q"]) == 0
+    assert not (tmp_path / ".hypothesis").exists()
+
+
+@pytest.mark.ci
+def test_ci_blas_thread_env_smoke_cuda999_and_full_suite_docs_tmp_isolation(tmp_path: Path) -> None:
+    """Round-2 release tooling regressions: CI BLAS env, smoke cuda:999 config, full_suite TMP."""
+    tests_wf = yaml.safe_load((REPO / ".github" / "workflows" / "tests.yml").read_text("utf-8"))
+    for job_name in ("core", "mpi-smoke", "full-cpu"):
+        env = tests_wf["jobs"][job_name].get("env", {})
+        for var in (
+            "OMP_NUM_THREADS",
+            "OPENBLAS_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "NUMEXPR_NUM_THREADS",
+        ):
+            assert env.get(var) == "1", f"tests.yml job {job_name} missing {var}='1'"
+
+    # smoke_installed.py must exercise --device cuda:999 against a real generated config
+    smoke_src = (REPO / "tools" / "smoke_installed.py").read_text(encoding="utf-8")
+    assert '"--device",\n                "cuda:999"' in smoke_src
+    assert '"nonexistent_wavesim_smoke_config.yaml", "--device", "cuda:999"' not in smoke_src
+
+    # full_suite.py run_docs_check must parse CRLF README YAML and isolate notebook TMP/TEMP
+    fs_mod = runpy.run_path(str(REPO / "tools" / "full_suite.py"))
+    run_docs_check = fs_mod["run_docs_check"]
+    nb_dir = tmp_path / "notebooks"
+    nb_dir.mkdir()
+    marker = tmp_path / "captured_tmp.txt"
+    nb_payload = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "source": [
+                    "import os, pathlib\n",
+                    f"pathlib.Path({str(marker)!r}).write_text(os.environ['TMP'], encoding='utf-8')\n",
+                    "pathlib.Path(os.environ['TMP'], 'leaked.txt').write_text('x', encoding='utf-8')\n",
+                ],
+            }
+        ]
+    }
+    (nb_dir / "quickstart.ipynb").write_text(json.dumps(nb_payload), encoding="utf-8")
+    (tmp_path / "README.md").write_bytes(b"```yaml\r\nsolver:\r\n  type: explicit\r\n```\r\n")
+    res = run_docs_check(tmp_path, quick=False)
+    assert res["passed"] is True
+    assert res["readme_yaml_blocks"] == 1
+    captured_tmp = Path(marker.read_text(encoding="utf-8"))
+    assert captured_tmp.name.startswith("wavesim_nb_")
+    assert not captured_tmp.exists(), "Notebook temporary directory was not cleaned up"

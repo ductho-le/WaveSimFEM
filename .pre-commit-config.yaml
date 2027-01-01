@@ -17,6 +17,7 @@ repos:
               (^|/)__pycache__/
             | \.py[co]$
             | (^|/)\.(pytest|ruff|mypy)_cache/
+            | (^|/)\.hypothesis/
             | (^|/)\.ipynb_checkpoints/
             | (^|/)htmlcov/
             | (^|/)\.eggs/

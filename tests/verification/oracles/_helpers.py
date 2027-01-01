@@ -41,6 +41,9 @@ def assert_convergence_order_band(
     order_idx = np.argsort(hs)[::-1]  # coarse -> fine
     hs = hs[order_idx]
     errs = errs[order_idx]
+    assert np.all(np.diff(hs) < 0.0), (
+        f"{prefix}Grid sizes h must be strictly distinct and positive: h={hs.tolist()}"
+    )
     assert np.all(np.diff(errs) < 0.0), (
         f"{prefix}Errors did not strictly decrease as h refined: "
         f"h={hs.tolist()}, err={errs.tolist()}"

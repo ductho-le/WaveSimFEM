@@ -696,7 +696,7 @@ def run_docs_check(
     readme_yaml_blocks = 0
     if readme_path.is_file():
         readme_text = readme_path.read_text(encoding="utf-8")
-        for block in re.findall(r"```yaml\n(.*?)\n```", readme_text, re.DOTALL):
+        for block in re.findall(r"```yaml\r?\n(.*?)\r?\n```", readme_text, re.DOTALL):
             try:
                 yaml.safe_load(block)
             except yaml.YAMLError as exc:
@@ -754,21 +754,26 @@ def run_docs_check(
         nb_cmd = [sys.executable, "-c", runner_code]
         nb_mode = "subprocess_exec"
 
-    try:
-        nb_proc = subprocess.run(
-            nb_cmd,
-            cwd=repo_root,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
-        nb_ok = nb_proc.returncode == 0
-        nb_err = nb_proc.stderr[-1500:] if not nb_ok else ""
-    except subprocess.TimeoutExpired:
-        nb_ok = False
-        nb_err = f"Notebook execution timed out after {timeout_s}s"
+    with tempfile.TemporaryDirectory(prefix="wavesim_nb_") as nb_tmp:
+        nb_env = dict(env)
+        nb_env["TMP"] = nb_tmp
+        nb_env["TEMP"] = nb_tmp
+        nb_env["TMPDIR"] = nb_tmp
+        try:
+            nb_proc = subprocess.run(
+                nb_cmd,
+                cwd=repo_root,
+                env=nb_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+            )
+            nb_ok = nb_proc.returncode == 0
+            nb_err = nb_proc.stderr[-1500:] if not nb_ok else ""
+        except subprocess.TimeoutExpired:
+            nb_ok = False
+            nb_err = f"Notebook execution timed out after {timeout_s}s"
 
     # Also verify README snippets via tests/unit/test_readme.py if present
     readme_test = repo_root / "tests" / "unit" / "test_readme.py"

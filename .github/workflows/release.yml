@@ -36,6 +36,8 @@ jobs:
   checks:
     needs: validate
     uses: ./.github/workflows/tests.yml
+    with:
+      release: true
 
   publish:
     name: Publish to PyPI (trusted publishing)
@@ -75,12 +77,14 @@ jobs:
           name: distributions
           path: dist
       - name: Generate CycloneDX JSON SBOM for release wheel
+        env:
+          RELEASE_VERSION: ${{ steps.metadata.outputs.version }}
         run: |
           python -m venv /tmp/sbom-venv
           /tmp/sbom-venv/bin/python -m pip install --no-cache-dir dist/*.whl
           /tmp/sbom-venv/bin/python -c "
-          import datetime, glob, hashlib, importlib.metadata, json, uuid
-          ver = '${{ steps.metadata.outputs.version }}'
+          import datetime, glob, hashlib, importlib.metadata, json, os, uuid
+          ver = os.environ['RELEASE_VERSION']
           whls = sorted(glob.glob('dist/*.whl'))
           whl_sha = hashlib.sha256(open(whls[0], 'rb').read()).hexdigest() if whls else ''
           excluded = {'pip', 'setuptools', 'wheel', 'wavesimfem'}

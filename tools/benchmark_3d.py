@@ -20,11 +20,11 @@ import wavesimfem
 from wavesimfem.config import parse_and_resolve_config
 from wavesimfem.device import ensure_cuda_dll_directories, select_device
 from wavesimfem.materials import preflight_estimate, structure_from_config
+from wavesimfem.matrix_free._uhex.kernels import _compile_uhex_3d_module
 from wavesimfem.matrix_free.adjoint_3d import _compile_mf_adj_3d_module
 from wavesimfem.matrix_free.kernels._sem_gll_3d import compile_sem_gll_3d_module
 from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
 from wavesimfem.matrix_free.runner import solve_matrix_free
-from wavesimfem.matrix_free.unstructured_hex3d import _compile_uhex_3d_module
 
 
 def _make_3d_bench_cfg(
@@ -243,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
             device=dev.device,
         )
         summary = structure_from_config(cfg_tp)
-        est = preflight_estimate(cfg_tp, summary)
+        est = preflight_estimate(cfg_tp, rank=1)
         m_tp = build_matrix_free_model_3d(cfg_tp, summary)
         with cp.cuda.Device(dev_idx):
             pool = cp.get_default_memory_pool()

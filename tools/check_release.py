@@ -71,6 +71,26 @@ def _check_citation_version(root: Path, expected_version: str) -> None:
         )
 
 
+def _check_readme_bibtex_version(root: Path, expected_version: str) -> None:
+    readme_path = root / "README.md"
+    if not readme_path.is_file():
+        return
+    try:
+        text = readme_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read {readme_path}: {exc}") from exc
+    for block in re.findall(r"```bibtex\r?\n(.*?)\r?\n```", text, re.DOTALL):
+        match = re.search(r"^\s*version\s*=\s*\{([^}]+)\}", block, re.MULTILINE)
+        if match is None:
+            continue
+        readme_version = match.group(1).strip()
+        if readme_version != expected_version:
+            raise ValueError(
+                f"README.md BibTeX version {readme_version!r} does not match "
+                f"pyproject.toml version {expected_version!r}"
+            )
+
+
 def _git_tree_hash(root: Path, ref: str) -> str:
     try:
         proc = subprocess.run(
@@ -152,7 +172,11 @@ def _validate_report_file(
             raise ValueError(
                 f"{label} report {path} recorded pytest.tests={pytest_stage.get('tests')!r} (expected > 0)"
             )
-        if int(pytest_stage.get("failed", 0)) > 0 or int(pytest_stage.get("errors", 0)) > 0:
+        if (
+            int(pytest_stage.get("failures", 0)) > 0
+            or int(pytest_stage.get("failed", 0)) > 0
+            or int(pytest_stage.get("errors", 0)) > 0
+        ):
             raise ValueError(f"{label} report {path} recorded pytest failures/errors")
         for stage_name in ("coverage", "benchmarks", "docs"):
             stage = data.get(stage_name)
@@ -370,6 +394,7 @@ def check_release(
     if tag != f"v{version}":
         raise ValueError(f"Tag {tag} does not match package version {version}")
     _check_citation_version(root_p, version)
+    _check_readme_bibtex_version(root_p, version)
 
     changelog_path = root_p / "CHANGELOG.md"
     try:
@@ -412,7 +437,7 @@ def check_release(
 
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.6.0)")
+    parser.add_argument("--tag", default=None, help="Git release tag (e.g. v1.6.1)")
     parser.add_argument(
         "--check-pins",
         action="store_true",

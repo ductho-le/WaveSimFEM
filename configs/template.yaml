@@ -1,6 +1,6 @@
 # ==============================================================================
-# WaveSimFEM: A GPU-accelerated finite element framework for coupled
-# acoustic-elastic wave propagation and scattering
+# WaveSimFEM: A differentiable, GPU-accelerated finite and spectral element
+# framework for coupled acoustic, viscoelastic, and poroelastic wave modeling
 # Generated from src/wavesimfem/config_schema.py via tools/gen_config_docs.py.
 # ==============================================================================
 # Application: reference A0/S0 dispersion in a free 1 mm aluminium plate.

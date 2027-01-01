@@ -255,7 +255,7 @@ def _check_python_api() -> str:
             if res.sensor_data_y is None or not np.all(np.isfinite(res.sensor_data_y)):
                 raise RuntimeError("Batched sweep produced invalid sensor output")
 
-        # 5. 3D structured Q2 GLL explicit simulation + VTK export (v1.5.0)
+        # 5. 3D structured Q2 GLL explicit simulation + VTK export
         exp_3d_dir = tmp_path / "explicit_3d"
         cfg_3d = wavesimfem.parse_and_resolve_config(
             custom_cfg=_mini_plate_3d_cfg(exp_3d_dir, device="cpu", write_vtk=True)
@@ -403,17 +403,6 @@ def _check_cli(version: str) -> None:
     if missing_proc.returncode == 0:
         raise RuntimeError("wavesim unexpectedly exited 0 on nonexistent configuration file")
 
-    # Missing-extra / unavailable device check: invalid CUDA ordinal must fail cleanly (exit != 0)
-    bad_dev_proc = subprocess.run(
-        [wavesim, "-c", "nonexistent_wavesim_smoke_config.yaml", "--device", "cuda:999"],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
-    if bad_dev_proc.returncode == 0:
-        raise RuntimeError("wavesim unexpectedly exited 0 on invalid device/config request")
-
     with tempfile.TemporaryDirectory(prefix="wavesim-cli-") as tmp:
         tmp_path = Path(tmp)
         out_yaml = tmp_path / "generated.yaml"
@@ -426,6 +415,30 @@ def _check_cli(version: str) -> None:
         )
         if not out_yaml.is_file() or out_yaml.stat().st_size == 0:
             raise RuntimeError("wavesim --generate-config failed to create template file")
+
+        # Unavailable device check: invalid CUDA ordinal on a valid config must fail cleanly
+        bad_dev_proc = subprocess.run(
+            [
+                wavesim,
+                "-c",
+                str(out_yaml),
+                "--device",
+                "cuda:999",
+                "--duration",
+                "1e-7",
+                "--no-postprocess",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        bad_dev_out = f"{bad_dev_proc.stdout}\n{bad_dev_proc.stderr}".lower()
+        if bad_dev_proc.returncode == 0 or "cuda:999" not in bad_dev_out:
+            raise RuntimeError(
+                "wavesim did not reject invalid device cuda:999 cleanly "
+                f"(rc={bad_dev_proc.returncode}, output={bad_dev_out.strip()!r})"
+            )
 
         # Dry-run must work out-of-the-box with pure pip install
         subprocess.run(

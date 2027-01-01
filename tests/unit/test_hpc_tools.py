@@ -705,3 +705,124 @@ def test_hpc_abort_launcher_slurm_detection_and_real_mpi_abort(
     rc = _hpc_mod["_inject_abort_worker"]()
     assert rc == 1
     assert len(abort_calls) >= 1 and all(c == 1 for c in abort_calls)
+
+
+@pytest.mark.ci
+def test_hpc_local_abort_ignores_mpi4py_and_device_binding_wraps_comm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """--local-test abort path uses LocalMPIComm even with mpi4py loaded; binding check wraps comm."""
+    import types
+
+    mpi_abort_called: list[int] = []
+    shared_split_called: list[int] = []
+
+    class _SharedComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Free(self) -> None:
+            pass
+
+    class _FakeComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Get_size(self) -> int:
+            return 1
+
+        def Split_type(self, split_type: int) -> _SharedComm:
+            shared_split_called.append(int(split_type))
+            return _SharedComm()
+
+        def gather(self, val: Any, root: int = 0) -> list[Any]:
+            return [val]
+
+        def Abort(self, code: int = 1) -> None:
+            mpi_abort_called.append(int(code))
+
+    fake_mpi = types.SimpleNamespace(
+        COMM_WORLD=_FakeComm(),
+        COMM_TYPE_SHARED=99,
+        SUM=1,
+        MIN=2,
+        MAX=3,
+        Request=types.SimpleNamespace(Waitall=lambda _r: None),
+    )
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+
+    with pytest.raises(RuntimeError, match=_hpc_mod["_INJECTED_ABORT_MARKER"]):
+        _hpc_mod["_inject_abort_worker"](local_test=True)
+    assert mpi_abort_called == []
+
+    for env_var in (
+        "SLURM_LOCALID",
+        "OMPI_COMM_WORLD_LOCAL_RANK",
+        "PMI_LOCAL_RANK",
+        "MV2_COMM_WORLD_LOCAL_RANK",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+    res = _hpc_mod["_run_device_binding_check"](local_test=False, comm=_FakeComm(), device="cpu")
+    assert res["passed"] is True
+    assert shared_split_called == [99]
+
+
+@pytest.mark.ci
+def test_hpc_measure_local_dofs_aborts_peer_ranks_on_single_rank_fault(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_measure_local_dofs_local_mpi aborts peer threads instead of deadlocking on rank-1 fault."""
+    from wavesimfem.matrix_free import mpi_3d
+
+    orig_build = mpi_3d.build_local_submodel_3d
+
+    def _flaky_build(cfg: Any, decomp: Any, comm: Any, summary: Any = None) -> Any:
+        if decomp.rank == 1:
+            raise RuntimeError("injected rank-1 submodel failure")
+        return orig_build(cfg, decomp, comm, summary)
+
+    monkeypatch.setattr(mpi_3d, "build_local_submodel_3d", _flaky_build)
+    cfg = _hpc_mod["_coupled_3d_cfg"](nx=4, nz=4, n_steps=2, device="cpu")
+    with pytest.raises(RuntimeError, match="injected rank-1 submodel failure"):
+        _hpc_mod["_measure_local_dofs_local_mpi"](
+            cfg, nx_global=4, nz_global=4, degree=1, mpi_grid=(2, 1)
+        )
+
+
+@pytest.mark.ci
+def test_hpc_main_normalizes_auto_grid_case_and_rejects_bad_abort_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """main() handles --gpu-grid AUTO in --local-test mode and rejects non-positive --abort-timeout."""
+    main = _hpc_mod["main"]
+    with pytest.raises(ValueError, match="--abort-timeout"):
+        main(["--local-test", "--abort-timeout", "0", "--out", str(tmp_path / "r.json")])
+    with pytest.raises(ValueError, match="--abort-timeout"):
+        main(["--local-test", "--abort-timeout", "nan", "--out", str(tmp_path / "r.json")])
+
+    seen_grids: list[tuple[int, int]] = []
+
+    def _stub_ok(*_a: Any, **kw: Any) -> dict[str, Any]:
+        if "mpi_grid" in kw:
+            seen_grids.append(kw["mpi_grid"])
+        return {"passed": True}
+
+    g = main.__globals__
+    monkeypatch.setitem(g, "_run_parity_checks", _stub_ok)
+    monkeypatch.setitem(g, "_run_cpu_rank_sweep_check", _stub_ok)
+    monkeypatch.setitem(g, "_run_device_binding_check", _stub_ok)
+    monkeypatch.setitem(g, "_run_ucx_host_staging_check", _stub_ok)
+    monkeypatch.setitem(
+        g,
+        "_run_scaling_and_memory_checks",
+        lambda *_a, **_kw: ({"passed": True}, {"passed": True}),
+    )
+    out = tmp_path / "auto_upper.json"
+    rc = main(
+        ["--local-test", "--gpu-grid", "AUTO", "--device", "cpu", "--skip-abort", "--out", str(out)]
+    )
+    assert rc == 0
+    assert seen_grids and all(grid == (2, 1) for grid in seen_grids)
+    assert json.loads(out.read_text(encoding="utf-8"))["config"]["gpu_grid"] == [2, 1]

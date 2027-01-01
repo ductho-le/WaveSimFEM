@@ -3353,7 +3353,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.only and old_manifest:
         manifest = {
             **old_manifest,
-            "baseline_version": getattr(wavesimfem, "__version__", "1.6.0"),
+            "baseline_version": getattr(wavesimfem, "__version__", "1.6.1"),
             "n_cases": len(merged),
             "total_data_bytes": sum(e["npz_bytes"] for e in merged),
             "cases": merged,
@@ -3361,7 +3361,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         manifest = {
             "schema_version": 1,
-            "baseline_version": getattr(wavesimfem, "__version__", "1.6.0"),
+            "baseline_version": getattr(wavesimfem, "__version__", "1.6.1"),
             "platform": platform.platform(),
             "python": platform.python_version(),
             "numpy": np.__version__,

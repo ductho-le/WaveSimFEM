@@ -137,6 +137,12 @@ def _branches(case, cfg, structure):
             _power_branch("Water-coupled flexural packet", f0, 2150, 0.14, 1.0, -0.45j, 12.0),
             _power_branch("Water-coupled extensional packet", f0, 5200, -0.05, 0.45, 1.7j, 5.0),
         ]
+    if case == "09":
+        return [
+            _power_branch("Biot slow P2 guided packet", f0, 1250, 0.08, 1.0, -0.40j, 16.0),
+            _power_branch("Biot shear guided packet", f0, 1900, 0.04, 0.70, -0.60j, 9.0),
+            _power_branch("Biot fast P1 guided packet", f0, 3200, -0.04, 0.45, 1.5j, 4.0),
+        ]
     return [
         _power_branch("Subsonic interface-like packet", f0, 1360, 0.035, 1.0, -0.65j, 2.0),
         _power_branch("Supersonic plate-like packet", f0, 3100, 0.12, 0.65, 0.60j, 22.0),
@@ -324,7 +330,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("results_structure_preview"))
     parser.add_argument("--formats", nargs="+", choices=FIGURE_FORMATS, default=["png", "pdf"])
-    parser.add_argument("--case", choices=[f"{i:02d}" for i in range(1, 9)], help="Render one case")
+    parser.add_argument(
+        "--case", choices=[f"{i:02d}" for i in range(1, 10)], help="Render one case"
+    )
     parser.add_argument("--usetex", action="store_true", help="Render text with external LaTeX")
     args = parser.parse_args()
     from wavesimfem.wave_reports import write_structure_report

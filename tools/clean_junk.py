@@ -31,6 +31,7 @@ JUNK_DIRS: tuple[str, ...] = (
     ".pytest_cache",
     ".ruff_cache",
     ".mypy_cache",
+    ".hypothesis",
     ".ipynb_checkpoints",
     "htmlcov",
     ".eggs",

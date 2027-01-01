@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -226,6 +227,14 @@ def assert_implicit_crosscheck(
     return rel_err
 
 
+def _exact_step_duration(dt: float, n_steps: int) -> float:
+    """Return ``duration`` <= ``n_steps * dt`` so ``time_grid(duration, dt)`` hits exact ``n_steps``."""
+    duration = float(n_steps * dt)
+    while duration / n_steps > dt:
+        duration = math.nextafter(duration, 0.0)
+    return duration
+
+
 def synced_dt_and_duration_2d(
     model: Any, *, n_steps: int = 10, cfl: float = 0.45
 ) -> tuple[float, float, float]:
@@ -239,7 +248,7 @@ def synced_dt_and_duration_2d(
             b_mf["stiffness"], b_mf["coupling"] if model.field_layout else 0.0
         )
     dt = float(cfl * dt_lim)
-    duration = float(n_steps * dt)
+    duration = _exact_step_duration(dt, n_steps)
     sample_rate = float(1.0 / dt)
     return dt, duration, sample_rate
 
@@ -263,7 +272,7 @@ def synced_dt_and_duration_3d(
     if extra_dt_limit is not None:
         dt_lim = min(dt_lim, float(extra_dt_limit))
     dt = float(cfl * dt_lim)
-    duration = float(n_steps * dt)
+    duration = _exact_step_duration(dt, n_steps)
     sample_rate = float(1.0 / dt)
     return dt, duration, sample_rate
 
@@ -299,15 +308,13 @@ def synced_dt_and_duration_hex(
         dt_lim = min(dt_lim, dt_lim_csr)
 
     dt = float(cfl * dt_lim)
-    duration = float(n_steps * dt)
+    duration = _exact_step_duration(dt, n_steps)
     sample_rate = float(1.0 / dt)
     return dt, duration, sample_rate
 
 
 def implicit_substep_dt(dt_explicit: float, f_center: float, *, max_sub: int = 8) -> float:
     """Return an integer divisor of ``dt_explicit`` keeping Newmark phase error small."""
-    import math
-
     # Ensure f_center * dt_imp <= 0.035 (omega * dt_imp <= 0.22 rad) and at least 2x finer than explicit.
     # Add 1e-12 headroom so time_grid(n_steps * dt, dt_imp) always picks exact n_steps * sub steps.
     sub = max(2, math.ceil(dt_explicit * f_center / 0.035))

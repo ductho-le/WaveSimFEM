@@ -306,12 +306,12 @@ Place receivers inside the target phase with `sensors.points` or `sensors.layout
 
 ## Solver and GPU options
 
-Begin every new study in double precision with the default explicit scheme: `rk4` for elastic and acoustic models, or coupled damped leapfrog-Crank-Nicolson (`poro_leapfrog_cn`) for Biot poroelastic models. Switch to single precision, alternative integrators, or local time stepping only after confirming accuracy against a converged reference. Preflight estimates and runtime diagnostics report the resolved engine, precision, and stability limits for every run.
+Begin every new study in double precision with the default explicit scheme: `rk4` for elastic and acoustic models, or the automatic coupled damped leapfrog-Crank-Nicolson integrator (leave `solver.integrator` unset or `rk4`; recorded as `poro_leapfrog_cn` in runtime metadata) for Biot poroelastic models. Switch to single precision, alternative integrators, or local time stepping only after confirming accuracy against a converged reference. Preflight estimates and runtime diagnostics report the resolved engine, precision, and stability limits for every run.
 
 | Option | Layered models | Irregular models |
 | :-- | :-- | :-- |
 | Explicit elastic / acoustic (`type: explicit`, `rk4`) | CPU and GPU matrix-free Q1–Q5 GLL or CSR | CPU and GPU fused sparse CSR CUDA Graphs, plus curved `Hex8`–`Hex125` matrix-free CUDA Graphs |
-| Explicit poroelastic (`type: explicit`, `poro_leapfrog_cn`) | CPU and GPU matrix-free Q1–Q5 GLL or CSR with passive JKD/JCA poles and single/double precision | CPU and GPU sparse CSR (`Tri3`–`Tri7`, `Quad4`/`Quad9`, `Tet4`–`Tet15`, `Hex8`–`Hex125`) with positive HRZ facet lumping |
+| Explicit poroelastic (`type: explicit`, automatic leapfrog-CN) | CPU and GPU matrix-free Q1–Q5 GLL or CSR with passive JKD/JCA poles and single/double precision | CPU and GPU sparse CSR (`Tri3`–`Tri7`, `Quad4`/`Quad9`, `Tet4`–`Tet15`, `Hex8`–`Hex125`) with positive HRZ facet lumping |
 | Implicit Newmark and Chung-Hulbert Generalized-α (`type: implicit`, `rho_inf`) | Direct LU, or adaptive CPU/GPU PCG, Schur MINRES, SPILU-GMRES, and optional AMG (degree 1–2; direct/GMRES/MINRES for poroelastic) | Direct LU or adaptive preconditioned Krylov solvers for degree 1 or 2 |
 | `engine: matrix_free` | Structured Q1–Q5 grids using exact Q1/Q2 in 2D or collocated GLL Q1–Q5 with colored CUDA Graphs | Curved hexahedra (`Hex8`, `Hex27`, `Hex64`, `Hex125`) with exact VTK 72 resampling |
 | `integrator: rkl2_split` | Elastic and acoustic matrix-free or CSR on CPU and CUDA Graphs; lifts stiff damping limits | Elastic and acoustic CPU/GPU CSR and curved-hex matrix-free CUDA Graphs |
@@ -337,7 +337,7 @@ wavesim -c configs/14_sphere_3d_faran_scattering.yaml --device cuda
 mpiexec -n 4 wavesim -c configs/13_immersed_plate_3d_water.yaml --mpi --mpi-grid 2x2 --device cuda
 
 # 3D adaptive implicit solve with automatic Krylov solver selection
-wavesim -c configs/11_plate_3d_aluminum_lamb_sh.yaml --solver implicit --degree 2 --implicit-solver auto --device cuda
+wavesim -c configs/11_plate_3d_aluminum_lamb_sh.yaml --solver implicit --degree 2 --step-bound gershgorin --implicit-solver auto --device cuda
 
 # 2D layered GPU run with Q4 GLL spectral elements
 wavesim -c configs/01_plate_aluminum_lamb.yaml --device cuda --degree 4 --step-bound certified
@@ -352,7 +352,7 @@ wavesim -c configs/05_layers_bone_qus.yaml --device cuda --integrator rkl2_split
 wavesim -c configs/01_plate_aluminum_lamb.yaml --solver implicit --rho-inf 0.8 --device cpu
 ```
 
-The default elastic stability bound uses a row-sum Gershgorin estimate. Switching to `--step-bound certified` often permits larger provably stable steps by taking the minimum of local element spectral bounds, an exact interface coupling bound, and Gershgorin without iterative Lanczos loops. The legacy alias `--step-bound lanczos` remains accepted. Poroelastic models compute their stability limit automatically in float64 using symmetric power iteration even when solving in single precision. Remember that `--max-frequency` sets the analysis and sampling band rather than refining the mesh, and `central_diff` can drop to first-order temporal accuracy when sponges, viscoelasticity, or radiation boundaries are active. Use `rk4` or `poro_leapfrog_cn` and test halved time steps whenever phase or attenuation accuracy matters.
+The default elastic stability bound uses a row-sum Gershgorin estimate. Switching to `--step-bound certified` often permits larger provably stable steps by taking the minimum of local element spectral bounds, an exact interface coupling bound, and Gershgorin without iterative Lanczos loops. The legacy alias `--step-bound lanczos` remains accepted. Poroelastic models compute their stability limit automatically in float64 using symmetric power iteration even when solving in single precision. Remember that `--max-frequency` sets the analysis and sampling band rather than refining the mesh, and `central_diff` can drop to first-order temporal accuracy when sponges, viscoelasticity, or radiation boundaries are active. Use `rk4` (or the default poroelastic leapfrog-CN scheme) and test halved time steps whenever phase or attenuation accuracy matters.
 
 ## Reading and visualizing results
 
@@ -376,7 +376,7 @@ Every completed run writes its primary data archive, resolved YAML settings, and
 | :-- | :-- |
 | `sensor_data.npz` | Receiver time histories, sample times, coordinates, units, and archive metadata |
 | `simulation_config.yaml` | Resolved parameters and runtime metadata for reproducing the run |
-| `full_analysis.png` and `.pdf` | Layered waveform, B-scan with Biot or Lamb arrival guides, and dispersion summary |
+| `full_analysis.png` (plus configured `output.figure_formats`, e.g. `.pdf`) | Layered waveform, B-scan with Biot or Lamb arrival guides, and dispersion summary |
 | `wave_physics/`, `lamb_modes/`, `characterisation/` | Optional structure-specific reports for eligible layered runs |
 | `solid_wavefield.pvd` and `fluid_pressure.pvd` | ParaView time-series collections when VTK export is enabled |
 | `vtk_snapshots/*.vtr`, `*.pvtr`, or `*.vtu` | Structured, parallel MPI, or unstructured wavefield snapshot frames |
@@ -479,7 +479,7 @@ Use the table below to resolve common installation, meshing, solver, and plottin
 
 Run `wavesim -c <config>.yaml --dry-run` before launching large 2D or 3D jobs to inspect estimated degrees of freedom, stability limits, host RAM, and GPU VRAM. When long runs with dense receiver arrays approach host memory limits, set `output.history_storage: disk` to spill receiver histories into temporary memory-mapped files. Switching to `solver.precision: single`, choosing `output.vtk_mode: slices`, or raising the snapshot interval lowers VRAM and disk usage further.
 
-All archive and metadata writes use atomic temporary files through `os.replace`. A mid-run crash, full disk, or `NonFiniteStateError` therefore leaves any earlier `sensor_data.npz` intact without writing partial files. If postprocessing fails or you need updated figures after a solve finishes, re-run `wavesim --postprocess <output_dir>/sensor_data.npz` without repeating the solver. To roll back an environment to an earlier release, pin the prior version with `pip install --force-reinstall "wavesimfem==1.5.5"`. Configuration and archive schemas from `v1.4.0` through `v1.5.5` remain forward-compatible.
+All archive and metadata writes use atomic temporary files through `os.replace`. A mid-run crash, full disk, or `NonFiniteStateError` therefore leaves any earlier `sensor_data.npz` intact without writing partial files. If postprocessing fails or you need updated figures after a solve finishes, re-run `wavesim --postprocess <output_dir>/sensor_data.npz` without repeating the solver. To roll back an environment to an earlier release, pin the prior version with `pip install --force-reinstall "wavesimfem==1.6.0"`. Configuration and archive schemas from `v1.4.0` through `v1.6.0` remain forward-compatible.
 
 ## Documentation and support
 
@@ -493,8 +493,8 @@ If WaveSimFEM supports your research, cite the software record below and note th
 @software{le2026wavesimfem,
   author    = {Le, Ductho},
   title     = {{WaveSimFEM}: A differentiable, {GPU}-accelerated finite and spectral element framework for coupled acoustic, viscoelastic, and poroelastic wave modeling},
-  version   = {1.6.0},
-  year      = {2026},
+  version   = {1.6.1},
+  year      = {2027},
   publisher = {Zenodo},
   doi       = {10.5281/zenodo.24423592},
   url       = {https://doi.org/10.5281/zenodo.24423592}

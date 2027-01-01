@@ -200,7 +200,8 @@ def main():
         wall = None
         if not reuse:
             start = time.perf_counter()
-            archive, _ = run_simulation(cfg=current)
+            archive_str, _ = run_simulation(cfg=current)
+            archive = Path(archive_str)
             wall = time.perf_counter() - start
         with np.load(archive, allow_pickle=False) as data:
             times = data["times"]

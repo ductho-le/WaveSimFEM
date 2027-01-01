@@ -30,6 +30,7 @@ import argparse
 import contextlib
 import datetime
 import gc
+import importlib
 import importlib.metadata
 import json
 import math
@@ -170,21 +171,23 @@ def git_tree_hashes(repo_root: Path = REPO_ROOT) -> dict[str, str | None]:
 
 def _peak_ram_mb() -> float:
     try:
-        import psutil
+        psutil = importlib.import_module("psutil")
 
         mi = psutil.Process().memory_info()
         val = getattr(mi, "peak_wset", None)
         return float(val if val is not None else mi.rss) / (1024.0**2)
     except ImportError:
         pass
-    try:
-        import resource
+    if sys.platform != "win32":
+        try:
+            import resource
 
-        raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        scale = 1.0 if platform.system() == "Darwin" else 1024.0
-        return (raw * scale) / (1024.0**2)
-    except ImportError:
-        return 0.0
+            raw = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+            scale = 1.0 if platform.system() == "Darwin" else 1024.0
+            return (raw * scale) / (1024.0**2)
+        except ImportError:
+            pass
+    return 0.0
 
 
 def _gpu_info(*, probe_cuda: bool = True) -> dict[str, Any]:
@@ -510,7 +513,11 @@ def _run_parity_checks(
     from wavesimfem.matrix_free import build_matrix_free_model_3d, solve_matrix_free
     from wavesimfem.matrix_free.mpi_3d import run_local_mpi_3d, solve_matrix_free_mpi_3d
 
-    rank = 0 if local_test else int(comm.Get_rank())
+    if local_test:
+        rank = 0
+    else:
+        assert comm is not None
+        rank = int(comm.Get_rank())
     px, pz = mpi_grid
     nx = max(4, 2 * px * 2)
     nz = max(4, 2 * pz * 2)
@@ -589,7 +596,7 @@ def _run_device_binding_check(
     device: str,
 ) -> dict[str, Any]:
     """Check (b): node-local GPU binding assigns distinct GPU ordinals per host when possible."""
-    from wavesimfem.matrix_free.mpi_3d import _detect_local_rank
+    from wavesimfem.matrix_free.mpi_3d import _detect_local_rank, _wrap_comm
 
     gpu = _gpu_info(probe_cuda=device != "cpu")
     n_gpus = int(gpu["count"])
@@ -645,8 +652,10 @@ def _run_device_binding_check(
         }
 
     # Real MPI mode: gather (rank, hostname, local_rank, gpu_ordinal, n_gpus)
-    rank = int(comm.Get_rank())
-    local_rank = _detect_local_rank(comm)
+    assert comm is not None
+    wcomm = _wrap_comm(comm, cuda_aware="auto")
+    rank = int(wcomm.Get_rank())
+    local_rank = _detect_local_rank(wcomm)
     gpu_ord = (local_rank % n_gpus) if (device.startswith("cuda") and n_gpus > 0) else None
     entry = {
         "rank": rank,
@@ -655,8 +664,8 @@ def _run_device_binding_check(
         "gpu_ordinal": gpu_ord,
         "n_gpus": n_gpus,
     }
-    gathered = comm.gather(entry, root=0)
-    if rank != 0:
+    gathered = wcomm.gather(entry, root=0)
+    if rank != 0 or gathered is None:
         return {"passed": True}
 
     by_host: dict[str, list[dict[str, Any]]] = {}
@@ -693,7 +702,11 @@ def _run_ucx_host_staging_check(
         solve_matrix_free_mpi_3d,
     )
 
-    rank = 0 if local_test else int(comm.Get_rank())
+    if local_test:
+        rank = 0
+    else:
+        assert comm is not None
+        rank = int(comm.Get_rank())
     prev_ucx = os.environ.get("UCX_TLS")
     os.environ["UCX_TLS"] = "rc,sm,^cuda"
     try:
@@ -834,14 +847,18 @@ def _measure_local_dofs_local_mpi(
             bundle = build_local_submodel_3d(cfg, decomp, comms[r], summary)
             local_counts[r] = int(bundle.model.n_solid_dofs + bundle.model.n_fluid_dofs)
             global_dofs[r] = int(bundle.ndofs_global)
-        except BaseException as exc:  # noqa: BLE001 — capture worker thread exception to re-raise on main thread
+        except BaseException as exc:  # noqa: BLE001 — capture worker thread exception, abort peers, re-raise on main thread
             errors[r] = exc
+            comms[r]._abort(exc)
 
     threads = [threading.Thread(target=_worker, args=(r,)) for r in range(size)]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
+    root_err = comms[0]._fabric._abort_exc
+    if root_err is not None:
+        raise root_err
     for err in errors:
         if err is not None:
             raise err
@@ -869,7 +886,11 @@ def _run_scaling_and_memory_checks(
         solve_matrix_free_mpi_3d,
     )
 
-    rank = 0 if local_test else int(comm.Get_rank())
+    if local_test:
+        rank = 0
+    else:
+        assert comm is not None
+        rank = int(comm.Get_rank())
     px, pz = mpi_grid
     size = px * pz
 
@@ -1007,6 +1028,7 @@ def _run_scaling_and_memory_checks(
         return scaling, memory
 
     # Real MPI path: warm up 2 steps before timing so JIT / UCX init / pool growth aren't counted
+    assert comm is not None
     cfg_strong_w = _coupled_3d_cfg(
         nx=base_nx,
         nz=base_nz,
@@ -1227,74 +1249,78 @@ def _sanitized_mpi_subprocess_env() -> dict[str, str]:
     return env
 
 
-def _inject_abort_worker() -> int:
+def _inject_abort_worker(*, local_test: bool = False) -> int:
     """Internal subprocess entry point that injects a failure on rank 1 during MPI execution."""
-    try:
-        from mpi4py import MPI
-
-        from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper, solve_matrix_free_mpi_3d
-
-        class _AbortingMPIWrapper(_MPI4PyWrapper):
-            def allreduce_max(self, value: float) -> float:
-                if self.Get_rank() == 1 or self.Get_size() == 1:
-                    raise RuntimeError(_INJECTED_ABORT_MARKER)
-                return super().allreduce_max(value)
-
-        comm = MPI.COMM_WORLD
-        cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
+    if not local_test:
         try:
-            solve_matrix_free_mpi_3d(
-                cfg,
-                comm=_AbortingMPIWrapper(comm, cuda_aware=False),
-                mpi_grid="auto",
-                device="cpu",
-                quiet=True,
-            )
-        except BaseException as exc:  # noqa: BLE001 — flush injected error and abort communicator cleanly
-            sys.stderr.write(f"[rank {comm.Get_rank()}] {type(exc).__name__}: {exc}\n")
-            sys.stderr.flush()
-            comm.Abort(1)
-            return 1
-    except ImportError:
-        from wavesimfem.matrix_free.mpi_3d import LocalMPIComm, solve_matrix_free_mpi_3d
+            from mpi4py import MPI
 
-        abort_ev = threading.Event()
+            from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper, solve_matrix_free_mpi_3d
 
-        class _AbortingComm(LocalMPIComm):
-            def allreduce_max(self, value: float) -> float:
-                if self.Get_rank() == 1:
-                    abort_ev.set()
-                    raise RuntimeError(_INJECTED_ABORT_MARKER)
-                if abort_ev.wait(timeout=5.0):
-                    raise RuntimeError("peer rank-1 aborted")
-                return super().allreduce_max(value)
+            class _AbortingMPIWrapper(_MPI4PyWrapper):
+                def allreduce_max(self, value: float) -> float:
+                    if self.Get_rank() == 1 or self.Get_size() == 1:
+                        raise RuntimeError(_INJECTED_ABORT_MARKER)
+                    return super().allreduce_max(value)
 
-        bases = LocalMPIComm.create_group(2)
-        comms = [_AbortingComm(b.Get_rank(), b.Get_size(), b._fabric) for b in bases]
-        cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
-        errors: list[BaseException | None] = [None, None]
-
-        def _rank_worker(r: int) -> None:
+            comm = MPI.COMM_WORLD
+            cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
             try:
                 solve_matrix_free_mpi_3d(
                     cfg,
-                    comm=comms[r],
-                    mpi_grid=(2, 1),
+                    comm=_AbortingMPIWrapper(comm, cuda_aware=False),
+                    mpi_grid="auto",
                     device="cpu",
                     quiet=True,
                 )
-            except BaseException as exc:  # noqa: BLE001 — capture worker thread exception to re-raise on main thread
-                errors[r] = exc
+            except BaseException as exc:  # noqa: BLE001 — flush injected error and abort communicator cleanly
+                sys.stderr.write(f"[rank {comm.Get_rank()}] {type(exc).__name__}: {exc}\n")
+                sys.stderr.flush()
+                comm.Abort(1)
+                return 1
+            return 0
+        except ImportError:
+            pass
 
-        threads = [threading.Thread(target=_rank_worker, args=(r,)) for r in range(2)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        if errors[1] is not None:
-            raise errors[1] from None
-        if errors[0] is not None:
-            raise errors[0] from None
+    from wavesimfem.matrix_free.mpi_3d import LocalMPIComm, solve_matrix_free_mpi_3d
+
+    abort_ev = threading.Event()
+
+    class _AbortingComm(LocalMPIComm):
+        def allreduce_max(self, value: float) -> float:
+            if self.Get_rank() == 1:
+                abort_ev.set()
+                raise RuntimeError(_INJECTED_ABORT_MARKER)
+            if abort_ev.wait(timeout=5.0):
+                raise RuntimeError("peer rank-1 aborted")
+            return super().allreduce_max(value)
+
+    bases = LocalMPIComm.create_group(2)
+    comms = [_AbortingComm(b.Get_rank(), b.Get_size(), b._fabric) for b in bases]
+    cfg = _coupled_3d_cfg(nx=4, nz=4, n_steps=4, device="cpu")
+    errors: list[BaseException | None] = [None, None]
+
+    def _rank_worker(r: int) -> None:
+        try:
+            solve_matrix_free_mpi_3d(
+                cfg,
+                comm=comms[r],
+                mpi_grid=(2, 1),
+                device="cpu",
+                quiet=True,
+            )
+        except BaseException as exc:  # noqa: BLE001 — capture worker thread exception to re-raise on main thread
+            errors[r] = exc
+
+    threads = [threading.Thread(target=_rank_worker, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    if errors[1] is not None:
+        raise errors[1] from None
+    if errors[0] is not None:
+        raise errors[0] from None
     return 0
 
 
@@ -1347,7 +1373,7 @@ def _run_clean_abort_check(*, local_test: bool, timeout_s: float) -> dict[str, A
     """Check (f): bounded-timeout subprocess exits non-zero with the injected failure marker."""
     script = str(Path(__file__).resolve())
     if local_test:
-        cmd = [sys.executable, script, "--_inject-abort"]
+        cmd = [sys.executable, script, "--_inject-abort", "--local-test"]
         env = dict(os.environ)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
     else:
@@ -1408,18 +1434,24 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args._inject_abort:
-        return _inject_abort_worker()
+        return _inject_abort_worker(local_test=bool(args.local_test))
 
     from wavesimfem.reporting import set_verbosity
 
     set_verbosity("ERROR")
     modes = parse_modes(args.modes)
     cpu_ranks = parse_cpu_ranks(args.cpu_ranks)
+    if not args.skip_abort and (
+        not math.isfinite(float(args.abort_timeout)) or float(args.abort_timeout) <= 0.0
+    ):
+        raise ValueError(f"--abort-timeout must be finite and positive, got {args.abort_timeout!r}")
 
     if args.local_test:
         comm = None
         rank = 0
-        mpi_grid = parse_grid(args.gpu_grid, None) if args.gpu_grid != "auto" else (2, 1)
+        mpi_grid = (
+            parse_grid(args.gpu_grid, None) if args.gpu_grid.strip().lower() != "auto" else (2, 1)
+        )
         mpi_size = mpi_grid[0] * mpi_grid[1]
     else:
         from mpi4py import MPI

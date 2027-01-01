@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Automated 3-tier 3D Verification & Validation (V&V) suite runner for WaveSimFEM v1.5.5.
+"""Automated 3-tier 3D Verification & Validation (V&V) suite runner for WaveSimFEM.
 
 Tiers
 -----

@@ -1,6 +1,6 @@
 # WaveSimFEM irregular-domain benchmark: elastic aluminum cylinder in water (Faran 1951)
 # Demonstrates curved isoparametric Q2 fluid-solid coupling, frictionless curved slip,
-# radial quintic absorbing layer, sparse Lanczos explicit RK4, and circular polar receivers.
+# radial quintic absorbing layer, certified sparse explicit RK4, and circular polar receivers.
 #
 # Run:
 #   wavesim -c configs/10_cylinder_faran_scattering.yaml --device auto
