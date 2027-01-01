@@ -29,8 +29,8 @@ authors:
     given-names: "Ductho"
     orcid: "https://orcid.org/0000-0002-3073-1416"
     affiliation: "School of Biomedical Engineering, International University, VNU-HCM; Viet Nam National University Ho Chi Minh City"
-version: 1.6.0
-date-released: 2026-12-28
+version: 1.6.1
+date-released: 2027-01-01
 doi: "10.5281/zenodo.24423592"
 license: MIT
 repository-code: "https://github.com/ductho-le/WaveSimFEM"
