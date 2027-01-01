@@ -594,10 +594,11 @@ def _lanczos_max_eig(
 def _coupling_norm_bound(model: StructuredWaveModel, gershgorin_g: float) -> float:
     """Bound the interface norm without iteration, including constrained end nodes.
 
-    For Q1 and Q2 the consistent line mass is dominated by the diagonal GLL
-    mass (their difference is positive semidefinite). Hence the symmetrically
-    scaled line mass has norm one, attained on constants. Restricting pressure
-    columns cannot increase it. Distinct interfaces share neither field row.
+    For exact-GL Q1/Q2 the consistent line mass is dominated by the diagonal GLL
+    mass (their difference is positive semidefinite), and for collocated GLL
+    Q1-Q5 the line mass is already diagonal. Hence the symmetrically scaled line
+    mass has norm one, attained on constants. Restricting pressure columns
+    cannot increase it. Distinct interfaces share neither field row.
     """
     if gershgorin_g <= 0.0:
         return 0.0

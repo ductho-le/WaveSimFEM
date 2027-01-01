@@ -730,3 +730,29 @@ def test_cuda_batched_sweep_quadrature_gll_rkl2_and_mixed_2d_3d_fallback(tmp_pat
         rtol=1e-12,
         atol=1e-12 * max(float(np.max(np.abs(ref_y))), 1e-20),
     )
+
+
+def test_batched_sweep_precision_normalization_and_dt_helper(tmp_path):
+    """_estimate_batch_sample_bytes normalizes precision and _resolve_requested_dt rejects bad dt/CFL."""
+    from wavesimfem.matrix_free import _estimate_batch_sample_bytes
+    from wavesimfem.matrix_free.runner import _resolve_requested_dt
+
+    m = build_matrix_free_model(_base_plate_cfg(tmp_path / "pnorm", degree=2, nx=10, ny=2))
+    assert _estimate_batch_sample_bytes(m, "Single ", "rk4", False) == _estimate_batch_sample_bytes(
+        m, "single", "rk4", False
+    )
+    assert _estimate_batch_sample_bytes(m, "DOUBLE", "rk4", False) == _estimate_batch_sample_bytes(
+        m, "double", "rk4", False
+    )
+    assert _resolve_requested_dt({"dt": None, "CFL": 0.5}, 1e-8) == pytest.approx(5e-9)
+    assert _resolve_requested_dt({"dt": 2e-9, "CFL": 0.5}, 1e-8) == pytest.approx(2e-9)
+    for bad in (
+        {"dt": 0.0, "CFL": 0.5},
+        {"dt": float("nan"), "CFL": 0.5},
+        {"dt": True, "CFL": 0.5},
+        {"dt": None, "CFL": 0.0},
+        {"dt": None, "CFL": float("nan")},
+        {"dt": None, "CFL": True},
+    ):
+        with pytest.raises(ValueError):
+            _resolve_requested_dt(bad, 1e-8)

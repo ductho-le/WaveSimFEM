@@ -15,6 +15,7 @@ from wavesimfem.gpu.graphs import (
     history_ring_rows,
 )
 from wavesimfem.matrix_free._cuda.common import (
+    _check_vtk_fields_finite,
     _effective_chunk_bytes,
     _null_or_arr,
     _synced_stream,
@@ -752,6 +753,9 @@ def run_lts(
                     gk = float(pres_g_steps[step_now])
                     if gk != 0.0:
                         p_h = p_h + gk * m.pres_field
+                _check_vtk_fields_finite(
+                    step_now, u1_h, u2_h, v1_h, v2_h, p_h, label="2D CUDA slab LTS"
+                )
                 vtk_writer.write_step(
                     step_now, step_now * dt_c, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
                 )
@@ -881,7 +885,7 @@ def run_lts(
 
             save_every_eff = max(1, int(save_every))
             next_vtk_step = save_every_eff if vtk_writer is not None else n_coarse + 1
-            rep = report_every if report_every is not None else max(1, n_coarse // 10)
+            rep = max(1, int(report_every)) if report_every is not None else max(1, n_coarse // 10)
             next_report = rep
             samples_done = 0
             pending = 0

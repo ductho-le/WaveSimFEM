@@ -40,6 +40,8 @@ def run_lts(
     from wavesimfem.lts import precompute_lts_source_tables
 
     m = executor.model
+    if m.Ny_s == 0 or m.Ny_f == 0:
+        raise ValueError("3D horizontal-slab LTS-RK4 requires coupled solid and fluid phases")
     p_ratio = int(partition.p)
     dt_f = float(dt_c) / p_ratio
     dt_t = executor.dtype
@@ -65,19 +67,13 @@ def run_lts(
         _synced_stream(cp.cuda.Stream.null if stream is None else stream),
     ):
         executor._refresh_const_regions(cp)
-        d_src_c = cp.asarray(np.ascontiguousarray(src_coarse, dtype=dt_t))
-        d_src_f = cp.asarray(
-            np.ascontiguousarray(src_fine.reshape(n_coarse * p_ratio, 4, src_stride), dtype=dt_t)
-        )
+        d_src_c = executor._to_dev(cp, src_coarse, dt_t)
+        d_src_f = executor._to_dev(cp, src_fine.reshape(n_coarse * p_ratio, 4, src_stride), dt_t)
         d_pres_g = (
-            cp.asarray(np.ascontiguousarray(pres_g_steps[::stride], dtype=dt_t))
-            if pres_g_steps is not None
-            else None
+            executor._to_dev(cp, pres_g_steps[::stride], dt_t) if pres_g_steps is not None else None
         )
         d_pres_I = (
-            cp.asarray(np.ascontiguousarray(pres_I_steps[::stride], dtype=dt_t))
-            if pres_I_steps is not None
-            else None
+            executor._to_dev(cp, pres_I_steps[::stride], dt_t) if pres_I_steps is not None else None
         )
 
         # Build filtered 2-color fluid cell lists for each coarse stage and for fine ranges
@@ -504,7 +500,7 @@ def run_lts(
                     h3 = h_chunk.reshape(ring_fill, n_sensors, 3)
                     for c_i in range(3):
                         histories[c_i][sample_cursor : sample_cursor + ring_fill] = h3[:, :, c_i]
-            if record_energy:
+            if do_energy:
                 fluid_energy[sample_cursor : sample_cursor + ring_fill] = cp.asnumpy(
                     d_energy_ring[:ring_fill]
                 )
@@ -542,7 +538,7 @@ def run_lts(
         executor._emit_vtk_snapshot(cp, vtk_writer, 0, dt_c, g0, u1, u2, u3, v1, v2, v3, p)
 
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_coarse // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_coarse // 10)
         stride_graph = None
         executor.used_cuda_graphs = False
         executor._last_fallbacks = []

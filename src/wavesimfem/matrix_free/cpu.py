@@ -10,6 +10,7 @@ import numpy as np
 from numpy.lib.stride_tricks import sliding_window_view
 
 from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import validate_rkl2_stages
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
     _apply_1d_mass_x,
@@ -30,6 +31,8 @@ __all__ = ["MatrixFreeCPUExecutor"]
 def _expand_initial_p(m: StructuredWaveModel, initial_p: np.ndarray) -> np.ndarray:
     """Normalize ``initial_p`` (either full ``(Ny_f, Nx)`` grid or ``(n_fluid_dofs,)`` free DOFs)."""
     arr = np.asarray(initial_p, dtype=np.float64)
+    if not np.isfinite(arr).all():
+        raise NonFiniteStateError("initial_p contains non-finite values (NaN/Inf)")
     if arr.shape == (m.Ny_f, m.Nx) or arr.size == m.Ny_f * m.Nx:
         res: np.ndarray = arr.reshape(m.Ny_f, m.Nx) * m.free_p_mask
         return res
@@ -43,11 +46,27 @@ def _expand_initial_p(m: StructuredWaveModel, initial_p: np.ndarray) -> np.ndarr
     )
 
 
+def _cast_checked_cpu(
+    arr: np.ndarray, dtype: np.dtype[Any], precision: str, label: str
+) -> np.ndarray:
+    """Validate finiteness before and after casting ``arr`` to ``dtype``."""
+    raw = np.asarray(arr)
+    if np.issubdtype(raw.dtype, np.floating) and not np.isfinite(raw).all():
+        raise NonFiniteStateError(f"Matrix-free {label} contains non-finite values (NaN/Inf)")
+    with np.errstate(over="ignore"):
+        casted = np.asarray(raw, dtype=dtype)
+    if np.issubdtype(casted.dtype, np.floating) and not np.isfinite(casted).all():
+        raise ValueError(
+            f"Matrix-free {label} exceeds the requested floating-point precision ({precision})"
+        )
+    return casted
+
+
 # ---------------------------------------------------------------------------
 # Vectorized CPU Matrix-Free Executor (Exact Reference + Fast CPU Backend)
 # ---------------------------------------------------------------------------
 class MatrixFreeCPUExecutor:
-    """Vectorized NumPy matrix-free RK4 executor (FP64 or FP32)."""
+    """Vectorized NumPy matrix-free explicit executor (RK4, CD2, LTS-RK4, RKL2-split; FP64 or FP32)."""
 
     def __init__(self, model: StructuredWaveModel, precision: str = "double") -> None:
         self.model = model
@@ -58,36 +77,48 @@ class MatrixFreeCPUExecutor:
         self.used_cuda_graphs = False
         self._last_fallbacks: list[str] = []
 
-        # Precompute 2D scaling factors in working precision
+        # Precompute 2D scaling factors & loads in working precision with overflow validation
         self._inv_s = (
-            (model.inv_sqrt_wy_s[:, None] * model.inv_sqrt_wx[None, :]).astype(self.dtype)
+            _cast_checked_cpu(
+                model.inv_sqrt_wy_s[:, None] * model.inv_sqrt_wx[None, :],
+                self.dtype,
+                self.precision,
+                "solid mass scaling",
+            )
             if model.Ny_s > 0
             else None
         )
         self._inv_p = (
-            (model.inv_sqrt_wy_p[:, None] * model.inv_sqrt_wx[None, :]).astype(self.dtype)
+            _cast_checked_cpu(
+                model.inv_sqrt_wy_p[:, None] * model.inv_sqrt_wx[None, :],
+                self.dtype,
+                self.precision,
+                "fluid mass scaling",
+            )
             if model.Ny_f > 0
             else None
         )
         self._free_p = model.free_p_mask.astype(self.dtype) if model.Ny_f > 0 else None
-        self._load_u1 = model.load_u1.astype(self.dtype) if model.load_u1 is not None else None
-        self._load_u2 = model.load_u2.astype(self.dtype) if model.load_u2 is not None else None
-        self._load_p0 = model.load_p0.astype(self.dtype) if model.load_p0 is not None else None
-        self._load_dp = model.load_dp.astype(self.dtype) if model.load_dp is not None else None
-
-        # Validate precision finiteness (matching solvers_gpu / CoupledArrayRK4)
-        for name, arr in (
-            ("solid mass scaling", self._inv_s),
-            ("fluid mass scaling", self._inv_p),
-            ("solid load u1", self._load_u1),
-            ("solid load u2", self._load_u2),
-            ("fluid load p0", self._load_p0),
-            ("fluid load dp", self._load_dp),
-        ):
-            if arr is not None and not np.isfinite(arr).all():
-                raise ValueError(
-                    f"Matrix-free {name} exceeds the requested floating-point precision ({self.precision})"
-                )
+        self._load_u1 = (
+            _cast_checked_cpu(model.load_u1, self.dtype, self.precision, "solid load u1")
+            if model.load_u1 is not None
+            else None
+        )
+        self._load_u2 = (
+            _cast_checked_cpu(model.load_u2, self.dtype, self.precision, "solid load u2")
+            if model.load_u2 is not None
+            else None
+        )
+        self._load_p0 = (
+            _cast_checked_cpu(model.load_p0, self.dtype, self.precision, "fluid load p0")
+            if model.load_p0 is not None
+            else None
+        )
+        self._load_dp = (
+            _cast_checked_cpu(model.load_dp, self.dtype, self.precision, "fluid load dp")
+            if model.load_dp is not None
+            else None
+        )
 
     def _stage_rhs(
         self,
@@ -294,21 +325,22 @@ class MatrixFreeCPUExecutor:
     ) -> None:
         if vtk_writer is None:
             return
-        for arr in (u1, u2, v1, v2, p):
+        with np.errstate(over="ignore", invalid="ignore"):
+            u1_p = (u1 * self._inv_s) if u1 is not None else None
+            u2_p = (u2 * self._inv_s) if u2 is not None else None
+            v1_p = (v1 * self._inv_s) if v1 is not None else None
+            v2_p = (v2 * self._inv_s) if v2 is not None else None
+            if p is not None:
+                p_p = p * self._inv_p
+                if self.model.pres_field is not None and gk_val != 0.0:
+                    p_p = p_p + gk_val * self.model.pres_field
+            else:
+                p_p = None
+        for arr in (u1_p, u2_p, v1_p, v2_p, p_p):
             if arr is not None and not np.isfinite(arr).all():
                 raise NonFiniteStateError(
                     f"Non-finite state before VTK snapshot at step {step_now}"
                 )
-        u1_p = (u1 * self._inv_s) if u1 is not None else None
-        u2_p = (u2 * self._inv_s) if u2 is not None else None
-        v1_p = (v1 * self._inv_s) if v1 is not None else None
-        v2_p = (v2 * self._inv_s) if v2 is not None else None
-        if p is not None:
-            p_p = p * self._inv_p
-            if self.model.pres_field is not None and gk_val != 0.0:
-                p_p = p_p + gk_val * self.model.pres_field
-        else:
-            p_p = None
         vtk_writer.write_step(step_now, step_now * dt, u1=u1_p, u2=u2_p, v1=v1_p, v2=v2_p, p=p_p)
 
     def run(
@@ -373,6 +405,7 @@ class MatrixFreeCPUExecutor:
         src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=4
         )
+        src_table = _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         n_samples = n_steps // stride + 1
         times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
         ncomp = 1 if m.observable == "pressure" else 2
@@ -388,7 +421,12 @@ class MatrixFreeCPUExecutor:
         p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         if initial_p is not None and p is not None:
             p_phys = _expand_initial_p(m, initial_p)
-            p[:] = (p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])).astype(dt_t)
+            p[:] = _cast_checked_cpu(
+                p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :]),
+                dt_t,
+                self.precision,
+                "initial_p",
+            )
         w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
 
@@ -403,7 +441,7 @@ class MatrixFreeCPUExecutor:
 
         self._emit_vtk_snapshot(vtk_writer, 0, dt, g0, u1, u2, v1, v2, p)
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_steps):
@@ -683,6 +721,8 @@ class MatrixFreeCPUExecutor:
         src_coarse, src_fine, pres_g_steps, pres_I_steps = precompute_lts_source_tables(
             m.cfg, dt_c, n_coarse, p_ratio, m.field_layout
         )
+        src_coarse = _cast_checked_cpu(src_coarse, dt_t, self.precision, "coarse source table")
+        src_fine = _cast_checked_cpu(src_fine, dt_t, self.precision, "fine source table")
         n_samples = n_coarse // stride + 1
         times = np.arange(n_samples, dtype=np.float64) * (stride * dt_c)
         ncomp = 1 if m.observable == "pressure" else 2
@@ -736,7 +776,7 @@ class MatrixFreeCPUExecutor:
         self._emit_vtk_snapshot(vtk_writer, 0, dt_c, g0, u1, u2, v1, v2, p)
 
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_coarse // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_coarse // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_coarse):
@@ -976,6 +1016,7 @@ class MatrixFreeCPUExecutor:
         src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=1
         )
+        src_table = _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         n_samples = n_steps // stride + 1
         times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
         ncomp = 1 if m.observable == "pressure" else 2
@@ -996,7 +1037,12 @@ class MatrixFreeCPUExecutor:
         p = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         if initial_p is not None and p is not None:
             p_phys = _expand_initial_p(m, initial_p)
-            p[:] = (p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :])).astype(dt_t)
+            p[:] = _cast_checked_cpu(
+                p_phys / (m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :]),
+                dt_t,
+                self.precision,
+                "initial_p",
+            )
         w = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         p_int = np.zeros((m.Ny_f, m.Nx), dtype=dt_t) if need_p_int else None
 
@@ -1019,7 +1065,7 @@ class MatrixFreeCPUExecutor:
 
         self._emit_vtk_snapshot(vtk_writer, 0, dt, g0, u1, u2, v1, v2, p)
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_steps):
@@ -1138,11 +1184,12 @@ class MatrixFreeCPUExecutor:
                     if (m.Ny_f > 0 and m.fluid_has_damping)
                     else 0
                 )
-        s_s = int(s_solid) if (m.Ny_s > 0 and m.solid_has_damping) else 0
-        s_p = int(s_fluid) if (m.Ny_f > 0 and m.fluid_has_damping) else 0
-        for label, s_val in (("s_solid", s_s), ("s_fluid", s_p)):
-            if s_val != 0 and (s_val < 3 or s_val % 2 == 0):
-                raise ValueError(f"{label} must be 0 or an odd integer >= 3, got {s_val}")
+        s_s, s_p = validate_rkl2_stages(
+            s_solid,
+            s_fluid,
+            has_solid_damping=(m.Ny_s > 0 and m.solid_has_damping),
+            has_fluid_damping=(m.Ny_f > 0 and m.fluid_has_damping),
+        )
 
         rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
         rkl_p = rkl2_coefficients(s_p) if s_p >= 3 else None
@@ -1151,6 +1198,7 @@ class MatrixFreeCPUExecutor:
         src_table, pres_g_steps, pres_I_steps = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=4, impulse_mode=True
         )
+        src_table = _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         n_samples = n_steps // stride + 1
         times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
         ncomp = 1 if m.observable == "pressure" else 2
@@ -1169,10 +1217,12 @@ class MatrixFreeCPUExecutor:
         if initial_p is not None and p is not None:
             inv_p_f64 = m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :]
             p_phys = _expand_initial_p(m, initial_p)
-            p[:] = (p_phys / inv_p_f64).astype(dt_t)
-            if m.fluid_has_damping:
+            p[:] = _cast_checked_cpu(p_phys / inv_p_f64, dt_t, self.precision, "initial_p")
+            if s_p >= 3:
                 dp_p0 = _apply_fluid_phys_op(m, p_phys, include_k=False, include_d=True)
-                h0_arr = (dp_p0 * inv_p_f64 * m.free_p_mask).astype(dt_t)
+                h0_arr = _cast_checked_cpu(
+                    dp_p0 * inv_p_f64 * m.free_p_mask, dt_t, self.precision, "initial_p damping"
+                )
                 if np.any(h0_arr != 0.0):
                     h0 = h0_arr
 
@@ -1308,7 +1358,7 @@ class MatrixFreeCPUExecutor:
 
         self._emit_vtk_snapshot(vtk_writer, 0, dt, g0, u1, u2, v1, v2, p)
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_steps):

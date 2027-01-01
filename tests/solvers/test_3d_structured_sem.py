@@ -2312,3 +2312,545 @@ class TestStructured3DRegressions:
         for bad_s in (1, 2, 4):
             with pytest.raises(ValueError, match="odd integer >= 3"):
                 ex_damp.run(6.0e-9, 4, 2, integrator="rkl2_split", s_solid=bad_s)
+
+
+class TestStructured3DAuditRegressions:
+    """Targeted regression tests for 3D structured model, RKL2, CD2, and LTS edge cases."""
+
+    @staticmethod
+    def _single_phase_models():
+        cfg_solid = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {"type": "explicit", "CFL": 0.4, "duration": 1.0e-6},
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.002,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.0,
+                },
+                "absorbing_boundaries": {"alpha": 2.0e5, "beta": 0.0},
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "Plate",
+                        "thickness": 0.004,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                    },
+                },
+                "excitation": {
+                    "source_kind": "traction",
+                    "f_center": 5.0e5,
+                    "excitation_width": 2.0e-3,
+                },
+                "mesh": {"nx": 4, "ny_per_region": [1], "nz": 4, "degree": 2},
+                "sensors": {"observable": "velocity"},
+            }
+        )
+        cfg_fluid = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {"type": "explicit", "CFL": 0.4, "duration": 1.0e-6},
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.002,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.0,
+                },
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "Water",
+                        "material_model": "fluid",
+                        "thickness": 0.004,
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                },
+                "acoustic_boundaries": {
+                    "left": "radiation",
+                    "right": "radiation",
+                    "top": "radiation",
+                    "bottom": "radiation",
+                    "back": "radiation",
+                    "front": "radiation",
+                },
+                "excitation": {
+                    "source_kind": "acoustic_volume",
+                    "source_region": "Water",
+                    "source_amplitude": 0.0,
+                    "source_x": 0.004,
+                    "source_y": 0.002,
+                    "source_z": 0.004,
+                    "excitation_width": 2.0e-3,
+                    "f_center": 5.0e5,
+                },
+                "mesh": {"nx": 4, "ny_per_region": [2], "nz": 4, "degree": 2},
+                "sensors": {"observable": "pressure"},
+            }
+        )
+        return build_matrix_free_model_3d(cfg_solid), build_matrix_free_model_3d(cfg_fluid)
+
+    @staticmethod
+    def _fp32_overflow_fixtures():
+        cfg_fluid = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {"type": "explicit", "CFL": 0.4, "duration": 1.0e-6},
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.0,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.0,
+                },
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "Water",
+                        "material_model": "fluid",
+                        "thickness": 0.004,
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                },
+                "acoustic_boundaries": {
+                    "left": "radiation",
+                    "right": "radiation",
+                    "top": "radiation",
+                    "bottom": "radiation",
+                    "back": "radiation",
+                    "front": "radiation",
+                },
+                "excitation": {
+                    "source_kind": "acoustic_volume",
+                    "source_region": "Water",
+                    "source_amplitude": 0.0,
+                    "source_x": 0.004,
+                    "source_y": 0.002,
+                    "source_z": 0.004,
+                    "excitation_width": 2.0e-3,
+                    "f_center": 5.0e5,
+                },
+                "mesh": {"nx": 2, "ny_per_region": [1], "nz": 2, "degree": 2},
+                "sensors": {"observable": "pressure"},
+            }
+        )
+        m_f = build_matrix_free_model_3d(cfg_fluid)
+        inv_p = (
+            m_f.inv_sqrt_wy_p[:, None, None]
+            * m_f.inv_sqrt_wz[None, :, None]
+            * m_f.inv_sqrt_wx[None, None, :]
+        )
+        p_huge = np.full(
+            (m_f.Ny_f, m_f.Nz, m_f.Nx), 1.0e39 * float(np.max(inv_p)), dtype=np.float64
+        )
+        p_unit = np.ones((m_f.Ny_f, m_f.Nz, m_f.Nx), dtype=np.float64)
+        dp_unit = _apply_fluid_phys_op_3d(m_f, p_unit, include_k=False, include_d=True)
+        max_h0_unit = float(np.max(np.abs(dp_unit * inv_p * m_f.free_p_mask)))
+        max_ps_unit = float(np.max(np.abs(p_unit / inv_p)))
+        scale_h0 = 1.0e39 / max_h0_unit
+        assert scale_h0 * max_ps_unit < 1.0e36
+        p_h0_ovf = p_unit * scale_h0
+
+        cfg_src_ovf = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {"type": "explicit", "CFL": 0.4, "duration": 1.0e-6},
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.0,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.0,
+                },
+                "structure": {
+                    "mode": "1_layer",
+                    "single_layer": {
+                        "name": "Water",
+                        "material_model": "fluid",
+                        "thickness": 0.004,
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                },
+                "excitation": {
+                    "source_kind": "acoustic_volume",
+                    "source_region": "Water",
+                    "source_amplitude": 1.0e55,
+                    "source_x": 0.004,
+                    "source_y": 0.002,
+                    "source_z": 0.004,
+                    "excitation_width": 2.0e-3,
+                    "f_center": 5.0e5,
+                },
+                "mesh": {"nx": 2, "ny_per_region": [1], "nz": 2, "degree": 2},
+                "sensors": {"observable": "pressure"},
+            }
+        )
+        return m_f, build_matrix_free_model_3d(cfg_src_ovf), p_huge, p_h0_ovf
+
+    @pytest.mark.ci
+    def test_poroelastic_rejection_single_phase_damping_flags_and_lts_guard(self):
+        import yaml
+
+        # 1. Direct build_matrix_free_model_3d rejects Biot poroelastic configs
+        with open("configs/09_plate_poroelastic_bone.yaml", encoding="utf-8") as fh:
+            raw = yaml.safe_load(fh)
+        raw["geometry"].update(
+            {
+                "dimension": 3,
+                "sensing_length": 0.008,
+                "absorb_length": 0.0,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            }
+        )
+        raw["mesh"].update({"nx": 4, "nz": 4, "degree": 2, "quadrature": "gll"})
+        raw["sensors"] = {"observable": "displacement"}
+        cfg_poro = parse_and_resolve_config(custom_cfg=raw)
+        with pytest.raises(ValueError, match="poroelastic"):
+            build_matrix_free_model_3d(cfg_poro)
+
+        # 2. Pure-solid / pure-fluid models with horizontal sponge must not mark absent phase damped
+        m_solid, m_fluid = self._single_phase_models()
+        assert m_solid.Ny_f == 0
+        assert m_solid.solid_has_damping is True
+        assert m_solid.fluid_has_damping is False
+        assert m_fluid.Ny_s == 0
+        assert m_fluid.fluid_has_damping is True
+        assert m_fluid.solid_has_damping is False
+
+        # 3. run_lts rejects single-phase models cleanly on CPU
+        cpu_solid = MatrixFreeCPUExecutor3D(m_solid)
+        with pytest.raises(ValueError, match="coupled solid and fluid"):
+            cpu_solid.run_lts(1.0e-8, 2, 1, partition=object())
+
+        # 4. CD2 with observable='velocity' and stride > 1 matches stride=1 subsampling
+        _, h1, _, _ = cpu_solid.run(1.0e-8, 6, 1, integrator="central_diff", record_energy=False)
+        _, h2, _, _ = cpu_solid.run(1.0e-8, 6, 2, integrator="central_diff", record_energy=False)
+        for c in range(3):
+            assert_parity(h1[c][::2], h2[c], rtol=1e-14, label=f"CD2 velocity stride c={c}")
+
+        # 5. RKL2 s_fluid=0 + constant initial_p must not inject phantom h0=D_p*p0 drift
+        p0 = np.full((m_fluid.Ny_f, m_fluid.Nz, m_fluid.Nx), 1000.0, dtype=np.float64)
+        cpu_fluid = MatrixFreeCPUExecutor3D(m_fluid)
+        _, hc, _, _ = cpu_fluid.run(
+            1.0e-8, 5, 1, integrator="rkl2_split", s_fluid=0, initial_p=p0, record_energy=False
+        )
+        np.testing.assert_allclose(hc[0], 1000.0, rtol=1e-12, atol=1e-10)
+        with pytest.raises(ValueError, match="integer"):
+            cpu_fluid.run(1.0e-8, 1, 1, integrator="rkl2_split", s_fluid=False)
+        bad_p0 = p0.copy()
+        bad_p0[0, 0, 0] = float("nan")
+        from wavesimfem.errors import NonFiniteStateError
+
+        with pytest.raises(NonFiniteStateError, match="initial_p"):
+            cpu_fluid.run(1.0e-8, 1, 1, integrator="rk4", initial_p=bad_p0, record_energy=False)
+        # report_every=0 must clamp to 1 (no ZeroDivisionError on CPU)
+        _, h_rep0, _, _ = cpu_fluid.run(1.0e-8, 2, 1, report_every=0, record_energy=False)
+        assert h_rep0[0].shape[0] == 3
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU required")
+    def test_rkl2_zero_fluid_stage_report_every_zero_and_lts_guard_cuda(self):
+        """CUDA parity for RKL2 s_fluid=0 h0 gate, report_every=0 clamp, and single-phase LTS guard."""
+        from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
+
+        m_solid, m_fluid = self._single_phase_models()
+        p0 = np.full((m_fluid.Ny_f, m_fluid.Nz, m_fluid.Nx), 1000.0, dtype=np.float64)
+        dev = select_device("cuda", log_func=None)
+        cuda_fluid = MatrixFreeCUDAExecutor3D(m_fluid, dev, cuda_graphs=False)
+        _, hg, _, _ = cuda_fluid.run(
+            1.0e-8, 5, 1, integrator="rkl2_split", s_fluid=0, initial_p=p0, record_energy=False
+        )
+        np.testing.assert_allclose(hg[0], 1000.0, rtol=1e-12, atol=1e-10)
+        _, hg_rk4, _, _ = cuda_fluid.run(1.0e-8, 2, 1, report_every=0, record_energy=False)
+        assert hg_rk4[0].shape[0] == 3
+        _, hg_cd2, _, _ = cuda_fluid.run(
+            1.0e-8, 2, 1, integrator="central_diff", report_every=0, record_energy=False
+        )
+        assert hg_cd2[0].shape[0] == 3
+        cuda_solid = MatrixFreeCUDAExecutor3D(m_solid, dev, cuda_graphs=False)
+        with pytest.raises(ValueError, match="coupled solid and fluid"):
+            cuda_solid.run_lts(1.0e-8, 2, 1, partition=object())
+
+    @pytest.mark.ci
+    def test_fp32_overflow_checks_initial_p_h0_and_source_tables_cpu(self):
+        """CPU FP32 overflow in initial_p, RKL2 h0, or source tables raises ValueError cleanly."""
+        import warnings
+
+        m_f, m_src, p_huge, p_h0_ovf = self._fp32_overflow_fixtures()
+        ex_f = MatrixFreeCPUExecutor3D(m_f, precision="single")
+        ex_src = MatrixFreeCPUExecutor3D(m_src, precision="single")
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for mode in ("rk4", "central_diff", "rkl2_split"):
+                with pytest.raises(ValueError, match="precision"):
+                    ex_f.run(1.0e-8, 0, 1, integrator=mode, initial_p=p_huge)
+            with pytest.raises(ValueError, match="precision"):
+                ex_f.run(1.0e-8, 0, 1, integrator="rkl2_split", s_fluid=3, initial_p=p_h0_ovf)
+            for mode in ("rk4", "central_diff", "rkl2_split"):
+                with pytest.raises(ValueError, match="precision"):
+                    ex_src.run(1.0e-8, 2, 1, integrator=mode, record_energy=False)
+
+    @pytest.mark.gpu
+    @pytest.mark.skipif(not _HAS_GPU, reason="CUDA GPU required")
+    def test_fp32_overflow_checks_initial_p_h0_and_source_tables_cuda(self):
+        """CUDA FP32 overflow in initial_p, RKL2 h0, or source tables raises ValueError cleanly."""
+        import warnings
+
+        from wavesimfem.matrix_free.cuda_3d import MatrixFreeCUDAExecutor3D
+
+        m_f, m_src, p_huge, p_h0_ovf = self._fp32_overflow_fixtures()
+        dev = select_device("cuda", log_func=None)
+        ex_f = MatrixFreeCUDAExecutor3D(m_f, dev, precision="single", cuda_graphs=False)
+        ex_src = MatrixFreeCUDAExecutor3D(m_src, dev, precision="single", cuda_graphs=False)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            for mode in ("rk4", "central_diff", "rkl2_split"):
+                with pytest.raises(ValueError, match="precision"):
+                    ex_f.run(1.0e-8, 0, 1, integrator=mode, initial_p=p_huge)
+            with pytest.raises(ValueError, match="precision"):
+                ex_f.run(1.0e-8, 0, 1, integrator="rkl2_split", s_fluid=3, initial_p=p_h0_ovf)
+            for mode in ("rk4", "central_diff", "rkl2_split"):
+                with pytest.raises(ValueError, match="precision"):
+                    ex_src.run(1.0e-8, 2, 1, integrator=mode, record_energy=False)
+
+    @pytest.mark.ci
+    def test_duplicate_solid_region_names_3d_tractions_and_ci_coupled_lts_cpu(self):
+        """Duplicate solid names place bottom/interface/lateral tractions accurately; CI covers 3D CPU LTS."""
+        from wavesimfem.lts import build_slab_lts_partition
+
+        def _sandwich_cfg(names: tuple[str, str, str], face: str, source_y: float | None = None):
+            exc: dict[str, object] = {
+                "source_kind": "traction",
+                "source_boundary": face,
+                "spatial_profile": "uniform",
+                "f_center": 5.0e5,
+                "excitation_width": 2.0e-3,
+                "source_fx": 0.25,
+                "source_fy": 0.85,
+                "source_fz": 0.45,
+            }
+            if source_y is not None:
+                exc["source_y"] = source_y
+            return parse_and_resolve_config(
+                custom_cfg={
+                    "solver": {"type": "explicit", "CFL": 0.4, "duration": 1.0e-7},
+                    "geometry": {
+                        "dimension": 3,
+                        "sensing_length": 0.008,
+                        "absorb_length": 0.0,
+                        "sensing_width": 0.008,
+                        "absorb_width": 0.0,
+                    },
+                    "structure": {
+                        "mode": "N_layers",
+                        "layers": [
+                            {
+                                "name": names[0],
+                                "thickness": 1.0e-3,
+                                "material_model": "isotropic",
+                                "rho": 7800.0,
+                                "E": 200.0e9,
+                                "nu": 0.30,
+                            },
+                            {
+                                "name": names[1],
+                                "thickness": 2.0e-3,
+                                "material_model": "isotropic",
+                                "rho": 1200.0,
+                                "E": 5.0e9,
+                                "nu": 0.35,
+                            },
+                            {
+                                "name": names[2],
+                                "thickness": 1.0e-3,
+                                "material_model": "isotropic",
+                                "rho": 7800.0,
+                                "E": 200.0e9,
+                                "nu": 0.30,
+                            },
+                        ],
+                    },
+                    "excitation": exc,
+                    "mesh": {"nx": 2, "nz": 2, "ny_per_region": [1, 1, 1], "degree": 2},
+                    "sensors": {"observable": "displacement", "points": [[0.004, 0.002, 0.004]]},
+                    "postprocess": {"run_postprocess": False},
+                    "output": {"quick_plot": False},
+                }
+            )
+
+        for face, sy in (("bottom", None), ("interface", 1.0e-3), ("left", None), ("front", None)):
+            m_dup = build_matrix_free_model_3d(_sandwich_cfg(("Steel", "Core", "Steel"), face, sy))
+            m_uni = build_matrix_free_model_3d(
+                _sandwich_cfg(("Steel_bot", "Core", "Steel_top"), face, sy)
+            )
+            for attr in ("load_u1", "load_u2", "load_u3"):
+                a_dup = getattr(m_dup, attr)
+                a_uni = getattr(m_uni, attr)
+                assert a_dup is not None and a_uni is not None
+                np.testing.assert_allclose(a_dup, a_uni, rtol=1e-14, atol=0.0)
+            if face == "bottom":
+                assert float(np.max(np.abs(m_dup.load_u2[0]))) > 0.0
+                assert float(np.max(np.abs(m_dup.load_u2[1:]))) == 0.0
+            elif face == "interface":
+                assert float(np.max(np.abs(m_dup.load_u2[2]))) > 0.0
+                assert float(np.max(np.abs(m_dup.load_u2[4]))) == 0.0
+            elif face == "left":
+                assert float(np.max(np.abs(m_dup.load_u2[0, :, 0]))) > 0.0
+                assert float(np.max(np.abs(m_dup.load_u2[-1, :, 0]))) > 0.0
+
+        # Fast coupled 3D CPU LTS-RK4 & CD2 particle_velocity/energy check under -m ci
+        cfg_lts = parse_and_resolve_config(
+            custom_cfg={
+                "solver": {
+                    "type": "explicit",
+                    "integrator": "rk4",
+                    "step_bound": "certified",
+                    "subcycling": 2,
+                    "CFL": 0.6,
+                    "duration": 2.0e-7,
+                    "device": "cpu",
+                    "record_energy": True,
+                },
+                "geometry": {
+                    "dimension": 3,
+                    "sensing_length": 0.008,
+                    "absorb_length": 0.0,
+                    "sensing_width": 0.008,
+                    "absorb_width": 0.0,
+                },
+                "structure": {
+                    "mode": "plate_on_halfspace",
+                    "layers": [
+                        {
+                            "name": "Al",
+                            "thickness": 1.0e-3,
+                            "material_model": "isotropic",
+                            "rho": 2700.0,
+                            "E": 70.0e9,
+                            "nu": 0.33,
+                        }
+                    ],
+                    "substrate": {
+                        "name": "Water",
+                        "thickness": 10.0e-3,
+                        "absorb_depth": 3.0e-3,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                },
+                "absorbing_boundaries": {"alpha": 1.0e5, "beta": 0.0},
+                "acoustic_boundaries": {"bottom": "radiation"},
+                "excitation": {
+                    "source_kind": "traction",
+                    "source_boundary": "top",
+                    "f_center": 6.0e5,
+                    "excitation_width": 2.0e-3,
+                    "source_x": 0.004,
+                    "source_z": 0.004,
+                    "source_fx": 0.0,
+                    "source_fy": -1.0,
+                    "source_fz": 0.0,
+                },
+                "mesh": {"nx": 2, "nz": 2, "ny_per_region": [10, 1], "degree": 2},
+                "sensors": {
+                    "observable": "particle_velocity",
+                    "points": [[0.004, -2.0e-3, 0.004]],
+                    "sample_rate": 2.0e7,
+                },
+                "postprocess": {"run_postprocess": False},
+                "output": {"quick_plot": False},
+            }
+        )
+        m_lts = build_matrix_free_model_3d(cfg_lts)
+        b_lts = matrix_free_certified_bounds_3d(m_lts)
+        part = build_slab_lts_partition(m_lts, b_lts, 2, step_bound="certified")
+        assert part is not None and part.p == 2 and part.n_coarse_rows > 0
+        dt_c = 0.4 * b_lts["dt_limit"] * part.p
+        ex = MatrixFreeCPUExecutor3D(m_lts)
+        t_lts, h_lts, e_lts, _ = ex.run_lts(dt_c, 4, 2, part, record_energy=True)
+        assert len(t_lts) == 3
+        assert all(np.isfinite(arr).all() for arr in h_lts)
+        assert np.isfinite(e_lts).all() and float(np.max(e_lts)) > 0.0
+
+        # CD2 with particle_velocity + record_energy exercises in-place p_old trapezoidal buffer
+        t_cd, h_cd, e_cd, _ = ex.run(
+            0.25 * b_lts["dt_limit"], 6, 2, integrator="central_diff", record_energy=True
+        )
+        assert len(t_cd) == 4
+        assert all(np.isfinite(arr).all() for arr in h_cd)
+        assert float(np.max(np.abs(h_cd[1]))) > 0.0
+        assert np.isfinite(e_cd).all() and float(np.max(e_cd)) > 0.0
+
+    @pytest.mark.ci
+    def test_cpu_3d_cast_checked_splits_nonfinite_vs_fp32_overflow(self, monkeypatch):
+        """Pre-cast NaN/Inf raises NonFiniteStateError in FP64/FP32; finite narrowing overflow raises ValueError."""
+        from dataclasses import replace
+
+        from wavesimfem.errors import NonFiniteStateError
+        from wavesimfem.matrix_free import cpu_3d as cpu_3d_mod
+
+        m_solid, m_fluid = self._single_phase_models()
+        assert m_solid.load_u2 is not None
+        nan_u1 = np.zeros_like(m_solid.load_u2)
+        nan_u1[0, 0, 0] = float("nan")
+        m_nan_load = replace(m_solid, load_u1=nan_u1)
+        for prec in ("double", "single"):
+            with pytest.raises(NonFiniteStateError, match="non-finite"):
+                MatrixFreeCPUExecutor3D(m_nan_load, precision=prec)
+            with pytest.raises(NonFiniteStateError, match="non-finite"):
+                cpu_3d_mod._cast_checked_cpu(
+                    np.array([1.0, float("nan")], dtype=np.float64),
+                    np.dtype(np.float32 if prec == "single" else np.float64),
+                    prec,
+                    "source table",
+                )
+
+        # NaN in source table during run() raises NonFiniteStateError in both precisions
+        nan_src = np.full((2, 4, 1), float("nan"), dtype=np.float64)
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                cpu_3d_mod, "_precompute_source_table", lambda *a, **kw: (nan_src, None, None)
+            )
+            for prec in ("double", "single"):
+                ex_s = MatrixFreeCPUExecutor3D(m_solid, precision=prec)
+                with pytest.raises(NonFiniteStateError, match="non-finite"):
+                    ex_s.run(1.0e-8, 2, 1, integrator="rk4", record_energy=False)
+
+        # Finite FP32 narrowing overflow still raises ValueError
+        with pytest.raises(ValueError, match="precision"):
+            cpu_3d_mod._cast_checked_cpu(
+                np.array([1.0, 1.0e40], dtype=np.float64),
+                np.dtype(np.float32),
+                "single",
+                "source table",
+            )
+        # Finite initial_p overflowing float64 scaling or h0 raises ValueError (not NonFiniteStateError)
+        m_small_inv = replace(
+            m_fluid,
+            inv_sqrt_wx=np.ones_like(m_fluid.inv_sqrt_wx),
+            inv_sqrt_wz=np.ones_like(m_fluid.inv_sqrt_wz),
+            inv_sqrt_wy_p=np.full_like(m_fluid.inv_sqrt_wy_p, 1.0e-10),
+        )
+        ex_small = MatrixFreeCPUExecutor3D(m_small_inv, precision="double")
+        p_f64_ovf = np.full((m_fluid.Ny_f, m_fluid.Nz, m_fluid.Nx), 1.0e305, dtype=np.float64)
+        for mode in ("rk4", "central_diff", "rkl2_split"):
+            with pytest.raises(ValueError, match="precision"):
+                ex_small.run(1.0e-8, 0, 1, integrator=mode, initial_p=p_f64_ovf)
+        m_big_rad = replace(m_fluid, rad_y_diag=np.full_like(m_fluid.rad_y_diag, 1.0e15))
+        ex_f64 = MatrixFreeCPUExecutor3D(m_big_rad, precision="double")
+        with pytest.raises(ValueError, match="precision"):
+            ex_f64.run(
+                1.0e-8,
+                0,
+                1,
+                integrator="rkl2_split",
+                s_fluid=3,
+                initial_p=p_f64_ovf,
+                record_energy=False,
+            )

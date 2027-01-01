@@ -291,6 +291,8 @@ def hex_vtk72_tensor_order(degree: int) -> tuple[int, ...]:
     VTK's non-cyclic vertical edge order ``0-4, 1-5, 3-7, 2-6``.
     """
     p = int(degree)
+    if p < 1:
+        raise ValueError(f"hex_vtk72_tensor_order requires degree >= 1, got {degree}")
     p1 = p + 1
 
     def _t(i: int, j: int, k: int) -> int:
@@ -631,6 +633,8 @@ def _greedy_color_cells(conn: np.ndarray, n_nodes: int) -> list[np.ndarray]:
 def _hex_local_faces(degree: int) -> tuple[tuple[tuple[int, int, int, int], np.ndarray], ...]:
     """Return 6 faces as ``(corner_tensor_ids_4, face_tensor_grid (P1, P1))``."""
     p = int(degree)
+    if p < 1:
+        raise ValueError(f"_hex_local_faces requires degree >= 1, got {degree}")
     p1 = p + 1
     idx = np.arange(p1 * p1 * p1, dtype=np.int32).reshape(p1, p1, p1)  # (k, j, i)
     faces = [
@@ -688,18 +692,19 @@ def _eval_hex_jacobian_batch(
     c21 = -(j00 * j12 - j02 * j10)
     c22 = j00 * j11 - j01 * j10
     det = j00 * c00 + j01 * c01 + j02 * c02
-    inv_det = 1.0 / det
-    invJ = np.empty_like(J)
-    # invJ[a, d] = cof[d, a] / det
-    invJ[..., 0, 0] = c00 * inv_det
-    invJ[..., 0, 1] = c10 * inv_det
-    invJ[..., 0, 2] = c20 * inv_det
-    invJ[..., 1, 0] = c01 * inv_det
-    invJ[..., 1, 1] = c11 * inv_det
-    invJ[..., 1, 2] = c21 * inv_det
-    invJ[..., 2, 0] = c02 * inv_det
-    invJ[..., 2, 1] = c12 * inv_det
-    invJ[..., 2, 2] = c22 * inv_det
+    with np.errstate(divide="ignore", invalid="ignore"):
+        inv_det = 1.0 / det
+        invJ = np.empty_like(J)
+        # invJ[a, d] = cof[d, a] / det
+        invJ[..., 0, 0] = c00 * inv_det
+        invJ[..., 0, 1] = c10 * inv_det
+        invJ[..., 0, 2] = c20 * inv_det
+        invJ[..., 1, 0] = c01 * inv_det
+        invJ[..., 1, 1] = c11 * inv_det
+        invJ[..., 1, 2] = c21 * inv_det
+        invJ[..., 2, 0] = c02 * inv_det
+        invJ[..., 2, 1] = c12 * inv_det
+        invJ[..., 2, 2] = c22 * inv_det
     return J, det, invJ
 
 

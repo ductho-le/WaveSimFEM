@@ -593,3 +593,205 @@ def test_central_diff_cpu_vtk_synchronizes_velocity_and_handles_zero_steps(tmp_p
     rec_zero = _Recorder()
     ex.run(dt, 0, 1, integrator="central_diff", vtk_writer=rec_zero, save_every=1)
     assert [s for s, _ in rec_zero.frames] == [0]
+
+
+def test_cpu_rkl2_bool_stages_initial_p_validation_and_report_every_zero(tmp_path):
+    """CPU executor rejects bool RKL2 stages, non-finite/overflowing initial_p, and clamps report_every<=0."""
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor
+
+    m_s = build_matrix_free_model(_base_plate_cfg(tmp_path / "cpu_val_s", degree=1, nx=8, ny=2))
+    ex_s = MatrixFreeCPUExecutor(m_s, precision="double")
+    dt_s = 0.25 * matrix_free_gershgorin_bounds(m_s)["dt_limit"]
+
+    # RKL2 rejects bool stage counts (matching CUDA validate_rkl2_stages)
+    with pytest.raises(ValueError, match="must be an integer"):
+        ex_s.run(dt_s, 2, 1, integrator="rkl2_split", s_solid=False)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="must be an integer"):
+        ex_s.run(dt_s, 2, 1, integrator="rkl2_split", s_fluid=True)  # type: ignore[arg-type]
+
+    # report_every=0 must clamp safely instead of raising ZeroDivisionError
+    for integ in ("rk4", "central_diff", "rkl2_split"):
+        t, h, _, _ = ex_s.run(dt_s, 2, 1, integrator=integ, report_every=0)
+        assert len(t) == 3 and all(np.isfinite(arr).all() for arr in h)
+
+    # initial_p finiteness and FP32 overflow checks on CPU (even with n_steps=0)
+    m_f = build_matrix_free_model(_pure_fluid_prescribed_cfg(tmp_path / "cpu_val_f", degree=1))
+    bad_nan = np.zeros((m_f.Ny_f, m_f.Nx), dtype=np.float64)
+    bad_nan[0, 0] = np.nan
+    with pytest.raises(NonFiniteStateError, match="initial_p"):
+        MatrixFreeCPUExecutor(m_f, precision="double").run(1e-8, 0, 1, initial_p=bad_nan)
+
+    big_fp32 = np.full((m_f.Ny_f, m_f.Nx), 1e300, dtype=np.float64)
+    with pytest.raises(ValueError, match="exceeds the requested floating-point precision"):
+        MatrixFreeCPUExecutor(m_f, precision="single").run(1e-8, 0, 1, initial_p=big_fp32)
+
+    # RKL2 with s_fluid=0 on a damped fluid + nonzero initial_p must NOT inject phantom +h0 forcing
+    base_f = _pure_fluid_prescribed_cfg(tmp_path / "rkl2_h0_damped", degree=2)
+    base_f.pop("source_boundary", None)
+    base_f["absorb_length"] = 0.0
+    base_f["source_kind"] = "acoustic_volume"
+    base_f["source_region"] = "water"
+    base_f["source_amplitude"] = 0.0
+    base_f["acoustic_boundaries"] = {
+        "top": "radiation",
+        "bottom": "radiation",
+        "left": "radiation",
+        "right": "radiation",
+    }
+    m_damped = build_matrix_free_model(base_f)
+    assert m_damped.fluid_has_damping
+    undamped_f = {
+        **base_f,
+        "output_dir": str(tmp_path / "rkl2_h0_undamped"),
+        "acoustic_boundaries": {
+            "top": "rigid",
+            "bottom": "rigid",
+            "left": "rigid",
+            "right": "rigid",
+        },
+    }
+    m_undamped = build_matrix_free_model(undamped_f)
+    assert not m_undamped.fluid_has_damping
+
+    dt_f = 0.5 * matrix_free_gershgorin_bounds(m_damped)["dt_limit"]
+    # Constant initial_p on all-free fluid has K_p * 1 == 0 => exact invariant p(t) == 1 when s_fluid=0
+    p_const = np.ones((m_damped.Ny_f, m_damped.Nx), dtype=np.float64)
+    _, h_const, _, _ = MatrixFreeCPUExecutor(m_damped, precision="double").run(
+        dt_f, 30, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_const
+    )
+    np.testing.assert_allclose(h_const[0], 1.0, rtol=1e-13, atol=1e-13)
+
+    # Non-constant initial_p with s_fluid=0 must match the undamped twin to machine precision
+    yy, xx = np.meshgrid(
+        np.linspace(0.0, 1.0, m_damped.Ny_f),
+        np.linspace(0.0, 1.0, m_damped.Nx),
+        indexing="ij",
+    )
+    p_var = 1.0 + 0.5 * np.cos(np.pi * xx) * np.cos(np.pi * yy)
+    _, h_s0, _, _ = MatrixFreeCPUExecutor(m_damped, precision="double").run(
+        dt_f, 25, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_var
+    )
+    _, h_ref, _, _ = MatrixFreeCPUExecutor(m_undamped, precision="double").run(
+        dt_f, 25, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_var
+    )
+    np.testing.assert_allclose(h_s0[0], h_ref[0], rtol=1e-13, atol=1e-13)
+
+
+def test_runner_dt_cfl_target_snapshots_and_cpu_fp32_overflow_guards(tmp_path):
+    """Validate dt/CFL/target_snapshots in solve_matrix_free and FP32 overflow/VTK guards on CPU."""
+    import warnings
+
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.lts import build_slab_lts_partition
+    from wavesimfem.matrix_free import MatrixFreeCPUExecutor
+
+    base = _base_plate_cfg(tmp_path / "r2_val", degree=1, nx=6, ny=2)
+    base["duration"] = 1e-6
+
+    # 1. Invalid dt (including falsy 0.0 / False) and invalid CFL (including True) raise ValueError
+    for mut in (
+        {"dt": 0.0},
+        {"dt": -1e-9},
+        {"dt": float("nan")},
+        {"dt": float("inf")},
+        {"dt": True},
+        {"dt": False},
+        {"CFL": 0.0},
+        {"CFL": -0.5},
+        {"CFL": float("nan")},
+        {"CFL": True},
+    ):
+        m_bad = build_matrix_free_model(parse_and_resolve_config(custom_cfg=base))
+        m_bad.cfg.update(mut)
+        with pytest.raises(ValueError, match=r"finite and positive|finite positive"):
+            solve_matrix_free(m_bad, device="cpu", quiet=True)
+
+    # 2. target_snapshots=0 clamps cleanly without ZeroDivisionError
+    class _SpyVTK:
+        def __init__(self) -> None:
+            self.steps: list[int] = []
+
+        def write_step(self, step_idx: int, _t_now: float, **kw) -> None:
+            for arr in kw.values():
+                if arr is not None:
+                    assert np.isfinite(arr).all(), f"Non-finite VTK array at step {step_idx}"
+            self.steps.append(int(step_idx))
+
+    m_ts = build_matrix_free_model(parse_and_resolve_config(custom_cfg=base))
+    m_ts.cfg["target_snapshots"] = 0
+    spy_ts = _SpyVTK()
+    res_ts = solve_matrix_free(m_ts, device="cpu", quiet=True, vtk_writer=spy_ts)
+    assert 0 in spy_ts.steps and res_ts.n_steps in spy_ts.steps
+
+    # 3. CPU FP32 init load overflow raises ValueError with zero RuntimeWarnings;
+    #    already-non-finite float64 input raises NonFiniteStateError in both precisions.
+    m_big = build_matrix_free_model(parse_and_resolve_config(custom_cfg=base))
+    assert m_big.load_u2 is not None
+    m_big.load_u2 = np.full_like(m_big.load_u2, 1e300)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="exceeds the requested floating-point precision"):
+            MatrixFreeCPUExecutor(m_big, precision="single")
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    m_nan = build_matrix_free_model(parse_and_resolve_config(custom_cfg=base))
+    assert m_nan.load_u2 is not None
+    m_nan.load_u2 = np.full_like(m_nan.load_u2, np.nan)
+    for prec in ("double", "single"):
+        with pytest.raises(NonFiniteStateError, match="non-finite"):
+            MatrixFreeCPUExecutor(m_nan, precision=prec)
+
+    # 4. CPU FP32 overflowing src_table raises ValueError upfront across all 4 CPU integrators
+    m_src = build_matrix_free_model(
+        parse_and_resolve_config(custom_cfg={**base, "traction_max": 1e45})
+    )
+    dt_ok = 0.5 * matrix_free_gershgorin_bounds(m_src)["dt_limit"]
+    ex_src = MatrixFreeCPUExecutor(m_src, precision="single")
+    with warnings.catch_warnings(record=True) as caught_src:
+        warnings.simplefilter("always")
+        for integ, extra in (
+            ("rk4", {}),
+            ("central_diff", {}),
+            ("rkl2_split", {"s_solid": 3}),
+        ):
+            with pytest.raises(ValueError, match="exceeds the requested floating-point precision"):
+                ex_src.run(dt_ok, 100, 10, integrator=integ, **extra)
+    assert not [w for w in caught_src if issubclass(w.category, RuntimeWarning)]
+
+    cfg_lts = _trilayer_coupled_cfg(tmp_path / "r2_lts_src", degree=1)
+    cfg_lts["ny_per_region"] = [14, 2, 14]
+    cfg_lts["traction_max"] = 1e45
+    cfg_lts["bottom_halfspace"] = {
+        **cfg_lts["bottom_halfspace"],
+        "thickness": 0.02,
+        "absorb_depth": 0.005,
+    }
+    cfg_lts["top_halfspace"] = {
+        **cfg_lts["top_halfspace"],
+        "thickness": 0.02,
+        "absorb_depth": 0.005,
+    }
+    m_lts = build_matrix_free_model(parse_and_resolve_config(custom_cfg=cfg_lts))
+    part = build_slab_lts_partition(m_lts, matrix_free_gershgorin_bounds(m_lts), subcycling=2)
+    assert part is not None
+    with warnings.catch_warnings(record=True) as caught_lts:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="exceeds the requested floating-point precision"):
+            MatrixFreeCPUExecutor(m_lts, precision="single").run_lts(
+                0.5 * part.dt_coarse_limit, 100, 10, part
+            )
+    assert not [w for w in caught_lts if issubclass(w.category, RuntimeWarning)]
+
+    # 5. CPU _emit_vtk_snapshot catches FP32 post-unscale overflow before writing VTK
+    ex_v = MatrixFreeCPUExecutor(
+        build_matrix_free_model(parse_and_resolve_config(custom_cfg=base)), precision="single"
+    )
+    u_big = np.full((ex_v.model.Ny_s, ex_v.model.Nx), 1e38, dtype=np.float32)
+    z_s = np.zeros_like(u_big)
+    spy_ov = _SpyVTK()
+    with warnings.catch_warnings(record=True) as caught_vtk:
+        warnings.simplefilter("always")
+        with pytest.raises(NonFiniteStateError, match="before VTK snapshot"):
+            ex_v._emit_vtk_snapshot(spy_ov, 1, 1e-8, 0.0, u_big, u_big, z_s, z_s, None)
+    assert spy_ov.steps == []
+    assert not [w for w in caught_vtk if issubclass(w.category, RuntimeWarning)]

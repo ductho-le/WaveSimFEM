@@ -694,3 +694,183 @@ def test_cpu_2d_and_3d_nonfinite_state_aborts_before_vtk_write(tmp_path):
             1.0e100, 4, 2, integrator="rk4", vtk_writer=spy3, save_every=1, report_every=10
         )
     assert 0 in spy3.steps and len(spy3.steps) < 5
+
+
+def test_build_matrix_free_model_rejects_poroelastic_and_guards_absent_phase_damping(tmp_path):
+    """Poroelastic configs must be rejected (never silently treated as elastic), and absent phases have False damping."""
+    from wavesimfem.matrix_free import run_batched_sweep
+
+    poro_cfg = {
+        "solver": {"type": "explicit", "CFL": 0.5, "duration": 2e-6, "device": "cpu"},
+        "geometry": {"sensing_length": 0.02, "absorb_length": 0.005},
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                "name": "bone",
+                "thickness": 0.005,
+                "material_model": "poroelastic",
+                "phi": 0.8,
+                "alpha": 1.05,
+                "Rf": 1.0e6,
+                "Lv": 100.0e-6,
+                "eta": 1.0e-3,
+                "rho_s": 1960.0,
+                "rho_f": 1000.0,
+                "Kf": 2.28e9,
+                "Kb": 3.3e9,
+                "Ns": 2.6e9,
+            },
+        },
+        "mesh": {"nx": 6, "ny_per_region": [2], "degree": 2},
+        "excitation": {"f_center": 2e5, "traction_max": 1e3},
+        "sensors": {"n_sensors": 2},
+        "postprocess": {"run_postprocess": False},
+        "output": {"output_dir": str(tmp_path / "poro"), "quick_plot": False},
+    }
+    with pytest.raises(ValueError, match="poroelastic"):
+        build_matrix_free_model(poro_cfg)
+    with pytest.raises(ValueError, match="poroelastic"):
+        run_batched_sweep([poro_cfg], device="cpu")
+
+    # Pure solid with lateral sponge has fluid_has_damping=False; pure fluid has solid_has_damping=False
+    m_solid = build_matrix_free_model(_base_plate_cfg(tmp_path / "pure_s", degree=2, nx=10, ny=2))
+    assert m_solid.Ny_f == 0 and m_solid.solid_has_damping and not m_solid.fluid_has_damping
+
+    m_fluid = build_matrix_free_model(
+        _pure_fluid_prescribed_cfg(tmp_path / "pure_f", degree=2, observable="pressure")
+    )
+    assert m_fluid.Ny_s == 0 and m_fluid.fluid_has_damping and not m_fluid.solid_has_damping
+
+
+def test_2d_acoustic_volume_uniform_profile_and_invalid_source_kind(tmp_path, monkeypatch):
+    """2D acoustic_volume honors spatial_profile='uniform' (sum=Area), rejects bad profiles and source kinds."""
+    from wavesimfem.matrix_free import model as mf_model
+
+    base = _pure_fluid_prescribed_cfg(tmp_path / "vol2d", degree=2, observable="pressure")
+    base.update(
+        {
+            "source_kind": "acoustic_volume",
+            "source_boundary": "auto",
+            "source_region": "water",
+            "source_x": 0.005,
+            "source_y": None,
+            "acoustic_boundaries": {
+                "top": "rigid",
+                "bottom": "rigid",
+                "left": "rigid",
+                "right": "rigid",
+            },
+        }
+    )
+    cfg = parse_and_resolve_config(custom_cfg=base)
+    cfg_unif = {**cfg, "spatial_profile": "uniform"}
+    m_unif = build_matrix_free_model(cfg_unif)
+    assert m_unif.load_p0 is not None
+    sqrt_mp = (1.0 / m_unif.inv_sqrt_wy_p)[:, None] * (1.0 / m_unif.inv_sqrt_wx)[None, :]
+    area_expected = (2.0 * cfg["absorb_length"] + cfg["sensing_length"]) * 0.0025
+    assert float(np.sum(m_unif.load_p0 * sqrt_mp)) == pytest.approx(area_expected, rel=1e-12)
+
+    for bad_prof in ("piston", "line_z"):
+        with pytest.raises(ValueError, match="spatial_profile"):
+            build_matrix_free_model({**cfg, "spatial_profile": bad_prof})
+
+    # Unsupported source_kind (e.g. bypassed directly via SourceSpec) raises ValueError, never silent fallback
+    orig_resolve = mf_model.resolve_structured_source
+
+    def _fake_source(*a, **kw):
+        spec = orig_resolve(*a, **kw)
+        return type(spec)(**{**spec.__dict__, "kind": "pore_volume"})
+
+    monkeypatch.setattr(mf_model, "resolve_structured_source", _fake_source)
+    with pytest.raises(ValueError, match="Unsupported source_kind"):
+        build_matrix_free_model(cfg)
+
+
+def test_duplicate_solid_region_names_load_placement_all_faces(tmp_path):
+    """Symmetric solid stacks sharing a layer name place horizontal, interface, and lateral loads accurately."""
+    base = {
+        "solver_type": "explicit",
+        "device": "cpu",
+        "sensing_length": 0.008,
+        "absorb_length": 0.002,
+        "f_center": 4e5,
+        "source_kind": "traction",
+        "source_fx": 0.3,
+        "source_fy": -0.7,
+        "n_sensors": 2,
+        "sensor_pitch": 0.001,
+        "duration": 1e-6,
+        "nx": 4,
+        "ny_per_region": [2, 2, 2],
+        "CFL": 0.5,
+        "degree": 1,
+        "run_postprocess": False,
+        "quick_plot": False,
+        "output_dir": str(tmp_path),
+        "structure_mode": "N_layers",
+        "layers": [
+            {
+                "name": "steel",
+                "thickness": 0.001,
+                "material_model": "isotropic",
+                "rho": 7800.0,
+                "E": 200e9,
+                "nu": 0.30,
+            },
+            {
+                "name": "core",
+                "thickness": 0.001,
+                "material_model": "isotropic",
+                "rho": 2700.0,
+                "E": 70e9,
+                "nu": 0.33,
+            },
+            {
+                "name": "steel",
+                "thickness": 0.001,
+                "material_model": "isotropic",
+                "rho": 7800.0,
+                "E": 200e9,
+                "nu": 0.30,
+            },
+        ],
+    }
+
+    for face, sy, expected_rows in (
+        ("bottom", None, [0]),
+        ("top", None, [6]),
+        ("interface", 0.001, [2]),
+        ("interface", 0.002, [4]),
+    ):
+        cfg = parse_and_resolve_config(
+            custom_cfg={
+                **base,
+                "source_boundary": face,
+                "source_y": sy,
+                "source_x": 0.004,
+                "sensor_offset": 0.001,
+            }
+        )
+        m = build_matrix_free_model(cfg)
+        assert m.load_u2 is not None
+        assert np.flatnonzero(np.any(m.load_u2 != 0.0, axis=1)).tolist() == expected_rows
+
+    dy_unit = -0.7 / math.hypot(0.3, -0.7)
+    for face in ("left", "right"):
+        cfg = parse_and_resolve_config(
+            custom_cfg={
+                **base,
+                "source_boundary": face,
+                "source_y": None,
+                "source_x": None,
+                "sensor_offset": None,
+            }
+        )
+        m = build_matrix_free_model(cfg)
+        assert m.load_u2 is not None
+        col = 0 if face == "left" else m.Nx - 1
+        raw_col = m.load_u2[:, col] * np.sqrt(m.wy_s * m.wx[col])
+        assert np.flatnonzero(raw_col != 0.0).tolist() == [0, 1, 2, 3, 4, 5, 6]
+        # Symmetric thickness/mesh -> symmetric vertical traction profile and exact total integral
+        np.testing.assert_allclose(raw_col, raw_col[::-1], rtol=1e-13, atol=1e-15)
+        assert float(np.sum(raw_col)) == pytest.approx(0.003 * dy_unit, rel=1e-13)

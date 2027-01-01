@@ -138,12 +138,29 @@ class MatrixFreeAdjoint3D:
             raise ValueError(
                 f"out_of_box_mode must be 'raise', 'nan', or 'inf', got {out_of_box_mode!r}"
             )
+        if step_bound not in ("gershgorin", "certified"):
+            raise ValueError(f"step_bound must be 'gershgorin' or 'certified', got {step_bound!r}")
         if checkpoint_every is not None and (
-            isinstance(checkpoint_every, (bool, np.bool_)) or int(checkpoint_every) < 1
+            isinstance(checkpoint_every, (bool, np.bool_))
+            or not isinstance(checkpoint_every, (int, np.integer))
+            or int(checkpoint_every) < 1
         ):
             raise ValueError(
                 f"checkpoint_every must be a positive integer, got {checkpoint_every!r}"
             )
+        for name, val in (
+            ("max_stiffness_scale", max_stiffness_scale),
+            ("min_density_scale", min_density_scale),
+            ("max_damping_scale", max_damping_scale),
+            ("max_fluid_bulk_scale", max_fluid_bulk_scale),
+            ("min_fluid_density_scale", min_fluid_density_scale),
+        ):
+            if (
+                isinstance(val, (bool, np.bool_))
+                or not math.isfinite(float(val))
+                or float(val) <= 0.0
+            ):
+                raise ValueError(f"{name} must be finite and positive, got {val!r}")
         self.model = model
         self.cfg = model.cfg
         self.dim = 3
@@ -173,6 +190,17 @@ class MatrixFreeAdjoint3D:
             self.device_info = CPU_DEVICE if req == "cpu" else select_device(req)
         self.backend = make_backend(self.device_info, self.precision)
         self.is_cuda = isinstance(self.backend, _CupyBackend)
+        if self.is_cuda:
+            if model.periodic_x and (model.nx < 2 or model.nx % 2 != 0):
+                raise ValueError(
+                    "3D matrix-free CUDA adjoint requires even nx >= 2 for periodic x; "
+                    f"got nx={model.nx}"
+                )
+            if model.periodic_z and (model.nz < 2 or model.nz % 2 != 0):
+                raise ValueError(
+                    "3D matrix-free CUDA adjoint requires even nz >= 2 for periodic z; "
+                    f"got nz={model.nz}"
+                )
         self.device_id = self.backend.device_id if isinstance(self.backend, _CupyBackend) else -1
 
         self.observable = str(model.observable)
@@ -231,7 +259,12 @@ class MatrixFreeAdjoint3D:
         self._rad_x_right_reg = np.zeros((self.n_fluid_regions, self.Ny_f), dtype=np.float64)
         self._rad_z_back_reg = np.zeros((self.n_fluid_regions, self.Ny_f), dtype=np.float64)
         self._rad_z_front_reg = np.zeros((self.n_fluid_regions, self.Ny_f), dtype=np.float64)
-        abcs = self.cfg.get("acoustic_boundaries") or {}
+        has_rad_bot = bool(self.Ny_f > 0 and model.rad_y_diag[0] != 0.0)
+        has_rad_top = bool(self.Ny_f > 0 and model.rad_y_diag[self.Ny_f - 1] != 0.0)
+        has_rad_left = bool(not model.periodic_x and np.any(model.rad_left_diag != 0.0))
+        has_rad_right = bool(not model.periodic_x and np.any(model.rad_right_diag != 0.0))
+        has_rad_back = bool(not model.periodic_z and np.any(model.rad_back_diag != 0.0))
+        has_rad_front = bool(not model.periodic_z and np.any(model.rad_front_diag != 0.0))
         for r_idx, rs in enumerate(self._fluid_regions):
             c0, c1 = rs.cell_row_start, rs.cell_row_end
             self._f_cell_reg[c0:c1] = r_idx
@@ -244,20 +277,18 @@ class MatrixFreeAdjoint3D:
                 hy = float(model.f_cell_hy[ey])
                 self._wy_p_reg[r_idx, yb : yb + p1] += hy * float(model.f_cell_inv_K[ey]) * gll_w
                 wy_imp_r[yb : yb + p1] += imp * hy * gll_w
-            if model.regions[0] is rs and abcs.get("bottom") == "radiation":
+            if model.regions[0] is rs and has_rad_bot:
                 self._rad_y_reg[r_idx, 0] = imp
-            if model.regions[-1] is rs and abcs.get("top") == "radiation":
+            if model.regions[-1] is rs and has_rad_top:
                 self._rad_y_reg[r_idx, self.Ny_f - 1] = imp
-            if not model.periodic_x:
-                if abcs.get("left") == "radiation":
-                    self._rad_x_left_reg[r_idx] = wy_imp_r
-                if abcs.get("right") == "radiation":
-                    self._rad_x_right_reg[r_idx] = wy_imp_r
-            if not model.periodic_z:
-                if abcs.get("back") == "radiation":
-                    self._rad_z_back_reg[r_idx] = wy_imp_r
-                if abcs.get("front") == "radiation":
-                    self._rad_z_front_reg[r_idx] = wy_imp_r
+            if has_rad_left:
+                self._rad_x_left_reg[r_idx] = wy_imp_r
+            if has_rad_right:
+                self._rad_x_right_reg[r_idx] = wy_imp_r
+            if has_rad_back:
+                self._rad_z_back_reg[r_idx] = wy_imp_r
+            if has_rad_front:
+                self._rad_z_front_reg[r_idx] = wy_imp_r
 
         # Baseline stiffness basis weights per solid region
         if self.parameterization == "scalar":
@@ -418,13 +449,38 @@ class MatrixFreeAdjoint3D:
             ),
         )
         dt_limit_box = float(self.box_bounds["dt_limit"])
-        cfl_use = float(self.cfg["CFL"] if cfl is None else cfl)
+        if dt is not None and (
+            isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0
+        ):
+            raise ValueError(f"dt must be finite and positive, got {dt!r}")
+        if cfl is not None and (
+            isinstance(cfl, (bool, np.bool_)) or not math.isfinite(float(cfl)) or float(cfl) <= 0.0
+        ):
+            raise ValueError(f"cfl must be finite and positive, got {cfl!r}")
+        for arg_name, arg_val in (("n_steps", n_steps), ("sample_every", sample_every)):
+            if arg_val is not None and (
+                isinstance(arg_val, (bool, np.bool_))
+                or not isinstance(arg_val, (int, np.integer))
+                or int(arg_val) < 1
+            ):
+                raise ValueError(f"{arg_name} must be a positive integer, got {arg_val!r}")
         if dt is not None and n_steps is not None:
             self.dt = float(dt)
             self.n_steps = int(n_steps)
             self.sample_every = int(1 if sample_every is None else sample_every)
         else:
-            req_dt = float(dt if dt is not None else cfl_use * dt_limit_box)
+            if dt is not None:
+                req_dt = float(dt)
+            else:
+                raw_cfl = self.cfg.get("CFL") if cfl is None else cfl
+                if (
+                    raw_cfl is None
+                    or isinstance(raw_cfl, (bool, np.bool_))
+                    or not math.isfinite(float(raw_cfl))
+                    or float(raw_cfl) <= 0.0
+                ):
+                    raise ValueError(f"cfl must be finite and positive, got {raw_cfl!r}")
+                req_dt = float(raw_cfl) * dt_limit_box
             if req_dt > dt_limit_box * (1.0 + 1e-12):
                 raise StabilityBoundError(
                     f"Requested dt={req_dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
@@ -433,6 +489,8 @@ class MatrixFreeAdjoint3D:
             self.dt = float(dt_g)
             self.n_steps = int(n_steps if n_steps is not None else n_g)
             self.sample_every = int(sample_every if sample_every is not None else stride_g)
+        if not math.isfinite(self.dt) or self.dt <= 0.0:
+            raise ValueError(f"Configured dt must be finite and positive, got {self.dt!r}")
         if self.dt > dt_limit_box * (1.0 + 1e-12):
             raise StabilityBoundError(
                 f"Configured dt={self.dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
@@ -661,6 +719,7 @@ class MatrixFreeAdjoint3D:
                 self._d_f_irho_base = cp.asarray(m.f_cell_inv_rho, dtype=dt)
                 self._d_s_grad_scratch: dict[int, Any] = {}
                 self._d_f_grad_scratch: Any = None
+                cp.cuda.get_current_stream().synchronize()
 
     # ------------------------------------------------------------------
     # Trial Model / Parameter Expansion & Certified Stability Bounds

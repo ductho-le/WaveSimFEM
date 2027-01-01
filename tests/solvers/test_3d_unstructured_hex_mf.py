@@ -2243,3 +2243,743 @@ def test_uhex_fp32_separated_clusters_per_cell_origin_accuracy() -> None:
     assert peak > 0.0
     rel = float(np.max(np.abs(h_gpu32[1] - h_cpu64[1])) / peak)
     assert rel < 1e-4, f"Separated-cluster FP32 CUDA error too large: {rel:.3e}"
+
+
+@pytest.mark.ci
+def test_uhex_volume_source_region_name_alias_and_validation_parity() -> None:
+    """Volume sources honor config region name aliases and match UCSR validation errors."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    from wavesimfem.errors import MeshError
+
+    mesh = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1, 1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[1.0e-3, 1.0e-3],
+        lz=2.0e-3,
+        region_names=["solid", "fluid"],
+        degree=1,
+        warp=0.0,
+    )
+    solid_tag = int(mesh.physical_tag("solid", dim=3))
+    fluid_tag = int(mesh.physical_tag("fluid", dim=3))
+
+    def _base_cfg(excitation: dict[str, Any], observable: str) -> dict[str, Any]:
+        return {
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "alias.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "custom_plate",
+                        "physical_tag": solid_tag,
+                        "material_model": "isotropic",
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    },
+                    {
+                        "name": "custom_water",
+                        "physical_tag": fluid_tag,
+                        "material_model": "acoustic_fluid",
+                        "c_fluid": 1500.0,
+                        "rho": 1000.0,
+                    },
+                ],
+            },
+            "excitation": excitation,
+            "sensors": {
+                "points": [[1.0e-3, 1.5e-3 if observable == "pressure" else 0.5e-3, 1.0e-3]],
+                "observable": observable,
+            },
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+
+    # Renamed acoustic_volume source_region must resolve via region_name_to_tag
+    c_av = parse_and_resolve_config(
+        custom_cfg=_base_cfg(
+            {
+                "source_kind": "acoustic_volume",
+                "source_region": "custom_water",
+                "source_amplitude": 1.0e6,
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+            },
+            "pressure",
+        )
+    )
+    s_av = structure_from_config(c_av)
+    m_av = build_unstructured_hex_model_3d(
+        c_av, s_av, parse_irregular_spec(c_av, list(s_av["all_regions"])), mesh
+    )
+    assert m_av.load_p0 is not None and float(np.max(np.abs(m_av.load_p0))) > 0.0
+
+    # Renamed body_force source_region must resolve via region_name_to_tag
+    c_bf = parse_and_resolve_config(
+        custom_cfg=_base_cfg(
+            {
+                "source_kind": "body_force",
+                "source_region": "custom_plate",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e5,
+                "source_fx": 0.0,
+                "source_fy": -1.0,
+                "source_fz": 0.0,
+            },
+            "displacement",
+        )
+    )
+    s_bf = structure_from_config(c_bf)
+    m_bf = build_unstructured_hex_model_3d(
+        c_bf, s_bf, parse_irregular_spec(c_bf, list(s_bf["all_regions"])), mesh
+    )
+    assert m_bf.load_u2 is not None and float(np.max(np.abs(m_bf.load_u2))) > 0.0
+
+    # Wrong-phase volume sources raise MeshError (parity with UCSR)
+    c_av_bad = dict(c_av, source_region="custom_plate")
+    with pytest.raises(MeshError, match="acoustic_volume"):
+        build_unstructured_hex_model_3d(
+            c_av_bad, s_av, parse_irregular_spec(c_av_bad, list(s_av["all_regions"])), mesh
+        )
+    c_bf_bad = dict(c_bf, source_region="custom_water")
+    with pytest.raises(MeshError, match="body_force"):
+        build_unstructured_hex_model_3d(
+            c_bf_bad, s_bf, parse_irregular_spec(c_bf_bad, list(s_bf["all_regions"])), mesh
+        )
+
+    # Zero body_force direction and Gaussian width==0 raise ValueError
+    c_bf_zero = dict(c_bf, source_fx=0.0, source_fy=0.0, source_fz=0.0)
+    with pytest.raises(ValueError, match="finite and non-zero"):
+        build_unstructured_hex_model_3d(
+            c_bf_zero, s_bf, parse_irregular_spec(c_bf_zero, list(s_bf["all_regions"])), mesh
+        )
+    c_bf_gw0 = dict(
+        c_bf,
+        spatial_profile="gaussian",
+        source_center=[1.0e-3, 0.5e-3, 1.0e-3],
+        excitation_width=0.0,
+    )
+    with pytest.raises(ValueError, match="positive excitation_width"):
+        build_unstructured_hex_model_3d(
+            c_bf_gw0, s_bf, parse_irregular_spec(c_bf_gw0, list(s_bf["all_regions"])), mesh
+        )
+
+    # Invalid 3D traction orientation and zero global direction raise ValueError
+    c_tr = parse_and_resolve_config(
+        custom_cfg=_base_cfg(
+            {
+                "source_kind": "traction",
+                "source_boundary": "bottom",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e5,
+            },
+            "displacement",
+        )
+    )
+    s_tr = structure_from_config(c_tr)
+    sp_tr = parse_irregular_spec(c_tr, list(s_tr["all_regions"]))
+    with pytest.raises(ValueError, match="tangent"):
+        build_unstructured_hex_model_3d(dict(c_tr, source_orientation="tangent"), s_tr, sp_tr, mesh)
+    with pytest.raises(ValueError, match="finite and non-zero"):
+        build_unstructured_hex_model_3d(
+            dict(c_tr, source_fx=0.0, source_fy=0.0, source_fz=0.0), s_tr, sp_tr, mesh
+        )
+
+
+@pytest.mark.ci
+def test_uhex_degenerate_zero_det_warning_free_and_shape_checks() -> None:
+    """Zero-det hex raises MeshError with no RuntimeWarning; malformed topology raises MeshError."""
+    import warnings
+
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    from wavesimfem.errors import MeshError
+
+    mesh = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["solid"],
+        degree=1,
+        warp=0.0,
+    )
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "deg.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "solid",
+                        "physical_tag": int(mesh.physical_tag("solid", dim=3)),
+                        "material_model": "isotropic",
+                        "E": 70.0e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    }
+                ],
+            },
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "top",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 1.0e-3, 1.0e-3]], "observable": "displacement"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+
+    flat_mesh = copy.deepcopy(mesh)
+    flat_mesh.nodes[:, 2] = 0.0
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(MeshError, match="Inverted or degenerate"):
+            build_unstructured_hex_model_3d(cfg, summary, spec, flat_mesh)
+    assert not caught, f"Unexpected RuntimeWarnings: {[str(w.message) for w in caught]}"
+
+    bad_cells = copy.deepcopy(mesh)
+    bad_cells.cells = bad_cells.cells[:, :4]
+    with pytest.raises(MeshError, match="nodes per cell"):
+        build_unstructured_hex_model_3d(cfg, summary, spec, bad_cells)
+
+    bad_facets = copy.deepcopy(mesh)
+    bad_facets.facets = bad_facets.facets[:, :3]
+    with pytest.raises(MeshError, match="nodes per quad facet"):
+        build_unstructured_hex_model_3d(cfg, summary, spec, bad_facets)
+
+    with pytest.raises(ValueError, match="degree >= 1"):
+        hex_vtk72_tensor_order(0)
+    for deg in (1, 2, 3, 4):
+        order = hex_vtk72_tensor_order(deg)
+        assert sorted(order) == list(range((deg + 1) ** 3))
+
+    from wavesimfem.matrix_free._uhex.mesh import (
+        _color_incidences_vectorized,
+        _verify_coloring_conflict_free,
+    )
+
+    vec_groups = _color_incidences_vectorized(mesh.cells.astype(np.int32), len(mesh.nodes))
+    assert _verify_coloring_conflict_free(mesh.cells.astype(np.int32), len(mesh.nodes), vec_groups)
+
+    with pytest.raises(ValueError, match="poroelastic"):
+        build_unstructured_hex_model_3d(cfg, {**summary, "has_poroelastic": True}, spec, mesh)
+
+
+@pytest.mark.ci
+def test_uhex_cpu_rkl2_invokes_log_func() -> None:
+    """UnstructuredHexCPUExecutor3D._run_rkl2_split reports progress via log_func."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    mesh = build_box_hex_mesh(
+        nx=2,
+        ny_per_region=[1, 1],
+        nz=1,
+        lx=4.0e-3,
+        thicknesses=[1.0e-3, 1.0e-3],
+        lz=2.0e-3,
+        region_names=["solid", "fluid"],
+        degree=1,
+        warp=0.0,
+    )
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "log.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "solid",
+                        "physical_tag": int(mesh.physical_tag("solid", dim=3)),
+                        "material_model": "viscoelastic",
+                        "rho": 2700.0,
+                        "C": [
+                            111.0e9,
+                            61.0e9,
+                            61.0e9,
+                            0.0,
+                            0.0,
+                            0.0,
+                            111.0e9,
+                            61.0e9,
+                            0.0,
+                            0.0,
+                            0.0,
+                            111.0e9,
+                            0.0,
+                            0.0,
+                            0.0,
+                            25.0e9,
+                            0.0,
+                            0.0,
+                            25.0e9,
+                            0.0,
+                            25.0e9,
+                        ],
+                        "Cv": [
+                            1.5e3,
+                            0.5e3,
+                            0.5e3,
+                            0.0,
+                            0.0,
+                            0.0,
+                            1.5e3,
+                            0.5e3,
+                            0.0,
+                            0.0,
+                            0.0,
+                            1.5e3,
+                            0.0,
+                            0.0,
+                            0.0,
+                            0.5e3,
+                            0.0,
+                            0.0,
+                            0.5e3,
+                            0.0,
+                            0.5e3,
+                        ],
+                    },
+                    {
+                        "name": "fluid",
+                        "physical_tag": int(mesh.physical_tag("fluid", dim=3)),
+                        "material_model": "acoustic_fluid",
+                        "c_fluid": 1500.0,
+                        "rho": 1000.0,
+                    },
+                ],
+            },
+            "acoustic_boundaries": {"top": "radiation"},
+            "excitation": {
+                "source_kind": "traction",
+                "source_boundary": "bottom",
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+                "traction_max": 1.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 0.5e-3, 1.0e-3]], "observable": "displacement"},
+            "solver": {
+                "type": "explicit",
+                "engine": "matrix_free",
+                "integrator": "rkl2_split",
+                "CFL": 0.4,
+                "duration": 2e-7,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    model = build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+    dt = 0.25 * float(unstructured_hex3d_bounds(model)["dt_limit"])
+    msgs: list[str] = []
+    _, h, e, _ = UnstructuredHexCPUExecutor3D(model, "double").run(
+        dt, 4, 2, integrator="rkl2_split", report_every=2, log_func=msgs.append
+    )
+    assert len(msgs) == 2
+    assert "step 2/4" in msgs[0] and "step 4/4" in msgs[1]
+    assert all(np.isfinite(ch).all() for ch in h) and np.isfinite(e).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex_cuda_rk4_checks_p_int_finiteness(monkeypatch: pytest.MonkeyPatch) -> None:
+    """UnstructuredHexCUDAExecutor3D RK4 finiteness check includes p_int when distinct from w."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    from wavesimfem.gpu import graphs as gpu_graphs
+
+    mesh = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["fluid"],
+        degree=1,
+        warp=0.0,
+    )
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "f_pint.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "fluid",
+                        "physical_tag": int(mesh.physical_tag("fluid", dim=3)),
+                        "material_model": "acoustic_fluid",
+                        "c_fluid": 1500.0,
+                        "rho": 1000.0,
+                    }
+                ],
+            },
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "fluid",
+                "source_amplitude": 1.0e5,
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 1.0e-3, 1.0e-3]], "observable": "pressure"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    model = build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+    dt = 0.25 * float(unstructured_hex3d_bounds(model)["dt_limit"])
+    dev = select_device("cuda:0", log_func=None)
+
+    checked_arg_counts: list[int] = []
+    orig_check = gpu_graphs.check_arrays_finite_gpu
+
+    def _spy_check(*arrs: Any) -> bool:
+        checked_arg_counts.append(len(arrs))
+        return orig_check(*arrs)
+
+    monkeypatch.setattr("wavesimfem.matrix_free._uhex.cuda.check_arrays_finite_gpu", _spy_check)
+    ex = UnstructuredHexCUDAExecutor3D(model, dev, precision="double", cuda_graphs=False)
+    ex.run(dt, 2, 1, integrator="rk4", record_energy=True)
+    # 9 arrays: u1, u2, u3, v1, v2, v3, p, w, p_int (p_int is distinct from w in RK4)
+    assert checked_arg_counts and all(n == 9 for n in checked_arg_counts)
+
+
+def _build_rkl2_h0_fluid_model() -> UnstructuredHexModel3D:
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    mesh = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["fluid"],
+        degree=1,
+        warp=0.0,
+    )
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "rkl2_h0.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "fluid",
+                        "physical_tag": int(mesh.physical_tag("fluid", dim=3)),
+                        "material_model": "acoustic_fluid",
+                        "c_fluid": 1500.0,
+                        "rho": 1000.0,
+                    }
+                ],
+            },
+            "acoustic_boundaries": {"top": "radiation"},
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "fluid",
+                "source_amplitude": 0.0,
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 1.0e-3, 1.0e-3]], "observable": "pressure"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    spec = parse_irregular_spec(cfg, list(summary["all_regions"]))
+    return build_unstructured_hex_model_3d(cfg, summary, spec, mesh)
+
+
+@pytest.mark.ci
+def test_uhex_rkl2_zero_fluid_stage_skips_h0_and_clamps_report_every() -> None:
+    """CPU RKL2 skips h0 when s_fluid=0, rejects bool stages, and clamps report_every<=0."""
+    model = _build_rkl2_h0_fluid_model()
+    assert model.fluid_has_damping is True
+    dt = 0.25 * float(unstructured_hex3d_bounds(model)["dt_limit"])
+    p0 = np.ones(model.n_fluid_nodes, dtype=np.float64)
+
+    ex_cpu = UnstructuredHexCPUExecutor3D(model, "double")
+    with pytest.raises(ValueError, match="must be an integer"):
+        ex_cpu.run(dt, 2, 1, integrator="rkl2_split", s_solid=False, s_fluid=3)
+    with pytest.raises(ValueError, match="must be an integer"):
+        ex_cpu.run(dt, 2, 1, integrator="rkl2_split", s_solid=0, s_fluid=True)
+
+    # report_every=0 must clamp to 1 (not ZeroDivisionError), and s_fluid=0 must NOT inject h0
+    _, h_rk4, _, _ = ex_cpu.run(dt, 4, 2, integrator="rk4", report_every=0)
+    assert np.isfinite(h_rk4[0]).all()
+    _, h_rkl, _, _ = ex_cpu.run(
+        dt, 4, 2, integrator="rkl2_split", s_fluid=0, initial_p=p0, report_every=0
+    )
+    np.testing.assert_allclose(h_rkl[0], 1.0, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex_cuda_rkl2_zero_fluid_stage_skips_h0_and_clamps_report_every() -> None:
+    """CUDA RKL2 skips d_h0 when s_fluid=0, rejects bool stages, and clamps report_every<=0."""
+    model = _build_rkl2_h0_fluid_model()
+    assert model.fluid_has_damping is True
+    dt = 0.25 * float(unstructured_hex3d_bounds(model)["dt_limit"])
+    p0 = np.ones(model.n_fluid_nodes, dtype=np.float64)
+
+    dev = select_device("cuda:0", log_func=None)
+    ex_gpu = UnstructuredHexCUDAExecutor3D(model, dev, precision="double", cuda_graphs=False)
+    with pytest.raises(ValueError, match="must be an integer"):
+        ex_gpu.run(dt, 2, 1, integrator="rkl2_split", s_solid=0, s_fluid=True)
+    _, h_gpu, _, _ = ex_gpu.run(
+        dt, 4, 2, integrator="rkl2_split", s_fluid=0, initial_p=p0, report_every=0
+    )
+    np.testing.assert_allclose(h_gpu[0], 1.0, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.ci
+def test_uhex_p3_twisted_face_nonmanifold_profile_dt_and_run_guards() -> None:
+    """Reject twisted p>=3 shared faces, non-manifold interfaces, bad spatial_profile/dt/initial states."""
+    from tests.verification.parity._matrix import build_box_hex_mesh
+
+    from wavesimfem.errors import MeshError, NonFiniteStateError
+    from wavesimfem.matrix_free._uhex.mesh import HEX_TENSOR_TO_GMSH
+    from wavesimfem.meshing import UnstructuredMesh
+
+    # 1. Twisted p=3 shared-face interior nodes trigger MeshError during GLL remapping
+    mesh_p3 = build_box_hex_mesh(
+        nx=2,
+        ny_per_region=[1],
+        nz=1,
+        lx=4.0e-3,
+        thicknesses=[2.0e-3],
+        lz=2.0e-3,
+        region_names=["fluid"],
+        degree=3,
+        warp=0.05,
+    )
+    bad_cells = mesh_p3.cells.copy()
+    # Swap two distinct interior nodes on cell 1's shared face (i=0 in tensor order)
+    t2g = HEX_TENSOR_TO_GMSH[3]
+    g_a = t2g[1 * 16 + 1 * 4 + 0]
+    g_b = t2g[2 * 16 + 2 * 4 + 0]
+    bad_cells[1, g_a], bad_cells[1, g_b] = bad_cells[1, g_b], bad_cells[1, g_a]
+    twisted_mesh = UnstructuredMesh(
+        dim=mesh_p3.dim,
+        cell_type=mesh_p3.cell_type,
+        degree=mesh_p3.degree,
+        nodes=mesh_p3.nodes,
+        cells=bad_cells,
+        cell_tags=mesh_p3.cell_tags,
+        facets=mesh_p3.facets,
+        facet_tags=mesh_p3.facet_tags,
+        physical_groups=mesh_p3.physical_groups,
+        quality=mesh_p3.quality,
+    )
+    cfg_p3 = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "twisted.msh",
+                "element_type": "hex",
+                "degree": 3,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "fluid",
+                        "physical_tag": int(mesh_p3.physical_tag("fluid", dim=3)),
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c_fluid": 1500.0,
+                    }
+                ],
+            },
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "fluid",
+                "source_amplitude": 1.0e4,
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 1.0e-3, 1.0e-3]], "observable": "pressure"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    s_p3 = structure_from_config(cfg_p3)
+    sp_p3 = parse_irregular_spec(cfg_p3, list(s_p3["all_regions"]))
+    with pytest.raises(MeshError, match="shared-face GLL coordinate mismatch"):
+        build_unstructured_hex_model_3d(cfg_p3, s_p3, sp_p3, twisted_mesh)
+
+    # 2. Unknown spatial_profile rejected when build_unstructured_hex_model_3d is called directly
+    bad_prof_cfg = dict(
+        cfg_p3, spatial_profile="bogus_profile", source_center=[2.0e-3, 1.0e-3, 1.0e-3]
+    )
+    with pytest.raises(ValueError, match="Unknown 3D spatial_profile"):
+        build_unstructured_hex_model_3d(bad_prof_cfg, s_p3, sp_p3, mesh_p3)
+
+    # 3. Non-manifold fluid-solid interface (duplicate fluid cell sharing solid face) raises MeshError
+    cmesh = build_box_hex_mesh(
+        nx=1,
+        ny_per_region=[1, 1],
+        nz=1,
+        lx=2.0e-3,
+        thicknesses=[1.0e-3, 1.0e-3],
+        lz=2.0e-3,
+        region_names=["solid", "fluid"],
+        degree=1,
+        warp=0.0,
+    )
+    f_tag = int(cmesh.physical_tag("fluid", dim=3))
+    f_idx = int(np.flatnonzero(cmesh.cell_tags == f_tag)[0])
+    nm_mesh = UnstructuredMesh(
+        dim=cmesh.dim,
+        cell_type=cmesh.cell_type,
+        degree=cmesh.degree,
+        nodes=cmesh.nodes,
+        cells=np.vstack([cmesh.cells, cmesh.cells[f_idx : f_idx + 1]]),
+        cell_tags=np.concatenate([cmesh.cell_tags, np.array([f_tag], dtype=cmesh.cell_tags.dtype)]),
+        facets=cmesh.facets,
+        facet_tags=cmesh.facet_tags,
+        physical_groups=cmesh.physical_groups,
+        quality=cmesh.quality,
+    )
+    cfg_nm = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 3},
+            "mesh": {
+                "source": "msh",
+                "file": "nm.msh",
+                "element_type": "hex",
+                "degree": 1,
+                "lumping": "gll",
+            },
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        "name": "solid",
+                        "physical_tag": int(cmesh.physical_tag("solid", dim=3)),
+                        "material_model": "isotropic",
+                        "E": 70e9,
+                        "nu": 0.33,
+                        "rho": 2700.0,
+                    },
+                    {
+                        "name": "fluid",
+                        "physical_tag": f_tag,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c_fluid": 1500.0,
+                    },
+                ],
+            },
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "fluid",
+                "source_amplitude": 1.0e4,
+                "spatial_profile": "uniform",
+                "f_center": 4.0e5,
+            },
+            "sensors": {"points": [[1.0e-3, 1.5e-3, 1.0e-3]], "observable": "pressure"},
+            "solver": {"type": "explicit", "engine": "matrix_free", "CFL": 0.4, "duration": 2e-7},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    s_nm = structure_from_config(cfg_nm)
+    sp_nm = parse_irregular_spec(cfg_nm, list(s_nm["all_regions"]))
+    with pytest.raises(MeshError, match="Non-manifold"):
+        build_unstructured_hex_model_3d(cfg_nm, s_nm, sp_nm, nm_mesh)
+
+    # 4. solve_unstructured_hex_3d dt=0/neg/NaN and executor run() arg/initial-state guards
+    model = _build_rkl2_h0_fluid_model()
+    for bad_dt in (0.0, -1e-9, float("nan")):
+        bad_m = replace(model, cfg={**model.cfg, "dt": bad_dt})
+        with pytest.raises(ValueError, match="Requested dt"):
+            solve_unstructured_hex_3d(bad_m, device="cpu", quiet=True)
+
+    ex32 = UnstructuredHexCPUExecutor3D(model, "single")
+    for bad_dt in (0.0, -1e-9, float("nan"), True):
+        with pytest.raises(ValueError, match="dt must be"):
+            ex32.run(bad_dt, 1, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_steps"):
+        ex32.run(1e-9, -1, 1)
+    with pytest.raises(ValueError, match="stride"):
+        ex32.run(1e-9, 1, 0)
+    with pytest.raises(ValueError, match="initial_p shape"):
+        ex32.run(1e-9, 1, 1, initial_p=np.ones(model.n_fluid_nodes + 1))
+    with pytest.raises(NonFiniteStateError, match="non-finite"):
+        ex32.run(1e-9, 1, 1, initial_p=np.full(model.n_fluid_nodes, float("nan")))
+    with pytest.raises(NonFiniteStateError, match="overflows"):
+        ex32.run(1e-9, 1, 1, initial_p=np.full(model.n_fluid_nodes, 1.0e60))
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not _HAS_CUDA, reason="CUDA GPU required")
+def test_uhex_cuda_run_validates_scalars_and_initial_state() -> None:
+    """UnstructuredHexCUDAExecutor3D.run rejects invalid dt/n_steps/stride and non-finite initial_p."""
+    from wavesimfem.errors import NonFiniteStateError
+
+    model = _build_rkl2_h0_fluid_model()
+    dev = select_device("cuda:0", log_func=None)
+    ex = UnstructuredHexCUDAExecutor3D(model, dev, precision="single", cuda_graphs=False)
+    with pytest.raises(ValueError, match="dt must be"):
+        ex.run(0.0, 1, 1)
+    with pytest.raises(ValueError, match="n_steps"):
+        ex.run(1e-9, -1, 1)
+    with pytest.raises(ValueError, match="stride"):
+        ex.run(1e-9, 1, 0)
+    with pytest.raises(NonFiniteStateError, match="non-finite"):
+        ex.run(1e-9, 1, 1, initial_p=np.full(model.n_fluid_nodes, float("nan")))
+    with pytest.raises(NonFiniteStateError, match="overflows"):
+        ex.run(1e-9, 1, 1, initial_p=np.full(model.n_fluid_nodes, 1.0e60))

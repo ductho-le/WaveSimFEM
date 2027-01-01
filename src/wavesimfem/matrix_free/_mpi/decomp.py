@@ -242,6 +242,11 @@ def build_local_submodel_3d(
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
         raise ConfigError("Multi-GPU MPI 3D engine supports structured layered 3D meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
+    if summary_dict.get("has_poroelastic", False):
+        raise ConfigError(
+            "build_local_submodel_3d does not support poroelastic models; "
+            "use solve_matrix_free_mpi_3d instead."
+        )
     degree = int(cfg_dict["degree"])
     quadrature = resolve_quadrature(degree, cfg_dict.get("quadrature", "auto"), dim=3)
     if quadrature != "gll":

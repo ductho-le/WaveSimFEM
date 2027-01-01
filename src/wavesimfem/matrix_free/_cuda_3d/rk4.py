@@ -118,16 +118,12 @@ def run_rk4(
         _synced_stream(cp.cuda.Stream.null if stream is None else stream),
     ):
         executor._refresh_const_regions(cp)
-        d_src = cp.asarray(np.ascontiguousarray(src_table, dtype=dt_t))
+        d_src = executor._to_dev(cp, src_table, dt_t)
         d_pres_g = (
-            cp.asarray(np.ascontiguousarray(pres_g_steps[::stride], dtype=dt_t))
-            if pres_g_steps is not None
-            else None
+            executor._to_dev(cp, pres_g_steps[::stride], dt_t) if pres_g_steps is not None else None
         )
         d_pres_I = (
-            cp.asarray(np.ascontiguousarray(pres_I_steps[::stride], dtype=dt_t))
-            if pres_I_steps is not None
-            else None
+            executor._to_dev(cp, pres_I_steps[::stride], dt_t) if pres_I_steps is not None else None
         )
 
         s_shape = (m.Ny_s, m.Nz, m.Nx)
@@ -185,12 +181,24 @@ def run_rk4(
                     * m.inv_sqrt_wx[None, None, :]
                 )
                 p_phys = _expand_initial_p_3d(m, initial_p)
-                p.set((p_phys / inv_p_f64).astype(dt_t))
-                if is_rkl2 and m.fluid_has_damping:
+                with np.errstate(over="ignore"):
+                    p_scaled = p_phys / inv_p_f64
+                if not np.isfinite(p_scaled).all():
+                    raise ValueError(
+                        f"3D matrix-free initial_p exceeds requested precision ({executor.precision})"
+                    )
+                p = executor._to_dev(cp, p_scaled, dt_t)
+                if is_rkl2 and s_p >= 3:
                     dp_p0 = _apply_fluid_phys_op_3d(m, p_phys, include_k=False, include_d=True)
-                    h0_arr = (dp_p0 * inv_p_f64 * m.free_p_mask).astype(dt_t)
-                    if np.any(h0_arr != 0.0):
-                        d_h0 = cp.asarray(h0_arr)
+                    with np.errstate(over="ignore"):
+                        h0_f64 = dp_p0 * inv_p_f64 * m.free_p_mask
+                    if not np.isfinite(h0_f64).all():
+                        raise ValueError(
+                            "3D matrix-free RKL2 initial_p damping exceeds requested "
+                            f"precision ({executor.precision})"
+                        )
+                    if np.any(h0_f64 != 0.0):
+                        d_h0 = executor._to_dev(cp, h0_f64, dt_t)
         else:
             p = w = p_int = tp = tw = acc_p = acc_w = acc_I = rp_acc = None
             f_grid_1d = (0,)
@@ -689,7 +697,7 @@ def run_rk4(
 
         # Capture a single `stride`-step CUDA Graph if requested and eligible
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         stride_graph = None
         executor.used_cuda_graphs = False
         executor._last_fallbacks = []

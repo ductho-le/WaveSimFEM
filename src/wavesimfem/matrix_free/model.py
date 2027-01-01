@@ -667,6 +667,11 @@ def build_matrix_free_model(
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
         raise ValueError("engine='matrix_free' supports structured layered meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
+    if summary_dict.get("has_poroelastic", False):
+        raise ValueError(
+            "build_matrix_free_model does not support poroelastic regions; "
+            "use build_problem() or wavesimfem._poro.model.build_poro_model()."
+        )
     degree = int(cfg_dict["degree"])
     if degree not in (1, 2, 3, 4, 5):
         raise ValueError(
@@ -849,14 +854,20 @@ def build_matrix_free_model(
                 rad_right[rs.cell_row_start : rs.cell_row_end] = imp
 
     solid_has_damping = bool(
-        np.any(s_cell_has_visco)
-        or ((alpha_sp > 0.0 or beta_sp > 0.0) and (np.any(col_has_gx) or np.any(s_cell_has_gy)))
+        Ny_s > 0
+        and (
+            np.any(s_cell_has_visco)
+            or ((alpha_sp > 0.0 or beta_sp > 0.0) and (np.any(col_has_gx) or np.any(s_cell_has_gy)))
+        )
     )
     fluid_has_damping = bool(
-        ((alpha_sp > 0.0 or beta_sp > 0.0) and (np.any(col_has_gx) or np.any(f_cell_has_gy)))
-        or np.any(rad_horiz != 0.0)
-        or np.any(rad_left != 0.0)
-        or np.any(rad_right != 0.0)
+        Ny_f > 0
+        and (
+            ((alpha_sp > 0.0 or beta_sp > 0.0) and (np.any(col_has_gx) or np.any(f_cell_has_gy)))
+            or np.any(rad_horiz != 0.0)
+            or np.any(rad_left != 0.0)
+            or np.any(rad_right != 0.0)
+        )
     )
 
     # Assemble temporary model container before load/lifting & sensor computation so
@@ -958,8 +969,23 @@ def build_matrix_free_model(
     load_y = source_spec.load_y
     sigma = source_spec.sigma
     source_x = source_spec.source_x
-    reg_by_name = {rs.name: rs for rs in regions}
-    eligible = [reg_by_name[name] for name in source_spec.eligible_region_names]
+    want_fluid = source_kind in (
+        "acoustic_volume",
+        "acoustic_pressure",
+        "acoustic_normal_acceleration",
+    )
+    eligible_names = set(source_spec.eligible_region_names)
+    eligible = [
+        rs
+        for rs in regions
+        if rs.is_fluid == want_fluid
+        and rs.name in eligible_names
+        and (
+            source_kind == "acoustic_volume"
+            or source_face in ("left", "right")
+            or (rs.y_bot - tol <= load_y <= rs.y_top + tol)
+        )
+    ]
     g_x_load = _build_1d_gaussian_load(degree, nx, hx, source_x, sigma)
 
     raw_ls1 = np.zeros((Ny_s, Nx), dtype=np.float64)
@@ -982,9 +1008,18 @@ def build_matrix_free_model(
                 "spatial_profile='piston' is not supported for source_kind='acoustic_volume'; "
                 "use 'gaussian' or 'uniform'."
             )
+        if prof_2d not in ("gaussian", "uniform"):
+            raise ValueError(
+                f"Unsupported 2D spatial_profile={prof_2d!r} for source_kind='acoustic_volume'; "
+                "use 'gaussian' or 'uniform'."
+            )
         rs = eligible[0]
         wy_reg = _region_y_unit_load(rs)
-        g_x_vol = _build_1d_gaussian_load(degree, nx, hx, source_x, sigma, nq=3 + degree)
+        g_x_vol = (
+            wx
+            if prof_2d == "uniform"
+            else _build_1d_gaussian_load(degree, nx, hx, source_x, sigma, nq=3 + degree)
+        )
         raw_lp[rs.node_row_start : rs.node_row_end + 1, :] += wy_reg[:, None] * g_x_vol[None, :]
     elif source_kind == "traction":
         dx_n, dy_n, _ = source_spec.direction
@@ -1014,7 +1049,7 @@ def build_matrix_free_model(
             for rs in eligible:
                 wy_reg = _region_y_unit_load(rs)
                 raw_lp[rs.node_row_start : rs.node_row_end + 1, col] += wy_reg
-    else:
+    elif source_kind == "acoustic_pressure":
         # acoustic_pressure: Dirichlet boundary lifting
         pres_field = np.zeros((Ny_f, Nx), dtype=np.float64)
         drive = np.zeros((Ny_f, Nx), dtype=bool)
@@ -1045,6 +1080,10 @@ def build_matrix_free_model(
         raw_lp -= lift_kp
         if fluid_has_damping:
             raw_lp_dp = _apply_fluid_phys_op(model, pres_field, include_k=False, include_d=True)
+    else:
+        raise ValueError(
+            f"Unsupported source_kind {source_kind!r} for 2D structured matrix-free model"
+        )
 
     model.load_y = float(load_y)
     model.n_fluid_dofs = int(np.count_nonzero(free_p_mask))

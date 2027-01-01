@@ -8,9 +8,10 @@ Architecture (verified live on RTX 3060 Ti CC 8.6)
 * ``__launch_bounds__(BLOCK_SIZE, min_blks)`` on FP64 (``min_blks=2`` for ``Q5``
   and specialized variants, ``3`` for standard ``Q1-Q4``) achieves **0 B local spills**
   across ``Q1-Q5`` on Ampere (SM 8.6) and Hopper (SM 9.0, CUDA 13.x).
-* ``__constant__`` region Voigt tables capped at ``MAX_CONST_REGIONS = 64``
-  (``21.5 KB`` FP64, safely inside CUDA's 64 KB constant limit) with automatic
-  global-memory fallback when ``n_solid_regions > 64``.
+* Optional ``__constant__`` region Voigt tables (``use_const_reg=True``) capped at
+  ``MAX_CONST_REGIONS = 64`` (``21.5 KB`` FP64, safely inside CUDA's 64 KB constant
+  limit); :class:`MatrixFreeCUDAExecutor3D` keeps ``use_const_reg=False`` (global
+  memory) so concurrent streams never clobber module-global constant symbols.
 * Even-``nx`` / even-``nz`` periodic wrap (``PERIODIC_X`` / ``PERIODIC_Z``) keeps pure
   8-color launches race-free with zero atomics and zero extra wrap-color passes.
 * ``#if HAS_S_DIR`` applies factored 3-component solid Dirichlet masks ``(free_ux, free_uy, free_uz)``
@@ -180,9 +181,9 @@ def compile_sem_gll_3d_module(
             "sem_gll_3d_rkl2_solid_stage",
             "sem_gll_3d_rkl2_fluid_stage",
             "sem_gll_3d_fluid_energy_kernel",
+            "sem_gll_3d_fluid_energy_finalize_kernel",
             "sample_sensors_3d_kernel",
             "bump_counters_3d_kernel",
-            "zero_energy_row_3d_kernel",
             "sem_gll_3d_cd2_solid_update",
             "sem_gll_3d_cd2_fluid_update",
             "sem_gll_3d_cd2_sync_vel",

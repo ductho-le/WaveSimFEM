@@ -24,6 +24,7 @@ from :mod:`wavesimfem.matrix_free._mpi` alongside the top-level MPI entry points
 from __future__ import annotations
 
 import contextlib
+import math
 import sys
 import threading
 import time as pytime
@@ -39,11 +40,18 @@ from wavesimfem._publishing import (
     package_solve_result,
 )
 from wavesimfem.config import (
+    normalize_cuda_aware_mpi,
     normalize_mpi_grid,
     normalize_subcycling,
     parse_and_resolve_config,
 )
-from wavesimfem.device import CPU_DEVICE, DeviceInfo, ensure_cuda_dll_directories, select_device
+from wavesimfem.device import (
+    CPU_DEVICE,
+    DeviceInfo,
+    ensure_cuda_dll_directories,
+    is_cupy_available,
+    select_device,
+)
 from wavesimfem.errors import (
     ConfigError,
     MPIError,
@@ -193,7 +201,11 @@ def solve_matrix_free_mpi_3d(
     grid_opt = normalize_mpi_grid(
         cfg_dict.get("mpi_grid", "auto") if mpi_grid is None else mpi_grid
     )
-    ca_opt = cfg_dict.get("cuda_aware_mpi", "auto") if cuda_aware is None else cuda_aware
+    raw_ca = cfg_dict.get("cuda_aware_mpi", "auto") if cuda_aware is None else cuda_aware
+    try:
+        ca_opt = normalize_cuda_aware_mpi(raw_ca)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     wcomm = _wrap_comm(comm, cuda_aware=ca_opt)
     rank = wcomm.Get_rank()
     size = wcomm.Get_size()
@@ -248,41 +260,43 @@ def solve_matrix_free_mpi_3d(
         mpi_grid=grid_opt,
     )
 
-    if isinstance(device, DeviceInfo):
-        dev = device
-    else:
-        req = str(cfg_dict.get("device", "auto") if device is None else device)
-        if req == "cpu":
-            dev = CPU_DEVICE
-        elif req in ("auto", "cuda"):
-            local_rank = _detect_local_rank(wcomm)
-            n_gpus = 0
-            try:
-                ensure_cuda_dll_directories()
-                import cupy as cp
-
-                n_gpus = int(cp.cuda.runtime.getDeviceCount())
-            except (ImportError, RuntimeError) as exc:
-                logger.debug("CUDA device count probe unavailable in MPI rank %d: %s", rank, exc)
-                n_gpus = 0
-            if n_gpus > 0:
-                gid = local_rank % n_gpus
-                dev = select_device(f"cuda:{gid}", log_func=None if (quiet or rank != 0) else log)
-            else:
-                dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
-        else:
-            dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
-
     t_setup = pytime.perf_counter()
     try:
+        if isinstance(device, DeviceInfo):
+            dev = device
+        else:
+            req = str(cfg_dict.get("device", "auto") if device is None else device)
+            if req == "cpu":
+                dev = CPU_DEVICE
+            elif req in ("auto", "cuda"):
+                local_rank = _detect_local_rank(wcomm)
+                n_gpus = 0
+                try:
+                    ensure_cuda_dll_directories()
+                    import cupy as cp
+
+                    n_gpus = int(cp.cuda.runtime.getDeviceCount())
+                except (ImportError, RuntimeError, OSError) as exc:
+                    logger.debug(
+                        "CUDA device count probe unavailable in MPI rank %d: %s", rank, exc
+                    )
+                    n_gpus = 0
+                if n_gpus > 0:
+                    gid = local_rank % n_gpus
+                    dev = select_device(
+                        f"cuda:{gid}", log_func=None if (quiet or rank != 0) else log
+                    )
+                else:
+                    dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
+            else:
+                dev = select_device(req, log_func=None if (quiet or rank != 0) else log)
+
         if summary.get("has_poroelastic", False):
             from wavesimfem._poro.mpi_3d import solve_poro_mpi_3d
 
             fallbacks_p: list[str] = []
             ca_p = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
-            ca_auto = ca_opt is None or (
-                isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto"
-            )
+            ca_auto = ca_opt == "auto"
             if ca_p and ca_auto:
                 dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
                 ca_p = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks_p)
@@ -321,7 +335,18 @@ def solve_matrix_free_mpi_3d(
             else RK4_STABILITY_RADIUS / coupled_spectral_radius(bk_glob, bd_glob, bc_glob)
         )
 
-        requested_dt = float(cfg_dict["dt"] or float(cfg_dict["CFL"]) * dt_limit)
+        raw_dt = cfg_dict.get("dt")
+        if raw_dt is not None:
+            requested_dt = float(raw_dt)
+        else:
+            cfl = float(cfg_dict["CFL"])
+            if not math.isfinite(cfl) or cfl <= 0.0:
+                raise ConfigError(
+                    f"solver.CFL must be finite and positive, got {cfg_dict['CFL']!r}"
+                )
+            requested_dt = cfl * dt_limit
+        if not math.isfinite(requested_dt) or requested_dt <= 0.0:
+            raise ConfigError(f"Requested dt must be finite and positive, got {requested_dt!r}")
         if requested_dt > dt_limit * (1.0 + 1e-12):
             raise StabilityBoundError(
                 f"Requested dt={requested_dt:g} exceeds 3D MPI stability limit {dt_limit:g}"
@@ -340,9 +365,7 @@ def solve_matrix_free_mpi_3d(
 
         fallbacks: list[str] = []
         ca_active = bool(getattr(wcomm, "cuda_aware", False) and dev.is_gpu)
-        ca_is_auto = ca_opt is None or (
-            isinstance(ca_opt, str) and ca_opt.strip().lower() == "auto"
-        )
+        ca_is_auto = ca_opt == "auto"
         if ca_active and ca_is_auto:
             dev_id = int(dev.device.split(":", 1)[1]) if ":" in dev.device else 0
             ca_active = _probe_cuda_aware_mpi(wcomm, dev_id, fallbacks=fallbacks)
@@ -477,9 +500,29 @@ def run_local_mpi_3d(
     quiet: bool = True,
 ) -> MatrixFreeSolveResult | MatrixFreeAcousticResult:
     """Execute a genuine multi-rank 3D MPI solve in-process via :class:`LocalMPIComm` threads."""
+    if any(isinstance(v, (bool, np.bool_)) for v in mpi_grid):
+        raise MPIError(f"mpi_grid dimensions must be integers >= 1, got {mpi_grid!r}")
     px, pz = int(mpi_grid[0]), int(mpi_grid[1])
     if px < 1 or pz < 1:
         raise MPIError(f"mpi_grid dimensions must be >= 1, got ({px}, {pz})")
+    # Warm CuPy availability once on the main thread before spawning worker threads:
+    # upstream cupy.cuda.is_available() has a non-thread-safe check-then-set race on first init.
+    if not isinstance(device, DeviceInfo):
+        req_dev = (
+            str(device)
+            if device is not None
+            else str(
+                cfg.get("device")
+                or (
+                    cfg.get("solver", {}).get("device")
+                    if isinstance(cfg.get("solver"), Mapping)
+                    else None
+                )
+                or "auto"
+            )
+        )
+        if req_dev.strip().lower() != "cpu":
+            is_cupy_available()
     size = px * pz
     comms = LocalMPIComm.create_group(size)
     results: list[MatrixFreeSolveResult | MatrixFreeAcousticResult | None] = [None] * size

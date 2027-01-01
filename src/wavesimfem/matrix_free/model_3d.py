@@ -344,6 +344,11 @@ def _build_structured_model_3d_window(
     field_layout = _uses_field_layout_mf(cfg_dict, summary_dict)
     tol = mesh_vertical_tolerance(cfg_dict, summary_dict)
     regions_raw = summary_dict["all_regions"]
+    if summary_dict.get("has_poroelastic") or any(r.get("is_poroelastic") for r in regions_raw):
+        raise ValueError(
+            "StructuredWaveModel3D does not support Biot poroelastic regions; "
+            "use the dedicated poroelastic solver path."
+        )
 
     sbcs = boundary_spec.solid_boundaries
     abcs = boundary_spec.fluid_boundaries
@@ -647,18 +652,24 @@ def _build_structured_model_3d_window(
     )
     if window.is_global_domain:
         solid_has_damping = bool(
-            np.any(s_cell_has_visco)
-            or (
-                (alpha_sp > 0.0 or beta_sp > 0.0)
-                and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(s_cell_has_gy))
+            Ny_s > 0
+            and (
+                np.any(s_cell_has_visco)
+                or (
+                    (alpha_sp > 0.0 or beta_sp > 0.0)
+                    and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(s_cell_has_gy))
+                )
             )
         )
         fluid_has_damping = bool(
-            (
-                (alpha_sp > 0.0 or beta_sp > 0.0)
-                and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(f_cell_has_gy))
+            Ny_f > 0
+            and (
+                (
+                    (alpha_sp > 0.0 or beta_sp > 0.0)
+                    and (np.any(col_has_gx) or np.any(col_has_gz) or np.any(f_cell_has_gy))
+                )
+                or has_f_rad
             )
-            or has_f_rad
         )
     else:
         has_any_sponge = (
@@ -804,8 +815,23 @@ def _build_structured_model_3d_window(
     source_z = source_spec.source_z
     profile = source_spec.profile
     piston_r = source_spec.piston_radius
-    reg_by_name = {rs.name: rs for rs in regions}
-    eligible = [reg_by_name[name] for name in source_spec.eligible_region_names]
+    want_fluid = source_kind in (
+        "acoustic_volume",
+        "acoustic_pressure",
+        "acoustic_normal_acceleration",
+    )
+    eligible_names = set(source_spec.eligible_region_names)
+    eligible = [
+        rs
+        for rs in regions
+        if rs.is_fluid == want_fluid
+        and rs.name in eligible_names
+        and (
+            source_kind == "acoustic_volume"
+            or source_face in ("left", "right", "back", "front")
+            or (rs.y_bot - tol <= load_y <= rs.y_top + tol)
+        )
+    ]
 
     raw_ls1 = np.zeros((Ny_s, Nz, Nx), dtype=np.float64)
     raw_ls2 = np.zeros((Ny_s, Nz, Nx), dtype=np.float64)
@@ -1016,7 +1042,7 @@ def _build_structured_model_3d_window(
                     raw_lp[rs.node_row_start : rs.node_row_end + 1, z_idx, :] += _yx_face_load(rs)
         if halo_add is not None:
             halo_add(raw_lp)
-    else:
+    elif source_kind == "acoustic_pressure":
         # acoustic_pressure: Dirichlet boundary lifting
         pres_field = np.zeros((Ny_f, Nz, Nx), dtype=np.float64)
         drive = np.zeros((Ny_f, Nz, Nx), dtype=bool)
@@ -1146,6 +1172,8 @@ def _build_structured_model_3d_window(
                 beta_part = lift_dp_all - diag_part
                 halo_add(beta_part)
                 raw_lp_dp = diag_part + beta_part
+    else:
+        raise ValueError(f"Unsupported source_kind={source_kind!r} for StructuredWaveModel3D")
 
     model.load_y = float(load_y)
     model.has_f_dir = bool(Ny_f > 0 and np.any(free_p_mask == 0))
@@ -1331,6 +1359,13 @@ def build_matrix_free_model_3d(
     if str(cfg_dict.get("mesh_source", "layered")).strip().lower() != "layered":
         raise ValueError("StructuredWaveModel3D supports structured layered meshes only")
     summary_dict = dict(summary) if summary is not None else structure_from_config(cfg_dict)
+    if summary_dict.get("has_poroelastic") or any(
+        r.get("is_poroelastic") for r in summary_dict.get("all_regions", ())
+    ):
+        raise ValueError(
+            "StructuredWaveModel3D does not support Biot poroelastic regions; "
+            "use the dedicated poroelastic solver path."
+        )
     degree = int(cfg_dict["degree"])
     if degree not in (1, 2, 3, 4, 5):
         raise ValueError(f"StructuredWaveModel3D supports Q1-Q5 elements; got degree={degree}")

@@ -203,75 +203,76 @@ def scaled_solid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:
 
     m = self.model
     n = m.Ny_s * m.Nx
-    x1 = cp.ascontiguousarray(x_flat[:n], dtype=self.dtype)
-    x2 = cp.ascontiguousarray(x_flat[n:], dtype=self.dtype)
-    y1 = cp.empty(n, dtype=self.dtype)
-    y2 = cp.empty(n, dtype=self.dtype)
     sc = self._scalar
-    if self._is_gll:
-        r1 = cp.zeros(n, dtype=self.dtype)
-        r2 = cp.zeros(n, dtype=self.dtype)
-        if mode == 0:
-            self._launch_gll_solid_op(x1, x2, None, None, r1, r2, mode=0)
-        elif self._s_has_nondiag_damp:
-            self._launch_gll_solid_op(None, None, x1, x2, r1, r2, mode=1)
-        self._k_sem_fin_solid(
-            ((n + 255) // 256,),
-            self._block_1d,
+    with self.device_context():
+        x1 = cp.ascontiguousarray(x_flat[:n], dtype=self.dtype)
+        x2 = cp.ascontiguousarray(x_flat[n:], dtype=self.dtype)
+        y1 = cp.empty(n, dtype=self.dtype)
+        y2 = cp.empty(n, dtype=self.dtype)
+        if self._is_gll:
+            r1 = cp.zeros(n, dtype=self.dtype)
+            r2 = cp.zeros(n, dtype=self.dtype)
+            if mode == 0:
+                self._launch_gll_solid_op(x1, x2, None, None, r1, r2, mode=0)
+            elif self._s_has_nondiag_damp:
+                self._launch_gll_solid_op(None, None, x1, x2, r1, r2, mode=1)
+            self._k_sem_fin_solid(
+                ((n + 255) // 256,),
+                self._block_1d,
+                (
+                    x1,
+                    x2,
+                    r1,
+                    r2,
+                    y1,
+                    y2,
+                    np.int32(mode),
+                    np.int32(m.Nx),
+                    np.int32(m.Ny_s),
+                    sc(m.alpha_sp),
+                    self._d_inv_sqrt_wx,
+                    self._d_inv_sqrt_wy_s,
+                    self._d_gx_node,
+                    self._d_s_gy_node,
+                ),
+            )
+            return cp.concatenate([y1, y2])
+        self._k_solid_mv(
+            self._grid_s,
+            self._block_s,
             (
                 x1,
                 x2,
-                r1,
-                r2,
                 y1,
                 y2,
                 np.int32(mode),
                 np.int32(m.Nx),
                 np.int32(m.Ny_s),
+                np.int32(m.nx),
+                sc(m.hx),
                 sc(m.alpha_sp),
+                sc(m.beta_sp),
                 self._d_inv_sqrt_wx,
                 self._d_inv_sqrt_wy_s,
-                self._d_gx_node,
-                self._d_s_gy_node,
+                self._d_s_cell_lo,
+                self._d_s_cell_hi,
+                self._d_s_cell_node_base,
+                self._d_s_cell_hy,
+                self._d_s_cell_rho,
+                self._d_s_cell_D,
+                self._d_s_cell_Dv,
+                self._d_s_cell_has_visco,
+                self._d_s_cell_has_gy,
+                self._d_s_sy_m,
+                self._d_s_sy_k,
+                self._d_s_sy_g,
+                self._d_col_has_gx,
+                self._d_sx_m,
+                self._d_sx_k,
+                self._d_sx_g,
             ),
         )
         return cp.concatenate([y1, y2])
-    self._k_solid_mv(
-        self._grid_s,
-        self._block_s,
-        (
-            x1,
-            x2,
-            y1,
-            y2,
-            np.int32(mode),
-            np.int32(m.Nx),
-            np.int32(m.Ny_s),
-            np.int32(m.nx),
-            sc(m.hx),
-            sc(m.alpha_sp),
-            sc(m.beta_sp),
-            self._d_inv_sqrt_wx,
-            self._d_inv_sqrt_wy_s,
-            self._d_s_cell_lo,
-            self._d_s_cell_hi,
-            self._d_s_cell_node_base,
-            self._d_s_cell_hy,
-            self._d_s_cell_rho,
-            self._d_s_cell_D,
-            self._d_s_cell_Dv,
-            self._d_s_cell_has_visco,
-            self._d_s_cell_has_gy,
-            self._d_s_sy_m,
-            self._d_s_sy_k,
-            self._d_s_sy_g,
-            self._d_col_has_gx,
-            self._d_sx_m,
-            self._d_sx_k,
-            self._d_sx_g,
-        ),
-    )
-    return cp.concatenate([y1, y2])
 
 
 def scaled_fluid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:
@@ -279,68 +280,69 @@ def scaled_fluid_matvec(self: Any, x_flat: Any, *, mode: int) -> Any:
 
     m = self.model
     n = m.Ny_f * m.Nx
-    x = cp.ascontiguousarray(x_flat, dtype=self.dtype)
-    y = cp.empty(n, dtype=self.dtype)
     sc = self._scalar
-    if self._is_gll:
-        rp = cp.zeros(n, dtype=self.dtype)
-        if mode == 0:
-            self._launch_gll_fluid_op(x, None, rp, mode=0)
-        elif self._f_has_nondiag_damp:
-            self._launch_gll_fluid_op(None, x, rp, mode=1)
-        self._k_sem_fin_fluid(
-            ((n + 255) // 256,),
-            self._block_1d,
+    with self.device_context():
+        x = cp.ascontiguousarray(x_flat, dtype=self.dtype)
+        y = cp.empty(n, dtype=self.dtype)
+        if self._is_gll:
+            rp = cp.zeros(n, dtype=self.dtype)
+            if mode == 0:
+                self._launch_gll_fluid_op(x, None, rp, mode=0)
+            elif self._f_has_nondiag_damp:
+                self._launch_gll_fluid_op(None, x, rp, mode=1)
+            self._k_sem_fin_fluid(
+                ((n + 255) // 256,),
+                self._block_1d,
+                (
+                    x,
+                    rp,
+                    y,
+                    np.int32(mode),
+                    np.int32(m.Nx),
+                    np.int32(m.Ny_f),
+                    sc(m.alpha_sp),
+                    self._d_inv_sqrt_wx,
+                    self._d_inv_sqrt_wy_p,
+                    self._d_free_p,
+                    self._d_gx_node,
+                    self._d_f_gy_node,
+                    self._d_rad_horiz_diag,
+                    self._d_rad_left_diag,
+                    self._d_rad_right_diag,
+                ),
+            )
+            return y
+        self._k_fluid_mv(
+            self._grid_f,
+            self._block_f,
             (
                 x,
-                rp,
                 y,
                 np.int32(mode),
                 np.int32(m.Nx),
                 np.int32(m.Ny_f),
+                np.int32(m.nx),
+                sc(m.hx),
                 sc(m.alpha_sp),
+                sc(m.beta_sp),
                 self._d_inv_sqrt_wx,
                 self._d_inv_sqrt_wy_p,
                 self._d_free_p,
-                self._d_gx_node,
-                self._d_f_gy_node,
-                self._d_rad_horiz_diag,
-                self._d_rad_left_diag,
-                self._d_rad_right_diag,
+                self._d_f_cell_lo,
+                self._d_f_cell_hi,
+                self._d_f_cell_node_base,
+                self._d_f_cell_hy,
+                self._d_f_cell_inv_K,
+                self._d_f_cell_inv_rho,
+                self._d_f_cell_has_gy,
+                self._d_f_sy_m,
+                self._d_f_sy_k,
+                self._d_col_has_gx,
+                self._d_sx_m,
+                self._d_sx_k,
+                self._d_rad_horiz,
+                self._d_rad_left,
+                self._d_rad_right,
             ),
         )
         return y
-    self._k_fluid_mv(
-        self._grid_f,
-        self._block_f,
-        (
-            x,
-            y,
-            np.int32(mode),
-            np.int32(m.Nx),
-            np.int32(m.Ny_f),
-            np.int32(m.nx),
-            sc(m.hx),
-            sc(m.alpha_sp),
-            sc(m.beta_sp),
-            self._d_inv_sqrt_wx,
-            self._d_inv_sqrt_wy_p,
-            self._d_free_p,
-            self._d_f_cell_lo,
-            self._d_f_cell_hi,
-            self._d_f_cell_node_base,
-            self._d_f_cell_hy,
-            self._d_f_cell_inv_K,
-            self._d_f_cell_inv_rho,
-            self._d_f_cell_has_gy,
-            self._d_f_sy_m,
-            self._d_f_sy_k,
-            self._d_col_has_gx,
-            self._d_sx_m,
-            self._d_sx_k,
-            self._d_rad_horiz,
-            self._d_rad_left,
-            self._d_rad_right,
-        ),
-    )
-    return y

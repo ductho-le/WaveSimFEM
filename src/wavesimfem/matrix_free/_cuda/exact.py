@@ -15,6 +15,7 @@ from wavesimfem.gpu.graphs import (
     history_ring_rows,
 )
 from wavesimfem.matrix_free._cuda.common import (
+    _check_vtk_fields_finite,
     _effective_chunk_bytes,
     _null_or_arr,
     _synced_stream,
@@ -583,6 +584,7 @@ def run_rk4(
                             p_h = p_h + gk * m.pres_field
                 else:
                     p_h = None
+                _check_vtk_fields_finite(step_now, u1_h, u2_h, v1_h, v2_h, p_h)
                 vtk_writer.write_step(
                     step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
                 )
@@ -690,7 +692,7 @@ def run_rk4(
             save_every_eff = max(1, int(save_every))
             next_vtk_step = save_every_eff if vtk_writer is not None else n_steps + 1
 
-            rep = report_every if report_every is not None else max(1, n_steps // 10)
+            rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
             next_report = rep
             samples_done = 0
             pending = 0

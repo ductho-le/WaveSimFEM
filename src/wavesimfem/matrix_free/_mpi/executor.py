@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time as pytime
 from typing import TYPE_CHECKING, Any
 
@@ -9,7 +10,7 @@ import numpy as np
 
 from wavesimfem.device import CPU_DEVICE, DeviceInfo, ensure_cuda_dll_directories
 from wavesimfem.errors import ConfigError, NonFiniteStateError
-from wavesimfem.gpu.graphs import check_arrays_finite_gpu
+from wavesimfem.gpu.graphs import check_arrays_finite_gpu, validate_rkl2_stages
 from wavesimfem.matrix_free._cpu_3d_ops import OperatorCache3D
 from wavesimfem.matrix_free._cuda_3d.common import _NODAL_THREADS, _ring_rows
 from wavesimfem.matrix_free._mpi.halo import (
@@ -1628,10 +1629,23 @@ class MPIMatrixFreeExecutor3D:
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
         if integrator not in ("rk4", "rkl2_split"):
             raise ConfigError(f"MPI 3D engine supports 'rk4' or 'rkl2_split', got {integrator!r}")
+        if isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0:
+            raise ValueError(f"dt must be finite and positive, got {dt!r}")
+        if isinstance(n_steps, (bool, np.bool_)) or int(n_steps) < 0:
+            raise ValueError(f"n_steps must be an integer >= 0, got {n_steps!r}")
+        if isinstance(stride, (bool, np.bool_)) or int(stride) < 1:
+            raise ValueError(f"stride must be an integer >= 1, got {stride!r}")
+        dt = float(dt)
+        n_steps = int(n_steps)
+        stride = int(stride)
         m = self.model
         dt_t = self.dtype
         sc = dt_t.type
         is_rkl2 = integrator == "rkl2_split"
+        if is_rkl2:
+            validate_rkl2_stages(s_solid, s_fluid)
+            s_solid = int(s_solid) if m.solid_has_damping else 0
+            s_fluid = int(s_fluid) if m.fluid_has_damping else 0
         rkl_s = rkl2_coefficients(s_solid) if (is_rkl2 and s_solid >= 3) else None
         rkl_p = rkl2_coefficients(s_fluid) if (is_rkl2 and s_fluid >= 3) else None
 

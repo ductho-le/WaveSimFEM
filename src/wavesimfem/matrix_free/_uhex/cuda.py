@@ -17,7 +17,10 @@ from wavesimfem.gpu.graphs import (
     history_ring_rows,
     validate_rkl2_stages,
 )
-from wavesimfem.matrix_free._uhex.cpu import UnstructuredHexCPUExecutor3D
+from wavesimfem.matrix_free._uhex.cpu import (
+    UnstructuredHexCPUExecutor3D,
+    _validate_uhex_run_args,
+)
 from wavesimfem.matrix_free._uhex.kernels import _compile_uhex_3d_module, _cuda_device_id
 from wavesimfem.matrix_free._uhex.mesh import _apply_uhex_fluid_op_cpu_raw, _gll_1d_m11
 from wavesimfem.matrix_free._uhex.model import UnstructuredHexModel3D, unstructured_hex3d_bounds
@@ -106,29 +109,29 @@ class UnstructuredHexCUDAExecutor3D:
         self._scalar = np.float32 if self.dtype == np.float32 else np.float64
 
         self._per_cell_coords = self.dtype == np.float32
-        self._mod = _compile_uhex_3d_module(
-            model.degree,
-            self.dtype.name,
-            self.device_id,
-            has_s_dir=model.has_s_dir,
-            has_f_dir=model.has_f_dir,
-            per_cell_coords=self._per_cell_coords,
-        )
-        self._k_s_op = self._mod.get_function("uhex_3d_solid_op")
-        self._k_f_op = self._mod.get_function("uhex_3d_fluid_op")
-        self._k_if_s = self._mod.get_function("uhex_3d_iface_s_coupling")
-        self._k_if_f = self._mod.get_function("uhex_3d_iface_f_coupling")
-        self._k_s_acc = self._mod.get_function("uhex_3d_solid_accel")
-        self._k_s_rk4 = self._mod.get_function("uhex_3d_solid_rk4_step")
-        self._k_f_acc = self._mod.get_function("uhex_3d_fluid_accel")
-        self._k_f_phased = self._mod.get_function("uhex_3d_phased_fluid_add")
-        self._k_f_rk4 = self._mod.get_function("uhex_3d_fluid_rk4_step")
-        self._k_rkl_s = self._mod.get_function("uhex_3d_rkl2_solid_stage")
-        self._k_rkl_f = self._mod.get_function("uhex_3d_rkl2_fluid_stage")
-        self._k_sample = self._mod.get_function("uhex_3d_sample_sensors")
-        self._k_bump = self._mod.get_function("uhex_3d_bump_counters")
-
         with cp.cuda.Device(self.device_id):
+            self._mod = _compile_uhex_3d_module(
+                model.degree,
+                self.dtype.name,
+                self.device_id,
+                has_s_dir=model.has_s_dir,
+                has_f_dir=model.has_f_dir,
+                per_cell_coords=self._per_cell_coords,
+            )
+            self._k_s_op = self._mod.get_function("uhex_3d_solid_op")
+            self._k_f_op = self._mod.get_function("uhex_3d_fluid_op")
+            self._k_if_s = self._mod.get_function("uhex_3d_iface_s_coupling")
+            self._k_if_f = self._mod.get_function("uhex_3d_iface_f_coupling")
+            self._k_s_acc = self._mod.get_function("uhex_3d_solid_accel")
+            self._k_s_rk4 = self._mod.get_function("uhex_3d_solid_rk4_step")
+            self._k_f_acc = self._mod.get_function("uhex_3d_fluid_accel")
+            self._k_f_phased = self._mod.get_function("uhex_3d_phased_fluid_add")
+            self._k_f_rk4 = self._mod.get_function("uhex_3d_fluid_rk4_step")
+            self._k_rkl_s = self._mod.get_function("uhex_3d_rkl2_solid_stage")
+            self._k_rkl_f = self._mod.get_function("uhex_3d_rkl2_fluid_stage")
+            self._k_sample = self._mod.get_function("uhex_3d_sample_sensors")
+            self._k_bump = self._mod.get_function("uhex_3d_bump_counters")
+
             dt = self.dtype
             # In FP32, subtract each cell's local corner origin in FP64 before casting so
             # both far-translated single bodies AND widely separated multi-cluster meshes
@@ -251,6 +254,7 @@ class UnstructuredHexCUDAExecutor3D:
                     if model.sens_pres_grad_z is not None
                     else None
                 )
+            cp.cuda.get_current_stream().synchronize()
 
     def _capture_graph(self, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:
         """Capture a stride CUDA Graph within the node cap, cleaning up and warning on failure."""
@@ -397,6 +401,9 @@ class UnstructuredHexCUDAExecutor3D:
             )
         m = self.model
         dt_t = self.dtype
+        dt, n_steps, stride, scaled_u, scaled_p = _validate_uhex_run_args(
+            dt, n_steps, stride, initial_u, initial_p, m, dt_t
+        )
         sc = self._scalar
         is_rkl2 = integrator == "rkl2_split"
         s_s = s_p = 0
@@ -408,12 +415,9 @@ class UnstructuredHexCUDAExecutor3D:
                     s_solid = rkl2_stage_count(dt, b["damping_solid"]) if m.solid_has_damping else 0
                 if s_fluid is None:
                     s_fluid = rkl2_stage_count(dt, b["damping_fluid"]) if m.fluid_has_damping else 0
-            s_s, s_p = validate_rkl2_stages(
-                s_solid,
-                s_fluid,
-                has_solid_damping=m.solid_has_damping,
-                has_fluid_damping=m.fluid_has_damping,
-            )
+            validate_rkl2_stages(s_solid, s_fluid)
+            s_s = int(s_solid) if m.solid_has_damping else 0
+            s_p = int(s_fluid) if m.fluid_has_damping else 0
             rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
             rkl_p = rkl2_coefficients(s_p) if s_p >= 3 else None
 
@@ -511,31 +515,10 @@ class UnstructuredHexCUDAExecutor3D:
                     cp.zeros(ns, dtype=dt_t),
                     cp.zeros(ns, dtype=dt_t),
                 )
-                if initial_u is not None:
-                    u1.set(
-                        np.ascontiguousarray(
-                            (np.asarray(initial_u[0], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                                dt_t
-                            )
-                            * m.free_u[:, 0].astype(dt_t)
-                        )
-                    )
-                    u2.set(
-                        np.ascontiguousarray(
-                            (np.asarray(initial_u[1], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                                dt_t
-                            )
-                            * m.free_u[:, 1].astype(dt_t)
-                        )
-                    )
-                    u3.set(
-                        np.ascontiguousarray(
-                            (np.asarray(initial_u[2], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                                dt_t
-                            )
-                            * m.free_u[:, 2].astype(dt_t)
-                        )
-                    )
+                if scaled_u is not None:
+                    u1.set(scaled_u[0])
+                    u2.set(scaled_u[1])
+                    u3.set(scaled_u[2])
                 v1, v2, v3 = (
                     cp.zeros(ns, dtype=dt_t),
                     cp.zeros(ns, dtype=dt_t),
@@ -577,13 +560,8 @@ class UnstructuredHexCUDAExecutor3D:
 
             if nf > 0:
                 p = cp.zeros(nf, dtype=dt_t)
-                if initial_p is not None:
-                    p.set(
-                        np.ascontiguousarray(
-                            (np.asarray(initial_p, dtype=np.float64) / m.inv_sqrt_mp).astype(dt_t)
-                            * m.free_p.astype(dt_t)
-                        )
-                    )
+                if scaled_p is not None:
+                    p.set(scaled_p)
                 w = cp.zeros(nf, dtype=dt_t)  # holds z in rkl2_split
                 p_int = cp.zeros(nf, dtype=dt_t) if not is_rkl2 else w
                 tp, tw = cp.zeros(nf, dtype=dt_t), cp.zeros(nf, dtype=dt_t)
@@ -594,7 +572,12 @@ class UnstructuredHexCUDAExecutor3D:
                 )
                 rp, ap = cp.zeros(nf, dtype=dt_t), cp.zeros(nf, dtype=dt_t)
                 d_h0 = None
-                if is_rkl2 and initial_p is not None and np.any(initial_p != 0.0):
+                if (
+                    is_rkl2
+                    and rkl_p is not None
+                    and initial_p is not None
+                    and np.any(initial_p != 0.0)
+                ):
                     p_ph = cp.asnumpy(p).astype(np.float64) * m.inv_sqrt_mp
                     _, w1, D = _gll_1d_m11(m.degree)
                     dp0 = (
@@ -1085,7 +1068,7 @@ class UnstructuredHexCUDAExecutor3D:
                 )
 
             save_every_use = max(1, int(save_every))
-            rep = report_every if report_every is not None else max(1, n_steps // 10)
+            rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
             stride_graph = None
             self.used_cuda_graphs = False
             self._last_fallbacks = []
@@ -1166,7 +1149,12 @@ class UnstructuredHexCUDAExecutor3D:
                     if need_rep:
                         while next_rep <= step:
                             next_rep += rep
-                    if not check_arrays_finite_gpu(u1, u2, u3, v1, v2, v3, p, w):
+                    state_arrays = (
+                        (u1, u2, u3, v1, v2, v3, p, w)
+                        if p_int is w
+                        else (u1, u2, u3, v1, v2, v3, p, w, p_int)
+                    )
+                    if not check_arrays_finite_gpu(*state_arrays):
                         raise NonFiniteStateError(
                             f"Non-finite 3D CUDA uhex state at step {step}/{n_steps}"
                         )

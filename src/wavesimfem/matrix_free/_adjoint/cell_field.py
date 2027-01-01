@@ -10,11 +10,10 @@ import numpy as np
 
 from wavesimfem.constitutive_3d import lame_voigt_3d
 from wavesimfem.errors import NonFiniteStateError
-from wavesimfem.materials import _gll_1d
 from wavesimfem.matrix_free._adjoint.stepping import _arrays_finite
 from wavesimfem.matrix_free.bounds_3d import matrix_free_certified_bounds_3d
 from wavesimfem.matrix_free.kernels._sem_gll_3d import compile_sem_gll_3d_module
-from wavesimfem.matrix_free.model_3d import _gather_cell_axis_indices
+from wavesimfem.matrix_free.model_3d import _gather_cell_axis_indices, node_coordinates_3d
 
 
 # ------------------------------------------------------------------
@@ -345,6 +344,8 @@ def _prepare_cell_field_ctx(
     ctx["cell_lame"] = np.ascontiguousarray(cell_lame, dtype=np.float64)
     ctx["cell_rho"] = np.ascontiguousarray(cell_rho, dtype=np.float64)
     ms_3d = self._assemble_cell_mass_3d(ctx["cell_rho"])
+    if not np.all(np.isfinite(ms_3d)) or np.any(ms_3d <= 0.0):
+        raise ValueError("cell_rho must produce strictly positive finite nodal mass")
     ctx["inv_ms"] = bk.from_host(1.0 / ms_3d)
     ctx["ms_alpha"] = (
         bk.from_host(self.model.alpha_sp * ms_3d) * self._s_g_tot_d
@@ -359,12 +360,12 @@ def _prepare_cell_field_ctx(
     if load_p0 is not None:
         ctx["fp0_d"] = bk.from_host(np.ascontiguousarray(load_p0, dtype=np.float64))
     if load_u is not None:
-        if load_u[0] is not None:
-            ctx["fs1_d"] = bk.from_host(np.ascontiguousarray(load_u[0], dtype=np.float64))
-        if load_u[1] is not None:
-            ctx["fs2_d"] = bk.from_host(np.ascontiguousarray(load_u[1], dtype=np.float64))
-        if load_u[2] is not None:
-            ctx["fs3_d"] = bk.from_host(np.ascontiguousarray(load_u[2], dtype=np.float64))
+        for k, key in enumerate(("fs1_d", "fs2_d", "fs3_d")):
+            ctx[key] = (
+                bk.from_host(np.ascontiguousarray(load_u[k], dtype=np.float64))
+                if load_u[k] is not None
+                else None
+            )
     return ctx
 
 
@@ -380,6 +381,9 @@ def make_acoustic_point_load(
     m = self.model
     if not self.has_fluid:
         raise ValueError("Model has no fluid phase for acoustic point source")
+    for label, val in (("x0", x0), ("y0", y0), ("z0", z0), ("amplitude", amplitude)):
+        if isinstance(val, (bool, np.bool_)) or not math.isfinite(float(val)):
+            raise ValueError(f"{label} must be finite, got {val!r}")
     if (
         isinstance(width, (bool, np.bool_))
         or not math.isfinite(float(width))
@@ -387,32 +391,23 @@ def make_acoustic_point_load(
     ):
         raise ValueError(f"width must be finite and positive, got {width!r}")
     deg = m.degree
-    # Fluid nodal coordinates along x, z, y (_gll_1d returns nodes in [0, 1])
-    u_gll, _, _ = _gll_1d(deg)
-    x_nodes = np.empty(self.Nx, dtype=np.float64)
-    for ex in range(m.nx):
-        for ix in range(deg + 1):
-            gi = (ex * deg + ix) % self.Nx if m.periodic_x else ex * deg + ix
-            x_nodes[gi] = (ex + u_gll[ix]) * m.hx
-    z_nodes = np.empty(self.Nz, dtype=np.float64)
-    for ez in range(m.nz):
-        for iz in range(deg + 1):
-            gk = (ez * deg + iz) % self.Nz if m.periodic_z else ez * deg + iz
-            z_nodes[gk] = (ez + u_gll[iz]) * m.hz
-    y_nodes = np.empty(self.Ny_f, dtype=np.float64)
-    for rs in m.regions:
-        if not rs.is_fluid:
-            continue
-        for ey_loc in range(rs.ny):
-            base = rs.node_row_start + ey_loc * deg
-            for iy in range(deg + 1):
-                y_nodes[base + iy] = rs.y_bot + (ey_loc + u_gll[iy]) * rs.hy
+    x_nodes, _, y_nodes, z_nodes = node_coordinates_3d(m)
+
+    dx = x_nodes - float(x0)
+    if m.periodic_x and m.nx * m.hx > 0.0:
+        lx = m.nx * m.hx
+        dx = dx - lx * np.round(dx / lx)
+    dz = z_nodes - float(z0)
+    if m.periodic_z and m.nz * m.hz > 0.0:
+        lz = m.nz * m.hz
+        dz = dz - lz * np.round(dz / lz)
+    dy = y_nodes - float(y0)
 
     sigma = float(width) / 3.0
     inv_2s2 = 0.5 / (sigma * sigma)
-    gx = np.exp(-((x_nodes - float(x0)) ** 2) * inv_2s2)
-    gz = np.exp(-((z_nodes - float(z0)) ** 2) * inv_2s2)
-    gy = np.exp(-((y_nodes - float(y0)) ** 2) * inv_2s2)
+    gx = np.exp(-(dx * dx) * inv_2s2)
+    gz = np.exp(-(dz * dz) * inv_2s2)
+    gy = np.exp(-(dy * dy) * inv_2s2)
     # Physical integrated volume load: int phi_i * G(x) dV = w_vol_i * G(x_i)
     # In fluid, wy_p = (vol_y / K) * w_y -> recover pure geometric volume weight!
     wy_geom = np.zeros(self.Ny_f, dtype=np.float64)
@@ -471,10 +466,10 @@ def forward_cell_field(
             "forward_cell_field does not support differentiating with respect to "
             "source_waveform; detach source_waveform or use forward() for source inversion."
         )
-    if self.has_pres_field and source_waveform is not None:
+    if self.has_pres_field and (source_waveform is not None or load_p0 is not None):
         raise ValueError(
-            "Overriding source_waveform with a Dirichlet-lifted acoustic_pressure source is "
-            "not supported in forward_cell_field; use acoustic_volume or "
+            "Overriding source_waveform or load_p0 with a Dirichlet-lifted acoustic_pressure "
+            "source is not supported in forward_cell_field; use acoustic_volume or "
             "acoustic_normal_acceleration."
         )
     expected_lame = (m.ny_s_cells, m.nz, m.nx, 2)
@@ -492,6 +487,44 @@ def forward_cell_field(
         raise ValueError(f"cell_lame must have shape {expected_lame}, got {tuple(cell_lame.shape)}")
     if tuple(cell_rho_t.shape) != expected_rho:
         raise ValueError(f"cell_rho must have shape {expected_rho}, got {tuple(cell_rho_t.shape)}")
+
+    def _snapshot_load_array(arr: Any, label: str, expected: tuple[int, int, int]) -> np.ndarray:
+        if isinstance(arr, torch.Tensor):
+            if arr.requires_grad:
+                raise ValueError(
+                    f"forward_cell_field does not support differentiating with respect to "
+                    f"{label}; detach {label} before passing."
+                )
+            out = np.array(
+                arr.detach().to(device="cpu", dtype=torch.float64).contiguous().numpy(),
+                dtype=np.float64,
+                copy=True,
+                order="C",
+            )
+        else:
+            out = np.array(arr, dtype=np.float64, copy=True, order="C")
+        if out.shape != expected:
+            raise ValueError(f"{label} must have shape {expected}, got {out.shape}")
+        if not np.all(np.isfinite(out)):
+            raise ValueError(f"{label} must contain only finite values")
+        return out
+
+    lp0_snap: np.ndarray | None = None
+    if load_p0 is not None:
+        if not self.has_fluid:
+            raise ValueError("load_p0 requires a fluid phase")
+        lp0_snap = _snapshot_load_array(load_p0, "load_p0", (self.Ny_f, self.Nz, self.Nx))
+    lu_snap: tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None] | None = None
+    if load_u is not None:
+        if not isinstance(load_u, (tuple, list)) or len(load_u) != 3:
+            raise ValueError("load_u must be a 3-element tuple/list of optional arrays")
+        expected_u = (self.Ny_s, self.Nz, self.Nx)
+        lu_list: list[np.ndarray | None] = []
+        for k, lu_k in enumerate(load_u):
+            lu_list.append(
+                None if lu_k is None else _snapshot_load_array(lu_k, f"load_u[{k}]", expected_u)
+            )
+        lu_snap = (lu_list[0], lu_list[1], lu_list[2])
 
     if source_waveform is None:
         src_tbl = self._default_src_table
@@ -515,7 +548,12 @@ def forward_cell_field(
                 )
             src_tbl = np.zeros((self.n_steps, 4, 2), dtype=np.float64)
             src_tbl[:, :, 0] = sw
-        elif sw.ndim == 3 and sw.shape[0] == self.n_steps and sw.shape[1] == 4:
+        elif (
+            sw.ndim == 3
+            and sw.shape[0] == self.n_steps
+            and sw.shape[1] == 4
+            and sw.shape[2] in (1, 2)
+        ):
             src_tbl = np.asarray(sw, dtype=np.float64)
         else:
             raise ValueError(
@@ -572,7 +610,7 @@ def forward_cell_field(
                 )
                 with stream_ctx:
                     tctx = solver._prepare_cell_field_ctx(
-                        lame_np, rho_np, load_p0=load_p0, load_u=load_u
+                        lame_np, rho_np, load_p0=lp0_snap, load_u=lu_snap
                     )
                     out_dev = xp.zeros(solver._out_shape, dtype=dt)
                     st = solver._zeros_state()
@@ -671,7 +709,7 @@ def forward_cell_field(
                             .numpy()
                         )
                     tctx = solver._prepare_cell_field_ctx(
-                        ctx.lame_np, ctx.rho_np, load_p0=load_p0, load_u=load_u
+                        ctx.lame_np, ctx.rho_np, load_p0=lp0_snap, load_u=lu_snap
                     )
                     g_y = grad_dev.reshape(solver._out_shape)
                     if not _arrays_finite(solver.is_cuda, g_y):

@@ -62,16 +62,12 @@ def run_central_diff(
         _synced_stream(cp.cuda.Stream.null if stream is None else stream),
     ):
         executor._refresh_const_regions(cp)
-        d_src = cp.asarray(np.ascontiguousarray(src_table[:, 0, :], dtype=dt_t))
+        d_src = executor._to_dev(cp, src_table[:, 0, :], dt_t)
         d_pres_g = (
-            cp.asarray(np.ascontiguousarray(pres_g_steps[::stride], dtype=dt_t))
-            if pres_g_steps is not None
-            else None
+            executor._to_dev(cp, pres_g_steps[::stride], dt_t) if pres_g_steps is not None else None
         )
         d_pres_I = (
-            cp.asarray(np.ascontiguousarray(pres_I_steps[::stride], dtype=dt_t))
-            if pres_I_steps is not None
-            else None
+            executor._to_dev(cp, pres_I_steps[::stride], dt_t) if pres_I_steps is not None else None
         )
 
         s_shape = (m.Ny_s, m.Nz, m.Nx)
@@ -113,7 +109,13 @@ def run_central_diff(
                     * m.inv_sqrt_wz[None, :, None]
                     * m.inv_sqrt_wx[None, None, :]
                 )
-                p.set(np.ascontiguousarray((p_phys / inv_p_f64).astype(dt_t)))
+                with np.errstate(over="ignore"):
+                    p_scaled = p_phys / inv_p_f64
+                if not np.isfinite(p_scaled).all():
+                    raise ValueError(
+                        f"3D matrix-free initial_p exceeds requested precision ({executor.precision})"
+                    )
+                p = executor._to_dev(cp, p_scaled, dt_t)
             w = cp.zeros(f_shape, dtype=dt_t)
             rp_acc = cp.zeros(f_shape, dtype=dt_t)
             p_int = cp.zeros(f_shape, dtype=dt_t) if need_p_int else None
@@ -304,7 +306,7 @@ def run_central_diff(
         executor._emit_vtk_snapshot(cp, vtk_writer, 0, dt, g0, u1, u2, u3, v1, v2, v3, p)
 
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         cp.cuda.get_current_stream().synchronize()
         t_loop = pytime.perf_counter()
 

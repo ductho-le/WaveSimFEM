@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import time as pytime
 from collections.abc import Callable
 from typing import Any, cast
@@ -9,6 +10,7 @@ from typing import Any, cast
 import numpy as np
 
 from wavesimfem.errors import NonFiniteStateError
+from wavesimfem.gpu.graphs import validate_rkl2_stages
 from wavesimfem.matrix_free._uhex.mesh import (
     _apply_uhex_fluid_op_cpu_raw,
     _apply_uhex_solid_op_cpu,
@@ -21,6 +23,61 @@ from wavesimfem.matrix_free._uhex.model import (
 from wavesimfem.matrix_free.model import _normalize_precision, _precompute_source_table
 from wavesimfem.numerics import rkl2_coefficients, rkl2_stage_count
 from wavesimfem.storage import HistoryStore
+
+
+def _validate_uhex_run_args(
+    dt: float,
+    n_steps: int,
+    stride: int,
+    initial_u: tuple[np.ndarray, np.ndarray, np.ndarray] | None,
+    initial_p: np.ndarray | None,
+    m: UnstructuredHexModel3D,
+    dt_t: np.dtype[Any],
+) -> tuple[float, int, int, tuple[np.ndarray, np.ndarray, np.ndarray] | None, np.ndarray | None]:
+    """Validate run scalars and pre-scale/check optional initial states against target dtype."""
+    if isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0:
+        raise ValueError(f"dt must be finite and positive, got {dt!r}")
+    if isinstance(n_steps, (bool, np.bool_)) or int(n_steps) < 0:
+        raise ValueError(f"n_steps must be an integer >= 0, got {n_steps!r}")
+    if isinstance(stride, (bool, np.bool_)) or int(stride) < 1:
+        raise ValueError(f"stride must be an integer >= 1, got {stride!r}")
+
+    limit = float(np.finfo(dt_t).max)
+    scaled_u: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+    if initial_u is not None and m.n_solid_nodes > 0:
+        if len(initial_u) != 3:
+            raise ValueError(f"initial_u must be a 3-tuple of arrays, got length {len(initial_u)}")
+        comps: list[np.ndarray] = []
+        for idx, comp in enumerate(initial_u):
+            arr = np.asarray(comp, dtype=np.float64)
+            if arr.shape != (m.n_solid_nodes,):
+                raise ValueError(
+                    f"initial_u[{idx}] shape {arr.shape} does not match "
+                    f"n_solid_nodes ({m.n_solid_nodes},)"
+                )
+            if not np.isfinite(arr).all():
+                raise NonFiniteStateError(f"initial_u[{idx}] contains non-finite values")
+            scaled64 = (arr / m.inv_sqrt_ms) * m.free_u[:, idx]
+            if not np.isfinite(scaled64).all() or float(np.max(np.abs(scaled64))) > limit:
+                raise NonFiniteStateError(f"initial_u[{idx}] overflows target dtype {dt_t}")
+            comps.append(np.ascontiguousarray(scaled64, dtype=dt_t))
+        scaled_u = (comps[0], comps[1], comps[2])
+
+    scaled_p: np.ndarray | None = None
+    if initial_p is not None and m.n_fluid_nodes > 0:
+        arr_p = np.asarray(initial_p, dtype=np.float64)
+        if arr_p.shape != (m.n_fluid_nodes,):
+            raise ValueError(
+                f"initial_p shape {arr_p.shape} does not match n_fluid_nodes ({m.n_fluid_nodes},)"
+            )
+        if not np.isfinite(arr_p).all():
+            raise NonFiniteStateError("initial_p contains non-finite values")
+        scaled64_p = (arr_p / m.inv_sqrt_mp) * m.free_p
+        if not np.isfinite(scaled64_p).all() or float(np.max(np.abs(scaled64_p))) > limit:
+            raise NonFiniteStateError(f"initial_p overflows target dtype {dt_t}")
+        scaled_p = np.ascontiguousarray(scaled64_p, dtype=dt_t)
+
+    return float(dt), int(n_steps), int(stride), scaled_u, scaled_p
 
 
 # ---------------------------------------------------------------------------
@@ -38,6 +95,59 @@ class UnstructuredHexCPUExecutor3D:
         self.used_cuda_graphs = False
         self._last_fallbacks: list[str] = []
         _, self._w1, self._D = _gll_1d_m11(model.degree)
+        dt_t = self.dtype
+        # Precompute invariant flags & cast arrays once instead of allocating every RK4/RKL2 stage.
+        self._has_s_nondiag = bool(
+            model.n_solid_nodes > 0
+            and (
+                np.any(model.s_cell_has_visco != 0)
+                or (
+                    model.beta_sp > 0.0
+                    and np.any(model.s_cell_sponge != 0)
+                    and np.any(model.s_gamma > 0.0)
+                )
+            )
+        )
+        self._has_f_nondiag = bool(
+            model.n_fluid_nodes > 0
+            and model.beta_sp > 0.0
+            and np.any(model.f_cell_sponge != 0)
+            and np.any(model.f_gamma > 0.0)
+        )
+        self._free_u64 = (
+            model.free_u.astype(np.float64) if model.n_solid_nodes > 0 else np.empty((0, 3))
+        )
+        self._free_u_t = (
+            model.free_u.astype(dt_t) if model.n_solid_nodes > 0 else np.empty((0, 3), dtype=dt_t)
+        )
+        self._free_p64 = model.free_p.astype(np.float64) if model.n_fluid_nodes > 0 else np.empty(0)
+        self._free_p_t = (
+            model.free_p.astype(dt_t) if model.n_fluid_nodes > 0 else np.empty(0, dtype=dt_t)
+        )
+        self._s_alpha_t: np.ndarray | None = (
+            (model.alpha_sp * model.s_gamma_alpha).astype(dt_t)
+            if (
+                model.n_solid_nodes > 0
+                and model.alpha_sp > 0.0
+                and np.any(model.s_gamma_alpha > 0.0)
+            )
+            else None
+        )
+        if model.n_fluid_nodes > 0:
+            f_dd = model.f_rad_diag.copy()
+            if model.alpha_sp > 0.0:
+                f_dd += model.alpha_sp * model.f_gamma_alpha
+            self._f_ddiag_t: np.ndarray | None = f_dd.astype(dt_t) if np.any(f_dd > 0.0) else None
+        else:
+            self._f_ddiag_t = None
+        self._iface_c_t: np.ndarray | None = (
+            model.iface_c.astype(dt_t) if model.n_ifaces > 0 else None
+        )
+        self._lu1_t = model.load_u1.astype(dt_t) if model.load_u1 is not None else None
+        self._lu2_t = model.load_u2.astype(dt_t) if model.load_u2 is not None else None
+        self._lu3_t = model.load_u3.astype(dt_t) if model.load_u3 is not None else None
+        self._lp0_t = model.load_p0.astype(dt_t) if model.load_p0 is not None else None
+        self._ldp_t = model.load_dp.astype(dt_t) if model.load_dp is not None else None
 
     def _stage_rhs(
         self,
@@ -61,18 +171,14 @@ class UnstructuredHexCPUExecutor3D:
             assert u1 is not None and u2 is not None and u3 is not None
             assert v1 is not None and v2 is not None and v3 is not None
             inv_s = m.inv_sqrt_ms
-            fm = m.free_u.astype(np.float64)
+            fm = self._free_u64
             u1_p = u1.astype(np.float64) * fm[:, 0] * inv_s
             u2_p = u2.astype(np.float64) * fm[:, 1] * inv_s
             u3_p = u3.astype(np.float64) * fm[:, 2] * inv_s
             r1, r2, r3 = _apply_uhex_solid_op_cpu(
                 m, u1_p, u2_p, u3_p, include_k=True, include_d=False
             )
-            has_s_nondiag = bool(
-                np.any(m.s_cell_has_visco != 0)
-                or (m.beta_sp > 0.0 and np.any(m.s_cell_sponge != 0) and np.any(m.s_gamma > 0.0))
-            )
-            if has_s_nondiag:
+            if self._has_s_nondiag:
                 v1_p = v1.astype(np.float64) * fm[:, 0] * inv_s
                 v2_p = v2.astype(np.float64) * fm[:, 1] * inv_s
                 v3_p = v3.astype(np.float64) * fm[:, 2] * inv_s
@@ -85,33 +191,32 @@ class UnstructuredHexCPUExecutor3D:
             a1 = (-r1 * inv_s).astype(dt_t)
             a2 = (-r2 * inv_s).astype(dt_t)
             a3 = (-r3 * inv_s).astype(dt_t)
-            if m.alpha_sp > 0.0 and np.any(m.s_gamma_alpha > 0.0):
-                da = (m.alpha_sp * m.s_gamma_alpha).astype(dt_t)
-                a1 -= da * v1
-                a2 -= da * v2
-                a3 -= da * v3
-            if m.n_ifaces > 0 and p is not None:
+            if self._s_alpha_t is not None:
+                a1 -= self._s_alpha_t * v1
+                a2 -= self._s_alpha_t * v2
+                a3 -= self._s_alpha_t * v3
+            if self._iface_c_t is not None and p is not None:
                 pf = p[m.iface_f_nodes]
-                np.add.at(a1, m.iface_s_nodes, -m.iface_c[:, 0].astype(dt_t) * pf)
-                np.add.at(a2, m.iface_s_nodes, -m.iface_c[:, 1].astype(dt_t) * pf)
-                np.add.at(a3, m.iface_s_nodes, -m.iface_c[:, 2].astype(dt_t) * pf)
+                np.add.at(a1, m.iface_s_nodes, -self._iface_c_t[:, 0] * pf)
+                np.add.at(a2, m.iface_s_nodes, -self._iface_c_t[:, 1] * pf)
+                np.add.at(a3, m.iface_s_nodes, -self._iface_c_t[:, 2] * pf)
             sf = dt_t.type(s_row[0])
             if sf != 0.0:
-                if m.load_u1 is not None:
-                    a1 += sf * m.load_u1.astype(dt_t)
-                if m.load_u2 is not None:
-                    a2 += sf * m.load_u2.astype(dt_t)
-                if m.load_u3 is not None:
-                    a3 += sf * m.load_u3.astype(dt_t)
+                if self._lu1_t is not None:
+                    a1 += sf * self._lu1_t
+                if self._lu2_t is not None:
+                    a2 += sf * self._lu2_t
+                if self._lu3_t is not None:
+                    a3 += sf * self._lu3_t
             if m.has_s_dir:
-                a1 *= m.free_u[:, 0].astype(dt_t)
-                a2 *= m.free_u[:, 1].astype(dt_t)
-                a3 *= m.free_u[:, 2].astype(dt_t)
+                a1 *= self._free_u_t[:, 0]
+                a2 *= self._free_u_t[:, 1]
+                a3 *= self._free_u_t[:, 2]
 
         if m.n_fluid_nodes > 0:
             assert p is not None and w is not None
             inv_p = m.inv_sqrt_mp
-            fp = m.free_p.astype(np.float64)
+            fp = self._free_p64
             p_p = p.astype(np.float64) * fp * inv_p
             rp = _apply_uhex_fluid_op_cpu_raw(
                 m.f_nodes_gll,
@@ -126,7 +231,7 @@ class UnstructuredHexCPUExecutor3D:
                 include_d=False,
                 beta_sp=m.beta_sp,
             )
-            if m.beta_sp > 0.0 and np.any(m.f_cell_sponge != 0) and np.any(m.f_gamma > 0.0):
+            if self._has_f_nondiag:
                 w_p = w.astype(np.float64) * fp * inv_p
                 rp += _apply_uhex_fluid_op_cpu_raw(
                     m.f_nodes_gll,
@@ -143,30 +248,27 @@ class UnstructuredHexCPUExecutor3D:
                     f_cell_sponge=m.f_cell_sponge,
                 )
             ap = (-rp * inv_p).astype(dt_t)
-            d_diag = m.f_rad_diag.copy()
-            if m.alpha_sp > 0.0:
-                d_diag += m.alpha_sp * m.f_gamma_alpha
-            if np.any(d_diag > 0.0):
-                ap -= d_diag.astype(dt_t) * w
-            if m.n_ifaces > 0 and a1 is not None and a2 is not None and a3 is not None:
+            if self._f_ddiag_t is not None:
+                ap -= self._f_ddiag_t * w
+            if self._iface_c_t is not None and a1 is not None and a2 is not None and a3 is not None:
                 c_dot_a = (
-                    m.iface_c[:, 0].astype(dt_t) * a1[m.iface_s_nodes]
-                    + m.iface_c[:, 1].astype(dt_t) * a2[m.iface_s_nodes]
-                    + m.iface_c[:, 2].astype(dt_t) * a3[m.iface_s_nodes]
+                    self._iface_c_t[:, 0] * a1[m.iface_s_nodes]
+                    + self._iface_c_t[:, 1] * a2[m.iface_s_nodes]
+                    + self._iface_c_t[:, 2] * a3[m.iface_s_nodes]
                 )
                 np.add.at(ap, m.iface_f_nodes, c_dot_a)
             s0 = dt_t.type(s_row[0])
-            if m.load_p0 is not None and s0 != 0.0:
-                ap += s0 * m.load_p0.astype(dt_t)
-            if len(s_row) > 1 and m.load_dp is not None:
+            if self._lp0_t is not None and s0 != 0.0:
+                ap += s0 * self._lp0_t
+            if len(s_row) > 1 and self._ldp_t is not None:
                 s1 = dt_t.type(s_row[1])
                 if s1 != 0.0:
-                    ap += s1 * m.load_dp.astype(dt_t)
+                    ap += s1 * self._ldp_t
             if ph_data is not None:
                 ph_nodes, ph_weights, ph_elem, ph_src = ph_data
                 np.add.at(ap, ph_nodes, ph_src[ph_elem, ph_t_idx] * ph_weights)
             if m.has_f_dir:
-                ap *= m.free_p.astype(dt_t)
+                ap *= self._free_p_t
         return a1, a2, a3, ap
 
     def sample_sensors(
@@ -394,6 +496,9 @@ class UnstructuredHexCPUExecutor3D:
             )
         m = self.model
         dt_t = self.dtype
+        dt, n_steps, stride, scaled_u, scaled_p = _validate_uhex_run_args(
+            dt, n_steps, stride, initial_u, initial_p, m, dt_t
+        )
         dt_s = dt_t.type(dt)
         half_dt = dt_t.type(0.5 * dt)
         dt6 = dt_t.type(dt / 6.0)
@@ -427,23 +532,15 @@ class UnstructuredHexCPUExecutor3D:
         v1 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
         v2 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
         v3 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
-        if initial_u is not None and u1 is not None and u2 is not None and u3 is not None:
-            u1[:] = (np.asarray(initial_u[0], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 0].astype(dt_t)
-            u2[:] = (np.asarray(initial_u[1], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 1].astype(dt_t)
-            u3[:] = (np.asarray(initial_u[2], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 2].astype(dt_t)
+        if scaled_u is not None and u1 is not None and u2 is not None and u3 is not None:
+            u1[:] = scaled_u[0]
+            u2[:] = scaled_u[1]
+            u3[:] = scaled_u[2]
         p = np.zeros(m.n_fluid_nodes, dtype=dt_t) if m.n_fluid_nodes > 0 else None
         w = np.zeros(m.n_fluid_nodes, dtype=dt_t) if m.n_fluid_nodes > 0 else None
         p_int = np.zeros(m.n_fluid_nodes, dtype=dt_t) if m.n_fluid_nodes > 0 else None
-        if initial_p is not None and p is not None:
-            p[:] = (np.asarray(initial_p, dtype=np.float64) / m.inv_sqrt_mp).astype(
-                dt_t
-            ) * m.free_p.astype(dt_t)
+        if scaled_p is not None and p is not None:
+            p[:] = scaled_p
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
         I0 = float(pres_I_steps[0]) if pres_I_steps is not None else 0.0
@@ -453,7 +550,7 @@ class UnstructuredHexCPUExecutor3D:
             fluid_energy[0] = self.fluid_energy(p, p_int, g0, I0)
         self._emit_vtk(vtk_writer, 0, dt, g0, u1, u2, u3, v1, v2, v3, p)
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_steps):
@@ -618,6 +715,9 @@ class UnstructuredHexCPUExecutor3D:
     ) -> tuple[np.ndarray, list[np.ndarray], np.ndarray, float]:
         m = self.model
         dt_t = self.dtype
+        dt, n_steps, stride, scaled_u, scaled_p = _validate_uhex_run_args(
+            dt, n_steps, stride, initial_u, initial_p, m, dt_t
+        )
         dt_s = dt_t.type(dt)
         half_dt = dt_t.type(0.5 * dt)
         dt6 = dt_t.type(dt / 6.0)
@@ -629,9 +729,7 @@ class UnstructuredHexCPUExecutor3D:
                 s_solid = rkl2_stage_count(dt, b["damping_solid"]) if m.solid_has_damping else 0
             if s_fluid is None:
                 s_fluid = rkl2_stage_count(dt, b["damping_fluid"]) if m.fluid_has_damping else 0
-        for label, s_val in (("s_solid", int(s_solid)), ("s_fluid", int(s_fluid))):
-            if s_val != 0 and (s_val < 3 or s_val % 2 == 0):
-                raise ValueError(f"{label} must be 0 or an odd integer >= 3, got {s_val}")
+        validate_rkl2_stages(s_solid, s_fluid)
         s_s = int(s_solid) if m.solid_has_damping else 0
         s_p = int(s_fluid) if m.fluid_has_damping else 0
         rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
@@ -665,28 +763,20 @@ class UnstructuredHexCPUExecutor3D:
         v1 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
         v2 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
         v3 = np.zeros(m.n_solid_nodes, dtype=dt_t) if m.n_solid_nodes > 0 else None
-        if initial_u is not None and u1 is not None and u2 is not None and u3 is not None:
-            u1[:] = (np.asarray(initial_u[0], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 0].astype(dt_t)
-            u2[:] = (np.asarray(initial_u[1], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 1].astype(dt_t)
-            u3[:] = (np.asarray(initial_u[2], dtype=np.float64) / m.inv_sqrt_ms).astype(
-                dt_t
-            ) * m.free_u[:, 2].astype(dt_t)
+        if scaled_u is not None and u1 is not None and u2 is not None and u3 is not None:
+            u1[:] = scaled_u[0]
+            u2[:] = scaled_u[1]
+            u3[:] = scaled_u[2]
         p = np.zeros(m.n_fluid_nodes, dtype=dt_t) if m.n_fluid_nodes > 0 else None
         z = np.zeros(m.n_fluid_nodes, dtype=dt_t) if m.n_fluid_nodes > 0 else None
-        if initial_p is not None and p is not None:
-            p[:] = (np.asarray(initial_p, dtype=np.float64) / m.inv_sqrt_mp).astype(
-                dt_t
-            ) * m.free_p.astype(dt_t)
+        if scaled_p is not None and p is not None:
+            p[:] = scaled_p
         h0 = None
-        if p is not None and np.any(p != 0.0):
+        if rkl_p is not None and p is not None and np.any(p != 0.0):
             # H0 = D_p p(0) for exact initial-pressure first-integral conservation
             p_ph = p.astype(np.float64) * m.inv_sqrt_mp
             dp0 = np.zeros_like(p_ph)
-            if m.beta_sp > 0.0 and np.any(m.f_cell_sponge != 0) and np.any(m.f_gamma > 0.0):
+            if self._has_f_nondiag:
                 dp0 += _apply_uhex_fluid_op_cpu_raw(
                     m.f_nodes_gll,
                     m.f_conn,
@@ -704,26 +794,15 @@ class UnstructuredHexCPUExecutor3D:
             d_diag = m.f_rad_diag + m.alpha_sp * m.f_gamma_alpha
             h0 = ((dp0 * m.inv_sqrt_mp + d_diag * p.astype(np.float64)) * m.free_p).astype(dt_t)
 
-        has_s_nondiag_damp = bool(
-            m.n_solid_nodes > 0
-            and (
-                np.any(m.s_cell_has_visco != 0)
-                or (m.beta_sp > 0.0 and np.any(m.s_cell_sponge != 0) and np.any(m.s_gamma > 0.0))
-            )
-        )
-        has_f_nondiag_damp = bool(
-            m.n_fluid_nodes > 0
-            and m.beta_sp > 0.0
-            and np.any(m.f_cell_sponge != 0)
-            and np.any(m.f_gamma > 0.0)
-        )
+        has_s_nondiag_damp = self._has_s_nondiag
+        has_f_nondiag_damp = self._has_f_nondiag
 
         def _damp_solid(
             x1: np.ndarray, x2: np.ndarray, x3: np.ndarray
         ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             inv_s = m.inv_sqrt_ms
-            fm = m.free_u.astype(np.float64)
             if has_s_nondiag_damp:
+                fm = self._free_u64
                 d1, d2, d3 = _apply_uhex_solid_op_cpu(
                     m,
                     x1.astype(np.float64) * fm[:, 0] * inv_s,
@@ -739,21 +818,20 @@ class UnstructuredHexCPUExecutor3D:
                 l1 = np.zeros(m.n_solid_nodes, dtype=dt_t)
                 l2 = np.zeros(m.n_solid_nodes, dtype=dt_t)
                 l3 = np.zeros(m.n_solid_nodes, dtype=dt_t)
-            if m.alpha_sp > 0.0:
-                da = (m.alpha_sp * m.s_gamma_alpha).astype(dt_t)
-                l1 -= da * x1
-                l2 -= da * x2
-                l3 -= da * x3
+            if self._s_alpha_t is not None:
+                l1 -= self._s_alpha_t * x1
+                l2 -= self._s_alpha_t * x2
+                l3 -= self._s_alpha_t * x3
             if m.has_s_dir:
-                l1 *= m.free_u[:, 0].astype(dt_t)
-                l2 *= m.free_u[:, 1].astype(dt_t)
-                l3 *= m.free_u[:, 2].astype(dt_t)
+                l1 *= self._free_u_t[:, 0]
+                l2 *= self._free_u_t[:, 1]
+                l3 *= self._free_u_t[:, 2]
             return l1, l2, l3
 
         def _damp_fluid(xp: np.ndarray) -> np.ndarray:
             inv_p = m.inv_sqrt_mp
-            fp = m.free_p.astype(np.float64)
             if has_f_nondiag_damp:
+                fp = self._free_p64
                 rp = _apply_uhex_fluid_op_cpu_raw(
                     m.f_nodes_gll,
                     m.f_conn,
@@ -771,11 +849,10 @@ class UnstructuredHexCPUExecutor3D:
                 lp = (-rp * inv_p).astype(dt_t)
             else:
                 lp = np.zeros(m.n_fluid_nodes, dtype=dt_t)
-            d_diag = m.f_rad_diag + m.alpha_sp * m.f_gamma_alpha
-            if np.any(d_diag > 0.0):
-                lp -= d_diag.astype(dt_t) * xp
+            if self._f_ddiag_t is not None:
+                lp -= self._f_ddiag_t * xp
             if m.has_f_dir:
-                lp *= m.free_p.astype(dt_t)
+                lp *= self._free_p_t
             return cast(np.ndarray, lp)
 
         def _rkl2_half_solid(
@@ -840,7 +917,7 @@ class UnstructuredHexCPUExecutor3D:
             if m.n_solid_nodes > 0:
                 assert u1_i is not None and u2_i is not None and u3_i is not None
                 inv_s = m.inv_sqrt_ms
-                fm = m.free_u.astype(np.float64)
+                fm = self._free_u64
                 r1, r2, r3 = _apply_uhex_solid_op_cpu(
                     m,
                     u1_i.astype(np.float64) * fm[:, 0] * inv_s,
@@ -852,27 +929,27 @@ class UnstructuredHexCPUExecutor3D:
                 a1 = (-r1 * inv_s).astype(dt_t)
                 a2 = (-r2 * inv_s).astype(dt_t)
                 a3 = (-r3 * inv_s).astype(dt_t)
-                if m.n_ifaces > 0 and p_i is not None:
+                if self._iface_c_t is not None and p_i is not None:
                     pf = p_i[m.iface_f_nodes]
-                    np.add.at(a1, m.iface_s_nodes, -m.iface_c[:, 0].astype(dt_t) * pf)
-                    np.add.at(a2, m.iface_s_nodes, -m.iface_c[:, 1].astype(dt_t) * pf)
-                    np.add.at(a3, m.iface_s_nodes, -m.iface_c[:, 2].astype(dt_t) * pf)
+                    np.add.at(a1, m.iface_s_nodes, -self._iface_c_t[:, 0] * pf)
+                    np.add.at(a2, m.iface_s_nodes, -self._iface_c_t[:, 1] * pf)
+                    np.add.at(a3, m.iface_s_nodes, -self._iface_c_t[:, 2] * pf)
                 sf = dt_t.type(s_row[0])
                 if sf != 0.0:
-                    if m.load_u1 is not None:
-                        a1 += sf * m.load_u1.astype(dt_t)
-                    if m.load_u2 is not None:
-                        a2 += sf * m.load_u2.astype(dt_t)
-                    if m.load_u3 is not None:
-                        a3 += sf * m.load_u3.astype(dt_t)
+                    if self._lu1_t is not None:
+                        a1 += sf * self._lu1_t
+                    if self._lu2_t is not None:
+                        a2 += sf * self._lu2_t
+                    if self._lu3_t is not None:
+                        a3 += sf * self._lu3_t
                 if m.has_s_dir:
-                    a1 *= m.free_u[:, 0].astype(dt_t)
-                    a2 *= m.free_u[:, 1].astype(dt_t)
-                    a3 *= m.free_u[:, 2].astype(dt_t)
+                    a1 *= self._free_u_t[:, 0]
+                    a2 *= self._free_u_t[:, 1]
+                    a3 *= self._free_u_t[:, 2]
             if m.n_fluid_nodes > 0:
                 assert z_i is not None
                 inv_p = m.inv_sqrt_mp
-                fp = m.free_p.astype(np.float64)
+                fp = self._free_p64
                 rz = _apply_uhex_fluid_op_cpu_raw(
                     m.f_nodes_gll,
                     m.f_conn,
@@ -887,28 +964,33 @@ class UnstructuredHexCPUExecutor3D:
                     beta_sp=0.0,
                 )
                 dp = (-rz * inv_p).astype(dt_t)
-                if m.n_ifaces > 0 and v1_i is not None and v2_i is not None and v3_i is not None:
+                if (
+                    self._iface_c_t is not None
+                    and v1_i is not None
+                    and v2_i is not None
+                    and v3_i is not None
+                ):
                     c_dot_v = (
-                        m.iface_c[:, 0].astype(dt_t) * v1_i[m.iface_s_nodes]
-                        + m.iface_c[:, 1].astype(dt_t) * v2_i[m.iface_s_nodes]
-                        + m.iface_c[:, 2].astype(dt_t) * v3_i[m.iface_s_nodes]
+                        self._iface_c_t[:, 0] * v1_i[m.iface_s_nodes]
+                        + self._iface_c_t[:, 1] * v2_i[m.iface_s_nodes]
+                        + self._iface_c_t[:, 2] * v3_i[m.iface_s_nodes]
                     )
                     np.add.at(dp, m.iface_f_nodes, c_dot_v)
                 if h0 is not None:
                     dp += h0
-                if len(s_row) >= 2 and m.load_p0 is not None:
+                if len(s_row) >= 2 and self._lp0_t is not None:
                     s_ig = dt_t.type(s_row[1])
                     if s_ig != 0.0:
-                        dp += s_ig * m.load_p0.astype(dt_t)
-                if len(s_row) >= 3 and m.load_dp is not None:
+                        dp += s_ig * self._lp0_t
+                if len(s_row) >= 3 and self._ldp_t is not None:
                     s_dp = dt_t.type(s_row[2])
                     if s_dp != 0.0:
-                        dp += s_dp * m.load_dp.astype(dt_t)
+                        dp += s_dp * self._ldp_t
                 if ph_data is not None:
                     ph_nodes, ph_weights, ph_elem, ph_src = ph_data
                     np.add.at(dp, ph_nodes, ph_src[ph_elem, ph_t_idx] * ph_weights)
                 if m.has_f_dir:
-                    dp *= m.free_p.astype(dt_t)
+                    dp *= self._free_p_t
             return a1, a2, a3, dp
 
         g0 = float(pres_g_steps[0]) if pres_g_steps is not None else 0.0
@@ -919,7 +1001,7 @@ class UnstructuredHexCPUExecutor3D:
             fluid_energy[0] = self.fluid_energy(p, z, g0, I0)
         self._emit_vtk(vtk_writer, 0, dt, g0, u1, u2, u3, v1, v2, v3, p)
         save_every_use = max(1, int(save_every))
-        rep = report_every if report_every is not None else max(1, n_steps // 10)
+        rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
         t_loop = pytime.perf_counter()
 
         for step_idx in range(n_steps):
@@ -1026,6 +1108,12 @@ class UnstructuredHexCPUExecutor3D:
                         )
             if need_vtk:
                 self._emit_vtk(vtk_writer, step, dt, gk_step, u1, u2, u3, v1, v2, v3, p)
+            if log_func is not None and step % rep == 0:
+                elapsed = pytime.perf_counter() - t_loop
+                log_func(
+                    f"  [{100.0 * step / n_steps:5.1f}%]  step {step}/{n_steps}  "
+                    f"elapsed {elapsed:.1f}s"
+                )
 
         self._last_state = (u1, u2, u3, v1, v2, v3, p, None, z)
         return times, histories, fluid_energy, pytime.perf_counter() - t_loop

@@ -23,9 +23,25 @@ from wavesimfem.storage import HistoryStore
 __all__ = ["MatrixFreeCPUExecutor3D"]
 
 
+def _cast_checked_cpu(
+    arr: np.ndarray, dtype: np.dtype[Any], precision: str, label: str
+) -> np.ndarray:
+    """Validate finiteness before and after casting ``arr`` to ``dtype``."""
+    raw = np.asarray(arr)
+    if np.issubdtype(raw.dtype, np.floating) and not np.isfinite(raw).all():
+        raise NonFiniteStateError(f"Matrix-free 3D {label} contains non-finite values (NaN/Inf)")
+    with np.errstate(over="ignore"):
+        out = np.asarray(raw, dtype=dtype)
+    if np.issubdtype(out.dtype, np.floating) and not np.isfinite(out).all():
+        raise ValueError(f"Matrix-free 3D {label} exceeds requested precision ({precision})")
+    return out
+
+
 def _expand_initial_p_3d(m: StructuredWaveModel3D, initial_p: np.ndarray) -> np.ndarray:
     """Normalize ``initial_p`` (either full ``(Ny_f, Nz, Nx)`` grid or ``(n_fluid_dofs,)``)."""
     arr = np.asarray(initial_p, dtype=np.float64)
+    if not np.all(np.isfinite(arr)):
+        raise NonFiniteStateError("initial_p contains non-finite values")
     full_shape = (m.Ny_f, m.Nz, m.Nx)
     if arr.shape == full_shape or arr.size == m.n_fluid_all_dofs:
         return np.asarray(arr.reshape(full_shape) * m.free_p_mask)
@@ -138,30 +154,44 @@ class MatrixFreeCPUExecutor3D:
         self.used_cuda_graphs = False
 
         dt = self.dtype
-        self._inv_wx = model.inv_sqrt_wx.astype(dt)
-        self._inv_wz = model.inv_sqrt_wz.astype(dt)
-        self._inv_wy_s = model.inv_sqrt_wy_s.astype(dt) if model.Ny_s > 0 else None
-        self._inv_wy_p = model.inv_sqrt_wy_p.astype(dt) if model.Ny_f > 0 else None
+        self._inv_wx = _cast_checked_cpu(model.inv_sqrt_wx, dt, prec, "horizontal mass scaling x")
+        self._inv_wz = _cast_checked_cpu(model.inv_sqrt_wz, dt, prec, "horizontal mass scaling z")
+        self._inv_wy_s = (
+            _cast_checked_cpu(model.inv_sqrt_wy_s, dt, prec, "solid mass scaling y")
+            if model.Ny_s > 0
+            else None
+        )
+        self._inv_wy_p = (
+            _cast_checked_cpu(model.inv_sqrt_wy_p, dt, prec, "fluid mass scaling y")
+            if model.Ny_f > 0
+            else None
+        )
         self._free_p = model.free_p_mask.astype(dt) if model.Ny_f > 0 else None
-        self._load_u1 = model.load_u1.astype(dt) if model.load_u1 is not None else None
-        self._load_u2 = model.load_u2.astype(dt) if model.load_u2 is not None else None
-        self._load_u3 = model.load_u3.astype(dt) if model.load_u3 is not None else None
-        self._load_p0 = model.load_p0.astype(dt) if model.load_p0 is not None else None
-        self._load_dp = model.load_dp.astype(dt) if model.load_dp is not None else None
-
-        for name, arr in (
-            ("solid mass scaling y", self._inv_wy_s),
-            ("fluid mass scaling y", self._inv_wy_p),
-            ("load u1", self._load_u1),
-            ("load u2", self._load_u2),
-            ("load u3", self._load_u3),
-            ("load p0", self._load_p0),
-            ("load dp", self._load_dp),
-        ):
-            if arr is not None and not np.isfinite(arr).all():
-                raise ValueError(
-                    f"Matrix-free 3D {name} exceeds requested precision ({self.precision})"
-                )
+        self._load_u1 = (
+            _cast_checked_cpu(model.load_u1, dt, prec, "load u1")
+            if model.load_u1 is not None
+            else None
+        )
+        self._load_u2 = (
+            _cast_checked_cpu(model.load_u2, dt, prec, "load u2")
+            if model.load_u2 is not None
+            else None
+        )
+        self._load_u3 = (
+            _cast_checked_cpu(model.load_u3, dt, prec, "load u3")
+            if model.load_u3 is not None
+            else None
+        )
+        self._load_p0 = (
+            _cast_checked_cpu(model.load_p0, dt, prec, "load p0")
+            if model.load_p0 is not None
+            else None
+        )
+        self._load_dp = (
+            _cast_checked_cpu(model.load_dp, dt, prec, "load dp")
+            if model.load_dp is not None
+            else None
+        )
 
         if any(a is not None for a in (self._load_u1, self._load_u2, self._load_u3)):
             lu = np.zeros((3, model.Ny_s, model.Nz, model.Nx), dtype=dt)
@@ -502,10 +532,15 @@ class MatrixFreeCPUExecutor3D:
         if initial_p is None or p is None:
             return
         m = self.model
-        p[:] = (
-            _expand_initial_p_3d(m, initial_p)
-            / outer3(m.inv_sqrt_wy_p, m.inv_sqrt_wz, m.inv_sqrt_wx)
-        ).astype(self.dtype)
+        p_phys = _expand_initial_p_3d(m, initial_p)
+        inv_p = outer3(m.inv_sqrt_wy_p, m.inv_sqrt_wz, m.inv_sqrt_wx)
+        with np.errstate(over="ignore"):
+            p_scaled = p_phys / inv_p
+        if not np.isfinite(p_scaled).all():
+            raise ValueError(
+                f"Matrix-free 3D initial_p exceeds requested precision ({self.precision})"
+            )
+        p[:] = _cast_checked_cpu(p_scaled, self.dtype, self.precision, "initial_p")
 
     def _sample_packed(self, state: tuple[Any, ...], g: float, g_int: float) -> list[np.ndarray]:
         u, v, p, p_int = state
@@ -528,6 +563,12 @@ class MatrixFreeCPUExecutor3D:
         log_tag: str = "",
     ) -> _RunCtx:
         m = self.model
+        if pres_g is not None:
+            _cast_checked_cpu(pres_g, self.dtype, self.precision, "prescribed pressure table")
+        if pres_I is not None:
+            _cast_checked_cpu(
+                pres_I, self.dtype, self.precision, "prescribed pressure integral table"
+            )
         n_samples = n_steps // stride + 1
         times = np.arange(n_samples, dtype=np.float64) * (stride * dt)
         ncomp = 1 if m.observable == "pressure" else 3
@@ -548,7 +589,7 @@ class MatrixFreeCPUExecutor3D:
             n_steps,
             stride,
             max(1, int(opts["save_every"])),
-            rep if rep is not None else max(1, n_steps // 10),
+            max(1, int(rep)) if rep is not None else max(1, n_steps // 10),
             pytime.perf_counter(),
             bool(opts["record_energy"]),
             pres_g,
@@ -658,6 +699,7 @@ class MatrixFreeCPUExecutor3D:
         src_table, pres_g, pres_I = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=4
         )
+        _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         u, v, acc_u, acc_v, tu, tv, a_buf = _alloc_bufs(
             m.Ny_s > 0, (3, m.Ny_s, m.Nz, m.Nx), dt_t, 2, 5
         )
@@ -744,11 +786,14 @@ class MatrixFreeCPUExecutor3D:
                     if (m.Ny_f > 0 and m.fluid_has_damping)
                     else 0
                 )
-        s_s = int(s_solid) if (m.Ny_s > 0 and m.solid_has_damping) else 0
-        s_p = int(s_fluid) if (m.Ny_f > 0 and m.fluid_has_damping) else 0
-        for label, s_val in (("s_solid", s_s), ("s_fluid", s_p)):
-            if s_val != 0 and (s_val < 3 or s_val % 2 == 0):
-                raise ValueError(f"{label} must be 0 or an odd integer >= 3, got {s_val}")
+        from wavesimfem.gpu.graphs import validate_rkl2_stages
+
+        s_s, s_p = validate_rkl2_stages(
+            s_solid,
+            s_fluid,
+            has_solid_damping=bool(m.Ny_s > 0 and m.solid_has_damping),
+            has_fluid_damping=bool(m.Ny_f > 0 and m.fluid_has_damping),
+        )
 
         rkl_s = rkl2_coefficients(s_s) if s_s >= 3 else None
         rkl_p = rkl2_coefficients(s_p) if s_p >= 3 else None
@@ -756,6 +801,7 @@ class MatrixFreeCPUExecutor3D:
         src_table, pres_g, pres_I = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=4, impulse_mode=True
         )
+        _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         u, v, acc_u, acc_v, tu, tv, a_buf = _alloc_bufs(
             m.Ny_s > 0, (3, m.Ny_s, m.Nz, m.Nx), dt_t, 2, 5
         )
@@ -767,14 +813,27 @@ class MatrixFreeCPUExecutor3D:
         if opts["initial_p"] is not None and p is not None:
             inv_p = outer3(m.inv_sqrt_wy_p, m.inv_sqrt_wz, m.inv_sqrt_wx)
             p_phys = _expand_initial_p_3d(m, opts["initial_p"])
-            p[:] = (p_phys / inv_p).astype(dt_t)
-            if m.fluid_has_damping:
+            with np.errstate(over="ignore"):
+                p_scaled = p_phys / inv_p
+            if not np.isfinite(p_scaled).all():
+                raise ValueError(
+                    f"Matrix-free 3D initial_p exceeds requested precision ({self.precision})"
+                )
+            p[:] = _cast_checked_cpu(p_scaled, dt_t, self.precision, "initial_p")
+            if s_p >= 3:
                 assert ops.f_p_phys is not None and ops.f_r_phys is not None
                 ops.f_p_phys[:, : m.Nz, : m.Nx] = p_phys
                 if ops.is_periodic:
                     ops.pad_periodic(ops.f_p_phys)
                 ops.apply_fluid(ops.f_p_phys, ops.f_r_phys, include_k=False, include_d=True)
-                h0_arr = (ops.f_r_phys[:, : m.Nz, : m.Nx] * inv_p * m.free_p_mask).astype(dt_t)
+                with np.errstate(over="ignore"):
+                    h0_f64 = ops.f_r_phys[:, : m.Nz, : m.Nx] * inv_p * m.free_p_mask
+                if not np.isfinite(h0_f64).all():
+                    raise ValueError(
+                        "Matrix-free 3D RKL2 initial_p damping exceeds requested "
+                        f"precision ({self.precision})"
+                    )
+                h0_arr = _cast_checked_cpu(h0_f64, dt_t, self.precision, "RKL2 initial_p damping")
                 if np.any(h0_arr != 0.0):
                     h0 = h0_arr
 
@@ -896,6 +955,7 @@ class MatrixFreeCPUExecutor3D:
         src_table, pres_g, pres_I = _precompute_source_table(
             m.cfg, dt, n_steps, m.field_layout, n_stages=1
         )
+        _cast_checked_cpu(src_table, dt_t, self.precision, "source table")
         do_energy = bool(opts["record_energy"] and m.Ny_f > 0)
         opts_cd = {**opts, "record_energy": do_energy}
         need_p_int = bool(m.Ny_f > 0 and (m.observable == "particle_velocity" or do_energy))
@@ -911,6 +971,7 @@ class MatrixFreeCPUExecutor3D:
         self._init_p_from_initial(p, opts["initial_p"])
         w = np.zeros((m.Ny_f, m.Nz, m.Nx), dtype=dt_t) if m.Ny_f > 0 else None
         p_int = np.zeros((m.Ny_f, m.Nz, m.Nx), dtype=dt_t) if need_p_int else None
+        p_old = np.empty_like(p) if (p is not None and p_int is not None) else None
 
         ctx = self._begin_run(
             dt, n_steps, stride, pres_g, pres_I, (u, v, p, p_int), opts_cd, "3D central_diff state"
@@ -932,14 +993,17 @@ class MatrixFreeCPUExecutor3D:
                 v += dt_v * a_s
                 u += dt_s * v
             if p is not None and w is not None and ap is not None:
-                p_old = p.copy() if p_int is not None else None
+                if p_old is not None:
+                    np.copyto(p_old, p)
                 w += dt_v * ap
                 p += dt_s * w
                 if p_int is not None and p_old is not None:
-                    p_int += half_dt * (p_old + p)
+                    p_old += p
+                    p_old *= half_dt
+                    p_int += p_old
             step = step_idx + 1
             need_sync = v is not None and (
-                m.observable == "velocity"
+                (m.observable == "velocity" and step % ctx.stride == 0)
                 or (ctx.vtk_writer is not None and (step % ctx.save_every == 0 or step == n_steps))
             )
             v_samp: np.ndarray | None = v
@@ -973,6 +1037,8 @@ class MatrixFreeCPUExecutor3D:
         from wavesimfem.lts import precompute_lts_source_tables
 
         m, dt_t = self.model, self.dtype
+        if m.Ny_s == 0 or m.Ny_f == 0:
+            raise ValueError("3D horizontal-slab LTS-RK4 requires coupled solid and fluid phases")
         p_ratio, dt_f = int(partition.p), float(dt_c) / int(partition.p)
         self.used_cuda_graphs = False
         two, three_neg = dt_t.type(2.0), dt_t.type(-3.0)
@@ -982,6 +1048,8 @@ class MatrixFreeCPUExecutor3D:
         src_coarse, src_fine, pres_g, pres_I = precompute_lts_source_tables(
             m.cfg, dt_c, n_coarse, p_ratio, m.field_layout
         )
+        _cast_checked_cpu(src_coarse, dt_t, self.precision, "LTS coarse source table")
+        _cast_checked_cpu(src_fine, dt_t, self.precision, "LTS fine source table")
 
         u = np.zeros((3, m.Ny_s, m.Nz, m.Nx), dtype=dt_t)
         v = np.zeros((3, m.Ny_s, m.Nz, m.Nx), dtype=dt_t)

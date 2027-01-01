@@ -16,6 +16,7 @@ from wavesimfem.gpu.graphs import (
     validate_rkl2_stages,
 )
 from wavesimfem.matrix_free._cuda.common import (
+    _check_vtk_fields_finite,
     _effective_chunk_bytes,
     _null_or_arr,
     _synced_stream,
@@ -149,7 +150,7 @@ def run_rkl2_split(
                     p_phys = _expand_initial_p(m, initial_p)
                     P_init_dev = self._to_dev(cp, (p_phys / inv_p_2d).ravel(), dt_t)
                     P[:] = P_init_dev
-                    if m.fluid_has_damping:
+                    if s_p >= 3:
                         dp_p0 = _apply_fluid_phys_op(m, p_phys, include_k=False, include_d=True)
                         h0_arr = (dp_p0 * inv_p_2d * m.free_p_mask).ravel()
                         if np.any(h0_arr != 0.0):
@@ -744,6 +745,9 @@ def run_rkl2_split(
                             p_h = p_h + gk * m.pres_field
                 else:
                     p_h = None
+                _check_vtk_fields_finite(
+                    step_now, u1_h, u2_h, v1_h, v2_h, p_h, label="2D CUDA RKL2-split"
+                )
                 vtk_writer.write_step(
                     step_now, step_now * dt, u1=u1_h, u2=u2_h, v1=v1_h, v2=v2_h, p=p_h
                 )
@@ -851,7 +855,7 @@ def run_rkl2_split(
 
             save_every_eff = max(1, int(save_every))
             next_vtk_step = save_every_eff if vtk_writer is not None else n_steps + 1
-            rep = report_every if report_every is not None else max(1, n_steps // 10)
+            rep = max(1, int(report_every)) if report_every is not None else max(1, n_steps // 10)
             next_report = rep
             samples_done = 0
             pending = 0

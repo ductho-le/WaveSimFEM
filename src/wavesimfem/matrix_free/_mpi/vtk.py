@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 from pathlib import Path
@@ -31,13 +32,23 @@ class ParallelStructuredVTKWriter:
         dtype: str | np.dtype[Any] = "float32",
         compression_level: int = 1,
     ) -> None:
+        from wavesimfem.vtk_export import _resolve_vtk_dtype
+
         self.output_dir = Path(output_dir)
         self.snap_dir = self.output_dir / "vtk_snapshots"
         self.bundle = bundle
         self.model = bundle.model
         self.decomp = bundle.decomp
         self.comm = comm
-        self.field_dtype = np.dtype(dtype)
+        self.field_dtype = _resolve_vtk_dtype(dtype)
+        if (
+            isinstance(compression_level, (bool, np.bool_))
+            or not isinstance(compression_level, (int, np.integer))
+            or not (-1 <= int(compression_level) <= 9)
+        ):
+            raise ValueError(
+                f"VTK compression_level must be an integer in [-1, 9], got {compression_level!r}"
+            )
         self.compression_level = int(compression_level)
         vtk_mode = str(self.model.cfg.get("vtk_mode", "auto")).strip().lower()
         if vtk_mode in ("slices", "surface") and self.decomp.rank == 0:
@@ -45,9 +56,13 @@ class ParallelStructuredVTKWriter:
                 f"output.vtk_mode={vtk_mode!r} is not supported by ParallelStructuredVTKWriter "
                 "under MPI; writing full 3D volume .pvtr/.vtr snapshots instead."
             )
-        if self.decomp.rank == 0:
-            self.snap_dir.mkdir(parents=True, exist_ok=True)
-        comm.Barrier()
+        try:
+            if self.decomp.rank == 0:
+                self.snap_dir.mkdir(parents=True, exist_ok=True)
+            comm.Barrier()
+        except BaseException as exc:
+            self._abort_if_real_mpi(exc)
+            raise
 
         # Precompute y coordinates matching StructuredVTKWriter
         m = self.model
@@ -64,12 +79,30 @@ class ParallelStructuredVTKWriter:
         self._solid_entries: list[tuple[float, int, str]] = []
         self._fluid_entries: list[tuple[float, int, str]] = []
 
+    def _abort_if_real_mpi(self, exc: BaseException) -> None:
+        if (
+            isinstance(self.comm, _MPI4PyWrapper)
+            and self.comm.Get_size() > 1
+            and not isinstance(exc, (ConfigError, NonFiniteStateError))
+        ):
+            d = self.decomp
+            sys.stderr.write(
+                f"[MPI rank {d.rank}/{d.size}] ParallelStructuredVTKWriter failure "
+                f"({type(exc).__name__}: {exc}); aborting MPI communicator.\n"
+            )
+            sys.stderr.flush()
+            self.comm.Abort(1)
+
     def __enter__(self) -> ParallelStructuredVTKWriter:
         return self
 
     def __exit__(self, exc_type: Any, _exc_val: Any, _exc_tb: Any) -> None:
         if exc_type is None:
-            self.flush_pvd()
+            try:
+                self.flush_pvd()
+            except BaseException as exc:
+                self._abort_if_real_mpi(exc)
+                raise
 
     def _piece_extent(self, ny_slab: int) -> tuple[int, int, int, int, int, int]:
         d = self.decomp
@@ -156,10 +189,19 @@ class ParallelStructuredVTKWriter:
         d = self.decomp
         dt = self.field_dtype
 
-        local_arrays = [a for a in (u1, u2, u3, v1, v2, v3, p) if a is not None]
-        local_ok = 1.0 if all(bool(np.isfinite(a).all()) for a in local_arrays) else 0.0
+        limit = float(np.finfo(dt).max)
+        local_arrays = [a for a in (u1, u2, u3, v1, v2, v3, p) if a is not None and a.size > 0]
+        local_ok = 1.0
+        for a in local_arrays:
+            lo = float(a.min())
+            hi = float(a.max())
+            if not (math.isfinite(lo) and math.isfinite(hi)) or abs(lo) > limit or abs(hi) > limit:
+                local_ok = 0.0
+                break
         if self.comm.allreduce_min(local_ok) < 1.0:
-            raise NonFiniteStateError(f"Non-finite wavefield state at VTK snapshot step {step}")
+            raise NonFiniteStateError(
+                f"Non-finite wavefield state at VTK snapshot step {step} (or overflows {dt})"
+            )
 
         xc, zc = self._loc_coords_closed()
         nx_end = d.degree * d.nx_global
@@ -236,17 +278,7 @@ class ParallelStructuredVTKWriter:
             if d.rank == 0:
                 self.flush_pvd()
         except BaseException as exc:
-            if (
-                isinstance(self.comm, _MPI4PyWrapper)
-                and self.comm.Get_size() > 1
-                and not isinstance(exc, (ConfigError, NonFiniteStateError))
-            ):
-                sys.stderr.write(
-                    f"[MPI rank {d.rank}/{d.size}] ParallelStructuredVTKWriter failure "
-                    f"({type(exc).__name__}: {exc}); aborting MPI communicator.\n"
-                )
-                sys.stderr.flush()
-                self.comm.Abort(1)
+            self._abort_if_real_mpi(exc)
             raise
 
     def flush_pvd(self) -> None:

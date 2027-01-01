@@ -622,6 +622,9 @@ def run_batched_central_diff(
                 _launch_bump(tail_steps, 0, 0)
                 active_stream.synchronize()
                 _check_finite(n_steps)
+            elif total_rec_samples == 0:
+                active_stream.synchronize()
+                _check_finite(n_steps)
             _flush_ring()
             active_stream.synchronize()
             loop_seconds = pytime.perf_counter() - t_loop

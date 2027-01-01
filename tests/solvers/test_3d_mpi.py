@@ -1600,3 +1600,434 @@ def test_3d_mpi_rkl2_beta_sponge_4x1_interior_ranks_no_deadlock(device: str) -> 
     ref = solve_matrix_free(build_matrix_free_model_3d(resolved), device=device, quiet=True)
     mpi_res = run_local_mpi_3d(resolved, mpi_grid=(4, 1), device=device, quiet=True)
     _assert_parity(ref, mpi_res, tol=1e-12)
+
+
+@pytest.mark.ci
+def test_local_mpi_comm_collective_buffer_isolation() -> None:
+    """LocalMPIComm Gatherv, allreduce_sum, gather, and bcast isolate mutable NumPy buffers."""
+    import threading
+
+    comms = LocalMPIComm.create_group(2)
+    bcast_out: list[np.ndarray | None] = [None, None]
+    sum_out: list[np.ndarray | None] = [None, None]
+    gatherv_recv = np.zeros(4, dtype=np.float64)
+    gather_out: list[Any] = [None]
+
+    def _worker(r: int) -> None:
+        c = comms[r]
+        # Gatherv: non-root mutates its contiguous send buffer immediately on return
+        sbuf = np.array([10.0 * r + 1.0, 10.0 * r + 2.0], dtype=np.float64)
+        c.Gatherv(sbuf, (gatherv_recv, [2, 2], [0, 2]) if r == 0 else None, root=0)
+        sbuf[:] = -999.0
+
+        # allreduce_sum: both ranks mutate input right after collective returns
+        abuf = np.array([r + 1.0, 2.0 * (r + 1.0)], dtype=np.float64)
+        sum_out[r] = c.allreduce_sum(abuf)
+        abuf[:] = -888.0
+
+        # gather: non-root mutates input right after collective returns
+        gbuf = np.array([float(r + 5)], dtype=np.float64)
+        res_g = c.gather(gbuf, root=0)
+        gbuf[:] = -777.0
+        if r == 0:
+            gather_out[0] = res_g
+
+        # bcast: each rank gets an independent copy so mutating it cannot corrupt peer
+        src = np.array([3.0, 4.0], dtype=np.float64) if r == 0 else None
+        got = c.bcast(src, root=0)
+        if r == 1:
+            got[:] = -123.0
+        bcast_out[r] = got
+
+    threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+
+    np.testing.assert_array_equal(gatherv_recv, np.array([1.0, 2.0, 11.0, 12.0]))
+    for r in range(2):
+        assert sum_out[r] is not None
+        np.testing.assert_array_equal(sum_out[r], np.array([3.0, 6.0]))
+    assert gather_out[0] is not None
+    np.testing.assert_array_equal(gather_out[0][1], np.array([6.0]))
+    assert bcast_out[0] is not None and bcast_out[1] is not None
+    np.testing.assert_array_equal(bcast_out[0], np.array([3.0, 4.0]))
+
+    # Non-contiguous root recvbuf must raise MPIError instead of silently writing to a copy
+    from wavesimfem.errors import MPIError
+
+    c1 = LocalMPIComm.create_group(1)[0]
+    strided = np.zeros(8, dtype=np.float64)[::2]
+    with pytest.raises(MPIError, match="C-contiguous"):
+        c1.Gatherv(np.ones(4, dtype=np.float64), strided, root=0)
+    with pytest.raises(MPIError, match="C-contiguous"):
+        c1.Gatherv(np.ones(4, dtype=np.float64), (strided, [4], [0]), root=0)
+    with pytest.raises(MPIError, match="exceeds recvbuf length"):
+        c1.Gatherv(np.ones(4, dtype=np.float64), (np.zeros(4), [4], [1]), root=0)
+
+
+@pytest.mark.ci
+def test_resolve_cuda_aware_validation_and_ucx_list_negation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_resolve_cuda_aware rejects bogus strings and honors UCX list-level '^' negation."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.matrix_free.mpi_3d import _resolve_cuda_aware, solve_matrix_free_mpi_3d
+
+    for key in (
+        "UCX_TLS",
+        "MPICH_GPU_SUPPORT_ENABLED",
+        "OMPI_MCA_opal_cuda_support",
+        "OMPI_MCA_OPAL_CUDA_SUPPORT",
+        "UCX_MODULE_DIR",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    with pytest.raises(ConfigError, match="cuda_aware_mpi"):
+        _resolve_cuda_aware("bogus_mode")
+
+    # UCX leading '^' negates the entire list, so ^ud,cuda_copy excludes cuda_copy
+    monkeypatch.setenv("MPICH_GPU_SUPPORT_ENABLED", "1")
+    monkeypatch.setenv("UCX_TLS", "^ud,cuda_copy")
+    assert _resolve_cuda_aware("auto") is False
+
+    # ^ud excludes only ud, so fallback env vars still govern auto-detection
+    monkeypatch.setenv("UCX_TLS", "^ud")
+    assert _resolve_cuda_aware("auto") is True
+    monkeypatch.delenv("MPICH_GPU_SUPPORT_ENABLED", raising=False)
+    assert _resolve_cuda_aware("auto") is False
+
+    cfg = parse_and_resolve_config(custom_cfg=_coupled_3d_cfg(nx=4, nz=4, degree=2, duration=4e-8))
+    comm = LocalMPIComm.create_group(1)[0]
+    with pytest.raises(ConfigError, match="cuda_aware_mpi"):
+        solve_matrix_free_mpi_3d(cfg, comm=comm, mpi_grid=(1, 1), cuda_aware="invalid", quiet=True)
+
+
+@pytest.mark.ci
+def test_solve_matrix_free_mpi_3d_aborts_on_device_selection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rank-local select_device failure under real multi-rank MPI calls comm.Abort(1)."""
+    import sys
+    import types
+
+    from wavesimfem.errors import BackendUnavailableError
+    from wavesimfem.matrix_free.mpi_3d import _MPI4PyWrapper, solve_matrix_free_mpi_3d
+
+    abort_codes: list[int] = []
+
+    class _FakeRawComm:
+        def Get_rank(self) -> int:
+            return 1
+
+        def Get_size(self) -> int:
+            return 2
+
+        def Abort(self, code: int = 1) -> None:
+            abort_codes.append(int(code))
+
+    fake_mpi = types.SimpleNamespace(
+        COMM_WORLD=_FakeRawComm(),
+        SUM=1,
+        MIN=2,
+        MAX=3,
+        Request=types.SimpleNamespace(Waitall=lambda _r: None),
+    )
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise BackendUnavailableError("simulated rank-1 CUDA init failure")
+
+    monkeypatch.setattr("wavesimfem.matrix_free.mpi_3d.select_device", _boom)
+
+    cfg = parse_and_resolve_config(custom_cfg=_coupled_3d_cfg(nx=4, nz=4, degree=2, duration=4e-8))
+    wcomm = _MPI4PyWrapper(_FakeRawComm(), cuda_aware=False)
+    with pytest.raises(BackendUnavailableError, match="simulated rank-1 CUDA init failure"):
+        solve_matrix_free_mpi_3d(cfg, comm=wcomm, mpi_grid=(2, 1), device="cuda:0", quiet=True)
+    assert abort_codes == [1]
+
+
+@pytest.mark.ci
+def test_mpi_executor_rkl2_validates_stages_and_stride() -> None:
+    """MPIMatrixFreeExecutor3D.run rejects invalid RKL2 stage counts and stride <= 0."""
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.matrix_free.mpi_3d import MPIMatrixFreeExecutor3D, build_local_submodel_3d
+
+    cfg = parse_and_resolve_config(
+        custom_cfg=_coupled_3d_cfg(nx=4, nz=4, degree=1, integrator="rkl2_split", duration=4e-8)
+    )
+    summary = structure_from_config(cfg)
+    comm = LocalMPIComm.create_group(1)[0]
+    decomp = CartesianDecomp3D.build(0, 1, 4, 4, 1, mpi_grid=(1, 1))
+    bundle = build_local_submodel_3d(cfg, decomp, comm, summary)
+    ex = MPIMatrixFreeExecutor3D(bundle, comm)
+
+    with pytest.raises(ValueError, match="s_solid"):
+        ex.run(1e-9, 2, 1, integrator="rkl2_split", s_solid=4, s_fluid=3)
+    with pytest.raises(ValueError, match="s_fluid"):
+        ex.run(1e-9, 2, 1, integrator="rkl2_split", s_solid=3, s_fluid=2)
+    with pytest.raises(ValueError, match="stride"):
+        ex.run(1e-9, 2, 0, integrator="rk4")
+
+    from wavesimfem.errors import ConfigError
+
+    with pytest.raises(ConfigError, match="poroelastic"):
+        build_local_submodel_3d(cfg, decomp, comm, {**summary, "has_poroelastic": True})
+
+
+@pytest.mark.ci
+def test_parallel_vtk_writer_dtype_validation_and_mkdir_abort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ParallelStructuredVTKWriter validates dtype eagerly and aborts real MPI on mkdir failure."""
+    import sys
+    import types
+
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.matrix_free.mpi_3d import (
+        ParallelStructuredVTKWriter,
+        _MPI4PyWrapper,
+        build_local_submodel_3d,
+    )
+
+    cfg = parse_and_resolve_config(custom_cfg=_coupled_3d_cfg(nx=4, nz=4, degree=1, duration=4e-8))
+    summary = structure_from_config(cfg)
+    comm1 = LocalMPIComm.create_group(1)[0]
+    decomp1 = CartesianDecomp3D.build(0, 1, 4, 4, 1, mpi_grid=(1, 1))
+    bundle1 = build_local_submodel_3d(cfg, decomp1, comm1, summary)
+
+    with pytest.raises(ValueError, match="VTK field dtype"):
+        ParallelStructuredVTKWriter(tmp_path / "bad_dt", bundle1, comm1, dtype="float16")
+    ok_writer = ParallelStructuredVTKWriter(tmp_path / "ok_dt", bundle1, comm1, dtype="single")
+    assert ok_writer.field_dtype == np.dtype("<f4")
+    m1 = bundle1.model
+    with ok_writer as w:
+        w.write_step(
+            0,
+            0.0,
+            u1=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            u2=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            u3=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            v1=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            v2=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            v3=np.zeros((m1.Ny_s, m1.Nz, m1.Nx), dtype=np.float64),
+            p=np.zeros((m1.Ny_f, m1.Nz, m1.Nx), dtype=np.float64),
+        )
+    assert (tmp_path / "ok_dt" / "solid_wavefield.pvd").is_file()
+    assert (tmp_path / "ok_dt" / "fluid_pressure.pvd").is_file()
+
+    abort_codes: list[int] = []
+
+    class _FakeRawComm:
+        def Get_rank(self) -> int:
+            return 0
+
+        def Get_size(self) -> int:
+            return 2
+
+        def Barrier(self) -> None:
+            pass
+
+        def Abort(self, code: int = 1) -> None:
+            abort_codes.append(int(code))
+
+    fake_mpi = types.SimpleNamespace(
+        COMM_WORLD=_FakeRawComm(),
+        SUM=1,
+        MIN=2,
+        MAX=3,
+        Request=types.SimpleNamespace(Waitall=lambda _r: None),
+    )
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = fake_mpi  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+    wcomm = _MPI4PyWrapper(_FakeRawComm(), cuda_aware=False)
+
+    def _bad_mkdir(self: Path, *_args: Any, **_kwargs: Any) -> None:
+        raise OSError("simulated read-only filesystem")
+
+    monkeypatch.setattr(Path, "mkdir", _bad_mkdir)
+    with pytest.raises(OSError, match="simulated read-only filesystem"):
+        ParallelStructuredVTKWriter(tmp_path / "ro_dir", bundle1, wcomm)
+    assert abort_codes == [1]
+
+
+@pytest.mark.ci
+def test_detect_local_rank_supports_raw_mpi4py_comm(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_detect_local_rank uses COMM_TYPE_SHARED on both wrapped and raw mpi4py comms."""
+    import sys
+    import types
+
+    from wavesimfem.matrix_free.mpi_3d import _detect_local_rank
+
+    for env_var in (
+        "SLURM_LOCALID",
+        "OMPI_COMM_WORLD_LOCAL_RANK",
+        "PMI_LOCAL_RANK",
+        "MV2_COMM_WORLD_LOCAL_RANK",
+    ):
+        monkeypatch.delenv(env_var, raising=False)
+
+    freed: list[bool] = []
+
+    class _SharedComm:
+        def Get_rank(self) -> int:
+            return 3
+
+        def Free(self) -> None:
+            freed.append(True)
+
+    class _RawComm:
+        def Get_rank(self) -> int:
+            return 7
+
+        def Split_type(self, split_type: int) -> _SharedComm:
+            assert split_type == 42
+            return _SharedComm()
+
+    fake_pkg = types.ModuleType("mpi4py")
+    fake_pkg.MPI = types.SimpleNamespace(COMM_TYPE_SHARED=42)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "mpi4py", fake_pkg)
+
+    assert _detect_local_rank(_RawComm()) == 3
+    assert freed == [True]
+
+
+@pytest.mark.ci
+def test_local_mpi_comm_nan_reduction_and_root_validation() -> None:
+    """LocalMPIComm allreduce_min/max propagate NaN regardless of rank; invalid root raises MPIError."""
+    import math
+    import threading
+
+    from wavesimfem.errors import MPIError
+
+    # Test NaN on rank 1 (Python min/max([1.0, nan]) wrongly returns 1.0) and on rank 0
+    for nan_rank in (0, 1):
+        comms = LocalMPIComm.create_group(2)
+        mins: list[float] = [0.0, 0.0]
+        maxs: list[float] = [0.0, 0.0]
+
+        def _w(
+            r: int,
+            nr: int = nan_rank,
+            cs: list[LocalMPIComm] = comms,
+            mn: list[float] = mins,
+            mx: list[float] = maxs,
+        ) -> None:
+            val = float("nan") if r == nr else 2.5
+            mn[r] = cs[r].allreduce_min(val)
+            mx[r] = cs[r].allreduce_max(val)
+
+        ts = [threading.Thread(target=_w, args=(r,)) for r in range(2)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(timeout=5.0)
+            assert not t.is_alive()
+        assert all(math.isnan(v) for v in mins)
+        assert all(math.isnan(v) for v in maxs)
+
+    comm1 = LocalMPIComm.create_group(1)[0]
+    for bad_root in (-1, 1, True):
+        with pytest.raises(MPIError, match="root"):
+            comm1.gather(1, root=bad_root)
+        with pytest.raises(MPIError, match="root"):
+            comm1.bcast(1, root=bad_root)
+        with pytest.raises(MPIError, match="root"):
+            comm1.Gatherv(np.ones(1), np.empty(1), root=bad_root)
+
+
+@pytest.mark.ci
+def test_resolve_cuda_aware_ucx_allowlist_and_mpi_dt_vtk_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """UCX allow-lists without cuda/all disable CUDA-aware; MPI dt/executor/VTK guards reject bad inputs."""
+    from wavesimfem.device import CPU_DEVICE
+    from wavesimfem.errors import ConfigError, MPIError, NonFiniteStateError
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.matrix_free.mpi_3d import (
+        MPIMatrixFreeExecutor3D,
+        ParallelStructuredVTKWriter,
+        _resolve_cuda_aware,
+        build_local_submodel_3d,
+        solve_matrix_free_mpi_3d,
+    )
+
+    monkeypatch.delenv("MPICH_GPU_SUPPORT_ENABLED", raising=False)
+    monkeypatch.delenv("OMPI_MCA_opal_cuda_support", raising=False)
+    monkeypatch.delenv("OMPI_MCA_OPAL_CUDA_SUPPORT", raising=False)
+    monkeypatch.setenv("UCX_MODULE_DIR", "/opt/ucx-cuda/lib")
+    monkeypatch.setenv("UCX_TLS", "rc,sm")
+    assert _resolve_cuda_aware("auto") is False
+    monkeypatch.setenv("UCX_TLS", "all")
+    assert _resolve_cuda_aware("auto") is True
+
+    cfg = parse_and_resolve_config(custom_cfg=_coupled_3d_cfg(nx=4, nz=4, degree=1, duration=4e-8))
+    summary = structure_from_config(cfg)
+    comm1 = LocalMPIComm.create_group(1)[0]
+    decomp1 = CartesianDecomp3D.build(0, 1, 4, 4, 1, mpi_grid=(1, 1))
+    bundle1 = build_local_submodel_3d(cfg, decomp1, comm1, summary)
+
+    # solve_matrix_free_mpi_3d rejects dt=0.0, negative dt, and NaN dt instead of falling back/bypassing
+    for bad_dt in (0.0, -1e-9, float("nan")):
+        bad_cfg = dict(cfg, dt=bad_dt)
+        with pytest.raises(ConfigError, match="Requested dt"):
+            solve_matrix_free_mpi_3d(bad_cfg, comm=comm1, mpi_grid=(1, 1), device="cpu", quiet=True)
+
+    # run_local_mpi_3d rejects bool mpi_grid
+    with pytest.raises(MPIError, match="mpi_grid"):
+        run_local_mpi_3d(cfg, mpi_grid=(True, 1), device="cpu", quiet=True)  # type: ignore[arg-type]
+
+    # MPIMatrixFreeExecutor3D.run rejects invalid dt and bool n_steps/stride
+    ex = MPIMatrixFreeExecutor3D(bundle1, comm1, device=CPU_DEVICE, precision="double")
+    for bad_dt in (0.0, -1e-9, float("nan"), True):
+        with pytest.raises(ValueError, match="dt must be"):
+            ex.run(bad_dt, 1, 1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="n_steps"):
+        ex.run(1e-9, True, 1)
+    with pytest.raises(ValueError, match="stride"):
+        ex.run(1e-9, 1, True)
+
+    # ParallelStructuredVTKWriter validates compression_level and rejects FP32 cast overflow
+    for bad_lvl in (-2, 10, True):
+        with pytest.raises(ValueError, match="compression_level"):
+            ParallelStructuredVTKWriter(
+                tmp_path / "bad_lvl", bundle1, comm1, compression_level=bad_lvl
+            )
+    writer = ParallelStructuredVTKWriter(tmp_path / "ovf", bundle1, comm1, dtype="float32")
+    m1 = bundle1.model
+    big = np.full((m1.Ny_f, m1.Nz, m1.Nx), 1.0e39, dtype=np.float64)
+    with pytest.raises(NonFiniteStateError, match="overflows"):
+        writer.write_step(0, 0.0, p=big)
+
+
+@pytest.mark.gpu
+def test_run_local_mpi_3d_fresh_process_cuda_first_init() -> None:
+    """run_local_mpi_3d(..., device='cuda:0') succeeds in a fresh process without CuPy import race."""
+    if not _HAS_GPU:
+        pytest.skip("CUDA GPU not available")
+    import json
+    import subprocess
+    import sys
+
+    cfg = _coupled_3d_cfg(
+        nx=4, nz=4, degree=1, observable="pressure", visco=False, sponge=False, radiation=False
+    )
+    cfg["solver"]["duration"] = 4e-8
+    cfg_json = json.dumps(cfg)
+    script = (
+        "import json, numpy as np\n"
+        "from wavesimfem.matrix_free.mpi_3d import run_local_mpi_3d\n"
+        f"cfg = json.loads({cfg_json!r})\n"
+        "res = run_local_mpi_3d(cfg, mpi_grid=(2, 1), device='cuda:0', quiet=True)\n"
+        "assert res.runtime['engine'] == 'matrix_free_mpi_cuda_3d'\n"
+        "assert np.isfinite(res.histories['sensor_data_pressure']).all()\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60, check=False
+    )
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"

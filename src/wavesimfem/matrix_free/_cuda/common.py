@@ -56,12 +56,26 @@ def _to_device_checked(
     raw = np.asarray(arr)
     if np.issubdtype(raw.dtype, np.floating) and not np.isfinite(raw).all():
         raise NonFiniteStateError(f"{label} device array contains non-finite values (NaN/Inf)")
-    host = np.ascontiguousarray(raw, dtype=target)
+    with np.errstate(over="ignore"):
+        host = np.ascontiguousarray(raw, dtype=target)
     if np.issubdtype(host.dtype, np.floating) and not np.isfinite(host).all():
         raise ValueError(
             f"{label} device array exceeds requested floating-point precision ({precision})"
         )
     return cp.asarray(host)
+
+
+def _check_vtk_fields_finite(
+    step_now: int,
+    *arrays: np.ndarray | None,
+    label: str = "2D CUDA",
+) -> None:
+    """Validate host VTK snapshot arrays before passing them to ``vtk_writer.write_step``."""
+    for arr in arrays:
+        if arr is not None and not np.isfinite(arr).all():
+            raise NonFiniteStateError(
+                f"Non-finite {label} state before VTK snapshot at step {step_now}"
+            )
 
 
 def _compile_executor_modules(

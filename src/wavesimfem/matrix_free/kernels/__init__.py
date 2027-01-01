@@ -1,4 +1,4 @@
-"""Compiled CUDA C kernels (via CuPy RawKernel) for the structured Q1/Q2 matrix-free engine.
+"""Compiled CUDA C kernels (via CuPy RawModule) for 2D structured exact-GL Q1/Q2 and collocated GLL Q1-Q5 matrix-free engines.
 
 Architecture
 ------------

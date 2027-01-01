@@ -16,7 +16,7 @@ from wavesimfem._publishing import (
 from wavesimfem.config import flatten_config, parse_and_resolve_config
 from wavesimfem.device import DeviceInfo
 from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
-from wavesimfem.materials import sampled_time_grid
+from wavesimfem.materials import sampled_time_grid, structure_from_config
 from wavesimfem.matrix_free.bounds import (
     _central_diff_dt_limit,
     matrix_free_gershgorin_bounds,
@@ -24,13 +24,18 @@ from wavesimfem.matrix_free.bounds import (
 )
 from wavesimfem.matrix_free.model import (
     StructuredWaveModel,
+    _normalize_precision,
     build_matrix_free_model,
 )
 from wavesimfem.matrix_free.model_3d import (
     StructuredWaveModel3D,
     build_matrix_free_model_3d,
 )
-from wavesimfem.matrix_free.runner import _resolve_mf_device, solve_matrix_free
+from wavesimfem.matrix_free.runner import (
+    _resolve_mf_device,
+    _resolve_requested_dt,
+    solve_matrix_free,
+)
 from wavesimfem.numerics import normalize_step_bound
 from wavesimfem.storage import all_finite_history
 
@@ -92,7 +97,7 @@ def _estimate_batch_sample_bytes(
     step_bound: str = "gershgorin",
 ) -> int:
     del step_bound  # Certified bounds run without GPU Lanczos buffers.
-    itemsize = 4 if precision == "single" else 8
+    itemsize = 4 if _normalize_precision(precision) == "single" else 8
     ns = model.Ny_s * model.Nx
     nf = model.Ny_f * model.Nx
     do_energy = bool(record_energy and model.Ny_f > 0)
@@ -242,15 +247,21 @@ def run_batched_sweep(
                 "use run_simulation() or solve_matrix_free(..., vtk_writer=...) for VTK export."
             )
         t0 = pytime.perf_counter()
+        resolved_summary = structure_from_config(resolved)
+        if resolved_summary.get("has_poroelastic", False):
+            raise ValueError(
+                "run_batched_sweep does not support poroelastic configurations; "
+                "use build_problem() and solve_matrix_free()."
+            )
         if int(resolved.get("dimension", 2)) == 3:
             model: StructuredWaveModel | StructuredWaveModel3D = build_matrix_free_model_3d(
-                resolved
+                resolved, resolved_summary
             )
         else:
-            model = build_matrix_free_model(resolved)
+            model = build_matrix_free_model(resolved, resolved_summary)
         build_times.append(pytime.perf_counter() - t0)
         built_models.append(model)
-        prec_i = str(resolved.get("precision", "double"))
+        prec_i = _normalize_precision(str(resolved.get("precision", "double")))
         integ_i = str(resolved.get("integrator", "rk4")).lower().strip().replace("-", "_")
         sb_i = normalize_step_bound(resolved.get("step_bound", "gershgorin"))
         rec_e_i = bool(resolved.get("record_energy", True))
@@ -349,7 +360,7 @@ def run_batched_sweep(
                 if integ_g == "central_diff"
                 else float(bnd["dt_limit"])
             )
-            dt_req = float(m.cfg["dt"] or float(m.cfg["CFL"]) * dt_lim)
+            dt_req = _resolve_requested_dt(m.cfg, dt_lim)
             if dt_req > dt_lim * (1.0 + 1e-12):
                 integ_label = "central-difference" if integ_g == "central_diff" else "RK4"
                 raise StabilityBoundError(

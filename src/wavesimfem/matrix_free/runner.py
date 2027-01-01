@@ -61,6 +61,25 @@ __all__ = [
 ]
 
 
+def _resolve_requested_dt(cfg: Mapping[str, Any], dt_limit: float) -> float:
+    """Validate and resolve the requested time step from ``cfg['dt']`` or ``cfg['CFL'] * dt_limit``."""
+    raw_dt = cfg.get("dt")
+    if raw_dt is not None:
+        if isinstance(raw_dt, (bool, np.bool_)):
+            raise ValueError(f"dt must be a finite positive number, got {raw_dt!r}")
+        dt_val = float(raw_dt)
+        if not math.isfinite(dt_val) or dt_val <= 0.0:
+            raise ValueError(f"dt must be finite and positive, got {raw_dt!r}")
+        return dt_val
+    raw_cfl = cfg["CFL"]
+    if isinstance(raw_cfl, (bool, np.bool_)):
+        raise ValueError(f"CFL must be a finite positive number, got {raw_cfl!r}")
+    cfl_val = float(raw_cfl)
+    if not math.isfinite(cfl_val) or cfl_val <= 0.0:
+        raise ValueError(f"CFL must be finite and positive, got {raw_cfl!r}")
+    return cfl_val * dt_limit
+
+
 def _resolve_mf_device(
     cfg: Mapping[str, Any],
     device: DeviceInfo | str | None,
@@ -192,7 +211,7 @@ def solve_matrix_free(
         )
     else:
         dt_limit = float(bounds["dt_limit"])
-    requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
+    requested_dt = _resolve_requested_dt(cfg, dt_limit)
     if requested_dt > dt_limit * (1.0 + 1e-12):
         integ_label = (
             "LTS-RK4"
@@ -250,7 +269,11 @@ def solve_matrix_free(
                 )
             )
             log(f"  {lim_label} = {fmt_time(dt_limit)}")
-            step_control = f"user dt={fmt_time(cfg['dt'])}" if cfg["dt"] else f"CFL={cfg['CFL']}"
+            step_control = (
+                f"user dt={fmt_time(cfg['dt'])}"
+                if cfg.get("dt") is not None
+                else f"CFL={cfg['CFL']}"
+            )
             log(f"  Δt ({step_control}) = {fmt_time(dt_val)}")
         if (
             integrator != "rkl2_split"
@@ -290,7 +313,7 @@ def solve_matrix_free(
             f"{dev.summary()} ({n_steps} steps)\n{'═' * 58}"
         )
 
-    save_every = max(1, n_steps // int(cfg["target_snapshots"]))
+    save_every = max(1, n_steps // max(1, int(cfg.get("target_snapshots", 1))))
     want_vtk = bool(cfg.get("write_vtk", False) or cfg.get("write_vtx", False))
     with contextlib.ExitStack() as vtk_stack:
         active_vtk = vtk_writer

@@ -229,7 +229,7 @@ __global__ void solid_scaled_matvec(
 __global__ void fluid_scaled_matvec(
     const REAL* __restrict__ X,
     REAL* __restrict__ Y,
-    int mode, // 0=Kp, 1=Dp, 2=Mp (consistent mass)
+    int mode, // 0=Kp, 1=Dp
     int Nx, int Ny_f, int nx,
 #if BATCHED
     const REAL* __restrict__ hx_arr,

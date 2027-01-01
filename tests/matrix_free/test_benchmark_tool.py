@@ -23,8 +23,11 @@ def test_benchmark_matrix_free_plot_only_and_exports(tmp_path):
     spec = importlib.util.spec_from_file_location("benchmark_matrix_free", tool_path)
     assert spec is not None and spec.loader is not None
     bmf = importlib.util.module_from_spec(spec)
-    sys.modules["benchmark_matrix_free"] = bmf
-    spec.loader.exec_module(bmf)
+    sys.modules[spec.name] = bmf
+    try:
+        spec.loader.exec_module(bmf)
+    finally:
+        sys.modules.pop(spec.name, None)
 
     # Synthetic multi-case dataset verifying CSV, Markdown tables, and all 4 figures on CPU-only hosts
     def _rec(case: str, mode: str, ndofs: int, steps: int, setup: float, loop: float, vram: float):

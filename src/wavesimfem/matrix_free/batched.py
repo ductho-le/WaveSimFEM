@@ -253,7 +253,8 @@ class BatchedMatrixFreeCUDAExecutor:
         if all(a is None for a in arrs):
             return None
         target = self.dtype if dtype is None else dtype
-        buf = np.zeros((self.B, *shape), dtype=target)
+        stage_dtype = np.float64 if np.issubdtype(np.dtype(target), np.floating) else target
+        buf = np.zeros((self.B, *shape), dtype=stage_dtype)
         for b, a in enumerate(arrs):
             if a is not None:
                 buf[b] = a
@@ -454,13 +455,13 @@ class BatchedMatrixFreeCUDAExecutor:
 
         max_terms = max(int(t.shape[-1]) for t in tables)
         if n_stages == 1:
-            stacked = np.zeros((self.B, max(n_steps, 1), max_terms), dtype=dt_t)
+            stacked = np.zeros((self.B, max(n_steps, 1), max_terms), dtype=np.float64)
             for b, t in enumerate(tables):
                 if n_steps > 0:
                     stacked[b, :n_steps, : t.shape[-1]] = t
             src_b_stride = max(n_steps, 1) * max_terms
         else:
-            stacked = np.zeros((self.B, max(n_steps, 1), n_stages, max_terms), dtype=dt_t)
+            stacked = np.zeros((self.B, max(n_steps, 1), n_stages, max_terms), dtype=np.float64)
             for b, t in enumerate(tables):
                 if n_steps > 0:
                     stacked[b, :n_steps, :, : t.shape[-1]] = t

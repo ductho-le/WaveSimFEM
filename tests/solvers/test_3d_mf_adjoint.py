@@ -721,6 +721,10 @@ def test_mf_adjoint_3d_cell_field_guards_and_point_load_validation() -> None:
     lame_ap = torch.full((m_ap.ny_s_cells, m_ap.nz, m_ap.nx, 2), 3.0e9, dtype=torch.float64)
     with pytest.raises(ValueError, match="acoustic_pressure"):
         s_ap.forward_cell_field(lame_ap, source_waveform=np.ones(4, dtype=np.float64))
+    with pytest.raises(ValueError, match="acoustic_pressure"):
+        s_ap.forward_cell_field(
+            lame_ap, load_p0=np.zeros((m_ap.Ny_f, m_ap.Nz, m_ap.Nx), dtype=np.float64)
+        )
 
 
 @pytest.mark.gpu
@@ -803,3 +807,237 @@ def test_mf_adjoint_3d_cuda_deterministic_gradcheck(degree: int, observable: str
         rtol=1e-5,
         nondet_tol=0.0,
     )
+
+
+@pytest.mark.ci
+def test_mf_adjoint_3d_periodic_acoustic_point_load_wraps_seam() -> None:
+    """make_acoustic_point_load uses periodic coordinates and minimum-image distance wrapping."""
+    from wavesimfem.matrix_free.adjoint_3d import MatrixFreeAdjoint3D
+
+    cfg = _coupled_3d_cfg(
+        degree=2, visco=False, sponge=False, periodic=True, nx=4, ny_s=1, ny_f=1, nz=4
+    )
+    model = build_problem(cfg)
+    adj = MatrixFreeAdjoint3D(model, device="cpu", n_steps=2, sample_every=1)
+    y_mid = 0.5 * (model.regions[-1].y_bot + model.regions[-1].y_top)
+
+    lp = adj.make_acoustic_point_load(0.0, y_mid, 0.0, width=2.0e-3, amplitude=2.5)
+    assert lp.shape == (model.Ny_f, model.Nz, model.Nx)
+    # Peak must sit at the periodic seam (z=0, x=0) rather than being overwritten with (Lz, Lx)
+    iy_peak = int(np.argmax(lp[:, 0, 0]))
+    assert lp[iy_peak, 0, 0] > lp[iy_peak, 0, 1]
+    assert lp[iy_peak, 0, 0] > lp[iy_peak, 1, 0]
+    # Exact symmetry across periodic x=0/Lx and z=0/Lz seams
+    np.testing.assert_allclose(lp[:, 0, 1], lp[:, 0, -1], rtol=1e-13, atol=1e-15)
+    np.testing.assert_allclose(lp[:, 1, 0], lp[:, -1, 0], rtol=1e-13, atol=1e-15)
+    # Non-finite coordinates or amplitude rejected
+    for bad in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="finite"):
+            adj.make_acoustic_point_load(bad, y_mid, 0.0, width=2.0e-3)
+        with pytest.raises(ValueError, match="finite"):
+            adj.make_acoustic_point_load(0.0, y_mid, 0.0, width=2.0e-3, amplitude=bad)
+
+
+@pytest.mark.ci
+def test_mf_adjoint_3d_cell_field_load_u_override_and_validation() -> None:
+    """load_u overrides all 3 solid load components cleanly without leaking base traction."""
+    cfg = _coupled_3d_cfg(degree=2, visco=False, sponge=False, nx=2, ny_s=1, ny_f=1, nz=2)
+    model = build_problem(cfg)
+    assert model.load_u2 is not None
+    solver = DifferentiableWaveSolver(
+        model, device="cpu", backend="matrix_free", n_steps=4, sample_every=2, checkpoint_every=2
+    )
+    shape_c = (model.ny_s_cells, model.nz, model.nx)
+    lame = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, requires_grad=True)
+    rho = torch.full(shape_c, 2700.0, dtype=torch.float64, requires_grad=True)
+
+    # All-None load_u clears base solid traction instead of falling back to self._fs2_d
+    with torch.no_grad():
+        y_zero = solver.forward_cell_field(lame, rho, load_u=(None, None, None))
+    assert float(y_zero.abs().max().item()) == 0.0
+
+    # Partial load_u=(fs1, None, None) matches explicit zeros for components 1 and 2
+    fs1 = np.zeros((model.Ny_s, model.Nz, model.Nx), dtype=np.float64)
+    fs1[-1, model.Nz // 2, model.Nx // 2] = 1.0
+    zeros_s = np.zeros_like(fs1)
+    y_partial = solver.forward_cell_field(lame, rho, load_u=(fs1, None, None))
+    with torch.no_grad():
+        y_explicit = solver.forward_cell_field(lame, rho, load_u=(fs1, zeros_s, zeros_s))
+    np.testing.assert_allclose(y_partial.detach().numpy(), y_explicit.numpy(), rtol=1e-14, atol=0.0)
+    assert float(y_partial.abs().max().item()) > 0.0
+    torch.sum(y_partial * y_partial).backward()
+    assert lame.grad is not None and torch.isfinite(lame.grad).all()
+    assert rho.grad is not None and torch.isfinite(rho.grad).all()
+
+    # Input validation for load_u, load_p0, and 3D source_waveform
+    with pytest.raises(ValueError, match="3-element"):
+        solver.forward_cell_field(lame.detach(), load_u=(fs1, None))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="load_u\\[0\\]"):
+        solver.forward_cell_field(lame.detach(), load_u=(np.zeros((1, 1, 1)), None, None))
+    with pytest.raises(ValueError, match="load_p0"):
+        solver.forward_cell_field(lame.detach(), load_p0=np.zeros((1, 1, 1)))
+    bad_p0 = np.full((model.Ny_f, model.Nz, model.Nx), float("nan"), dtype=np.float64)
+    with pytest.raises(ValueError, match="finite"):
+        solver.forward_cell_field(lame.detach(), load_p0=bad_p0)
+    with pytest.raises(ValueError, match="source_waveform"):
+        solver.forward_cell_field(
+            lame.detach(), source_waveform=np.zeros((4, 4, 0), dtype=np.float64)
+        )
+
+
+@pytest.mark.ci
+def test_mf_adjoint_3d_init_input_validation() -> None:
+    """MatrixFreeAdjoint3D validates dt, cfl, step_bound, box scales, and integer args."""
+    from wavesimfem.matrix_free.adjoint_3d import MatrixFreeAdjoint3D
+
+    cfg = _coupled_3d_cfg(degree=2, visco=False, sponge=False, nx=2, ny_s=1, ny_f=1, nz=2)
+    model = build_problem(cfg)
+
+    for bad_dt in (0.0, -1e-8, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="dt"):
+            MatrixFreeAdjoint3D(model, device="cpu", dt=bad_dt, n_steps=2)
+        with pytest.raises(ValueError, match="dt"):
+            DifferentiableWaveSolver(
+                model, device="cpu", backend="matrix_free", dt=bad_dt, n_steps=2
+            )
+    for bad_cfl in (0.0, -0.5, float("nan"), True):
+        with pytest.raises(ValueError, match="cfl"):
+            MatrixFreeAdjoint3D(model, device="cpu", cfl=bad_cfl, n_steps=2)
+    with pytest.raises(ValueError, match="step_bound"):
+        MatrixFreeAdjoint3D(model, device="cpu", step_bound="bogus", n_steps=2)
+    with pytest.raises(ValueError, match="checkpoint_every"):
+        MatrixFreeAdjoint3D(model, device="cpu", checkpoint_every=1.5, n_steps=2)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="min_fluid_density_scale"):
+        MatrixFreeAdjoint3D(model, device="cpu", min_fluid_density_scale=0.0, n_steps=2)
+    with pytest.raises(ValueError, match="max_stiffness_scale"):
+        MatrixFreeAdjoint3D(model, device="cpu", max_stiffness_scale=float("nan"), n_steps=2)
+    with pytest.raises(ValueError, match="n_steps"):
+        MatrixFreeAdjoint3D(model, device="cpu", n_steps=0)
+    with pytest.raises(ValueError, match="sample_every"):
+        MatrixFreeAdjoint3D(model, device="cpu", n_steps=2, sample_every=0)
+
+
+@pytest.mark.ci
+def test_mf_adjoint_3d_r2_rad_diag_snapshot_loads_and_mass_guards() -> None:
+    """R2 regressions: rad_*_diag source-of-truth, immutable load snapshots, and cell_rho mass guard."""
+    import warnings
+    from dataclasses import replace
+
+    # 1. MatrixFreeAdjoint3D reads radiation from model.rad_*_diag even if cfg omits acoustic_boundaries
+    cfg_rad = _coupled_3d_cfg(degree=2, visco=False, sponge=False, nx=2, ny_s=1, ny_f=1, nz=2)
+    m_full = build_problem(cfg_rad)
+    cfg_stripped = {k: v for k, v in m_full.cfg.items() if k != "acoustic_boundaries"}
+    m_stripped = replace(m_full, cfg=cfg_stripped)
+    s_full = DifferentiableWaveSolver(
+        m_full, device="cpu", backend="matrix_free", n_steps=4, sample_every=2, checkpoint_every=2
+    )
+    s_stripped = DifferentiableWaveSolver(
+        m_stripped,
+        device="cpu",
+        backend="matrix_free",
+        dt=s_full.dt,
+        n_steps=4,
+        sample_every=2,
+        checkpoint_every=2,
+    )
+    fb1 = torch.tensor([1.07], dtype=torch.float64, requires_grad=True)
+    fd1 = torch.tensor([0.94], dtype=torch.float64, requires_grad=True)
+    fb2 = torch.tensor([1.07], dtype=torch.float64, requires_grad=True)
+    fd2 = torch.tensor([0.94], dtype=torch.float64, requires_grad=True)
+    y1 = s_full(fluid_bulk_scale=fb1, fluid_density_scale=fd1)
+    y2 = s_stripped(fluid_bulk_scale=fb2, fluid_density_scale=fd2)
+    np.testing.assert_allclose(y2.detach().numpy(), y1.detach().numpy(), rtol=1e-14, atol=0.0)
+    (y1 * y1).sum().backward()
+    (y2 * y2).sum().backward()
+    assert fb1.grad is not None and fb2.grad is not None
+    assert fd1.grad is not None and fd2.grad is not None
+    np.testing.assert_allclose(fb2.grad.numpy(), fb1.grad.numpy(), rtol=1e-14, atol=0.0)
+    np.testing.assert_allclose(fd2.grad.numpy(), fd1.grad.numpy(), rtol=1e-14, atol=0.0)
+
+    # 2. forward_cell_field snapshots load_p0/load_u (mutation before backward cannot corrupt grad)
+    shape_c = (m_full.ny_s_cells, m_full.nz, m_full.nx)
+    lp0_ref = s_full._mf.make_acoustic_point_load(0.005, 0.005, 0.005, width=0.002, amplitude=1.0e5)
+    fs1_ref = np.zeros((m_full.Ny_s, m_full.Nz, m_full.Nx), dtype=np.float64)
+    fs1_ref[-1, m_full.Nz // 2, m_full.Nx // 2] = 1.0e4
+    lame_ref = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, requires_grad=True)
+    rho_ref = torch.full(shape_c, 1400.0, dtype=torch.float64, requires_grad=True)
+    y_ref = s_full.forward_cell_field(
+        lame_ref, rho_ref, load_p0=lp0_ref.copy(), load_u=(fs1_ref.copy(), None, None)
+    )
+    (y_ref * y_ref).sum().backward()
+
+    lp0_mut = lp0_ref.copy()
+    fs1_mut = fs1_ref.copy()
+    lame_mut = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, requires_grad=True)
+    rho_mut = torch.full(shape_c, 1400.0, dtype=torch.float64, requires_grad=True)
+    y_mut = s_full.forward_cell_field(
+        lame_mut, rho_mut, load_p0=lp0_mut, load_u=(fs1_mut, None, None)
+    )
+    lp0_mut.fill(0.0)
+    fs1_mut.fill(0.0)
+    (y_mut * y_mut).sum().backward()
+    assert lame_ref.grad is not None and lame_mut.grad is not None
+    assert rho_ref.grad is not None and rho_mut.grad is not None
+    np.testing.assert_allclose(lame_mut.grad.numpy(), lame_ref.grad.numpy(), rtol=1e-14, atol=0.0)
+    np.testing.assert_allclose(rho_mut.grad.numpy(), rho_ref.grad.numpy(), rtol=1e-14, atol=0.0)
+
+    # Detached torch.Tensor loads accepted; requires_grad=True loads rejected with ValueError
+    with torch.no_grad():
+        y_t = s_full.forward_cell_field(
+            lame_ref.detach(),
+            rho_ref.detach(),
+            load_p0=torch.from_numpy(lp0_ref.copy()),
+            load_u=(torch.from_numpy(fs1_ref.copy()), None, None),
+        )
+    np.testing.assert_allclose(y_t.numpy(), y_ref.detach().numpy(), rtol=1e-14, atol=0.0)
+    with pytest.raises(ValueError, match="load_p0"):
+        s_full.forward_cell_field(
+            lame_ref.detach(),
+            load_p0=torch.tensor(lp0_ref, dtype=torch.float64, requires_grad=True),
+        )
+    with pytest.raises(ValueError, match="load_u\\[0\\]"):
+        s_full.forward_cell_field(
+            lame_ref.detach(),
+            load_u=(torch.tensor(fs1_ref, dtype=torch.float64, requires_grad=True), None, None),
+        )
+
+    # 3. check_stability=False rejects zero/negative cell_rho with ValueError and zero RuntimeWarnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        for bad_rho in (0.0, -1000.0):
+            with pytest.raises(ValueError, match="positive finite nodal mass"):
+                s_full.forward_cell_field(
+                    lame_ref.detach(),
+                    torch.full(shape_c, bad_rho, dtype=torch.float64),
+                    check_stability=False,
+                )
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CUDA GPU required")
+def test_mf_adjoint_3d_init_rejects_odd_periodic_cuda() -> None:
+    """MatrixFreeAdjoint3D rejects odd/zero periodic element counts and accepts CUDA tensor loads."""
+    from dataclasses import replace
+
+    from wavesimfem.matrix_free.adjoint_3d import MatrixFreeAdjoint3D
+
+    cfg = _coupled_3d_cfg(degree=2, visco=False, sponge=False, nx=2, ny_s=1, ny_f=1, nz=2)
+    model = build_problem(cfg)
+    for bad_nx in (0, 3):
+        forged_bad = replace(model, periodic_x=True, nx=bad_nx)
+        with pytest.raises(ValueError, match="even nx"):
+            MatrixFreeAdjoint3D(forged_bad, device="cuda", n_steps=2)
+
+    solver = DifferentiableWaveSolver(
+        model, device="cuda", backend="matrix_free", n_steps=2, sample_every=1, checkpoint_every=2
+    )
+    dev = torch.device(f"cuda:{solver.device_id}")
+    shape_c = (model.ny_s_cells, model.nz, model.nx)
+    lame_g = torch.full((*shape_c, 2), 3.0e9, dtype=torch.float64, device=dev, requires_grad=True)
+    lp0_np = solver._mf.make_acoustic_point_load(0.005, 0.005, 0.005, width=0.002, amplitude=1.0e5)
+    lp0_g = torch.tensor(lp0_np, dtype=torch.float64, device=dev)
+    y_np = solver.forward_cell_field(lame_g.detach(), load_p0=lp0_np)
+    y_g = solver.forward_cell_field(lame_g, load_p0=lp0_g)
+    np.testing.assert_allclose(y_g.detach().cpu().numpy(), y_np.detach().cpu().numpy(), rtol=1e-14)
+    (y_g * y_g).sum().backward()
+    assert lame_g.grad is not None and bool(torch.isfinite(lame_g.grad).all())

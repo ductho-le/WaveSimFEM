@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import ctypes
+import math
 import os
 import sys
 import threading
@@ -11,7 +12,7 @@ from typing import Any
 
 import numpy as np
 
-from wavesimfem.errors import MPIError, _MissingDependencyError
+from wavesimfem.errors import ConfigError, MPIError, _MissingDependencyError
 from wavesimfem.reporting import logger, warn
 
 # Distinct MPI tags so Px==2 or Pz==2 periodic rings never collide!
@@ -211,7 +212,8 @@ class LocalMPIComm:
             raise MPIError("LocalMPIComm barrier broken unexpectedly") from exc
 
     def allreduce_sum(self, value: Any) -> Any:
-        gathered = self._fabric.collective_exchange(self._rank, value)
+        payload = np.array(value, copy=True) if isinstance(value, np.ndarray) else value
+        gathered = self._fabric.collective_exchange(self._rank, payload)
         if isinstance(value, np.ndarray):
             out = np.zeros_like(value)
             for g in gathered:
@@ -219,32 +221,49 @@ class LocalMPIComm:
             return out
         return sum(gathered)
 
+    def _check_root(self, root: int, op: str) -> int:
+        if isinstance(root, (bool, np.bool_)) or not isinstance(root, (int, np.integer)):
+            raise MPIError(f"LocalMPIComm.{op} root must be an integer, got {root!r}")
+        r_idx = int(root)
+        if r_idx < 0 or r_idx >= self._size:
+            raise MPIError(f"LocalMPIComm.{op} root {r_idx} out of range for size {self._size}")
+        return r_idx
+
     def allreduce_min(self, value: float) -> float:
         gathered = self._fabric.collective_exchange(self._rank, float(value))
+        if any(math.isnan(v) for v in gathered):
+            return float("nan")
         return float(min(gathered))
 
     def allreduce_max(self, value: float) -> float:
         gathered = self._fabric.collective_exchange(self._rank, float(value))
+        if any(math.isnan(v) for v in gathered):
+            return float("nan")
         return float(max(gathered))
 
     def gather(self, value: Any, root: int = 0) -> list[Any] | None:
-        gathered = self._fabric.collective_exchange(self._rank, value)
-        return gathered if self._rank == root else None
+        r_idx = self._check_root(root, "gather")
+        payload = np.array(value, copy=True) if isinstance(value, np.ndarray) else value
+        gathered = self._fabric.collective_exchange(self._rank, payload)
+        return gathered if self._rank == r_idx else None
 
     def Gatherv(self, sendbuf: Any, recvbuf: Any, root: int = 0) -> None:
         """Buffer-based variable-count gather matching ``mpi4py.MPI.Comm.Gatherv``."""
-        send_flat = np.ascontiguousarray(sendbuf).ravel()
+        r_idx = self._check_root(root, "Gatherv")
+        send_flat = np.array(sendbuf, copy=True, order="C").ravel()
         gathered = self._fabric.collective_exchange(self._rank, send_flat)
-        if self._rank != int(root):
+        if self._rank != r_idx:
             return
         if recvbuf is None:
             raise MPIError("LocalMPIComm.Gatherv requires a receive buffer on root rank")
         if isinstance(recvbuf, np.ndarray):
-            recv_arr = recvbuf.ravel()
+            raw_recv = recvbuf
             counts = [len(g) for g in gathered]
             displs = [int(sum(counts[:i])) for i in range(len(counts))]
         elif isinstance(recvbuf, (tuple, list)):
-            recv_arr = np.asarray(recvbuf[0]).ravel()
+            if len(recvbuf) < 2 or not isinstance(recvbuf[0], np.ndarray):
+                raise MPIError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+            raw_recv = recvbuf[0]
             if len(recvbuf) == 2:
                 spec = recvbuf[1]
                 if (
@@ -258,13 +277,16 @@ class LocalMPIComm:
                 else:
                     counts = [int(c) for c in spec]
                     displs = [int(sum(counts[:i])) for i in range(len(counts))]
-            elif len(recvbuf) >= 3:
+            else:
                 counts = [int(c) for c in recvbuf[1]]
                 displs = [int(d) for d in recvbuf[2]]
-            else:
-                raise MPIError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
         else:
             raise MPIError("Unsupported recvbuf specification for LocalMPIComm.Gatherv")
+        if not raw_recv.flags.c_contiguous:
+            raise MPIError(
+                "LocalMPIComm.Gatherv requires a C-contiguous receive buffer on root rank"
+            )
+        recv_arr = raw_recv.ravel()
         if len(counts) != self._size or len(displs) != self._size:
             raise MPIError(
                 f"Gatherv counts/displs length mismatch: expected {self._size}, "
@@ -278,11 +300,22 @@ class LocalMPIComm:
                 )
             if cnt > 0:
                 d0 = displs[r]
+                if d0 < 0 or d0 + cnt > len(recv_arr):
+                    raise MPIError(
+                        f"Gatherv rank {r} slice [{d0}:{d0 + cnt}] exceeds recvbuf length {len(recv_arr)}"
+                    )
                 np.copyto(recv_arr[d0 : d0 + cnt], arr)
 
     def bcast(self, value: Any, root: int = 0) -> Any:
-        gathered = self._fabric.collective_exchange(self._rank, value if self._rank == root else 0)
-        return gathered[root]
+        r_idx = self._check_root(root, "bcast")
+        payload = (
+            np.array(value, copy=True)
+            if (self._rank == r_idx and isinstance(value, np.ndarray))
+            else (value if self._rank == r_idx else 0)
+        )
+        gathered = self._fabric.collective_exchange(self._rank, payload)
+        out = gathered[r_idx]
+        return out.copy() if isinstance(out, np.ndarray) else out
 
 
 class _MPI4PyWrapper:
@@ -346,21 +379,38 @@ class _MPI4PyWrapper:
 
 def _resolve_cuda_aware(cuda_aware: str | bool) -> bool:
     """Detect whether the active MPI runtime supports direct CUDA device-pointer transfers."""
-    if isinstance(cuda_aware, bool):
-        return cuda_aware
-    mode = str(cuda_aware).strip().lower()
+    if isinstance(cuda_aware, (bool, np.bool_)):
+        return bool(cuda_aware)
+    if not isinstance(cuda_aware, str):
+        raise ConfigError(
+            f"solver.cuda_aware_mpi must be 'auto', true, or false, got {cuda_aware!r}"
+        )
+    mode = cuda_aware.strip().lower()
     if mode in ("true", "1", "yes", "on"):
         return True
     if mode in ("false", "0", "no", "off"):
         return False
-    # Parse UCX_TLS tokens first so explicit ^cuda* exclusions always win
+    if mode != "auto":
+        raise ConfigError(
+            f"solver.cuda_aware_mpi must be 'auto', true, or false, got {cuda_aware!r}"
+        )
+    # Parse UCX_TLS tokens first so explicit ^cuda* exclusions always win.
+    # In UCX syntax, a leading '^' negates the entire comma-separated list
+    # (e.g. UCX_TLS="^ud,cuda_copy" excludes both ud and cuda_copy).
     ucx = os.environ.get("UCX_TLS", "").strip().lower()
     if ucx:
+        negate_all = ucx.startswith("^")
         tokens = [t.strip() for t in ucx.split(",") if t.strip()]
-        if any(t.startswith("^cuda") for t in tokens):
-            return False
-        if any(t.startswith("cuda") for t in tokens):
-            return True
+        if negate_all:
+            if any(t.lstrip("^").startswith("cuda") for t in tokens):
+                return False
+        else:
+            if any(t.startswith("^cuda") for t in tokens):
+                return False
+            if any(t.startswith("cuda") for t in tokens):
+                return True
+            if "all" not in tokens:
+                return False
     # Auto-detect common CUDA-aware MPI environments (MPICH/OpenMPI/Cray/UCX-CUDA)
     if os.environ.get("MPICH_GPU_SUPPORT_ENABLED") == "1":
         return True
@@ -429,10 +479,18 @@ def _detect_local_rank(wcomm: Any) -> int:
         if val is not None:
             with contextlib.suppress(ValueError):
                 return int(val)
+    raw_comm: Any = None
+    mpi_mod: Any = None
     if isinstance(wcomm, _MPI4PyWrapper):
+        raw_comm = wcomm._comm
+        mpi_mod = wcomm._MPI
+    elif hasattr(wcomm, "Split_type") and "mpi4py" in sys.modules:
+        raw_comm = wcomm
+        mpi_mod = getattr(sys.modules["mpi4py"], "MPI", None)
+    if raw_comm is not None and mpi_mod is not None and hasattr(mpi_mod, "COMM_TYPE_SHARED"):
         shared = None
         try:
-            shared = wcomm._comm.Split_type(wcomm._MPI.COMM_TYPE_SHARED)
+            shared = raw_comm.Split_type(mpi_mod.COMM_TYPE_SHARED)
             return int(shared.Get_rank())
         except (AttributeError, RuntimeError) as exc:
             logger.debug(

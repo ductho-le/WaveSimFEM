@@ -67,7 +67,7 @@ __all__ = ["MatrixFreeCUDAExecutor"]
 
 
 class MatrixFreeCUDAExecutor:
-    """Fused shared-memory CUDA matrix-free RK4 executor with CUDA Graph capture."""
+    """CUDA matrix-free explicit executor (RK4, CD2, LTS-RK4, RKL2-split) with CUDA Graph capture."""
 
     def __init__(
         self,

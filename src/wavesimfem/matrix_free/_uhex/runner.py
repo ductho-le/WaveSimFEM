@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import time as pytime
 from typing import Any, cast
 
@@ -66,7 +67,16 @@ def solve_unstructured_hex_3d(
         if integrator == "rkl2_split"
         else float(bounds["dt_limit"])
     )
-    requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
+    raw_dt = cfg.get("dt")
+    if raw_dt is not None:
+        requested_dt = float(raw_dt)
+    else:
+        cfl = float(cfg["CFL"])
+        if not math.isfinite(cfl) or cfl <= 0.0:
+            raise ValueError(f"solver.CFL must be finite and positive, got {cfg['CFL']!r}")
+        requested_dt = cfl * dt_limit
+    if not math.isfinite(requested_dt) or requested_dt <= 0.0:
+        raise ValueError(f"Requested dt must be finite and positive, got {requested_dt!r}")
     if requested_dt > dt_limit * (1.0 + 1e-12):
         raise StabilityBoundError(
             f"Requested dt={requested_dt:g} exceeds curved-hex stability limit {dt_limit:g}"

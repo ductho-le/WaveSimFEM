@@ -439,20 +439,6 @@ __global__ void bump_counters_3d_kernel(
     }
 }
 
-__global__ void zero_energy_row_3d_kernel(
-    double* __restrict__ energy_ring,
-    const int* __restrict__ d_row,
-    int row_offset,
-    int count
-) {
-    const int k = blockIdx.x * blockDim.x + threadIdx.x;
-    if (k < count) {
-        const int row = d_row[0] + row_offset + k;
-        energy_ring[row * 2 + 0] = 0.0;
-        energy_ring[row * 2 + 1] = 0.0;
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 3D Central-Difference (Leapfrog) Nodal Update & Velocity Sync Kernels
 // ---------------------------------------------------------------------------

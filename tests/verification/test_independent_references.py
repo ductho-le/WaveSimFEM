@@ -901,11 +901,11 @@ def test_uhex3d_fluid_energy_and_region_sponge_vs_independent_dense_gll() -> Non
 @pytest.mark.gpu
 def test_uhex3d_gpu_fluid_energy_and_fp32_translation() -> None:
     """Verify CUDA UHex3D fluid energy (RK4 & RKL2-split) and 1000 m FP32 translation parity."""
-    from wavesimfem.device import select_device
+    from wavesimfem.device import DeviceUnavailableError, select_device
 
     try:
         dev = select_device("cuda")
-    except Exception:
+    except DeviceUnavailableError:
         pytest.skip("CUDA device unavailable")
 
     mesh = build_irregular_cavity_3d_mesh(

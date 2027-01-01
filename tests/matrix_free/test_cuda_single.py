@@ -941,3 +941,230 @@ def test_cuda_fluid_energy_two_pass_bit_exact_determinism(tmp_path):
     for idx in range(3):
         np.testing.assert_array_equal(eb1[idx], eb2[idx])
         np.testing.assert_array_equal(eb1[idx], e_g1)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_2d_vtk_finite_guard_cd2_single_step_report_every_zero_and_batched_fp32_overflow(
+    tmp_path,
+):
+    """Live-CUDA regressions: VTK finite guard, CD2 n_steps=1 finite check, report_every=0, batched FP32 overflow."""
+    import warnings
+
+    import cupy as cp
+
+    from wavesimfem.device import select_device
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.lts import build_slab_lts_partition
+    from wavesimfem.matrix_free import (
+        BatchedMatrixFreeCUDAExecutor,
+        MatrixFreeCUDAExecutor,
+    )
+
+    dev = select_device("cuda")
+    m = build_matrix_free_model(_base_plate_cfg(tmp_path / "cu_guard", degree=2, nx=10, ny=2))
+    dt_ok = 0.25 * matrix_free_gershgorin_bounds(m)["dt_limit"]
+    ex = MatrixFreeCUDAExecutor(m, dev, precision="double", cuda_graphs=False)
+
+    class _SpyVTK:
+        def __init__(self) -> None:
+            self.steps: list[int] = []
+
+        def write_step(self, step_idx: int, _t_now: float, **kw) -> None:
+            for arr in kw.values():
+                if arr is not None:
+                    assert np.isfinite(arr).all(), (
+                        f"Non-finite array reached VTK at step {step_idx}"
+                    )
+            self.steps.append(int(step_idx))
+
+    # 1. All 2D CUDA runners abort with NonFiniteStateError before VTK writer sees NaN/Inf
+    for integ in ("rk4", "central_diff", "rkl2_split"):
+        spy = _SpyVTK()
+        extra = {"s_solid": 3} if integ == "rkl2_split" else {}
+        with (
+            np.errstate(over="ignore", invalid="ignore"),
+            pytest.raises(NonFiniteStateError, match="before VTK snapshot"),
+        ):
+            ex.run(
+                1.0e100,
+                4,
+                2,
+                integrator=integ,
+                vtk_writer=spy,
+                save_every=1,
+                report_every=10,
+                **extra,
+            )
+        assert 0 in spy.steps and len(spy.steps) < 5
+
+    # Also verify slab LTS CUDA VTK finite guard (thick water halfspaces guarantee a partition)
+    cfg_lts = _trilayer_coupled_cfg(tmp_path / "cu_lts_vtk", degree=1)
+    cfg_lts["ny_per_region"] = [14, 2, 14]
+    cfg_lts["bottom_halfspace"] = {
+        **cfg_lts["bottom_halfspace"],
+        "thickness": 0.02,
+        "absorb_depth": 0.005,
+    }
+    cfg_lts["top_halfspace"] = {
+        **cfg_lts["top_halfspace"],
+        "thickness": 0.02,
+        "absorb_depth": 0.005,
+    }
+    m_tri = build_matrix_free_model(cfg_lts)
+    b_tri = matrix_free_gershgorin_bounds(m_tri)
+    part = build_slab_lts_partition(m_tri, b_tri, subcycling=2)
+    assert part is not None
+    ex_tri = MatrixFreeCUDAExecutor(m_tri, dev, precision="double", cuda_graphs=False)
+    spy_lts = _SpyVTK()
+    with (
+        np.errstate(over="ignore", invalid="ignore"),
+        pytest.raises(NonFiniteStateError, match="before VTK snapshot"),
+    ):
+        ex_tri.run_lts(1.0e100, 4, 2, part, vtk_writer=spy_lts, save_every=1, report_every=10)
+    assert 0 in spy_lts.steps and len(spy_lts.steps) < 5
+
+    # 2. CD2 n_steps=1, stride>1 must still run _check_finite (single + batched; dt^2 overflows fp64 on step 0)
+    with pytest.raises(NonFiniteStateError):
+        ex.run(1.0e200, 1, 2, integrator="central_diff")
+    bex = BatchedMatrixFreeCUDAExecutor([m, m], dev, precision="double", cuda_graphs=False)
+    with pytest.raises(NonFiniteStateError):
+        bex.run(1.0e200, 1, 2, integrator="central_diff")
+
+    # 3. report_every=0 must not hang in an infinite loop on any 2D CUDA runner
+    for integ in ("rk4", "central_diff", "rkl2_split"):
+        t, h, _, _ = ex.run(dt_ok, 2, 1, integrator=integ, report_every=0)
+        assert len(t) == 3 and all(np.isfinite(arr).all() for arr in h)
+
+    # 4. Batched _stack_opt float64->float32 overflow raises ValueError without RuntimeWarning
+    bex_f32 = BatchedMatrixFreeCUDAExecutor([m, m], dev, precision="single", cuda_graphs=False)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="exceeds requested floating-point precision"):
+            bex_f32._stack_opt(
+                cp, [np.array([1e300], dtype=np.float64), None], (1,), dtype=np.dtype(np.float32)
+            )
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+    # 5. CUDA RKL2 with s_fluid=0 on damped fluid + nonzero initial_p must not inject phantom +d_H0
+    for quad in ("exact", "gll"):
+        cfg_fd = _pure_fluid_prescribed_cfg(tmp_path / f"cu_rkl2_h0_{quad}", degree=2)
+        cfg_fd.pop("source_boundary", None)
+        cfg_fd["quadrature"] = quad
+        cfg_fd["absorb_length"] = 0.0
+        cfg_fd["source_kind"] = "acoustic_volume"
+        cfg_fd["source_region"] = "water"
+        cfg_fd["source_amplitude"] = 0.0
+        cfg_fd["acoustic_boundaries"] = {
+            "top": "radiation",
+            "bottom": "radiation",
+            "left": "radiation",
+            "right": "radiation",
+        }
+        m_fd = build_matrix_free_model(cfg_fd)
+        assert m_fd.fluid_has_damping
+        cfg_fu = {
+            **cfg_fd,
+            "output_dir": str(tmp_path / f"cu_rkl2_h0_undamp_{quad}"),
+            "acoustic_boundaries": {
+                "top": "rigid",
+                "bottom": "rigid",
+                "left": "rigid",
+                "right": "rigid",
+            },
+        }
+        m_fu = build_matrix_free_model(cfg_fu)
+        assert not m_fu.fluid_has_damping
+
+        dt_fd = 0.5 * matrix_free_gershgorin_bounds(m_fd)["dt_limit"]
+        p_const = np.ones((m_fd.Ny_f, m_fd.Nx), dtype=np.float64)
+        ex_fd = MatrixFreeCUDAExecutor(m_fd, dev, precision="double", cuda_graphs=True)
+        ex_fu = MatrixFreeCUDAExecutor(m_fu, dev, precision="double", cuda_graphs=True)
+
+        _, hc_gpu, _, _ = ex_fd.run(
+            dt_fd, 30, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_const
+        )
+        np.testing.assert_allclose(hc_gpu[0], 1.0, rtol=1e-13, atol=1e-13)
+
+        yy, xx = np.meshgrid(
+            np.linspace(0.0, 1.0, m_fd.Ny_f),
+            np.linspace(0.0, 1.0, m_fd.Nx),
+            indexing="ij",
+        )
+        p_var = 1.0 + 0.5 * np.cos(np.pi * xx) * np.cos(np.pi * yy)
+        _, hv_gpu, _, _ = ex_fd.run(
+            dt_fd, 25, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_var
+        )
+        _, hv_ref, _, _ = ex_fu.run(
+            dt_fd, 25, 1, integrator="rkl2_split", s_fluid=0, initial_p=p_var
+        )
+        np.testing.assert_allclose(hv_gpu[0], hv_ref[0], rtol=1e-13, atol=1e-13)
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(
+    not is_cupy_available(), reason="CuPy CUDA GPU required for live GPU verification"
+)
+def test_cuda_scaled_matvecs_enter_device_context_and_match_cpu_exact_and_gll(tmp_path):
+    """scaled_solid_matvec and scaled_fluid_matvec enter device_context() and match CPU on exact & GLL."""
+    import contextlib
+
+    import cupy as cp
+
+    from wavesimfem.device import select_device
+    from wavesimfem.matrix_free import (
+        MatrixFreeCUDAExecutor,
+        _apply_fluid_phys_op,
+        _apply_solid_phys_op,
+    )
+
+    dev = select_device("cuda")
+    rng = np.random.default_rng(2027)
+    for deg, quad in ((2, "exact"), (3, "gll")):
+        cfg = _trilayer_coupled_cfg(tmp_path / f"mv_{quad}", degree=deg)
+        cfg["quadrature"] = quad
+        cfg["nx"] = 4
+        cfg["ny_per_region"] = [2, 2, 2]
+        m = build_matrix_free_model(cfg)
+        ex = MatrixFreeCUDAExecutor(m, dev, precision="double")
+
+        ctx_entries = 0
+        orig_ctx = ex.device_context
+
+        @contextlib.contextmanager
+        def _counted_ctx(_orig=orig_ctx):
+            nonlocal ctx_entries
+            ctx_entries += 1
+            with _orig():
+                yield
+
+        ex.device_context = _counted_ctx  # type: ignore[method-assign]
+        inv_s = m.inv_sqrt_wy_s[:, None] * m.inv_sqrt_wx[None, :]
+        inv_p = m.inv_sqrt_wy_p[:, None] * m.inv_sqrt_wx[None, :]
+        u1 = rng.standard_normal((m.Ny_s, m.Nx))
+        u2 = rng.standard_normal((m.Ny_s, m.Nx))
+        p = rng.standard_normal((m.Ny_f, m.Nx)) * m.free_p_mask
+
+        for mode in (0, 1):
+            r1, r2 = _apply_solid_phys_op(
+                m, u1 * inv_s, u2 * inv_s, include_k=(mode == 0), include_d=(mode == 1)
+            )
+            ys_ref = np.concatenate([(r1 * inv_s).ravel(), (r2 * inv_s).ravel()])
+            ys_gpu = cp.asnumpy(
+                ex._scaled_solid_matvec(
+                    cp.asarray(np.concatenate([u1.ravel(), u2.ravel()])), mode=mode
+                )
+            )
+            np.testing.assert_allclose(
+                ys_gpu, ys_ref, rtol=1e-12, atol=1e-12 * max(float(np.linalg.norm(ys_ref)), 1e-20)
+            )
+
+            rp = _apply_fluid_phys_op(m, p * inv_p, include_k=(mode == 0), include_d=(mode == 1))
+            yp_ref = ((rp * m.free_p_mask) * inv_p).ravel()
+            yp_gpu = cp.asnumpy(ex._scaled_fluid_matvec(cp.asarray(p.ravel()), mode=mode))
+            np.testing.assert_allclose(
+                yp_gpu, yp_ref, rtol=1e-12, atol=1e-12 * max(float(np.linalg.norm(yp_ref)), 1e-20)
+            )
+        assert ctx_entries == 4

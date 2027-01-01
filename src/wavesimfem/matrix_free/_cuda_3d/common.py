@@ -127,42 +127,43 @@ def init_executor(
     )
     executor._has_s_nondiag = bool(has_s_visco or has_s_beta)
     executor._has_f_nondiag = bool(has_f_beta)
-    executor._mod = compile_sem_gll_3d_module(
-        model.degree,
-        executor.dtype.name,
-        executor.device_id,
-        use_const_reg=executor._use_const_reg,
-        periodic_x=model.periodic_x,
-        periodic_z=model.periodic_z,
-        has_s_dir=model.has_s_dir,
-        has_s_visco=has_s_visco,
-        has_s_beta_sp=has_s_beta,
-        has_f_dir=model.has_f_dir,
-        has_f_rad=model.has_f_rad,
-        has_f_beta_sp=has_f_beta,
-        has_iface=bool(model.n_ifaces > 0),
-    )
-    executor._k_s_op = executor._mod.get_function("sem_gll_3d_solid_op")
-    executor._k_f_op = executor._mod.get_function("sem_gll_3d_fluid_op")
-    executor._k_rk4_s = executor._mod.get_function("sem_gll_3d_rk4_solid_update")
-    executor._k_rk4_f = executor._mod.get_function("sem_gll_3d_rk4_fluid_update")
-    executor._k_wave_s = executor._mod.get_function("sem_gll_3d_wave_rk4_solid_update")
-    executor._k_wave_f = executor._mod.get_function("sem_gll_3d_wave_rk4_fluid_update")
-    executor._k_rkl2_s = executor._mod.get_function("sem_gll_3d_rkl2_solid_stage")
-    executor._k_rkl2_f = executor._mod.get_function("sem_gll_3d_rkl2_fluid_stage")
-    executor._k_energy = executor._mod.get_function("sem_gll_3d_fluid_energy_kernel")
-    executor._k_energy_fin = executor._mod.get_function("sem_gll_3d_fluid_energy_finalize_kernel")
-    executor._k_sample = executor._mod.get_function("sample_sensors_3d_kernel")
-    executor._k_bump = executor._mod.get_function("bump_counters_3d_kernel")
-    executor._k_zero_e = executor._mod.get_function("zero_energy_row_3d_kernel")
-    executor._k_cd2_s = executor._mod.get_function("sem_gll_3d_cd2_solid_update")
-    executor._k_cd2_f = executor._mod.get_function("sem_gll_3d_cd2_fluid_update")
-    executor._k_cd2_sync = executor._mod.get_function("sem_gll_3d_cd2_sync_vel")
-    executor._k_rk4_f_rng = executor._mod.get_function("sem_gll_3d_rk4_fluid_range_update")
-    executor._k_lts_collar = executor._mod.get_function("sem_gll_3d_lts_collar_op")
-
     with cp.cuda.Device(executor.device_id):
+        executor._mod = compile_sem_gll_3d_module(
+            model.degree,
+            executor.dtype.name,
+            executor.device_id,
+            use_const_reg=executor._use_const_reg,
+            periodic_x=model.periodic_x,
+            periodic_z=model.periodic_z,
+            has_s_dir=model.has_s_dir,
+            has_s_visco=has_s_visco,
+            has_s_beta_sp=has_s_beta,
+            has_f_dir=model.has_f_dir,
+            has_f_rad=model.has_f_rad,
+            has_f_beta_sp=has_f_beta,
+            has_iface=bool(model.n_ifaces > 0),
+        )
+        executor._k_s_op = executor._mod.get_function("sem_gll_3d_solid_op")
+        executor._k_f_op = executor._mod.get_function("sem_gll_3d_fluid_op")
+        executor._k_rk4_s = executor._mod.get_function("sem_gll_3d_rk4_solid_update")
+        executor._k_rk4_f = executor._mod.get_function("sem_gll_3d_rk4_fluid_update")
+        executor._k_wave_s = executor._mod.get_function("sem_gll_3d_wave_rk4_solid_update")
+        executor._k_wave_f = executor._mod.get_function("sem_gll_3d_wave_rk4_fluid_update")
+        executor._k_rkl2_s = executor._mod.get_function("sem_gll_3d_rkl2_solid_stage")
+        executor._k_rkl2_f = executor._mod.get_function("sem_gll_3d_rkl2_fluid_stage")
+        executor._k_energy = executor._mod.get_function("sem_gll_3d_fluid_energy_kernel")
+        executor._k_energy_fin = executor._mod.get_function(
+            "sem_gll_3d_fluid_energy_finalize_kernel"
+        )
+        executor._k_sample = executor._mod.get_function("sample_sensors_3d_kernel")
+        executor._k_bump = executor._mod.get_function("bump_counters_3d_kernel")
+        executor._k_cd2_s = executor._mod.get_function("sem_gll_3d_cd2_solid_update")
+        executor._k_cd2_f = executor._mod.get_function("sem_gll_3d_cd2_fluid_update")
+        executor._k_cd2_sync = executor._mod.get_function("sem_gll_3d_cd2_sync_vel")
+        executor._k_rk4_f_rng = executor._mod.get_function("sem_gll_3d_rk4_fluid_range_update")
+        executor._k_lts_collar = executor._mod.get_function("sem_gll_3d_lts_collar_op")
         executor._upload_static(cp)
+        cp.cuda.get_current_stream().synchronize()
 
 
 def capture_graph(executor: Any, cp: Any, est_nodes: int, emit_fn: Callable[[], None]) -> Any:

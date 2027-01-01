@@ -528,7 +528,7 @@ def _locate_sensors_hex3d(
             except np.linalg.LinAlgError:
                 return None
             xi -= step
-            if float(np.max(np.abs(xi))) > 5.0:
+            if not np.isfinite(xi).all() or float(np.max(np.abs(xi))) > 5.0:
                 return None
         Lx, _ = _lagrange_1d_eval(xi_gll, np.array([xi[0]]))
         Ly, _ = _lagrange_1d_eval(xi_gll, np.array([xi[1]]))
@@ -615,6 +615,11 @@ def build_unstructured_hex_model_3d(
             f"UnstructuredHexModel3D requires collocated GLL mass lumping ('auto' or 'gll'), "
             f"got lumping={spec.lumping!r}"
         )
+    if summary.get("has_poroelastic", False):
+        raise ValueError(
+            "UnstructuredHexModel3D does not support poroelastic regions; "
+            "use the unstructured Biot solver instead."
+        )
     p1 = p + 1
     n_cells_in = int(mesh.n_cells)
     n_nodes_in = len(mesh.nodes)
@@ -630,6 +635,12 @@ def build_unstructured_hex_model_3d(
     w3_ref = (w_gll[:, None, None] * w_gll[None, :, None] * w_gll[None, None, :]).ravel()
 
     # Reorder all mesh cells from Gmsh node order to tensor-product (k, j, i) order
+    n_cell_nodes = p1**3
+    if mesh.cells.ndim != 2 or mesh.cells.shape[1] != n_cell_nodes:
+        raise MeshError(
+            f"Degree-{p} hex mesh requires {n_cell_nodes} nodes per cell, "
+            f"got cells shape {mesh.cells.shape}"
+        )
     t2g = np.asarray(HEX_TENSOR_TO_GMSH[p], dtype=np.int64)
     cells_tensor = np.ascontiguousarray(mesh.cells[:, t2g], dtype=np.int64)
 
@@ -639,12 +650,29 @@ def build_unstructured_hex_model_3d(
         T_eq_to_gll, _ = _lagrange_1d_eval(xi_eq, xi_gll)
         nodes_gll = np.zeros_like(mesh.nodes)
         counts = np.zeros(len(mesh.nodes), dtype=np.int32)
+        ref_gll = np.empty_like(mesh.nodes)
+        seen_gll = np.zeros(len(mesh.nodes), dtype=bool)
+        max_remap_diff = 0.0
         for start in range(0, len(cells_tensor), 512):
             c_cells = cells_tensor[start : start + 512]
             xyz_eq = mesh.nodes[c_cells].reshape(len(c_cells), p1, p1, p1, 3)
             xyz_g = _tensor_resample_3d(T_eq_to_gll, xyz_eq).reshape(-1, 3)
-            np.add.at(nodes_gll, c_cells.ravel(), xyz_g)
-            np.add.at(counts, c_cells.ravel(), 1)
+            flat = c_cells.ravel()
+            np.add.at(nodes_gll, flat, xyz_g)
+            np.add.at(counts, flat, 1)
+            unseen = ~seen_gll[flat]
+            if np.any(unseen):
+                ref_gll[flat[unseen]] = xyz_g[unseen]
+                seen_gll[flat] = True
+            diff = float(np.max(np.abs(xyz_g - ref_gll[flat])))
+            if not math.isfinite(diff) or diff > max_remap_diff:
+                max_remap_diff = diff
+        scale_h = max(float(mesh.quality.h_max), float(np.ptp(mesh.nodes)), 1e-12)
+        if not math.isfinite(max_remap_diff) or max_remap_diff > 1e-8 * scale_h:
+            raise MeshError(
+                f"Nonconforming degree-{p} hex mesh: shared-face GLL coordinate mismatch "
+                f"{max_remap_diff:.3e} exceeds tolerance"
+            )
         nodes_gll[counts > 0] /= counts[counts > 0, None]
         nodes_gll[counts == 0] = mesh.nodes[counts == 0]
     else:
@@ -898,6 +926,12 @@ def build_unstructured_hex_model_3d(
             f_gamma_alpha = f_gamma
 
     # Boundary conditions on tagged 2D quad facets (validated identically to UCSR via spec.py)
+    n_facet_nodes = p1 * p1
+    if len(mesh.facets) > 0 and (mesh.facets.ndim != 2 or mesh.facets.shape[1] != n_facet_nodes):
+        raise MeshError(
+            f"Degree-{p} hex mesh requires {n_facet_nodes} nodes per quad facet, "
+            f"got facets shape {mesh.facets.shape}"
+        )
     q_t2g = np.asarray(QUAD_TENSOR_TO_GMSH[p], dtype=np.int64)
     facets_tensor = (
         np.ascontiguousarray(mesh.facets[:, q_t2g], dtype=np.int64)
@@ -971,25 +1005,32 @@ def build_unstructured_hex_model_3d(
     has_f_dir = bool(len(free_p) > 0 and not np.all(free_p == 1))
     has_f_rad = bool(len(f_rad_diag) > 0 and np.any(f_rad_diag > 0.0))
 
-    # Topological curved 2D fluid-solid interface matching & exact GLL normals
+    # Topological curved 2D fluid-solid interface matching & exact GLL normals.
+    # For positively oriented hexes (detJ > 0 verified above), _hex_local_faces(p)
+    # faces (-z, +z, -y, +y, -x, +x) have exact outward normal signs via Nanson's formula.
+    _hex_face_outward_sign = (-1.0, 1.0, 1.0, -1.0, -1.0, 1.0)
     iface_accum: dict[tuple[int, int], np.ndarray] = {}
+    seen_iface_faces: set[tuple[int, ...]] = set()
     if len(solid_cells) > 0 and len(fluid_cells) > 0:
         for sl_i in range(len(solid_cells)):
             c_g = cells_tensor[solid_cells[sl_i]]
-            s_cent = np.mean(nodes_gll[c_g], axis=0)
-            for c4, fg in hex_faces:
+            for face_idx, (c4, fg) in enumerate(hex_faces):
                 key = tuple(sorted(int(c_g[k]) for k in c4))
                 adj_list = fluid_face_map.get(key)
                 if not adj_list:
                     continue
-                fl_i, f_grid = adj_list[0]
+                if len(adj_list) > 1 or key in seen_iface_faces:
+                    raise MeshError(
+                        "Non-manifold 3D fluid-solid interface: face shared by more than one "
+                        "solid or fluid cell"
+                    )
+                seen_iface_faces.add(key)
+                _, f_grid = adj_list[0]
                 s_grid = c_g[fg]
                 f_grid_aligned = _match_quad_face_orientation(nodes_gll, s_grid, nodes_gll, f_grid)
-                f_cent = np.mean(nodes_gll[cells_tensor[fluid_cells[fl_i]]], axis=0)
-                n_vec = _eval_quad_surface_normal_area(nodes_gll[s_grid], D_gll, w_gll)
-                # Orient outward from solid into fluid: (f_cent - s_cent) . mean(n_vec) > 0
-                if float(np.dot(f_cent - s_cent, np.sum(n_vec, axis=(0, 1)))) < 0.0:
-                    n_vec = -n_vec
+                n_vec = _hex_face_outward_sign[face_idx] * _eval_quad_surface_normal_area(
+                    nodes_gll[s_grid], D_gll, w_gll
+                )
                 s_loc_f = global_to_solid[s_grid.ravel()]
                 f_loc_f = global_to_fluid[f_grid_aligned.ravel()]
                 n_flat = n_vec.reshape(-1, 3)
@@ -1047,6 +1088,10 @@ def build_unstructured_hex_model_3d(
     raw_p = np.zeros(len(fluid_node_ids), dtype=np.float64)
     pres_field: np.ndarray | None = None
     profile = str(cfg_resolved.get("spatial_profile") or "gaussian").strip().lower()
+    if profile not in ("gaussian", "uniform", "line_z", "piston"):
+        raise ValueError(
+            f"Unknown 3D spatial_profile {profile!r}; choose gaussian|uniform|line_z|piston"
+        )
     width = float(cfg_resolved.get("excitation_width") or 0.0)
     sigma = width / 3.0 if width > 0.0 else 0.0
     piston_r = float(cfg_resolved.get("piston_radius") or 0.0)
@@ -1082,10 +1127,14 @@ def build_unstructured_hex_model_3d(
                 "spatial_profile='piston' is not supported for source_kind='acoustic_volume'; "
                 "use 'gaussian' or 'uniform'."
             )
-        if len(fluid_cells) == 0:
-            raise ValueError("acoustic_volume source requires a fluid region")
         target_reg = cfg_resolved.get("source_region")
-        target_tag = mesh.physical_tag(str(target_reg), dim=3) if target_reg else None
+        if target_reg is not None:
+            reg_name = str(target_reg)
+            if reg_name not in region_name_to_tag:
+                raise ValueError(f"Unknown excitation.source_region {target_reg!r}")
+            target_tag: int | None = region_name_to_tag[reg_name]
+        else:
+            target_tag = None
         norm_g = (
             (1.0 / ((2.0 * math.pi * sigma * sigma) ** 1.5))
             if (profile == "gaussian" and sigma > 0.0)
@@ -1096,6 +1145,8 @@ def build_unstructured_hex_model_3d(
             if target_tag is not None
             else np.arange(len(fluid_cells), dtype=np.int64)
         )
+        if len(f_sel) == 0:
+            raise MeshError("No matching 3D cells for acoustic_volume source")
         for start in range(0, len(f_sel), 256):
             c_blk = f_conn[f_sel[start : start + 256]]
             xyz_b = f_nodes_gll[c_blk].reshape(len(c_blk), p1, p1, p1, 3)
@@ -1106,6 +1157,15 @@ def build_unstructured_hex_model_3d(
             np.add.at(raw_p, c_blk.ravel(), g_val * dV.ravel())
     elif src_kind == "traction":
         orient = str(cfg_resolved.get("source_orientation") or "global").strip().lower()
+        if orient == "tangent":
+            raise ValueError(
+                "source_orientation='tangent' is ambiguous in 3D; use 'global' with "
+                "(source_fx, source_fy, source_fz), or 'normal'/'inward_normal'."
+            )
+        if orient not in ("global", "normal", "inward_normal"):
+            raise ValueError(
+                f"Unknown 3D source_orientation {orient!r}; choose global|normal|inward_normal"
+            )
         fdir = np.array(
             [
                 float(cfg_resolved.get("source_fx", 0.0)),
@@ -1114,26 +1174,48 @@ def build_unstructured_hex_model_3d(
             ],
             dtype=np.float64,
         )
-        fnorm = float(np.linalg.norm(fdir))
-        if fnorm > 0.0:
+        if orient == "global":
+            fnorm = float(np.linalg.norm(fdir))
+            if fnorm <= 0.0 or not math.isfinite(fnorm):
+                raise ValueError(
+                    "3D source force direction (fx, fy, fz) must be finite and non-zero"
+                )
             fdir /= fnorm
         assert src_f_ids is not None and src_adj_cells is not None
         for fid, sl_i in zip(src_f_ids, src_adj_cells, strict=True):
             fg = facets_tensor[int(fid)].reshape(p1, p1)
-            pts = nodes_gll[fg].reshape(-1, 3)
-            n_area = _eval_quad_surface_normal_area(nodes_gll[fg], D_gll, w_gll).reshape(-1, 3)
+            face_grid = fg
+            n_area_3d: np.ndarray | None = None
+            if orient in ("normal", "inward_normal"):
+                c_g = cells_tensor[solid_cells[sl_i]]
+                f_key = tuple(sorted((int(fg[0, 0]), int(fg[0, p]), int(fg[p, p]), int(fg[p, 0]))))
+                for face_idx, (c4, h_fg) in enumerate(hex_faces):
+                    if tuple(sorted(int(c_g[k]) for k in c4)) == f_key:
+                        face_grid = c_g[h_fg]
+                        n_area_3d = _hex_face_outward_sign[
+                            face_idx
+                        ] * _eval_quad_surface_normal_area(nodes_gll[face_grid], D_gll, w_gll)
+                        break
+            pts = nodes_gll[face_grid].reshape(-1, 3)
+            if n_area_3d is not None:
+                n_area = n_area_3d.reshape(-1, 3)
+            else:
+                n_area = _eval_quad_surface_normal_area(nodes_gll[face_grid], D_gll, w_gll).reshape(
+                    -1, 3
+                )
             dA = np.linalg.norm(n_area, axis=1)
             if orient in ("normal", "inward_normal"):
-                s_cent = np.mean(s_nodes_gll[s_conn[sl_i]], axis=0)
-                if float(np.dot(np.mean(pts, axis=0) - s_cent, np.sum(n_area, axis=0))) < 0.0:
-                    n_area = -n_area
+                if n_area_3d is None:
+                    s_cent = np.mean(s_nodes_gll[s_conn[sl_i]], axis=0)
+                    if float(np.dot(np.mean(pts, axis=0) - s_cent, np.sum(n_area, axis=0))) < 0.0:
+                        n_area = -n_area
                 dir_pts = n_area / np.maximum(dA[:, None], 1e-300)
                 if orient == "inward_normal":
                     dir_pts = -dir_pts
             else:
                 dir_pts = np.broadcast_to(fdir[None, :], (len(pts), 3))
             g_val = _spatial_env(pts)
-            s_loc = global_to_solid[fg.ravel()]
+            s_loc = global_to_solid[face_grid.ravel()]
             valid = s_loc >= 0
             if np.any(valid):
                 w_loc = g_val[valid] * dA[valid]
@@ -1145,6 +1227,8 @@ def build_unstructured_hex_model_3d(
                 "spatial_profile='piston' is not supported for source_kind='body_force'; "
                 "use 'gaussian' or 'uniform'."
             )
+        if profile == "gaussian" and sigma <= 0.0:
+            raise ValueError("Gaussian 3D body_force requires positive excitation_width")
         fdir = np.array(
             [
                 float(cfg_resolved.get("source_fx", 0.0)),
@@ -1154,10 +1238,17 @@ def build_unstructured_hex_model_3d(
             dtype=np.float64,
         )
         fnorm = float(np.linalg.norm(fdir))
-        if fnorm > 0.0:
-            fdir /= fnorm
+        if fnorm <= 0.0 or not math.isfinite(fnorm):
+            raise ValueError("3D body_force direction (fx, fy, fz) must be finite and non-zero")
+        fdir /= fnorm
         target_reg = cfg_resolved.get("source_region")
-        target_tag = mesh.physical_tag(str(target_reg), dim=3) if target_reg else None
+        if target_reg is not None:
+            reg_name = str(target_reg)
+            if reg_name not in region_name_to_tag:
+                raise ValueError(f"Unknown excitation.source_region {target_reg!r}")
+            target_tag = region_name_to_tag[reg_name]
+        else:
+            target_tag = None
         norm_g = (
             (1.0 / ((2.0 * math.pi * sigma * sigma) ** 1.5))
             if (profile == "gaussian" and sigma > 0.0)
@@ -1169,6 +1260,8 @@ def build_unstructured_hex_model_3d(
             if target_tag is not None
             else np.arange(len(solid_cells), dtype=np.int64)
         )
+        if len(s_sel) == 0:
+            raise MeshError("No matching 3D cells for body_force source")
         for start in range(0, len(s_sel), 256):
             c_blk = s_conn[s_sel[start : start + 256]]
             xyz_b = s_nodes_gll[c_blk].reshape(len(c_blk), p1, p1, p1, 3)
