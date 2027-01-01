@@ -34,6 +34,8 @@ def coupled_bounds_from_sparse(ops: SparseWaveOperators) -> dict[str, float]:
         norm_1 = float(np.max(csr_row_abs_sums(c_csc.indptr, c_csc.data), initial=0.0))
         g_coupling = float(math.sqrt(norm_1 * norm_inf))
 
+    if not all(math.isfinite(v) for v in (bk_s, bd_s, bk_p, bd_p, g_coupling)):
+        raise ValueError("Sparse operators contain non-finite entries")
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
     radius = coupled_spectral_radius(k_max, d_max, g_coupling)
@@ -67,9 +69,13 @@ def coupled_lanczos_bounds_from_sparse(
     product multiply density exceeds the sparse fill guard fall back cleanly to
     the cheaper symmetric/Gershgorin upper bound.
     """
-    if isinstance(n_iters, bool) or not isinstance(n_iters, (int, np.integer)) or n_iters < 1:
+    if (
+        isinstance(n_iters, (bool, np.bool_))
+        or not isinstance(n_iters, (int, np.integer))
+        or n_iters < 1
+    ):
         raise ValueError("n_iters must be a positive integer")
-    if isinstance(safety, bool) or not math.isfinite(safety) or safety < 1.0:
+    if isinstance(safety, (bool, np.bool_)) or not math.isfinite(safety) or safety < 1.0:
         raise ValueError("safety must be finite and >= 1")
     del backend  # row-chunked CPU sparse norms are deterministic, O(N), and avoid GPU uploads
     gersh = coupled_bounds_from_sparse(ops)
@@ -137,6 +143,8 @@ def coupled_lanczos_bounds_from_sparse(
         if certificate is not None:
             g_coupling = float(min(g_coupling, safety * math.sqrt(max(0.0, certificate))))
 
+    if not all(math.isfinite(v) for v in (bk_s, bd_s, bk_p, bd_p, g_coupling)):
+        raise ValueError("Sparse operators contain non-finite entries")
     k_max = max(bk_s, bk_p)
     d_max = max(bd_s, bd_p)
     radius = min(gersh["radius"], coupled_spectral_radius(k_max, d_max, g_coupling))

@@ -1920,3 +1920,63 @@ def test_lts_closure_unconverged_returns_none() -> None:
     )
     bounds = {"radius": 20.1, "dt_limit": 2.78529 / 20.1}
     assert build_lts_partition(ops, bounds, 2, step_bound="gershgorin") is None
+
+
+def test_invert_point_in_cell_3d_collapsed_centroid_returns_false():
+    """3D point inversion returns ok=False (not LinAlgError) when target hits a collapsed cell."""
+    from wavesimfem._unstructured.elements_3d import _invert_point_in_cell_3d
+
+    collapsed = np.tile(np.array([1.0, 2.0, 3.0]), (4, 1))
+    ok, _, dnx, dny, dnz = _invert_point_in_cell_3d("tet4", collapsed, np.array([1.0, 2.0, 3.0]))
+    assert ok is False
+    assert np.isfinite(dnx).all() and np.isfinite(dny).all() and np.isfinite(dnz).all()
+
+
+def test_facet_adjacent_cells_3d_rejects_nonconforming_p2_facet() -> None:
+    """Nonconforming 3D P2 boundary facet (matching corners, mismatched mid-node) raises MeshError."""
+    from types import SimpleNamespace
+
+    from wavesimfem._unstructured.elements_3d import _facet_adjacent_cells_3d
+    from wavesimfem.errors import MeshError
+    from wavesimfem.meshing import UnstructuredMesh
+
+    nodes = np.array(
+        [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [0.5, 0.0, 0.0],
+            [0.5, 0.5, 0.0],
+            [0.0, 0.5, 0.0],
+            [0.0, 0.0, 0.5],
+            [0.0, 0.5, 0.5],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.01, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    quality = SimpleNamespace(
+        cell_type="tet10",
+        n_nodes=len(nodes),
+        n_cells=1,
+        h_min=1.0,
+        h_max=1.0,
+        min_jacobian=1.0,
+        bbox=(0.0, 1.0, 0.0, 1.0, 0.0, 1.0),
+    )
+    mesh = UnstructuredMesh(
+        dim=3,
+        degree=2,
+        cell_type="tet10",
+        facet_type="tri6",
+        nodes=nodes,
+        cells=np.array([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]], dtype=np.int64),
+        cell_tags=np.array([1], dtype=np.int64),
+        facets=np.array([[0, 2, 1, 6, 5, 10]], dtype=np.int64),
+        facet_tags=np.array([10], dtype=np.int64),
+        physical_groups={(3, 1): "solid", (2, 10): "bot"},
+        quality=quality,  # type: ignore[arg-type]
+    )
+    with pytest.raises(MeshError, match="Nonconforming 3D boundary facet"):
+        _facet_adjacent_cells_3d(mesh, mesh.facets, np.array([0], dtype=np.int64))

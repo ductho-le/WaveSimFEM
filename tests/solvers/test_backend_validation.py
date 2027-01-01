@@ -15,7 +15,7 @@ import pytest
 import scipy.linalg
 import scipy.sparse as sp
 
-from wavesimfem.device import DeviceInfo
+from wavesimfem.device import DeviceInfo, ensure_cuda_dll_directories
 from wavesimfem.solvers_gpu import integrate_explicit_rk4, make_backend
 
 BACKENDS = [
@@ -34,6 +34,8 @@ def _backend(name, precision):
         pytest.skip(f"{library} was not selected for this hardware run")
     if library != "scipy":
         try:
+            if cuda:
+                ensure_cuda_dll_directories()
             module = importlib.import_module(library)
             if cuda:
                 available = module.cuda.runtime.getDeviceCount() > 0

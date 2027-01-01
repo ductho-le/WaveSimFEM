@@ -1064,3 +1064,33 @@ def test_expand_hops_high_valence_no_int8_overflow() -> None:
     expanded = _expand_hops(adj, mask, 1)
     assert bool(expanded[0]), "Hub node with 259 active neighbors was dropped by integer overflow"
     assert bool(np.all(expanded))
+
+
+def test_lts_partition_rejects_invalid_subcycling() -> None:
+    """Both CSR and slab LTS builders reject bool, <= 1, and unknown string subcycling."""
+    cfg = _plate_on_water_cfg(
+        nx=6, ny_water=10, ny_plate=1, degree=1, engine="csr", step_bound="gershgorin"
+    )
+    model = build_matrix_free_model(cfg)
+    ops = assemble_sparse_operators(model)
+    bounds = coupled_bounds_from_sparse(ops)
+    for bad in (0, 1, -2, True, False, "bogus"):
+        with pytest.raises(ValueError, match="subcycling"):
+            build_lts_partition(ops, bounds, bad)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="subcycling"):
+            build_slab_lts_partition(model, bounds, bad)  # type: ignore[arg-type]
+
+    part = build_lts_partition(ops, bounds, 2, step_bound="gershgorin")
+    assert part is not None
+    ops_bad_mass = assemble_sparse_operators(model)
+    ops_bad_mass.M_s_lump[0] = 0.0
+    with pytest.raises(ValueError, match="M_s_lump"):
+        build_lts_partition(ops_bad_mass, bounds, 2, step_bound="gershgorin")
+    with pytest.raises(ValueError, match="M_s_lump"):
+        integrate_coupled_explicit_rk4_lts(
+            ops_bad_mass, 0.5 * part.dt_coarse_limit, 1, part, make_backend(CPU_DEVICE, "double")
+        )
+    ops_bad_fluid_mass = assemble_sparse_operators(model)
+    ops_bad_fluid_mass.M_p_lump[0] = -1.0
+    with pytest.raises(ValueError, match="M_p_lump"):
+        build_lts_partition(ops_bad_fluid_mass, bounds, 2, step_bound="gershgorin")

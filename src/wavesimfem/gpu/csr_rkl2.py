@@ -142,7 +142,7 @@ def integrate_coupled_rkl2_split(
             shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h = np.zeros(dim * n_sensors, dtype=np.float64)
             s_pres_h[0::dim] = ops.sens_pres_grad_x
             s_pres_h[1::dim] = ops.sens_pres_grad_y
             if dim == 3 and ops.sens_pres_grad_z is not None:
@@ -181,9 +181,19 @@ def integrate_coupled_rkl2_split(
     h0_norm_h: np.ndarray | None = None
     if initial_p is not None and np_ > 0:
         p_raw = np.asarray(initial_p, dtype=np.float64).ravel()
-        p_free = p_raw[ops.free_p_idx] if len(p_raw) == m.n_fluid_all_dofs else p_raw
-        p0_scaled_h = p_free / inv_sqrt_mp
-        if dp_h.nnz > 0:
+        if len(p_raw) == m.n_fluid_all_dofs:
+            p_free = p_raw[ops.free_p_idx]
+        elif len(p_raw) == np_:
+            p_free = p_raw
+        else:
+            raise ValueError(
+                f"initial_p length {len(p_raw)} does not match free ({np_}) or full "
+                f"({m.n_fluid_all_dofs}) fluid DOFs"
+            )
+        if not np.isfinite(p_free).all():
+            raise ValueError("initial_p must contain finite values")
+        p0_scaled_h = p_free * np.sqrt(ops.M_p_lump)
+        if s_p >= 3 and dp_h.nnz > 0:
             h0_cand = np.asarray(dp_h @ p0_scaled_h, dtype=np.float64)
             if np.any(h0_cand != 0.0):
                 h0_norm_h = h0_cand
@@ -193,7 +203,8 @@ def integrate_coupled_rkl2_split(
         dt_scalar = backend.dtype.type
 
         def _upload_csr(mat: sp.csr_matrix) -> Any:
-            dev_m = backend.csr(mat)
+            with np.errstate(over="ignore"):
+                dev_m = backend.csr(mat)
             if dev_m.nnz > 0 and not backend.all_finite(dev_m.data):
                 raise ValueError("Operator exceeds the requested floating-point precision")
             return dev_m
@@ -201,10 +212,28 @@ def integrate_coupled_rkl2_split(
         def _upload_vec(vec: np.ndarray | None) -> Any:
             if vec is None:
                 return None
-            dev_v = backend.from_host(vec)
+            with np.errstate(over="ignore"):
+                dev_v = backend.from_host(vec)
             if not backend.all_finite(dev_v):
                 raise ValueError("Vector exceeds the requested floating-point precision")
             return dev_v
+
+        pres_steps_host = (
+            pres_g_steps
+            if obs == "pressure"
+            else (pres_I_steps if obs == "particle_velocity" else None)
+        )
+        with np.errstate(over="ignore"):
+            if not np.isfinite(src_table.astype(backend.dtype, copy=False)).all():
+                raise ValueError("Source table exceeds the requested floating-point precision")
+            if (
+                s_pres_h is not None
+                and pres_steps_host is not None
+                and not np.isfinite(pres_steps_host.astype(backend.dtype, copy=False)).all()
+            ):
+                raise ValueError(
+                    "Prescribed boundary history exceeds the requested floating-point precision"
+                )
 
         ks_op = _upload_csr(ks_h) if ns > 0 else None
         ds_op = _upload_csr(ds_h) if (ns > 0 and s_s >= 3) else None
@@ -455,7 +484,7 @@ def integrate_coupled_rkl2_split(
             grid_sens = ((n_sensor_rows + threads - 1) // threads,) if n_sensor_rows > 0 else (1,)
 
             src_cols = int(src_table.shape[2])
-            d_src_table = backend.from_host(src_table.reshape(-1))
+            d_src_table = _upload_vec(src_table.reshape(-1))
             d_step = xp.zeros(1, dtype=xp.int32)
             d_row = xp.zeros(1, dtype=xp.int32)
             dummy_vec = backend.zeros(1)
@@ -483,14 +512,9 @@ def integrate_coupled_rkl2_split(
             fpd_arg = fpd_dev if fpd_dev is not None else dummy_vec
             h0_arg = h0_dev if h0_dev is not None else dummy_vec
             s_pres_arg = s_pres_dev if s_pres_dev is not None else dummy_vec
-            pres_steps_host = (
-                pres_g_steps
-                if obs == "pressure"
-                else (pres_I_steps if obs == "particle_velocity" else None)
-            )
             has_pres_sens = int(s_pres_dev is not None and pres_steps_host is not None)
             d_pres_steps = (
-                backend.from_host(pres_steps_host)
+                _upload_vec(pres_steps_host)
                 if (has_pres_sens and pres_steps_host is not None)
                 else dummy_vec
             )
@@ -779,7 +803,9 @@ def integrate_coupled_rkl2_split(
 
                 # Warmup and restore initial state cleanly
                 _launch_one_step(0)
-                _launch_record(1, 0)
+                if n_samples > 1:
+                    _launch_record(1, 0)
+                _launch_bump(1, 1)
                 active_stream.synchronize()
                 z.fill(0)
                 if p0_dev is not None and np_ > 0:

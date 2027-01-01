@@ -570,6 +570,8 @@ def _invert_point_in_cell(
     J10 = float(dN_xi @ coords_e[:, 1])
     J11 = float(dN_eta @ coords_e[:, 1])
     det = J00 * J11 - J01 * J10
+    if not np.isfinite(det) or abs(det) < 1e-30:
+        return False, xi, eta, N, np.zeros_like(N), np.zeros_like(N)
     dN_dx = (J11 * dN_xi - J10 * dN_eta) / det
     dN_dy = (-J01 * dN_xi + J00 * dN_eta) / det
     return True, xi, eta, N, dN_dx, dN_dy
@@ -636,6 +638,8 @@ def _elastic_to_voigt_base_2d(D_mat: np.ndarray) -> np.ndarray:
 def _facet_measure_2d(bquad: _BoundaryQuadRule, coords_f: np.ndarray) -> np.ndarray:
     tau = np.einsum("qa,ead->eqd", bquad.dN_ref[0], coords_f)
     meas: np.ndarray = np.linalg.norm(tau, axis=2)
+    if np.any(~np.isfinite(meas) | (meas <= 0.0)):
+        raise MeshError("Degenerate 1D boundary/interface facet encountered in 2D mesh")
     return meas
 
 
@@ -644,6 +648,8 @@ def _facet_measure_and_normal_2d(
 ) -> tuple[np.ndarray, np.ndarray]:
     tau = np.einsum("qa,ead->eqd", bquad.dN_ref[0], coords_f)
     ds = np.linalg.norm(tau, axis=2)
+    if np.any(~np.isfinite(ds) | (ds <= 0.0)):
+        raise MeshError("Degenerate 1D boundary/interface facet encountered in 2D mesh")
     n_vec = np.stack([tau[:, :, 1], -tau[:, :, 0]], axis=2) / ds[:, :, None]
     edge_mids = np.mean(coords_f[:, :2, :], axis=1)
     mid_normal = np.mean(n_vec, axis=1)

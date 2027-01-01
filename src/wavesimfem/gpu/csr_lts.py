@@ -61,7 +61,11 @@ def integrate_coupled_explicit_rk4_lts(
     m = ops.model
     dim = int(getattr(m, "dim", m.cfg.get("dimension", 2)))
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
-    p = int(partition.p)
+    if ns > 0 and (not np.isfinite(ops.M_s_lump).all() or np.any(np.asarray(ops.M_s_lump) <= 0.0)):
+        raise ValueError("M_s_lump must be finite and strictly positive")
+    if np_ > 0 and (not np.isfinite(ops.M_p_lump).all() or np.any(np.asarray(ops.M_p_lump) <= 0.0)):
+        raise ValueError("M_p_lump must be finite and strictly positive")
+    p = _integer_parameter(partition.p, "partition.p", 2)
     dt_f = float(dt_c) / p
     perm_s, inv_perm_s = partition.perm_s, partition.inv_perm_s
     perm_p, inv_perm_p = partition.perm_p, partition.inv_perm_p
@@ -148,7 +152,7 @@ def integrate_coupled_explicit_rk4_lts(
             shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h = np.zeros(dim * n_sensors, dtype=np.float64)
             s_pres_h[0::dim] = ops.sens_pres_grad_x
             s_pres_h[1::dim] = ops.sens_pres_grad_y
             if dim == 3 and ops.sens_pres_grad_z is not None:
@@ -194,7 +198,8 @@ def integrate_coupled_explicit_rk4_lts(
         dt_scalar = backend.dtype.type
 
         def _upload_csr(mat: sp.csr_matrix) -> Any:
-            dev_m = backend.csr(mat)
+            with np.errstate(over="ignore"):
+                dev_m = backend.csr(mat)
             if dev_m.nnz > 0 and not backend.all_finite(dev_m.data):
                 raise ValueError("Operator exceeds the requested floating-point precision")
             return dev_m
@@ -202,10 +207,31 @@ def integrate_coupled_explicit_rk4_lts(
         def _upload_vec(vec: np.ndarray | None) -> Any:
             if vec is None:
                 return None
-            dev_v = backend.from_host(vec)
+            with np.errstate(over="ignore"):
+                dev_v = backend.from_host(vec)
             if not backend.all_finite(dev_v):
                 raise ValueError("Vector exceeds the requested floating-point precision")
             return dev_v
+
+        pres_steps_host = (
+            pres_g_steps
+            if obs == "pressure"
+            else (pres_I_steps if obs == "particle_velocity" else None)
+        )
+        with np.errstate(over="ignore"):
+            if not (
+                np.isfinite(src_coarse.astype(backend.dtype, copy=False)).all()
+                and np.isfinite(src_fine.astype(backend.dtype, copy=False)).all()
+            ):
+                raise ValueError("Source table exceeds the requested floating-point precision")
+            if (
+                s_pres_h is not None
+                and pres_steps_host is not None
+                and not np.isfinite(pres_steps_host.astype(backend.dtype, copy=False)).all()
+            ):
+                raise ValueError(
+                    "Prescribed boundary history exceeds the requested floating-point precision"
+                )
 
         # Coarse (H U C) compact CSR blocks (columns index full global state)
         if ns_ch > 0:
@@ -531,8 +557,8 @@ def integrate_coupled_explicit_rk4_lts(
             grid_sens = ((n_sensor_rows + threads - 1) // threads,) if n_sensor_rows > 0 else (1,)
 
             src_cols = int(src_coarse.shape[2])
-            d_src_coarse = backend.from_host(src_coarse.reshape(-1))
-            d_src_fine = backend.from_host(src_fine.reshape(-1))
+            d_src_coarse = _upload_vec(src_coarse.reshape(-1))
+            d_src_fine = _upload_vec(src_fine.reshape(-1))
             d_step = xp.zeros(1, dtype=xp.int32)
             d_fstep = xp.zeros(1, dtype=xp.int32)
             d_row = xp.zeros(1, dtype=xp.int32)
@@ -563,14 +589,9 @@ def integrate_coupled_explicit_rk4_lts(
             fp0_f_arg = fp0_f_dev if fp0_f_dev is not None else dummy_vec
             fpd_f_arg = fpd_f_dev if fpd_f_dev is not None else dummy_vec
             s_pres_arg = s_pres_dev if s_pres_dev is not None else dummy_vec
-            pres_steps_host = (
-                pres_g_steps
-                if obs == "pressure"
-                else (pres_I_steps if obs == "particle_velocity" else None)
-            )
             has_pres_sens = int(s_pres_dev is not None and pres_steps_host is not None)
             d_pres_steps = (
-                backend.from_host(pres_steps_host)
+                _upload_vec(pres_steps_host)
                 if (has_pres_sens and pres_steps_host is not None)
                 else dummy_vec
             )

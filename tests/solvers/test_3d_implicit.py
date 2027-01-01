@@ -1645,3 +1645,16 @@ def test_implicit_nonfinite_state_aborts_before_vtk_snapshot(
     with pytest.raises(NonFiniteStateError):
         solve_implicit(model, ops, device=CPU_DEVICE, quiet=True, vtk_writer=_SpyVTK())
     assert 0 in written_steps and 2 not in written_steps
+
+
+def test_preconditioned_minres_singular_breakdown_no_nan() -> None:
+    """Singular breakdown (gbar=0, beta=0) must exit cleanly without 0*inf NaN corruption."""
+    A = np.diag([0.0, 1.0])
+    b = np.array([1.0, 0.0])
+    x, iters, rel, converged = preconditioned_minres(
+        lambda u: A @ u, b, precond=lambda r: 1e20 * r, maxiter=5
+    )
+    assert converged is False
+    assert iters == 1
+    assert np.isfinite(x).all()
+    assert np.isfinite(rel) and rel == pytest.approx(1.0)

@@ -786,9 +786,11 @@ def assemble_forcing(
             raise ValueError(f"Gaussian {prefix}body_force requires positive excitation_width")
         target_cells = model.solid_cells if solid else model.fluid_cells
         if cfg.get("source_region") is not None:
-            target_cells = target_cells[
-                mesh.cell_tags[target_cells] == region_tags[str(cfg["source_region"])]
-            ]
+            src_reg_name = str(cfg["source_region"])
+            if src_reg_name not in region_tags:
+                prefix = "3D " if dim == 3 else ""
+                raise MeshError(f"Unknown {prefix}source_region {src_reg_name!r} for {kind} source")
+            target_cells = target_cells[mesh.cell_tags[target_cells] == region_tags[src_reg_name]]
         if not len(target_cells):
             prefix = "3D " if dim == 3 else ""
             raise MeshError(f"No matching {prefix}cells for {kind} source")
@@ -844,8 +846,16 @@ def assemble_forcing(
         prefix = "3D " if dim == 3 else ""
         raise ValueError(f"Unsupported {prefix}source_kind '{kind}'")
 
-    F_s_vec = F_s_full[model.free_s_idx] if ns_all > 0 and np.any(F_s_full != 0.0) else None
-    F_p0_vec = F_p0_full[model.free_p_idx] if nf_all > 0 and np.any(F_p0_full != 0.0) else None
+    F_s_vec: np.ndarray | None = None
+    if ns_all > 0 and model.n_solid_dofs > 0:
+        fs_red = F_s_full[model.free_s_idx]
+        if np.any(fs_red != 0.0):
+            F_s_vec = fs_red
+    F_p0_vec: np.ndarray | None = None
+    if nf_all > 0 and model.n_fluid_dofs > 0:
+        fp_red = F_p0_full[model.free_p_idx]
+        if np.any(fp_red != 0.0):
+            F_p0_vec = fp_red
 
     F_p_ddp_vec: np.ndarray | None = None
     F_p_dp_vec: np.ndarray | None = None

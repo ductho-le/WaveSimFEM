@@ -445,3 +445,156 @@ def test_assembly_2d_sensor_fallback_and_3d_non_gll_rejection():
     assert ops_ref.S_pvel_y is not None and ops_fb.S_pvel_y is not None
     assert float(abs(ops_ref.S_pvel_x - ops_fb.S_pvel_x).max()) < 1e-12
     assert float(abs(ops_ref.S_pvel_y - ops_fb.S_pvel_y).max()) < 1e-12
+
+
+def test_assembly_2d_sensor_fallback_stacked_fluid_layers():
+    """Fallback particle-velocity lookup must use half-open [start, end) across stacked fluids."""
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.02, "absorb_length": 0.0},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "water_bot",
+                        "thickness": 5e-3,
+                        "material_model": "fluid",
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                    {
+                        "name": "oil_top",
+                        "thickness": 5e-3,
+                        "material_model": "fluid",
+                        "rho": 800.0,
+                        "c": 1200.0,
+                    },
+                ],
+            },
+            "mesh": {"nx": 4, "ny_per_region": [4, 4], "degree": 2},
+            "excitation": {
+                "source_kind": "acoustic_volume",
+                "source_region": "water_bot",
+                "f_center": 100e3,
+                "source_amplitude": 1.0,
+            },
+            "sensors": {
+                "observable": "particle_velocity",
+                "region": "oil_top",
+                "sensor_y": 5.1e-3,
+                "n_sensors": 2,
+                "sensor_offset": 0.005,
+                "sensor_pitch": 0.005,
+            },
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6, "engine": "csr"},
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_matrix_free_model(cfg)
+    ops_ref = assemble_sparse_operators(model)
+    model.sens_dwx = None
+    model.sens_dwy = None
+    # Point default sensor_region at lower fluid whose node_row_end == sens_ybase
+    model.sensor_region = model.regions[0].region
+    ops_fb = assemble_sparse_operators(model)
+    assert ops_ref.S_pvel_x is not None and ops_fb.S_pvel_x is not None
+    assert ops_ref.S_pvel_y is not None and ops_fb.S_pvel_y is not None
+    assert float(abs(ops_ref.S_pvel_x - ops_fb.S_pvel_x).max()) < 1e-12
+    assert float(abs(ops_ref.S_pvel_y - ops_fb.S_pvel_y).max()) < 1e-12
+
+
+def test_coupled_bounds_from_sparse_rejects_nan_operator():
+    from wavesimfem.sparse_ops import coupled_lanczos_bounds_from_sparse
+
+    cfg = _coupled_monoclinic_cfg(1)
+    ops = assemble_sparse_operators(build_matrix_free_model(cfg))
+    with pytest.raises(ValueError, match="safety"):
+        coupled_lanczos_bounds_from_sparse(ops, safety=np.bool_(True))  # type: ignore[arg-type]
+    ops.K_p.data[0] = np.nan
+    with pytest.raises(ValueError, match="non-finite"):
+        coupled_bounds_from_sparse(ops)
+    with pytest.raises(ValueError, match="non-finite"):
+        coupled_lanczos_bounds_from_sparse(ops)
+
+
+def test_assemble_region_basis_3d_per_region_radiation_mask():
+    """3D region basis must mask lateral radiation per fluid row, not globally across all fluids."""
+    import scipy.sparse as sp
+
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+    from wavesimfem.sparse_ops import assemble_region_basis
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "device": "cpu", "CFL": 0.5, "duration": 2e-7},
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.012,
+                "absorb_length": 0.0,
+                "sensing_width": 0.008,
+                "absorb_width": 0.0,
+            },
+            "mesh": {"degree": 1, "nx": 4, "nz": 4, "ny_per_region": [2, 2]},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "f_bot",
+                        "material_model": "fluid",
+                        "fluid_formulation": "acoustic",
+                        "thickness": 0.004,
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                    {
+                        "name": "f_top",
+                        "material_model": "fluid",
+                        "fluid_formulation": "acoustic",
+                        "thickness": 0.004,
+                        "rho": 900.0,
+                        "c": 1400.0,
+                    },
+                ],
+            },
+            "acoustic_boundaries": {
+                "left": "radiation",
+                "right": "rigid",
+                "back": "rigid",
+                "front": "rigid",
+                "top": "rigid",
+                "bottom": "rigid",
+            },
+            "excitation": {
+                "f_center": 250e3,
+                "source_kind": "acoustic_volume",
+                "source_region": "f_top",
+                "source_amplitude": 1.0,
+                "source_x": 0.006,
+                "source_y": 0.006,
+                "source_z": 0.004,
+            },
+            "sensors": {
+                "n_sensors": 2,
+                "observable": "pressure",
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.006,
+                "sensor_z": 0.004,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_matrix_free_model_3d(cfg)
+    # Zero left radiation on bottom fluid rows only, keeping it active on upper fluid rows
+    f_bot, f_top = model.regions
+    model.rad_left_diag[: f_bot.node_row_end] = 0.0
+    model.rad_left_diag[f_top.node_row_start] = 0.0  # shared interface row off too
+    rb = assemble_region_basis(model, parameterization="scalar")
+    assert rb.fluid_regions[0].D_rad.nnz == 0
+    assert rb.fluid_regions[1].D_rad.nnz > 0
+    d_sum = sum(
+        (r.D_msponge + r.D_ksponge + r.D_rad for r in rb.fluid_regions),
+        sp.csr_matrix(rb.ops.D_p.shape),
+    )
+    assert sp.linalg.norm(d_sum - rb.ops.D_p) < 1e-12 * max(sp.linalg.norm(rb.ops.D_p), 1.0)

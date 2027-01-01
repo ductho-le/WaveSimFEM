@@ -663,12 +663,12 @@ def _assemble_sensor_matrices(
             yb_k = int(model.sens_ybase[k])
             if (
                 default_rs is not None
-                and default_rs.node_row_start <= yb_k <= default_rs.node_row_end
+                and default_rs.node_row_start <= yb_k < default_rs.node_row_end
             ):
                 sel_rs = default_rs
             else:
                 sel_rs = next(
-                    rs for rs in fluid_regions if rs.node_row_start <= yb_k <= rs.node_row_end
+                    rs for rs in fluid_regions if rs.node_row_start <= yb_k < rs.node_row_end
                 )
             ey_loc = (yb_k - sel_rs.node_row_start) // deg
             eta_s[k] = float(

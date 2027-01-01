@@ -691,15 +691,23 @@ def _facet_adjacent_cells_3d(
     """Map each 2D facet in ``facets`` to its adjacent 3D cell index within ``allowed_cells``."""
     if len(facets) == 0:
         return np.empty(0, dtype=np.int64)
-    _, _, n_fn = _facet_cell_type_for_3d(mesh.cell_type)
+    _, n_corners, n_fn = _facet_cell_type_for_3d(mesh.cell_type)
     if facets.shape[1] != n_fn:
         raise MeshError(f"Expected {n_fn} nodes per 3D facet, got {facets.shape[1]}")
-    keys, cids, _ = _build_cell_face_index_3d(mesh, allowed_cells)
+    keys, cids, fnodes = _build_cell_face_index_3d(mesh, allowed_cells)
     if len(keys) == 0:
         return np.full(len(facets), -1, dtype=np.int64)
     fkeys = _rows_to_void_view(np.sort(facets, axis=1))
     pos = np.searchsorted(keys, fkeys)
     found = (pos < len(keys)) & (keys[np.minimum(pos, len(keys) - 1)] == fkeys)
+    if n_fn > n_corners and not np.all(found):
+        ckeys = np.sort(_rows_to_void_view(np.sort(fnodes[:, :n_corners], axis=1)))
+        unmatched = facets[~found]
+        f_ckeys = _rows_to_void_view(np.sort(unmatched[:, :n_corners], axis=1))
+        cpos = np.searchsorted(ckeys, f_ckeys)
+        chits = (cpos < len(ckeys)) & (ckeys[np.minimum(cpos, len(ckeys) - 1)] == f_ckeys)
+        if np.any(chits):
+            raise MeshError("Nonconforming 3D boundary facet: mismatched mid-edge/mid-face nodes")
     out = np.full(len(facets), -1, dtype=np.int64)
     out[found] = cids[pos[found]]
     return out
@@ -867,6 +875,9 @@ def _invert_point_in_cell_3d(
         return False, N, z0, z0, z0
 
     J = np.column_stack([dxi @ coords_e, deta @ coords_e, dzeta @ coords_e])
+    det = float(np.linalg.det(J))
+    if not np.isfinite(det) or abs(det) < 1e-30:
+        return False, N, z0, z0, z0
     grad_ref = np.vstack([dxi, deta, dzeta])
     grad_phys = np.linalg.solve(J.T, grad_ref)
     return True, N, grad_phys[0], grad_phys[1], grad_phys[2]

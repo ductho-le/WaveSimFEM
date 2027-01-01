@@ -493,7 +493,6 @@ def assemble_region_basis_3d(
         if (alpha != 0.0 and model.Ny_f > 0)
         else None
     )
-    ac_bc = model.cfg.get("acoustic_boundaries") or {}
 
     solid_regions: list[SolidRegionBasis] = []
     fluid_regions: list[FluidRegionBasis] = []
@@ -703,14 +702,28 @@ def assemble_region_basis_3d(
                 reg = reg_by_name[rs.name]
                 inv_zc = 1.0 / (float(reg["rho"]) * float(reg["c_fluid"]))
                 rad_diag = np.zeros((model.Ny_f, Nz, Nx), dtype=np.float64)
-                if not model.periodic_x and ac_bc.get("left") == "radiation":
-                    rad_diag[:, :, 0] += inv_zc * (wy_geom_r[:, None] * model.wz[None, :])
-                if not model.periodic_x and ac_bc.get("right") == "radiation":
-                    rad_diag[:, :, Nx - 1] += inv_zc * (wy_geom_r[:, None] * model.wz[None, :])
-                if not model.periodic_z and ac_bc.get("back") == "radiation":
-                    rad_diag[:, 0, :] += inv_zc * (wy_geom_r[:, None] * model.wx[None, :])
-                if not model.periodic_z and ac_bc.get("front") == "radiation":
-                    rad_diag[:, Nz - 1, :] += inv_zc * (wy_geom_r[:, None] * model.wx[None, :])
+                if not model.periodic_x:
+                    left_mask = model.rad_left_diag != 0.0
+                    if np.any(left_mask):
+                        rad_diag[:, :, 0] += inv_zc * (
+                            (wy_geom_r * left_mask)[:, None] * model.wz[None, :]
+                        )
+                    right_mask = model.rad_right_diag != 0.0
+                    if np.any(right_mask):
+                        rad_diag[:, :, Nx - 1] += inv_zc * (
+                            (wy_geom_r * right_mask)[:, None] * model.wz[None, :]
+                        )
+                if not model.periodic_z:
+                    back_mask = model.rad_back_diag != 0.0
+                    if np.any(back_mask):
+                        rad_diag[:, 0, :] += inv_zc * (
+                            (wy_geom_r * back_mask)[:, None] * model.wx[None, :]
+                        )
+                    front_mask = model.rad_front_diag != 0.0
+                    if np.any(front_mask):
+                        rad_diag[:, Nz - 1, :] += inv_zc * (
+                            (wy_geom_r * front_mask)[:, None] * model.wx[None, :]
+                        )
                 if rs.node_row_start == 0 and model.rad_y_diag[0] != 0.0:
                     rad_diag[0, :, :] += inv_zc * (model.wz[:, None] * model.wx[None, :])
                 if rs.node_row_end == model.Ny_f - 1 and model.rad_y_diag[-1] != 0.0:

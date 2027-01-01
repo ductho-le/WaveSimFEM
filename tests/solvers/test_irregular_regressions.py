@@ -1142,3 +1142,28 @@ def test_physical_tag_validates_numeric_tags_and_preserves_cross_dim_names(tmp_p
         mesh.physical_tag("10", dim=1)
     with pytest.raises(MeshError, match="Unknown Physical Group"):
         mesh.physical_tag("999", dim=1)
+
+
+def test_degenerate_2d_facet_and_collapsed_cell_rejection():
+    """Zero-length 2D facets raise MeshError and collapsed cells return ok=False on centroid hit."""
+    from types import SimpleNamespace
+
+    from wavesimfem._unstructured.elements_2d import (
+        _boundary_quad_2d,
+        _facet_measure_2d,
+        _facet_measure_and_normal_2d,
+        _invert_point_in_cell,
+    )
+    from wavesimfem.errors import MeshError
+
+    bquad = _boundary_quad_2d(SimpleNamespace(degree=1))  # type: ignore[arg-type]
+    zero_edge = np.array([[[0.0, 0.0], [0.0, 0.0]]], dtype=np.float64)
+    with pytest.raises(MeshError, match="Degenerate 1D"):
+        _facet_measure_2d(bquad, zero_edge)
+    with pytest.raises(MeshError, match="Degenerate 1D"):
+        _facet_measure_and_normal_2d(bquad, zero_edge, np.array([[0.0, -1.0]]))
+
+    collapsed = np.tile(np.array([1.0, 2.0]), (4, 1))
+    ok, _, _, _, dnx, dny = _invert_point_in_cell("quad4", collapsed, np.array([1.0, 2.0]))
+    assert ok is False
+    assert np.isfinite(dnx).all() and np.isfinite(dny).all()

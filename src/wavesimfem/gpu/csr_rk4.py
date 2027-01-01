@@ -100,11 +100,12 @@ def integrate_explicit_rk4(
 
     with backend.context():
         t_setup = pytime.perf_counter()
-        A = backend.csr(stacked)
-        S_dev = backend.csr(S) if n_rows else None
-        del K, C, S, stacked
-        inv_m = backend.from_host(inv_mass)
-        load = backend.from_host(load_shape)
+        with np.errstate(over="ignore"):
+            A = backend.csr(stacked)
+            S_dev = backend.csr(S) if n_rows else None
+            del K, C, S, stacked
+            inv_m = backend.from_host(inv_mass)
+            load = backend.from_host(load_shape)
         if not (
             backend.all_finite(A.data)
             and backend.all_finite(inv_m)
@@ -400,7 +401,7 @@ def integrate_coupled_explicit_rk4(
             shape=(dim * n_sensors, np_),
         ).tocsr()
         if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-            s_pres_h = np.empty(dim * n_sensors, dtype=np.float64)
+            s_pres_h = np.zeros(dim * n_sensors, dtype=np.float64)
             s_pres_h[0::dim] = ops.sens_pres_grad_x
             s_pres_h[1::dim] = ops.sens_pres_grad_y
             if dim == 3 and ops.sens_pres_grad_z is not None:
@@ -442,7 +443,8 @@ def integrate_coupled_explicit_rk4(
         dt_scalar = backend.dtype.type
 
         def _upload_csr(mat: sp.csr_matrix) -> Any:
-            dev_m = backend.csr(mat)
+            with np.errstate(over="ignore"):
+                dev_m = backend.csr(mat)
             if dev_m.nnz > 0 and not backend.all_finite(dev_m.data):
                 raise ValueError("Operator exceeds the requested floating-point precision")
             return dev_m
@@ -450,10 +452,28 @@ def integrate_coupled_explicit_rk4(
         def _upload_vec(vec: np.ndarray | None) -> Any:
             if vec is None:
                 return None
-            dev_v = backend.from_host(vec)
+            with np.errstate(over="ignore"):
+                dev_v = backend.from_host(vec)
             if not backend.all_finite(dev_v):
                 raise ValueError("Vector exceeds the requested floating-point precision")
             return dev_v
+
+        pres_steps_host = (
+            pres_g_steps
+            if obs == "pressure"
+            else (pres_I_steps if obs == "particle_velocity" else None)
+        )
+        with np.errstate(over="ignore"):
+            if not np.isfinite(src_table.astype(backend.dtype, copy=False)).all():
+                raise ValueError("Source table exceeds the requested floating-point precision")
+            if (
+                s_pres_h is not None
+                and pres_steps_host is not None
+                and not np.isfinite(pres_steps_host.astype(backend.dtype, copy=False)).all()
+            ):
+                raise ValueError(
+                    "Prescribed boundary history exceeds the requested floating-point precision"
+                )
 
         if ns > 0:
             solid_blocks = [ks_h, ds_h] + ([c_h] if np_ > 0 else [])
@@ -739,7 +759,7 @@ def integrate_coupled_explicit_rk4(
             grid_sens = ((n_sensor_rows + threads - 1) // threads,) if n_sensor_rows > 0 else (1,)
 
             src_cols = int(src_table.shape[2])
-            d_src_table = backend.from_host(src_table.reshape(-1))
+            d_src_table = _upload_vec(src_table.reshape(-1))
             d_step = xp.zeros(1, dtype=xp.int32)
             d_row = xp.zeros(1, dtype=xp.int32)
             dummy_vec = backend.zeros(1)
@@ -763,14 +783,9 @@ def integrate_coupled_explicit_rk4(
             fp0_arg = fp0_dev if fp0_dev is not None else dummy_vec
             fpd_arg = fpd_dev if fpd_dev is not None else dummy_vec
             s_pres_arg = s_pres_dev if s_pres_dev is not None else dummy_vec
-            pres_steps_host = (
-                pres_g_steps
-                if obs == "pressure"
-                else (pres_I_steps if obs == "particle_velocity" else None)
-            )
             has_pres_sens = int(s_pres_dev is not None and pres_steps_host is not None)
             d_pres_steps = (
-                backend.from_host(pres_steps_host)
+                _upload_vec(pres_steps_host)
                 if (has_pres_sens and pres_steps_host is not None)
                 else dummy_vec
             )

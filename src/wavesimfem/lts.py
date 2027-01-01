@@ -37,6 +37,27 @@ _AUTO_MIN_WORK_REDUCTION = 1.35
 _AUTO_CANDIDATE_RATIOS = (2, 3, 4, 6, 8, 12, 16)
 
 
+def _validate_subcycling(subcycling: str | int) -> str | int:
+    """Validate LTS ``subcycling`` setting (``'off'``, ``'auto'``, or integer ``>= 2``)."""
+    if isinstance(subcycling, str):
+        norm = subcycling.strip().lower()
+        if norm in ("off", "auto"):
+            return norm
+        raise ValueError(
+            f"subcycling must be 'auto', 'off', or an integer >= 2, got {subcycling!r}"
+        )
+    if isinstance(subcycling, (bool, np.bool_)) or not isinstance(subcycling, (int, np.integer)):
+        raise ValueError(
+            f"subcycling must be 'auto', 'off', or an integer >= 2, got {subcycling!r}"
+        )
+    p_val = int(subcycling)
+    if p_val < 2:
+        raise ValueError(
+            f"subcycling must be 'auto', 'off', or an integer >= 2, got {subcycling!r}"
+        )
+    return p_val
+
+
 @dataclass(frozen=True)
 class LTSPartition:
     """Certified 2-level CSR partition into contiguous ``[F_in | H | dC | C_in]`` blocks."""
@@ -282,6 +303,7 @@ def build_lts_partition(
     step_bound: str = "gershgorin",
 ) -> LTSPartition | None:
     """Build a certified 2-level CSR :class:`LTSPartition`, or ``None`` if single-rate wins."""
+    subcycling = _validate_subcycling(subcycling)
     if subcycling == "off":
         return None
     ns, np_ = ops.n_solid_dofs, ops.n_fluid_dofs
@@ -292,6 +314,10 @@ def build_lts_partition(
     omega_all = float(bounds["radius"])
     if not math.isfinite(omega_all) or omega_all <= 0.0:
         return None
+    if ns > 0 and (not np.isfinite(ops.M_s_lump).all() or np.any(np.asarray(ops.M_s_lump) <= 0.0)):
+        raise ValueError("M_s_lump must be finite and strictly positive")
+    if np_ > 0 and (not np.isfinite(ops.M_p_lump).all() or np.any(np.asarray(ops.M_p_lump) <= 0.0)):
+        raise ValueError("M_p_lump must be finite and strictly positive")
 
     inv_s = 1.0 / np.sqrt(ops.M_s_lump) if ns > 0 else np.empty(0, dtype=np.float64)
     inv_p = 1.0 / np.sqrt(ops.M_p_lump) if np_ > 0 else np.empty(0, dtype=np.float64)
@@ -642,6 +668,7 @@ def build_slab_lts_partition(
     step_bound: str = "gershgorin",
 ) -> SlabLTSPartition | None:
     """Build a certified horizontal-slab 2-level LTS partition for 2D or 3D coupled layered models."""
+    subcycling = _validate_subcycling(subcycling)
     if subcycling == "off" or not model.field_layout or model.Ny_f == 0 or model.Ny_s == 0:
         return None
     omega_all = float(bounds["radius"])

@@ -392,18 +392,6 @@ class _CupyBackend(_NumpyLikeBackend):
             ring[out_row * (long long)n_rows + (long long)row] = val;
         }}
 
-        __global__ void wavesim_csr_zero_energy_{suf}(
-            const int* __restrict__ d_row,
-            int row_off,
-            {t}* __restrict__ e_ring
-        ) {{
-            if (blockIdx.x == 0 && threadIdx.x == 0) {{
-                long long out_row = (long long)d_row[0] + (long long)row_off;
-                e_ring[out_row * 2LL] = ({t})0.0;
-                e_ring[out_row * 2LL + 1LL] = ({t})0.0;
-            }}
-        }}
-
         __global__ void wavesim_csr_energy_accum_{suf}(
             const int* __restrict__ mp_indptr,
             const int* __restrict__ mp_indices,
@@ -522,7 +510,6 @@ class _CupyBackend(_NumpyLikeBackend):
             "pint_update": mod.get_function(f"wavesim_csr_pint_update_{suf}"),
             "rk4_update": mod.get_function(f"wavesim_csr_rk4_update_{suf}"),
             "write_sample": mod.get_function(f"wavesim_csr_write_sample_{suf}"),
-            "zero_energy": mod.get_function(f"wavesim_csr_zero_energy_{suf}"),
             "energy_accum": mod.get_function(f"wavesim_csr_energy_accum_{suf}"),
             "energy_finalize": mod.get_function(f"wavesim_csr_energy_finalize_{suf}"),
             "bump": mod.get_function(f"wavesim_csr_bump_{suf}"),

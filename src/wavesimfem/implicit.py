@@ -248,6 +248,10 @@ class ImplicitNewmarkStepper:
         ):
             raise ValueError(f"implicit_tol must be finite and positive, got {raw_tol!r}")
         self._implicit_tol = float(raw_tol)
+        if isinstance(device, str):
+            from wavesimfem.device import select_device
+
+            device = select_device(device)
         self._device = device
         self._escalation_threshold = escalation_threshold
         self._adaptive_solver: Any | None = None
@@ -720,8 +724,11 @@ def solve_implicit(
     gamma_val = float(cfg["gamma_val"])
     rho_inf_cfg = cfg.get("rho_inf")
     rho_inf = float(rho_inf_cfg) if rho_inf_cfg is not None else None
-    dt_req = float(
-        cfg["dt"] or implicit_time_step(model.layout.mesh_frequency, float(cfg["steps_per_period"]))
+    dt_cfg = cfg.get("dt")
+    dt_req = (
+        float(dt_cfg)
+        if dt_cfg is not None
+        else implicit_time_step(model.layout.mesh_frequency, float(cfg["steps_per_period"]))
     )
     dt_val, n_steps, stride = sampled_time_grid(cfg, model.layout, dt_req)
 
@@ -895,7 +902,7 @@ def solve_implicit(
     fallbacks: list[str] = []
     if str(cfg.get("precision", "double")) != "double":
         fallbacks.append("precision='single' is ignored by implicit solver; running float64")
-    if int(cfg.get("dimension", 2)) != 3 and str(cfg.get("device", "auto")) not in ("auto", "cpu"):
+    if dim != 3 and active_dev == "cpu" and str(cfg.get("device", "auto")) not in ("auto", "cpu"):
         fallbacks.append(
             f"device={cfg.get('device')!r} is ignored by 2D implicit solver; running SciPy CPU"
         )

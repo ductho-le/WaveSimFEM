@@ -403,3 +403,48 @@ def test_central_diff_damped_banner_notes_first_order_lagged_damping(capsys):
     solve_matrix_free(build_matrix_free_model(cfg), device="cpu", quiet=False)
     out = capsys.readouterr().out
     assert "1st-order in damped regions" in out
+
+
+def test_csr_row_abs_sums_overallocated_and_float32():
+    from wavesimfem.numerics import csr_row_abs_sums
+
+    indptr = np.array([0, 2, 2, 3], dtype=np.int32)
+    values_over = np.array([-1.0, 2.0, -4.0, 999.0, 888.0], dtype=np.float64)
+    np.testing.assert_allclose(csr_row_abs_sums(indptr, values_over), [3.0, 0.0, 4.0])
+
+    values_f32 = np.array([1.0, 1e-8] * 1000, dtype=np.float32)
+    indptr_f32 = np.array([0, len(values_f32)], dtype=np.int32)
+    expected = float(np.sum(np.abs(values_f32.astype(np.float64))))
+    assert float(csr_row_abs_sums(indptr_f32, values_f32)[0]) == pytest.approx(expected, rel=1e-15)
+
+
+def test_coupled_spectral_radius_rejects_nan():
+    from wavesimfem.numerics import coupled_spectral_radius, strang_split_dt_limit
+
+    for args in ((np.nan, 0.0, 0.0), (1.0, np.nan, 0.0), (1.0, 0.0, np.nan)):
+        with pytest.raises(ValueError, match="NaN"):
+            coupled_spectral_radius(*args)
+    with pytest.raises(ValueError, match="NaN"):
+        strang_split_dt_limit(np.nan, 0.0)
+
+
+def test_check_grid_index_bounds_accepts_numpy_integers_without_int32_wrap():
+    """check_grid_index_bounds accepts np.integer scalars and avoids int32 product wraparound."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.numerics import check_grid_index_bounds
+
+    check_grid_index_bounds(
+        nx=np.int64(10),
+        ny=np.int32(20),
+        nz=np.int16(2),
+        degree=np.int8(2),
+        dim=np.int64(3),
+        n_dofs=np.int64(1000),
+        buffer_bytes=np.int64(8000),
+        grid_dims=(np.int32(4), np.int64(8)),
+    )
+    # np.int32(50000) * np.int32(50000) would wrap negative in int32 if not promoted to Python int
+    with pytest.raises(ConfigError, match="exceeds"):
+        check_grid_index_bounds(nx=np.int32(50_000), ny=np.int32(50_000))
+    with pytest.raises(ConfigError, match="non-negative integer"):
+        check_grid_index_bounds(nx=np.bool_(True))  # type: ignore[arg-type]

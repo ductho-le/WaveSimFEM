@@ -545,7 +545,11 @@ def preconditioned_minres(
         dbar = -cs * beta
 
         gamma = math.hypot(gbar, beta)
-        gamma = max(gamma, 1e-300)
+        if gamma <= 1e-300:
+            r_true = b - matvec(x)
+            done, true_r, _ = _is_converged(r_true, x, allow_roundoff_floor=True)
+            rel = true_r / b_norm if math.isfinite(true_r) else float("nan")
+            return x, it, rel, bool(done)
         cs = gbar / gamma
         sn = beta / gamma
         phi = cs * phibar
@@ -659,6 +663,10 @@ class AdaptiveImplicitLinearSolver:
                 "use 'minres', 'gmres', or 'auto' for coupled fluid-solid models."
             )
 
+        if isinstance(device, str):
+            from wavesimfem.device import select_device
+
+            device = select_device(device)
         self.use_gpu = bool(device is not None and device.is_gpu)
         self.device_id = (
             int(device.device.split(":")[1])

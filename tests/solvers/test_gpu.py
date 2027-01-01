@@ -630,3 +630,124 @@ def test_csr_rkl2_gpu_quiet_sync_node_cap_and_tail_vtk(monkeypatch):
         cuda_graphs=True,
     )
     assert vtk_steps == [0, 2, 4, 6, 8, 10, 11]
+
+
+def _fp32_overflow_csr_ops():
+    from wavesimfem.config import parse_and_resolve_config
+    from wavesimfem.matrix_free.model import build_matrix_free_model
+    from wavesimfem.sparse_ops import assemble_sparse_operators
+
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {
+                "type": "explicit",
+                "device": "cpu",
+                "precision": "single",
+                "CFL": 0.5,
+                "duration": 2e-7,
+            },
+            "geometry": {"sensing_length": 0.01, "absorb_length": 0.002},
+            "mesh": {"degree": 1, "nx": 4, "ny_per_region": [2]},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "plate",
+                        "thickness": 0.002,
+                        "rho": 2700.0,
+                        "E": 70e9,
+                        "nu": 0.33,
+                    }
+                ],
+            },
+            "excitation": {
+                "f_center": 500e3,
+                "source_kind": "traction",
+                "traction_max": 1e50,
+                "source_x": 0.005,
+            },
+            "sensors": {
+                "n_sensors": 2,
+                "observable": "displacement",
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.002,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    return assemble_sparse_operators(build_matrix_free_model(cfg))
+
+
+def _trivial_lts_partition(ns: int):
+    from wavesimfem.lts import LTSPartition
+
+    perm_s = np.arange(ns, dtype=np.int64)
+    empty = np.empty(0, dtype=np.int64)
+    return LTSPartition(
+        p=2,
+        omega_all=1.0,
+        omega_coarse=0.5,
+        dt_coarse_limit=1.0,
+        work_reduction=1.5,
+        perm_s=perm_s,
+        inv_perm_s=perm_s.copy(),
+        n_s_fin=0,
+        n_s_h=0,
+        n_s_dc=0,
+        n_s_cin=ns,
+        perm_p=empty,
+        inv_perm_p=empty,
+        n_p_fin=0,
+        n_p_h=0,
+        n_p_dc=0,
+        n_p_cin=0,
+    )
+
+
+def test_csr_fp32_source_table_overflow_raises_value_error_cpu():
+    """FP32 source-table overflow fails fast with ValueError and zero RuntimeWarning on CPU."""
+    import warnings
+
+    from wavesimfem.gpu.csr_lts import integrate_coupled_explicit_rk4_lts
+    from wavesimfem.gpu.csr_rk4 import integrate_coupled_explicit_rk4
+    from wavesimfem.gpu.csr_rkl2 import integrate_coupled_rkl2_split
+
+    ops = _fp32_overflow_csr_ops()
+    part = _trivial_lts_partition(ops.n_solid_dofs)
+    bk = make_backend(CPU_DEVICE, "single")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_explicit_rk4(ops, 1e-8, 3, bk, cuda_graphs=False)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_rkl2_split(ops, 1e-8, 3, bk, s_solid=3, cuda_graphs=False)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_explicit_rk4_lts(ops, 1e-8, 3, part, bk, cuda_graphs=False)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+
+
+@pytest.mark.gpu
+def test_csr_fp32_source_table_overflow_raises_value_error_gpu():
+    """FP32 source-table overflow fails fast with ValueError and zero RuntimeWarning on CUDA."""
+    import warnings
+
+    from wavesimfem.gpu.csr_lts import integrate_coupled_explicit_rk4_lts
+    from wavesimfem.gpu.csr_rk4 import integrate_coupled_explicit_rk4
+    from wavesimfem.gpu.csr_rkl2 import integrate_coupled_rkl2_split
+
+    gpus = [d for d in detect_available_devices() if d.is_gpu]
+    if not gpus:
+        pytest.skip("CUDA GPU unavailable")
+    ops = _fp32_overflow_csr_ops()
+    part = _trivial_lts_partition(ops.n_solid_dofs)
+    bk = make_backend(gpus[0], "single")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_explicit_rk4(ops, 1e-8, 3, bk, cuda_graphs=True)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_rkl2_split(ops, 1e-8, 3, bk, s_solid=3, cuda_graphs=True)
+        with pytest.raises(ValueError, match="floating-point precision"):
+            integrate_coupled_explicit_rk4_lts(ops, 1e-8, 3, part, bk, cuda_graphs=True)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]

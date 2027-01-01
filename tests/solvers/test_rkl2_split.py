@@ -919,3 +919,63 @@ def test_rkl2_split_batched_guard_and_unstructured_csr_cuda_parity(tmp_path):
         rtol=1e-11,
         atol=1e-12 * peak_u,
     )
+
+
+def test_rkl2_split_initial_p_validation_and_undamped_h0_gate(tmp_path):
+    """When s_fluid=0, initial_p must not add phantom +D_p P(0); bad initial_p raises ValueError."""
+    import scipy.sparse as sp
+
+    cfg = _damped_coupled_cfg(tmp_path, degree=1, nx=4, ny_per_region=[2, 1, 2], duration=4e-7)
+    model = build_matrix_free_model(cfg)
+    ops = assemble_sparse_operators(model)
+    p0 = np.ones(ops.n_fluid_dofs, dtype=np.float64)
+    be = make_backend(CPU_DEVICE, "double")
+    dt = 2.0e-8
+
+    res_s0 = integrate_coupled_rkl2_split(
+        ops, dt, 4, be, s_solid=0, s_fluid=0, initial_p=p0, record_energy=False
+    )
+    ops_nodamp = assemble_sparse_operators(model)
+    ops_nodamp.D_p = sp.csr_matrix(ops.D_p.shape, dtype=np.float64)
+    res_nodamp = integrate_coupled_rkl2_split(
+        ops_nodamp, dt, 4, be, s_solid=0, s_fluid=0, initial_p=p0, record_energy=False
+    )
+    np.testing.assert_allclose(res_s0.histories[0], res_nodamp.histories[0], rtol=1e-13, atol=1e-14)
+
+    with pytest.raises(ValueError, match="initial_p"):
+        integrate_coupled_rkl2_split(ops, dt, 2, be, s_solid=0, s_fluid=3, initial_p=np.ones(2))
+    bad_p0 = p0.copy()
+    bad_p0[0] = np.nan
+    with pytest.raises(ValueError, match="finite"):
+        integrate_coupled_rkl2_split(ops, dt, 2, be, s_solid=0, s_fluid=3, initial_p=bad_p0)
+
+
+def test_validate_rkl2_stages_rejects_non_integer():
+    """validate_rkl2_stages rejects floats and strings instead of silently truncating."""
+    from wavesimfem.gpu.graphs import validate_rkl2_stages
+
+    assert validate_rkl2_stages(np.int64(3), np.int32(5)) == (3, 5)
+    for bad in (3.5, 3.0, "3", True, np.bool_(False)):
+        with pytest.raises(ValueError, match="integer"):
+            validate_rkl2_stages(bad, 0)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="integer"):
+            validate_rkl2_stages(0, bad)  # type: ignore[arg-type]
+
+
+@pytest.mark.gpu
+def test_check_arrays_finite_gpu_mixed_host_and_device():
+    """check_arrays_finite_gpu handles mixed NumPy and CuPy arrays without TypeError."""
+    from wavesimfem.device import ensure_cuda_dll_directories
+    from wavesimfem.gpu.graphs import check_arrays_finite_gpu
+
+    _require_cuda_device()
+    ensure_cuda_dll_directories()
+    import cupy as cp
+
+    h_ok = np.array([1.0, 2.0])
+    h_nan = np.array([1.0, np.nan])
+    d_ok = cp.array([3.0, 4.0])
+    d_inf = cp.array([3.0, cp.inf])
+    assert check_arrays_finite_gpu(h_ok, d_ok) is True
+    assert check_arrays_finite_gpu(h_nan, d_ok) is False
+    assert check_arrays_finite_gpu(h_ok, d_inf) is False

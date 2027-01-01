@@ -286,3 +286,103 @@ def test_implicit_vtk_and_disk_history_store(tmp_path):
     snap_p = read_vtr_file(vtr_p[-1])
     assert np.max(np.abs(snap_s["point_data"]["displacement"])) > 0.0
     assert np.max(np.abs(snap_p["point_data"]["pressure"])) > 0.0
+
+
+def test_implicit_2d_gpu_iterative_no_false_cpu_fallback():
+    """2D implicit iterative solve on CUDA must not emit the 'ignored by 2D implicit' fallback."""
+    from wavesimfem.device import detect_available_devices
+
+    gpus = [d for d in detect_available_devices() if d.is_gpu]
+    if not gpus:
+        pytest.skip("CUDA GPU unavailable")
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.01, "absorb_length": 0.002},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 2e-3,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                },
+            },
+            "mesh": {"nx": 4, "ny_per_region": [2], "degree": 1},
+            "excitation": {
+                "source_kind": "traction",
+                "source_type": "ricker",
+                "f_center": 200e3,
+                "source_x": 0.005,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+            },
+            "solver": {
+                "type": "implicit",
+                "duration": 2e-7,
+                "dt": 1e-7,
+                "device": "cuda",
+                "implicit_solver": "pcg",
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    res = solve_implicit(build_matrix_free_model(cfg), quiet=True, device=gpus[0])
+    assert res.runtime["engine"] == "cupy"
+    assert res.runtime["device"].startswith("cuda")
+    assert not any("ignored by 2D implicit" in msg for msg in res.runtime["fallbacks"])
+
+
+def test_solve_implicit_accepts_string_device_and_rejects_zero_dt():
+    """solve_implicit resolves canonical string device names and does not ignore dt=0.0."""
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.01, "absorb_length": 0.002},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 2e-3,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                },
+            },
+            "mesh": {"nx": 4, "ny_per_region": [2], "degree": 1},
+            "excitation": {
+                "source_kind": "traction",
+                "source_type": "ricker",
+                "f_center": 200e3,
+                "source_x": 0.005,
+            },
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+            },
+            "solver": {
+                "type": "implicit",
+                "duration": 2e-7,
+                "dt": 1e-7,
+                "device": "cpu",
+                "implicit_solver": "pcg",
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model = build_matrix_free_model(cfg)
+    res = solve_implicit(model, quiet=True, device="cpu")
+    assert res.runtime["device"] == "cpu"
+
+    model.cfg["dt"] = 0.0
+    with pytest.raises(ValueError, match="positive"):
+        solve_implicit(model, quiet=True, device="cpu")

@@ -163,7 +163,8 @@ def csr_row_abs_sums(indptr: np.ndarray, values: np.ndarray) -> np.ndarray:
     sums = np.zeros(n_rows, dtype=np.float64)
     nonempty = indptr[:-1] < indptr[1:]
     if np.any(nonempty):
-        sums[nonempty] = np.add.reduceat(np.abs(values), indptr[:-1][nonempty])
+        vals = np.abs(np.asarray(values[: int(indptr[-1])], dtype=np.float64))
+        sums[nonempty] = np.add.reduceat(vals, indptr[:-1][nonempty])
     return sums
 
 
@@ -233,9 +234,15 @@ def coupled_spectral_radius(k_max: float, d_max: float, g_coupling: float) -> fl
     tightens the linear term relative to ``d_max + g_coupling`` at zero cost.
     When ``g_coupling == 0``, real roots satisfy the sharper ``max(√k_max, d_max)``.
     """
-    k_val = max(0.0, float(k_max))
-    d_val = max(0.0, float(d_max))
-    g_val = max(0.0, float(g_coupling))
+    k_f, d_f, g_f = float(k_max), float(d_max), float(g_coupling)
+    if math.isnan(k_f) or math.isnan(d_f) or math.isnan(g_f):
+        raise ValueError(
+            "Spectral bounds must not be NaN "
+            f"(got k_max={k_max!r}, d_max={d_max!r}, g_coupling={g_coupling!r})"
+        )
+    k_val = max(0.0, k_f)
+    d_val = max(0.0, d_f)
+    g_val = max(0.0, g_f)
     if g_val == 0.0:
         return max(math.sqrt(k_val), d_val)
     gamma = math.hypot(d_val, g_val)
@@ -461,67 +468,60 @@ def check_grid_index_bounds(
     would wrap around.
     """
     prefix = f"{context}: " if context else ""
-    for label, val in (
-        ("nx", nx),
-        ("ny", ny),
-        ("nz", nz),
-        ("degree", degree),
-        ("dim", dim),
-        ("max_index", max_index),
-        ("max_buffer_bytes", max_buffer_bytes),
-    ):
-        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+
+    def _require_nonneg_int(val: Any, label: str) -> int:
+        if isinstance(val, (bool, np.bool_)) or not isinstance(val, (int, np.integer)):
             raise ConfigError(f"{prefix}{label} must be a non-negative integer, got {val!r}")
-    if degree < 1 or dim not in (1, 2, 3):
-        raise ConfigError(f"{prefix}invalid element order/dimension (degree={degree}, dim={dim})")
+        ival = int(val)
+        if ival < 0:
+            raise ConfigError(f"{prefix}{label} must be a non-negative integer, got {val!r}")
+        return ival
 
-    cell_prod = nx * ny * nz
-    if cell_prod > max_index:
+    nx_i = _require_nonneg_int(nx, "nx")
+    ny_i = _require_nonneg_int(ny, "ny")
+    nz_i = _require_nonneg_int(nz, "nz")
+    deg_i = _require_nonneg_int(degree, "degree")
+    dim_i = _require_nonneg_int(dim, "dim")
+    max_idx = _require_nonneg_int(max_index, "max_index")
+    max_buf = _require_nonneg_int(max_buffer_bytes, "max_buffer_bytes")
+    if deg_i < 1 or dim_i not in (1, 2, 3):
+        raise ConfigError(f"{prefix}invalid element order/dimension (degree={deg_i}, dim={dim_i})")
+
+    cell_prod = nx_i * ny_i * nz_i
+    if cell_prod > max_idx:
         raise ConfigError(
-            f"{prefix}grid cell count nx*ny*nz={cell_prod} ({nx}*{ny}*{nz}) exceeds "
-            f"int32 index limit {max_index}"
+            f"{prefix}grid cell count nx*ny*nz={cell_prod} ({nx_i}*{ny_i}*{nz_i}) exceeds "
+            f"int32 index limit {max_idx}"
         )
 
-    elem_count = cell_prod if n_elements is None else n_elements
-    if isinstance(elem_count, bool) or not isinstance(elem_count, int) or elem_count < 0:
-        raise ConfigError(f"{prefix}n_elements must be a non-negative integer, got {elem_count!r}")
-    if elem_count > max_index:
-        raise ConfigError(
-            f"{prefix}element count {elem_count} exceeds int32 index limit {max_index}"
-        )
+    elem_count = cell_prod if n_elements is None else _require_nonneg_int(n_elements, "n_elements")
+    if elem_count > max_idx:
+        raise ConfigError(f"{prefix}element count {elem_count} exceeds int32 index limit {max_idx}")
 
-    elem_nodes_total = ((degree + 1) ** dim) * elem_count
-    if elem_nodes_total > max_index:
+    elem_nodes_total = ((deg_i + 1) ** dim_i) * elem_count
+    if elem_nodes_total > max_idx:
         raise ConfigError(
             f"{prefix}per-element node span (p+1)^d * n_elem = "
-            f"({degree}+1)^{dim} * {elem_count} = {elem_nodes_total} exceeds "
-            f"int32 index limit {max_index}"
+            f"({deg_i}+1)^{dim_i} * {elem_count} = {elem_nodes_total} exceeds "
+            f"int32 index limit {max_idx}"
         )
 
     if n_dofs is not None:
-        if isinstance(n_dofs, bool) or not isinstance(n_dofs, int) or n_dofs < 0:
-            raise ConfigError(f"{prefix}n_dofs must be a non-negative integer, got {n_dofs!r}")
-        if n_dofs > max_index:
-            raise ConfigError(f"{prefix}total DOFs {n_dofs} exceeds int32 index limit {max_index}")
+        n_dofs_i = _require_nonneg_int(n_dofs, "n_dofs")
+        if n_dofs_i > max_idx:
+            raise ConfigError(f"{prefix}total DOFs {n_dofs_i} exceeds int32 index limit {max_idx}")
 
     if buffer_bytes is not None:
-        if isinstance(buffer_bytes, bool) or not isinstance(buffer_bytes, int) or buffer_bytes < 0:
+        buf_i = _require_nonneg_int(buffer_bytes, "buffer_bytes")
+        if buf_i > max_buf:
             raise ConfigError(
-                f"{prefix}buffer_bytes must be a non-negative integer, got {buffer_bytes!r}"
-            )
-        if buffer_bytes > max_buffer_bytes:
-            raise ConfigError(
-                f"{prefix}requested buffer size {buffer_bytes} bytes exceeds "
-                f"limit {max_buffer_bytes} bytes"
+                f"{prefix}requested buffer size {buf_i} bytes exceeds limit {max_buf} bytes"
             )
 
     if grid_dims is not None:
         for axis, g in enumerate(grid_dims):
-            if isinstance(g, bool) or not isinstance(g, int) or g < 0:
+            g_i = _require_nonneg_int(g, f"launch grid dim[{axis}]")
+            if g_i > max_idx:
                 raise ConfigError(
-                    f"{prefix}launch grid dim[{axis}] must be a non-negative integer, got {g!r}"
-                )
-            if g > max_index:
-                raise ConfigError(
-                    f"{prefix}launch grid dim[{axis}]={g} exceeds int32 limit {max_index}"
+                    f"{prefix}launch grid dim[{axis}]={g_i} exceeds int32 limit {max_idx}"
                 )

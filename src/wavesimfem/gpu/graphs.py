@@ -147,17 +147,21 @@ def check_arrays_finite_gpu(*arrays: Any) -> bool:
     For CuPy device arrays, per-array device-side reductions are combined
     asynchronously on the active CUDA stream with ``cupy.logical_and`` so only
     a **single** device-to-host synchronization occurs regardless of the number
-    of arrays checked.
+    of arrays checked. Mixed NumPy/CuPy inputs are supported cleanly.
     """
     active = [a for a in arrays if a is not None and getattr(a, "size", 0) > 0]
     if not active:
         return True
-    if all(isinstance(a, np.ndarray) for a in active):
-        return all(bool(np.isfinite(a).all()) for a in active)
+    host = [a for a in active if isinstance(a, np.ndarray)]
+    dev = [a for a in active if not isinstance(a, np.ndarray)]
+    if host and not all(bool(np.isfinite(a).all()) for a in host):
+        return False
+    if not dev:
+        return True
     import cupy as cp
 
-    acc = cp.isfinite(active[0]).all()
-    for arr in active[1:]:
+    acc = cp.isfinite(dev[0]).all()
+    for arr in dev[1:]:
         acc = cp.logical_and(acc, cp.isfinite(arr).all())
     return bool(acc)
 
@@ -174,8 +178,9 @@ def validate_rkl2_stages(
     Returns ``(s_s, s_p)`` where each active stage count is either ``0`` or an
     odd integer ``>= 3``.
     """
-    if isinstance(s_solid, (bool, np.bool_)) or isinstance(s_fluid, (bool, np.bool_)):
-        raise ValueError("RKL2 stage counts must be integers, not bool")
+    for label, raw in (("s_solid", s_solid), ("s_fluid", s_fluid)):
+        if isinstance(raw, (bool, np.bool_)) or not isinstance(raw, (int, np.integer)):
+            raise ValueError(f"{label} must be an integer, got {raw!r}")
     s_s = int(s_solid) if has_solid_damping else 0
     s_p = int(s_fluid) if has_fluid_damping else 0
     for label, s_val in (("s_solid", s_s), ("s_fluid", s_p)):

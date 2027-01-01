@@ -781,18 +781,13 @@ def test_crack_notch_msh_cad_brep_and_cli_inspect(tmp_path):
 @pytest.mark.gpu
 def test_irregular_cuda_gpu_parity_and_lanczos(tmp_path):
     """Verify curved fluid-solid & cracked-solid unstructured solves and Lanczos bounds on CUDA GPU."""
-    try:
-        import cupy as cp
-
-        if cp.cuda.runtime.getDeviceCount() < 1:
-            pytest.skip("No CUDA GPU detected")
-    except Exception:
-        pytest.skip("CuPy CUDA GPU required for live unstructured GPU verification")
-
-    from wavesimfem.device import select_device
+    from wavesimfem.device import DeviceUnavailableError, select_device
     from wavesimfem.solvers_gpu import make_backend
 
-    dev_gpu = select_device("cuda")
+    try:
+        dev_gpu = select_device("cuda")
+    except DeviceUnavailableError as exc:
+        pytest.skip(f"CuPy CUDA GPU required for live unstructured GPU verification: {exc}")
 
     # 1. Curved fluid-solid cylinder: GPU Lanczos == CPU Lanczos, GPU fp64 == CPU fp64, GPU fp32 close
     cfg_base = {
