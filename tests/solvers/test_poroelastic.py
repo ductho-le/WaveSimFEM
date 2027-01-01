@@ -3917,7 +3917,7 @@ def test_poro_explicit_mpi_publishing_and_preflight_regressions(tmp_path: Path) 
         m_nan = build_problem({**cfg_q5, "mesh": {"nx": 4, "ny_per_region": [1], "degree": 1}})
         assert m_nan.F_u_vec is not None
         m_nan.F_u_vec[:] = float("inf")
-        with pytest.raises(NonFiniteStateError):
+        with np.errstate(invalid="ignore", over="ignore"), pytest.raises(NonFiniteStateError):
             solve_explicit(m_nan, device="cpu", engine=eng, quiet=True)
 
     # _PoroSensorRecorder empty-sensors guard & HistoryStore + VTK write on 3D structured CSR
@@ -4167,7 +4167,7 @@ def test_poro_explicit_mpi_publishing_and_preflight_regressions(tmp_path: Path) 
         )
         assert np.all(np.isfinite(r_m2.histories["sensor_data_qy"]))
     # Collective NonFiniteStateError in 3D MPI poroelastic
-    with pytest.raises(NonFiniteStateError):
+    with np.errstate(invalid="ignore", over="ignore"), pytest.raises(NonFiniteStateError):
         run_local_mpi_3d(
             {
                 **cfg_mpi_base,
@@ -4737,9 +4737,9 @@ def test_poro_autograd_audit_regressions_and_full_coverage() -> None:
     # HIGH-14: out_of_box_mode ('raise', 'nan', 'inf') + constructor/forward validation errors
     with pytest.raises(ValueError, match="out_of_box_mode"):
         DifferentiableWaveSolver(m_2j, device="cpu", n_steps=4, out_of_box_mode="bogus")
-    with pytest.raises(ValueError, match="positive integers"):
+    with pytest.raises(ValueError, match="positive integer"):
         DifferentiableWaveSolver(m_2j, device="cpu", n_steps=0)
-    with pytest.raises(ValueError, match="positive integers"):
+    with pytest.raises(ValueError, match="positive integer"):
         DifferentiableWaveSolver(m_2j, device="cpu", n_steps=4, sample_every=0)
     with pytest.raises(StabilityBoundError):
         DifferentiableWaveSolver(m_2j, device="cpu", dt=1.0, n_steps=4)
@@ -5187,3 +5187,1692 @@ def test_poro_autograd_audit_regressions_and_full_coverage() -> None:
             s_3c.forward()
     finally:
         _meshing_mod.build_mesh_from_spec = orig_b  # type: ignore[assignment]
+
+
+@pytest.mark.ci
+def test_poro_dry_run_matches_live_cpu_engine_and_ram(tmp_path: Path) -> None:
+    """--dry-run engine & RAM estimate match live resolved engine on poroelastic 2D Q2 CPU."""
+    import yaml
+
+    from wavesimfem.device import CPU_DEVICE, DeviceInfo
+    from wavesimfem.solvers import _resolve_explicit_engine
+
+    base_cfg: dict[str, Any] = {
+        "solver": {
+            "type": "explicit",
+            "CFL": 0.5,
+            "device": "cpu",
+            "engine": "auto",
+            "duration": 8e-7,
+        },
+        "geometry": {"dimension": 2, "sensing_length": 0.016, "absorb_length": 0.004},
+        "structure": {"mode": "1_layer", "single_layer": _qf20_region("qf20", thickness=0.008)},
+        "pore_boundaries": {"top": "open", "bottom": "open"},
+        "mesh": {"nx": 8, "ny_per_region": [2], "degree": 2},
+        "excitation": {"f_center": 200e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 3,
+            "sensor_offset": 0.004,
+            "sensor_pitch": 0.004,
+        },
+        "postprocess": {"run_postprocess": False},
+        "output": {"quick_plot": False, "write_vtk": False},
+    }
+
+    # 1. Default auto engine on 2D Q2 poroelastic CPU resolves to matrix_free everywhere
+    out_auto = tmp_path / "poro_auto"
+    cfg_auto = {**base_cfg, "output": {**base_cfg["output"], "output_dir": str(out_auto)}}
+    res_auto = parse_and_resolve_config(custom_cfg=cfg_auto)
+    est_dry = preflight_estimate(res_auto, rank=1, dry_run=True)
+    live_eng = _resolve_explicit_engine(res_auto, "explicit", CPU_DEVICE)
+    live_eng_explicit = _resolve_explicit_engine(res_auto, "explicit", CPU_DEVICE, has_poro=True)
+
+    assert est_dry["engine_est"] == "matrix_free"
+    assert est_dry["mat_mem_mb"] == 0.0
+    assert live_eng == "matrix_free"
+    assert live_eng_explicit == "matrix_free"
+
+    est_live = preflight_estimate(
+        {**res_auto, "engine": live_eng, "device": "cpu"}, rank=1, dry_run=False
+    )
+    assert est_live["engine_est"] == est_dry["engine_est"]
+    assert est_live["total_mem_est_mb"] == pytest.approx(
+        est_dry["total_mem_est_mb"], rel=0.0, abs=1e-12
+    )
+
+    # Also verify device="auto" and GPU device agree on matrix_free
+    res_dev_auto = parse_and_resolve_config(
+        custom_cfg={**cfg_auto, "solver": {**cfg_auto["solver"], "device": "auto"}}
+    )
+    fake_gpu = DeviceInfo(device="cuda:0", backend="cupy", name="FakeGPU")
+    assert preflight_estimate(res_dev_auto, rank=1, dry_run=True)["engine_est"] == "matrix_free"
+    assert _resolve_explicit_engine(res_dev_auto, "explicit", CPU_DEVICE) == "matrix_free"
+    assert _resolve_explicit_engine(res_dev_auto, "explicit", fake_gpu) == "matrix_free"
+
+    run_simulation(cfg=cfg_auto)
+    meta_auto = yaml.safe_load((out_auto / "simulation_config.yaml").read_text(encoding="utf-8"))
+    assert meta_auto["runtime"]["engine"] == "poro_matrix_free_cpu"
+
+    # 2. Explicit opt-in engine="csr" also agrees between --dry-run, resolver, and live run
+    out_csr = tmp_path / "poro_csr"
+    cfg_csr = {
+        **base_cfg,
+        "solver": {**base_cfg["solver"], "engine": "csr"},
+        "output": {**base_cfg["output"], "output_dir": str(out_csr)},
+    }
+    res_csr = parse_and_resolve_config(custom_cfg=cfg_csr)
+    est_csr_dry = preflight_estimate(res_csr, rank=1, dry_run=True)
+    live_eng_csr = _resolve_explicit_engine(res_csr, "explicit", CPU_DEVICE)
+    assert est_csr_dry["engine_est"] == "csr"
+    assert live_eng_csr == "csr"
+    assert est_csr_dry["mat_mem_mb"] > 0.0
+    assert est_csr_dry["total_mem_est_mb"] > est_dry["total_mem_est_mb"]
+
+    run_simulation(cfg=cfg_csr)
+    meta_csr = yaml.safe_load((out_csr / "simulation_config.yaml").read_text(encoding="utf-8"))
+    assert meta_csr["runtime"]["engine"] == "poro_csr_cpu"
+
+    # 3. Non-poroelastic 2D Q2 CPU auto still resolves to csr (no regression)
+    elastic_base = {k: v for k, v in base_cfg.items() if k != "pore_boundaries"}
+    cfg_elastic = parse_and_resolve_config(
+        custom_cfg={
+            **elastic_base,
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "al",
+                    "thickness": 0.008,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70.0e9,
+                    "nu": 0.33,
+                },
+            },
+        }
+    )
+    assert preflight_estimate(cfg_elastic, rank=1, dry_run=True)["engine_est"] == "csr"
+    assert _resolve_explicit_engine(cfg_elastic, "explicit", CPU_DEVICE) == "csr"
+
+
+@pytest.mark.ci
+def test_jkd_registry_preserves_exact_omega_v_for_homogeneous_regions() -> None:
+    """Piecewise-homogeneous regions keep exact omega_v; graded/varying fields stay bucketed."""
+    import math
+
+    from wavesimfem._poro.model import _JKDRegistry
+
+    # Concrete-like parameters where exact omega_v sits +3.26% away from the 0.05-decade bin
+    concrete: dict[str, Any] = {
+        "name": "porous_concrete",
+        "thickness": 0.02,
+        "material_model": "poroelastic",
+        "phi": 0.25,
+        "alpha": 1.60,
+        "Rf": 9.8e8,
+        "Lv": 7.2281e-6,
+        "eta": 1.0e-3,
+        "rho_s": 2350.0,
+        "rho_f": 1000.0,
+        "Kf": 2.18e9,
+        "Kb": 11.111111e9,
+        "Ns": 8.333333e9,
+        "jkd_poles": 6,
+    }
+    base = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 2e-6},
+        "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.005},
+        "structure": {"mode": "1_layer", "single_layer": concrete},
+        "pore_boundaries": {"top": "open", "bottom": "open"},
+        "mesh": {"nx": 6, "ny_per_region": [2], "degree": 2, "max_frequency": 120e3},
+        "excitation": {"f_center": 50e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.005,
+            "sensor_pitch": 0.005,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+
+    # 1. Single homogeneous region preserves exact omega_v without 0.05-decade quantization drift
+    m_hom = build_problem(base)
+    assert len(m_hom.jkd_groups) == 1
+    reg_norm = m_hom.summary["all_regions"][0]
+    omega_v = 1.0 / float(reg_norm["inv_omega_v"])
+    f_lo = max(0.1 * 50e3, 1.0)
+    f_hi = max(1.5 * 120e3, 4.0 * 50e3)
+    fit_exact = fit_jkd_poles(omega_v, f_lo, f_hi, n_poles=6)
+    w_quant = 10.0 ** (round(math.log10(omega_v) * 20.0) / 20.0)
+    assert abs(w_quant - omega_v) / omega_v > 0.03  # confirm strong off-bin test case
+
+    grp = m_hom.jkd_groups[0]
+    assert np.array_equal(grp.poles, fit_exact.poles)
+    assert np.array_equal(grp.weights, fit_exact.weights)
+
+    s_50k = -1j * 2.0 * math.pi * 50e3
+    gj_exact = np.sqrt(1.0 + s_50k / omega_v)
+    gj_model = 1.0 + np.sum(grp.weights * s_50k / (s_50k + grp.poles))
+    assert abs(gj_model - gj_exact) / abs(gj_exact) < 5e-4
+
+    # 2. Two identical homogeneous sub-layers share 1 exact JKD group
+    m_split = build_problem(
+        {
+            **base,
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {**concrete, "name": "c_bot", "thickness": 0.01},
+                    {**concrete, "name": "c_top", "thickness": 0.01},
+                ],
+            },
+            "mesh": {**base["mesh"], "ny_per_region": [2, 2]},
+        }
+    )
+    assert len(m_split.jkd_groups) == 1
+
+    # 3. Two distinct homogeneous regions inside the SAME 0.05-decade bin keep distinct exact fits
+    concrete_b = {**concrete, "name": "c_b", "thickness": 0.01, "Lv": 7.35e-6}
+    m_two = build_problem(
+        {
+            **base,
+            "structure": {
+                "mode": "N_layers",
+                "layers": [{**concrete, "name": "c_a", "thickness": 0.01}, concrete_b],
+            },
+            "mesh": {**base["mesh"], "ny_per_region": [2, 2]},
+        }
+    )
+    wv_a = 1.0 / float(m_two.summary["all_regions"][0]["inv_omega_v"])
+    wv_b = 1.0 / float(m_two.summary["all_regions"][1]["inv_omega_v"])
+    assert round(math.log10(wv_a) * 20.0) == round(math.log10(wv_b) * 20.0)
+    assert len(m_two.jkd_groups) == 2
+    assert not np.array_equal(m_two.jkd_groups[0].poles, m_two.jkd_groups[1].poles)
+
+    # 4. Graded JKD region still buckets compactly instead of one group per GLL node
+    graded_jkd = _graded_bone_region(thickness=0.012)
+    graded_jkd["graded"]["top"]["k0"] = 1.0e-12
+    graded_jkd["graded"]["bottom"]["k0"] = 1.0e-10
+    graded_jkd["graded"]["top"]["m_pore"] = 1.0
+    graded_jkd["graded"]["bottom"]["m_pore"] = 1.0
+    m_graded = build_problem(
+        {
+            **base,
+            "structure": {"mode": "1_layer", "single_layer": graded_jkd},
+            "mesh": {**base["mesh"], "ny_per_region": [32]},
+        }
+    )
+    # 32 Q2 elements -> 65 distinct GLL y-nodes; 0.05-decade bucketing compacts them well below 65
+    assert 1 < len(m_graded.jkd_groups) < 45
+
+    # 5. Direct _JKDRegistry safety valve buckets high-cardinality spatially varying fields
+    reg_direct = _JKDRegistry(50e3, 120e3, max_exact_groups=4)
+    for w_val in np.geomspace(1e4, 1e6, 100):
+        idx = reg_direct.get_group_idx(1.0 / float(w_val), n_poles=4)
+        assert idx > 0
+    assert len(reg_direct.groups) <= 45
+
+
+@pytest.mark.ci
+def test_poro_v161_physics_and_validation_regressions() -> None:
+    """Audit regressions: graded JKD/Voigt validation, orientation_deg, NaN guards, _ThermalRegistry."""
+    from wavesimfem._poro.model import _JKDRegistry, _ThermalRegistry
+    from wavesimfem._poro.physics import resolve_pore_interface_spec
+    from wavesimfem.errors import ConfigError
+
+    # 1. Graded region-level jkd_f_band is honored and invalid graded options are rejected
+    g_band = _graded_bone_region(thickness=0.01)
+    g_band["jkd_f_band"] = [10e3, 250e3]
+    reg_gb = normalize_poroelastic_region(g_band, "gb", y_bot=0.0, h=0.01, dim=2)
+    assert reg_gb["jkd_f_band"] == (10e3, 250e3)
+    # Graded summary scalars, vectors, and flags are self-consistent at midpoint s=0.5
+    ev_mid = eval_graded_poro_at_s(reg_gb, 0.5)
+    assert reg_gb["phi"] == pytest.approx(ev_mid["phi"])
+    assert reg_gb["M"] == pytest.approx(ev_mid["M"])
+    assert reg_gb["rho"] == pytest.approx(ev_mid["rho"])
+    assert np.allclose(reg_gb["alpha_vec"], ev_mid["alpha"])
+    assert np.allclose(reg_gb["Rf_vec"], ev_mid["Rf"])
+    assert np.allclose(reg_gb["inv_omega_v_vec"], ev_mid["inv_omega_v"])
+    assert np.allclose(reg_gb["m_biot_vec"], ev_mid["m_biot"])
+    assert np.allclose(reg_gb["alpha_B_voigt"], [ev_mid["alpha_B"], ev_mid["alpha_B"], 0.0])
+    # compute_biot_bulk_speeds on graded summary matches an explicit homogeneous midpoint dict
+    mid_clean = {
+        k: v
+        for k, v in reg_gb.items()
+        if k not in ("alpha_vec", "Rf_vec", "inv_omega_v_vec", "m_biot_vec", "alpha_B_voigt")
+    }
+    bs_g = compute_biot_bulk_speeds([100e3], reg_gb)
+    bs_m = compute_biot_bulk_speeds([100e3], mid_clean)
+    assert np.allclose(bs_g.k_fast, bs_m.k_fast, rtol=1e-13, atol=0.0)
+    assert np.allclose(bs_g.k_slow, bs_m.k_slow, rtol=1e-13, atol=0.0)
+    assert np.allclose(bs_g.k_shear, bs_m.k_shear, rtol=1e-13, atol=0.0)
+
+    # Mixed isotropic top + anisotropic bottom graded region must clear frame_isotropic and
+    # combine static_tortuosity with logical AND (not inherit top_norm's flags)
+    g_mix_iso = _graded_bone_region(thickness=0.01)
+    g_mix_iso["graded"]["top"]["static_tortuosity"] = True
+    g_mix_iso["graded"]["bottom"]["static_tortuosity"] = False
+    g_mix_iso["graded"]["bottom"].pop("Kb")
+    g_mix_iso["graded"]["bottom"].pop("Ns")
+    g_mix_iso["graded"]["bottom"]["C"] = [12e9, 3e9, 1.5e9, 4e9, 0.5e9, 2e9]
+    reg_mix = normalize_poroelastic_region(g_mix_iso, "g_mix_iso", y_bot=0.0, h=0.01, dim=2)
+    assert reg_mix["frame_isotropic"] is False
+    assert reg_mix["static_tortuosity"] is False
+    assert "lmbda" not in reg_mix
+    bs_def = compute_biot_bulk_speeds([100e3], reg_mix)
+    bs_x = compute_biot_bulk_speeds([100e3], reg_mix, direction=[1.0, 0.0])
+    bs_y = compute_biot_bulk_speeds([100e3], reg_mix, direction=[0.0, 1.0])
+    assert np.allclose(bs_def.k_fast, bs_x.k_fast, rtol=1e-13, atol=0.0)
+    assert np.allclose(bs_def.k_shear, bs_x.k_shear, rtol=1e-13, atol=0.0)
+    assert abs(bs_x.k_fast[0] - bs_y.k_fast[0]) > 1e-3 * abs(bs_x.k_fast[0])
+
+    # Exact zero Biot-Gassmann denominator at interior s=0.5 raises ConfigError (no ZeroDivisionError)
+    g_zden = _graded_bone_region(thickness=0.01)
+    g_zden["graded"]["log_moduli"] = False
+    g_zden["graded"]["transition"] = "linear"
+    g_zden["graded"]["top"].update(
+        {"phi": 0.25, "Kb": 34e9, "Ns": 10e9, "K_grain": 48e9, "Kf": 256e9}
+    )
+    g_zden["graded"]["bottom"].update(
+        {"phi": 0.75, "Kb": 2e9, "Ns": 0.5e9, "K_grain": 16e9, "Kf": 256e9}
+    )
+    with pytest.raises(ConfigError):
+        normalize_poroelastic_region(g_zden, "g_zden", y_bot=0.0, h=0.01, dim=2)
+    # Direct eval_graded_poro_at_s returns NaN for M instead of ZeroDivisionError
+    t_z = normalize_poroelastic_region(
+        {"material_model": "poroelastic", **g_zden["graded"]["top"]}, "tz", y_bot=0.0, h=0.01, dim=2
+    )
+    b_z = normalize_poroelastic_region(
+        {"material_model": "poroelastic", **g_zden["graded"]["bottom"]},
+        "bz",
+        y_bot=0.0,
+        h=0.01,
+        dim=2,
+    )
+    ev_z = eval_graded_poro_at_s(
+        {
+            "is_graded": True,
+            "graded_spec": {
+                "top": t_z,
+                "bottom": b_z,
+                "transition": "linear",
+                "log_moduli": False,
+                "log_permeability": True,
+                "axis_idx": 1,
+                "coord_bot": 0.0,
+                "coord_top": 0.01,
+                "dim": 2,
+                "jkd_poles": 0,
+            },
+        },
+        0.5,
+    )
+    assert np.isnan(ev_z["M"])
+
+    for bad_key, bad_val in (
+        ("jkd_poles", True),
+        ("jkd_poles", -1),
+        ("jkd_poles", 99),
+        ("jkd_f_band", [200e3, 100e3]),
+        ("jkd_f_band", [100e3]),
+        ("coord_bot", True),
+    ):
+        g_bad = _graded_bone_region(thickness=0.01)
+        g_bad["graded"][bad_key] = bad_val
+        with pytest.raises((ValueError, ConfigError)):
+            normalize_poroelastic_region(g_bad, "g_bad", y_bot=0.0, h=0.01, dim=2)
+
+    # 2. Mismatched K_grain / Lv-vs-m_pore / johnson_convention and interior Voigt violation rejected
+    g_kg = _graded_bone_region(thickness=0.01)
+    g_kg["graded"]["top"].pop("K_grain")
+    with pytest.raises(ConfigError, match="K_grain"):
+        normalize_poroelastic_region(g_kg, "g_kg", y_bot=0.0, h=0.01, dim=2)
+
+    g_jkd_mix = _graded_bone_region(thickness=0.01)
+    g_jkd_mix["graded"]["top"]["Lv"] = 80e-6
+    g_jkd_mix["graded"]["bottom"]["m_pore"] = 1.0
+    with pytest.raises(ConfigError, match="JKD parameterization"):
+        normalize_poroelastic_region(g_jkd_mix, "g_mix", y_bot=0.0, h=0.01, dim=2)
+
+    g_voigt = _graded_bone_region(thickness=0.01)
+    g_voigt["graded"]["log_moduli"] = False
+    g_voigt["graded"]["transition"] = "linear"
+    # Valid endpoints, but linear interpolation violates Kb <= (1-phi)*K_grain at s=0.5:
+    # top: phi=0.1, Kb=25e9, Kg=30e9 (<=27e9); bot: phi=0.8, Kb=19e9, Kg=100e9 (<=20e9);
+    # mid: phi=0.45, Kb=22e9, Kg=65e9 -> ok; pick top Kg=100e9, Kb=88e9, phi=0.1; bot Kg=10e9, Kb=1e9, phi=0.8
+    # mid: phi=0.45, Kb=44.5e9, Kg=55e9 -> (1-0.45)*55e9 = 30.25e9 < 44.5e9!
+    g_voigt["graded"]["top"].update({"phi": 0.1, "Kb": 88e9, "Ns": 20e9, "K_grain": 100e9})
+    g_voigt["graded"]["bottom"].update({"phi": 0.8, "Kb": 1e9, "Ns": 0.5e9, "K_grain": 10e9})
+    with pytest.raises(ConfigError, match="Voigt bound"):
+        normalize_poroelastic_region(g_voigt, "g_voigt", y_bot=0.0, h=0.01, dim=2)
+
+    # 3. 3D orientation_deg rejects non-iterable and bool entries cleanly
+    iso_3d_ori = {**_qf20_region("p3", thickness=0.01), "orientation_deg": 45.0}
+    with pytest.raises(ValueError, match="orientation_deg"):
+        normalize_poroelastic_region(iso_3d_ori, "p3", y_bot=0.0, h=0.01, dim=3)
+    iso_3d_bool = {**_qf20_region("p3b", thickness=0.01), "orientation_deg": [True, 0.0, 0.0]}
+    with pytest.raises(ValueError, match="orientation_deg"):
+        normalize_poroelastic_region(iso_3d_bool, "p3b", y_bot=0.0, h=0.01, dim=3)
+
+    # 4. NaN/inf guards on bulk speeds & pole fitters
+    reg_qf = normalize_poroelastic_region(
+        _qf20_region("qf", thickness=0.01), "qf", y_bot=0.0, h=0.01, dim=2
+    )
+    for bad_dir in ([float("nan"), 1.0], [float("inf"), 0.0]):
+        with pytest.raises(ValueError, match="direction"):
+            compute_biot_bulk_speeds([100e3], reg_qf, direction=bad_dir)
+    for bad_args in ((1e4, float("nan"), 1e5), (1e4, 1e3, float("inf")), (True, 1e3, 1e5)):
+        with pytest.raises(ValueError):
+            fit_jkd_poles(*bad_args)
+        with pytest.raises(ValueError):
+            fit_jca_thermal_poles(*bad_args)
+    for bad_gamma in (float("nan"), float("inf"), 1.0, 0.8, True):
+        with pytest.raises(ValueError, match="gamma"):
+            fit_jca_thermal_poles(1e4, 1e2, 1e5, gamma=bad_gamma)
+
+    # 5. Fluid-fluid interfaces stay open even under global pore_interfaces='sealed'
+    assert resolve_pore_interface_spec(
+        "sealed",
+        "water1",
+        "water2",
+        is_poro_a=False,
+        is_poro_b=False,
+        is_fluid_a=True,
+        is_fluid_b=True,
+    ) == ("open", 0.0)
+
+    # 6. _ThermalRegistry preserves exact omega_t (no 0.01-decade quantization drift)
+    th_reg = _ThermalRegistry(10e3, 30e3)
+    # Choose omega_t midway between 0.01-decade bins: log10(omega_t) = 3.005
+    wt_exact = 10.0**3.005
+    idx_t = th_reg.get_group_idx(1.0 / wt_exact, n_poles=4, gamma=1.4)
+    assert idx_t == 1
+    fit_t_exact = fit_jca_thermal_poles(
+        wt_exact, max(0.1 * 10e3, 1.0), max(1.5 * 30e3, 4.0 * 10e3), n_poles=4, gamma=1.4
+    )
+    assert np.array_equal(th_reg.groups[0].poles, fit_t_exact.poles)
+    assert np.array_equal(th_reg.groups[0].weights, fit_t_exact.weights)
+
+    # 7. _JKDRegistry distinguishes sub-Hz frequency bands (scale-invariant band key)
+    jkd_sub = _JKDRegistry(0.01, 0.05)
+    g1 = jkd_sub.get_group_idx(1.0 / 0.1, n_poles=3, f_band=(1e-4, 1e-2))
+    g2 = jkd_sub.get_group_idx(1.0 / 0.1, n_poles=3, f_band=(4e-4, 1e-2))
+    assert g1 != g2 and len(jkd_sub.groups) == 2
+
+
+@pytest.mark.ci
+def test_poro_v161_model_implicit_solver_and_layout_regressions() -> None:
+    """Audit regressions: unstructured BC/traction dispatch, 0-DOF implicit, engine/MPI/layout."""
+    import wavesimfem.meshing as _meshing_mod
+    from wavesimfem._materials.constitutive import compute_rayleigh_speed
+    from wavesimfem._materials.layout import element_operator_bounds, restricted_field_dof_counts
+    from wavesimfem._poro.model import _build_unstructured_poro_model
+    from wavesimfem.device import CPU_DEVICE
+    from wavesimfem.errors import ConfigError, MeshError
+    from wavesimfem.materials import compute_mesh_layout, structure_from_config
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+    from wavesimfem.solvers import _resolve_explicit_engine
+
+    # 1. Unstructured coupled poro + fluid: phase-aware pressure BCs (no radiation double-count)
+    #    and traction guard on fluid-only / mixed boundaries
+    nodes = np.array(
+        [
+            [0.0, 0.0],
+            [0.01, 0.0],
+            [0.0, 0.01],
+            [0.01, 0.01],
+            [0.0, 0.02],
+            [0.01, 0.02],
+        ],
+        dtype=np.float64,
+    )
+    cells = np.array([[0, 1, 3, 2], [2, 3, 5, 4]], dtype=np.int64)
+    cell_tags = np.array([1, 2], dtype=np.int32)
+    facets = np.array(
+        [
+            [0, 2],  # left edge of poro cell (len=0.01)
+            [2, 4],  # left edge of fluid cell (len=0.01)
+            [4, 5],  # top edge of fluid cell (fluid-only!)
+        ],
+        dtype=np.int64,
+    )
+    facet_tags = np.array([10, 10, 11], dtype=np.int32)
+    pg_pf = {
+        "poro": (2, 1),
+        "water": (2, 2),
+        "outer_left": (1, 10),
+        "fluid_top": (1, 11),
+    }
+    mesh_pf = UnstructuredMesh(
+        dim=2,
+        cell_type="quad4",
+        degree=1,
+        nodes=nodes,
+        cells=cells,
+        cell_tags=cell_tags,
+        facets=facets,
+        facet_tags=facet_tags,
+        physical_groups=pg_pf,
+        quality=MeshQualityReport(
+            cell_type="quad4",
+            degree=1,
+            n_nodes=6,
+            n_cells=2,
+            n_facets=3,
+            h_min=0.01,
+            h_max=0.01414,
+            min_jacobian=2.5e-5,
+            bbox=(0.0, 0.01, 0.0, 0.02),
+            physical_groups=pg_pf,
+            dim=2,
+        ),
+        facet_type="line2",
+    )
+    cfg_u_base: dict[str, Any] = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [
+                _qf20_region("poro", thickness=None, static_tortuosity=True),
+                {"name": "water", "material_model": "fluid", "rho": 1000.0, "c": 1500.0},
+            ],
+        },
+        "mesh": {"source": "msh", "file": "synthetic.msh", "element_type": "quad", "degree": 1},
+        "pore_boundaries": {"outer_left": "radiation"},
+        "acoustic_boundaries": {"outer_left": "radiation"},
+        "excitation": {
+            "source_kind": "traction",
+            "source_physical_group": "outer_left",
+            "source_center": [0.0, 0.005],
+            "excitation_width": 0.01,
+            "f_center": 200e3,
+        },
+        "sensors": {"observable": "pressure", "points": [[0.005, 0.005], [0.005, 0.015]]},
+        "postprocess": {"run_postprocess": False},
+    }
+    orig_b = _meshing_mod.build_mesh_from_spec
+    try:
+        _meshing_mod.build_mesh_from_spec = lambda *_a, **_k: mesh_pf  # type: ignore[assignment]
+        r_u = parse_and_resolve_config(custom_cfg=cfg_u_base)
+        m_u = _build_unstructured_poro_model(r_u, structure_from_config(r_u))
+        ops_u = m_u.ensure_sparse_operators()
+        reg_p = m_u.summary["all_regions"][0]
+        reg_w = m_u.summary["all_regions"][1]
+        inv_zp = 1.0 / float(np.sqrt(reg_p["m_biot"] * reg_p["M"]))
+        inv_zw = 1.0 / (float(reg_w["rho"]) * float(reg_w["c_fluid"]))
+        # Node 0 is poro-only on outer_left (weight 0.005); node 4 is fluid-only (weight 0.005);
+        # node 2 is shared (weight 0.005*inv_zp + 0.005*inv_zw) -- NO double counting!
+        lid_by_gn = {int(gn): lid for lid, gn in enumerate(m_u.fluid_node_ids)}
+        assert ops_u.D_p_diag[lid_by_gn[0]] == pytest.approx(0.005 * inv_zp, rel=1e-12)
+        assert ops_u.D_p_diag[lid_by_gn[4]] == pytest.approx(0.005 * inv_zw, rel=1e-12)
+        assert ops_u.D_p_diag[lid_by_gn[2]] == pytest.approx(0.005 * (inv_zp + inv_zw), rel=1e-12)
+        # Mixed outer_left traction applies ONLY to poro nodes 0 & 2, never corrupting last solid node
+        assert m_u.F_u_vec is not None
+        assert float(m_u.F_u_vec[m_u.global_to_solid[3] * 2 + 1]) == 0.0
+        assert float(m_u.F_u_vec[m_u.global_to_solid[0] * 2 + 1]) > 0.0
+
+        # Fluid-only traction group raises MeshError instead of indexing cells[-1]
+        cfg_u_bad_t = {
+            **cfg_u_base,
+            "excitation": {**cfg_u_base["excitation"], "source_physical_group": "fluid_top"},
+        }
+        r_bad_t = parse_and_resolve_config(custom_cfg=cfg_u_bad_t)
+        with pytest.raises(MeshError, match="no adjacent solid/poroelastic cells"):
+            _build_unstructured_poro_model(r_bad_t, structure_from_config(r_bad_t))
+
+        # pore_boundaries='open' on outer_left constrains ONLY poro nodes (0, 2), leaving fluid node 4 free
+        cfg_u_split = {
+            **cfg_u_base,
+            "pore_boundaries": {"outer_left": "open"},
+            "acoustic_boundaries": {"outer_left": "rigid"},
+        }
+        r_sp = parse_and_resolve_config(custom_cfg=cfg_u_split)
+        m_sp = _build_unstructured_poro_model(r_sp, structure_from_config(r_sp))
+        lid_sp = {int(gn): lid for lid, gn in enumerate(m_sp.fluid_node_ids)}
+        assert m_sp.free_p_mask[lid_sp[0]] == 0.0
+        assert m_sp.free_p_mask[lid_sp[4]] == 1.0
+
+        # Invalid source_orientation raises ConfigError instead of silently falling back to tangent
+        r_bad_o = {**r_u, "source_orientation": "bogus"}
+        with pytest.raises(ConfigError, match="Unknown source_orientation"):
+            _build_unstructured_poro_model(r_bad_o, structure_from_config(r_bad_o))
+
+        # Unstructured poro model rejects explicit engine='matrix_free' in solve_explicit
+        with pytest.raises(ValueError, match="unstructured poroelastic"):
+            solve_explicit(m_u, engine="matrix_free", quiet=True)
+    finally:
+        _meshing_mod.build_mesh_from_spec = orig_b  # type: ignore[assignment]
+
+    # 2. 3D structured lateral piston & line_z source profiles
+    cfg_3d_lat: dict[str, Any] = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 2e-6},
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.02,
+            "absorb_length": 0.0,
+            "sensing_width": 0.02,
+            "absorb_width": 0.0,
+        },
+        "structure": {"mode": "1_layer", "single_layer": _qf20_region("p3", thickness=0.02)},
+        "mesh": {"nx": 2, "nz": 4, "ny_per_region": [4], "degree": 1},
+        "excitation": {
+            "source_kind": "traction",
+            "source_boundary": "left",
+            "spatial_profile": "piston",
+            "piston_radius": 0.004,
+            "source_y": 0.01,
+            "source_z": 0.01,
+            "f_center": 100e3,
+        },
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.005,
+            "sensor_pitch": 0.005,
+            "sensor_y": 0.01,
+            "sensor_z": 0.01,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m_piston = build_problem(cfg_3d_lat)
+    assert m_piston.F_u_vec is not None
+    f_grid = m_piston.F_u_vec.reshape(m_piston.Ny_s, m_piston.Nz, m_piston.Nx, 3)
+    # Corner (y=0, z=0) is sqrt(0.01^2 + 0.01^2) = 0.0141 > r=0.004 -> strictly zero; center nonzero
+    assert float(f_grid[0, 0, 0, 1]) == 0.0
+    assert float(f_grid[2, 2, 0, 1]) > 0.0
+
+    cfg_3d_lz = {
+        **cfg_3d_lat,
+        "excitation": {
+            "source_kind": "traction",
+            "source_boundary": "left",
+            "spatial_profile": "line_z",
+            "excitation_width": 0.006,
+            "source_y": 0.01,
+            "source_z": 0.01,
+            "f_center": 100e3,
+        },
+    }
+    m_lz = build_problem(cfg_3d_lz)
+    assert m_lz.F_u_vec is not None
+    f_lz = m_lz.F_u_vec.reshape(m_lz.Ny_s, m_lz.Nz, m_lz.Nx, 3)
+    # Interior z-nodes (1, 2, 3) share identical weight -> uniform in z along left face
+    assert np.allclose(f_lz[2, 1, 0, 1], f_lz[2, 2, 0, 1], rtol=1e-12)
+    assert np.allclose(f_lz[2, 2, 0, 1], f_lz[2, 3, 0, 1], rtol=1e-12)
+
+    # 3. Implicit poro validation (beta/gamma/implicit_solver/implicit_precond) & 0-free-DOF case
+    cfg_imp0: dict[str, Any] = {
+        "solver": {"type": "implicit", "dt": 1e-7, "duration": 3e-7},
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.01,
+            "absorb_length": 0.0,
+            "sensing_width": 0.01,
+            "absorb_width": 0.0,
+        },
+        "structure": {"mode": "1_layer", "single_layer": _qf20_region("p1", thickness=0.01)},
+        "solid_boundaries": {
+            "top": "fixed",
+            "bottom": "fixed",
+            "left": "fixed",
+            "right": "fixed",
+            "back": "fixed",
+            "front": "fixed",
+        },
+        "pore_boundaries": {
+            "top": "open",
+            "bottom": "open",
+            "left": "open",
+            "right": "open",
+            "back": "open",
+            "front": "open",
+        },
+        "mesh": {"nx": 1, "nz": 1, "ny_per_region": [1], "degree": 1},
+        "excitation": {"source_kind": "pore_volume", "source_amplitude": 1.0, "f_center": 100e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_z": 0.005,
+            "sample_rate": 10e6,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m_zero = build_problem(cfg_imp0)
+    assert m_zero.n_solid_dofs == 0 and m_zero.n_fluid_dofs == 0
+    res_zero = solve_implicit(m_zero, quiet=True)
+    assert np.all(res_zero.histories["sensor_data_y"] == 0.0)
+
+    for bad_key, bad_val in (
+        ("beta_val", 0.0),
+        ("gamma_val", 0.2),
+        ("implicit_solver", "bogus"),
+        ("implicit_precond", "bogus"),
+    ):
+        m_zero.cfg[bad_key] = bad_val
+        with pytest.raises(ValueError):
+            solve_implicit(m_zero, quiet=True)
+        m_zero.cfg.pop(bad_key)
+
+    # 4. _resolve_explicit_engine & solve_explicit engine validation (unstructured hex3d poro + bogus)
+    uhex_poro_cfg: dict[str, Any] = {
+        "mesh_source": "parametric_defect",
+        "dimension": 3,
+        "element_type": "hex",
+        "degree": 3,
+        "engine": "auto",
+    }
+    assert _resolve_explicit_engine(uhex_poro_cfg, "explicit", CPU_DEVICE, has_poro=True) == "csr"
+    assert (
+        _resolve_explicit_engine(
+            {**uhex_poro_cfg, "engine": "csr"}, "explicit", CPU_DEVICE, has_poro=True
+        )
+        == "csr"
+    )
+    with pytest.raises(ValueError, match="unstructured poroelastic"):
+        _resolve_explicit_engine(
+            {**uhex_poro_cfg, "engine": "matrix_free"}, "explicit", CPU_DEVICE, has_poro=True
+        )
+    with pytest.raises(ValueError, match="Unknown engine"):
+        _resolve_explicit_engine({**uhex_poro_cfg, "engine": "bogus"}, "explicit", CPU_DEVICE)
+    with pytest.raises(ValueError, match="Unknown engine"):
+        _resolve_explicit_engine({"engine": "bogus"}, "implicit", None)
+    with pytest.raises(ValueError, match="Unknown engine"):
+        solve_explicit(m_zero, engine="bogus", quiet=True)
+
+    # run_simulation MPI option normalization & validation (engine='matrix-free' + poro MPI checks)
+    cfg_mpi_val: dict[str, Any] = {
+        "solver": {
+            "type": "explicit",
+            "CFL": 0.5,
+            "device": "cpu",
+            "engine": "matrix-free",
+            "duration": 1e-6,
+        },
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.01,
+            "absorb_length": 0.0,
+            "sensing_width": 0.01,
+            "absorb_width": 0.0,
+        },
+        "structure": {"mode": "1_layer", "single_layer": _qf20_region("p3m", thickness=0.01)},
+        "mesh": {"nx": 2, "nz": 2, "ny_per_region": [1], "degree": 1},
+        "excitation": {"f_center": 100e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_z": 0.005,
+        },
+        "output": {"write_vtk": True},
+        "postprocess": {"run_postprocess": False},
+    }
+    # Passes engine='matrix-free' & integrator='poro_leapfrog_cn', fails cleanly at poro MPI VTK check
+    with pytest.raises(ConfigError, match="3D MPI VTK export"):
+        run_simulation(cfg=cfg_mpi_val, mpi=True)
+    with pytest.raises(ValueError, match="structured 3D layered"):
+        run_simulation(
+            cfg={
+                **cfg_mpi_val,
+                "geometry": {"dimension": 2, "sensing_length": 0.01, "absorb_length": 0.0},
+                "mesh": {"nx": 2, "ny_per_region": [1], "degree": 1},
+                "sensors": {
+                    "observable": "displacement",
+                    "n_sensors": 2,
+                    "sensor_offset": 0.002,
+                    "sensor_pitch": 0.004,
+                },
+            },
+            mpi=True,
+        )
+
+    # 5. Preflight quadrature='gll', split pore_interfaces DOF count, viscoelastic poro Cv_mat bound,
+    #    and scale-invariant Rayleigh speed check
+    cfg_split_pf = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 2e-6},
+            "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.0},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        **_qf20_region("p1", thickness=0.005),
+                        "Cv": [50.0, 10.0, 0.0, 50.0, 0.0, 20.0],
+                    },
+                    _qf20_region("p2", thickness=0.005),
+                ],
+            },
+            "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+            "pore_interfaces": {"p1/p2": "sealed"},
+            "mesh": {"nx": 4, "ny_per_region": [2, 2], "degree": 2},
+            "excitation": {"f_center": 100e3},
+            "sensors": {
+                "observable": "pressure",
+                "n_sensors": 2,
+                "sensor_offset": 0.004,
+                "sensor_pitch": 0.004,
+                "sensor_y": 0.002,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    m_sp_lay = build_problem(cfg_split_pf)
+    est_sp = preflight_estimate(cfg_split_pf, rank=1, dry_run=True)
+    assert est_sp["quadrature"] == "gll"
+    assert est_sp["field_dofs_est"]["pressure"] == m_sp_lay.n_fluid_all_dofs
+    summ_sp = structure_from_config(cfg_split_pf)
+    lay_sp = compute_mesh_layout(cfg_split_pf, summ_sp)
+    assert restricted_field_dof_counts(summ_sp, lay_sp, 2, cfg=cfg_split_pf)["pressure"] == (
+        m_sp_lay.n_fluid_all_dofs
+    )
+    _, b_c_visco = element_operator_bounds(cfg_split_pf, summ_sp, lay_sp)
+    assert b_c_visco > 0.0
+
+    c_r_tiny = compute_rayleigh_speed(1e-200, c_L=2e-200)
+    assert 0.85e-200 < c_r_tiny < 0.96e-200
+
+
+@pytest.mark.ci
+def test_poro_runtime_schema_emits_steps_and_fallbacks(tmp_path: Path) -> None:
+    """Poroelastic explicit, implicit, and archived runtime records emit steps & fallbacks."""
+    import yaml
+
+    base_cfg: dict[str, Any] = {
+        "solver": {
+            "type": "explicit",
+            "CFL": 0.5,
+            "device": "cpu",
+            "duration": 1.5e-6,
+        },
+        "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.0},
+        "structure": {"mode": "1_layer", "single_layer": _qf20_region("p", thickness=0.006)},
+        "absorbing_boundaries": {"alpha": 0.0, "beta": 0.0},
+        "mesh": {"nx": 4, "ny_per_region": [2], "degree": 1},
+        "excitation": {"f_center": 100e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.004,
+            "sensor_pitch": 0.004,
+        },
+        "output": {"output_dir": str(tmp_path / "poro_out"), "quick_plot": False},
+        "postprocess": {"run_postprocess": False},
+    }
+
+    # 1. Explicit direct result.runtime
+    cfg_exp = parse_and_resolve_config(custom_cfg=base_cfg)
+    m_exp = build_problem(cfg_exp)
+    res_exp = solve_explicit(m_exp, quiet=True)
+    assert res_exp.runtime["steps"] == res_exp.n_steps
+    assert res_exp.runtime["n_steps"] == res_exp.n_steps
+    assert res_exp.runtime["fallbacks"] == []
+
+    # 2. Implicit direct result.runtime (default double/CPU + single-precision fallback notice)
+    cfg_imp = parse_and_resolve_config(
+        custom_cfg={
+            **base_cfg,
+            "solver": {"type": "implicit", "dt": 5e-7, "duration": 1.5e-6},
+        }
+    )
+    m_imp = build_problem(cfg_imp)
+    res_imp = solve_implicit(m_imp, quiet=True)
+    assert res_imp.runtime["steps"] == res_imp.n_steps
+    assert res_imp.runtime["n_steps"] == res_imp.n_steps
+    assert res_imp.runtime["fallbacks"] == []
+
+    cfg_imp_sp = parse_and_resolve_config(
+        custom_cfg={
+            **base_cfg,
+            "solver": {
+                "type": "implicit",
+                "precision": "single",
+                "dt": 5e-7,
+                "duration": 1.0e-6,
+            },
+        }
+    )
+    res_imp_sp = solve_implicit(build_problem(cfg_imp_sp), quiet=True)
+    assert res_imp_sp.runtime["steps"] == res_imp_sp.n_steps
+    assert any("precision='single'" in msg for msg in res_imp_sp.runtime["fallbacks"])
+
+    # 3. Published archive (run_simulation) YAML matches non-poro runtime schema
+    npz_path, out_dir = run_simulation(cfg=base_cfg)
+    with np.load(npz_path, allow_pickle=False) as arc:
+        cfg_embedded = yaml.safe_load(str(arc["simulation_config_yaml"]))
+    rt_emb = cfg_embedded["runtime"]
+    assert rt_emb["steps"] == res_exp.n_steps
+    assert rt_emb["n_steps"] == res_exp.n_steps
+    assert rt_emb["fallbacks"] == []
+    cfg_sidecar = yaml.safe_load((Path(out_dir) / "simulation_config.yaml").read_text("utf-8"))
+    assert cfg_sidecar["runtime"]["steps"] == res_exp.n_steps
+    assert cfg_sidecar["runtime"]["n_steps"] == res_exp.n_steps
+    assert cfg_sidecar["runtime"]["fallbacks"] == []
+
+
+@pytest.mark.ci
+def test_poro_v161_r2_audit_regressions(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Round-2 audit regressions across _poro/{physics,implicit,model}, _materials, materials, solvers."""
+    import wavesimfem.meshing as _meshing_mod
+    import wavesimfem.solvers as _solvers_mod
+    from wavesimfem._materials.constitutive import _normalize_region, normalize_structure
+    from wavesimfem._materials.layout import element_operator_bounds
+    from wavesimfem._poro.implicit import _extract_poro_solid_coords
+    from wavesimfem._poro.model import _build_structured_poro_model, _build_unstructured_poro_model
+    from wavesimfem._poro.physics import _is_isotropic_voigt, _opt_axis_vec
+    from wavesimfem.constitutive_3d import matrix_to_voigt21, rotate_voigt_3d, rotation_matrix_y
+    from wavesimfem.errors import ConfigError, MeshError, NonFiniteStateError
+    from wavesimfem.implicit_precond import build_rigid_body_near_nullspace
+    from wavesimfem.materials import compute_mesh_layout, structure_from_config
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+
+    # 1. 3D isotropic frame + anisotropic Cv + ply_angle_deg rotates Cv and updates mirror flags;
+    #    rotated anisotropic pores alone also clear x/z mirror symmetry flags.
+    Cv_aniso = np.diag([100.0, 20.0, 10.0, 5.0, 5.0, 5.0])
+    r_cv = normalize_poroelastic_region(
+        {
+            **_qf20_region("p3_cv", thickness=0.01, static_tortuosity=True),
+            "alpha": [1.3, 2.0, 2.5],
+            "Cv": matrix_to_voigt21(Cv_aniso).tolist(),
+            "ply_angle_deg": 45.0,
+        },
+        "p3_cv",
+        y_bot=0.0,
+        h=0.01,
+        dim=3,
+    )
+    Cv_exp = rotate_voigt_3d(Cv_aniso, rotation_matrix_y(45.0))
+    assert np.allclose(r_cv["Cv_mat"], Cv_exp, rtol=1e-12, atol=1e-12)
+    assert r_cv["z_mirror_symmetric"] is False and r_cv["x_mirror_symmetric"] is False
+
+    r_pm30 = normalize_poroelastic_region(
+        {
+            **_qf20_region("p3_pm30", thickness=0.01, static_tortuosity=True),
+            "alpha": [1.3, 2.0, 2.5],
+            "ply_angle_deg": 30.0,
+        },
+        "p3_pm30",
+        y_bot=0.0,
+        h=0.01,
+        dim=3,
+    )
+    assert r_pm30["z_mirror_symmetric"] is False and r_pm30["x_mirror_symmetric"] is False
+    r_pm0 = normalize_poroelastic_region(
+        {
+            **_qf20_region("p3_pm0", thickness=0.01, static_tortuosity=True),
+            "alpha": [1.3, 2.0, 2.5],
+            "ply_angle_deg": 0.0,
+        },
+        "p3_pm0",
+        y_bot=0.0,
+        h=0.01,
+        dim=3,
+    )
+    assert r_pm0["z_mirror_symmetric"] is True and r_pm0["x_mirror_symmetric"] is True
+
+    # 2. Scale-invariant anisotropy detection (small k0/Lv, huge Rf noise, small isotropic C)
+    _, is_aniso_k0 = _opt_axis_vec({"k0": [1e-14, 5e-14]}, "k0", "shale", 2, positive=True)
+    assert is_aniso_k0 is True
+    r_tiny_lv = normalize_poroelastic_region(
+        {
+            **_qf20_region("tiny_lv", thickness=0.01, k0=1e-15),
+            "m_pore": None,
+            "Lv": [1e-13, 5e-13],
+        },
+        "tiny_lv",
+        y_bot=0.0,
+        h=0.01,
+        dim=2,
+    )
+    assert r_tiny_lv["has_anisotropic_pores"] is True
+    r_hi_rf_iso = normalize_poroelastic_region(
+        {
+            **_qf20_region("hi_rf", thickness=0.01, static_tortuosity=True),
+            "k0": None,
+            "Rf": [1e13, 1e13 * (1.0 + 1e-15)],
+        },
+        "hi_rf",
+        y_bot=0.0,
+        h=0.01,
+        dim=2,
+    )
+    assert r_hi_rf_iso["has_anisotropic_pores"] is False
+    assert _is_isotropic_voigt(
+        np.array([[3e-14, 1e-14, 0.0], [1e-14, 3e-14, 0.0], [0.0, 0.0, 1e-14]]), 2
+    )
+
+    # 3. Graded one-sided Lv / m_pore rejected; graded summary syncs C and Cv to midpoint
+    g_one_lv = _graded_bone_region(thickness=0.01)
+    g_one_lv["graded"]["top"]["Lv"] = 50e-6
+    with pytest.raises(ConfigError, match="JKD parameterization"):
+        normalize_poroelastic_region(g_one_lv, "g_one_lv", y_bot=0.0, h=0.01, dim=2)
+    g_one_mp = _graded_bone_region(thickness=0.01)
+    g_one_mp["graded"]["top"]["m_pore"] = 2.0
+    with pytest.raises(ConfigError, match="JKD parameterization"):
+        normalize_poroelastic_region(g_one_mp, "g_one_mp", y_bot=0.0, h=0.01, dim=2)
+
+    g_aniso_mid = {
+        "name": "g_aniso",
+        "thickness": 0.01,
+        "material_model": "poroelastic",
+        "graded": {
+            "transition": "linear",
+            "log_moduli": False,
+            "top": {
+                **_qf20_region("t", thickness=None, static_tortuosity=True),
+                "Kb": None,
+                "Ns": None,
+                "C": [20e9, 5e9, 0.0, 16e9, 0.0, 6e9],
+                "Cv": [40.0, 10.0, 0.0, 30.0, 0.0, 10.0],
+            },
+            "bottom": {
+                **_qf20_region("b", thickness=None, static_tortuosity=True),
+                "Kb": None,
+                "Ns": None,
+                "C": [10e9, 2e9, 0.0, 8e9, 0.0, 3e9],
+                "Cv": [20.0, 4.0, 0.0, 16.0, 0.0, 4.0],
+            },
+        },
+    }
+    reg_ga = normalize_poroelastic_region(g_aniso_mid, "g_aniso", y_bot=0.0, h=0.01, dim=2)
+    assert reg_ga["C"] == pytest.approx([15e9, 3.5e9, 0.0, 12e9, 0.0, 4.5e9])
+    assert reg_ga["Cv"] == pytest.approx([30.0, 7.0, 0.0, 23.0, 0.0, 7.0])
+
+    # 4. Deferred #4: Lv / m_pore with eta > 0 but neither k0 nor Rf raises ConfigError
+    for jkd_k, jkd_v in (("Lv", 50e-6), ("m_pore", 1.0)):
+        reg_no_perm = _qf20_region("no_perm", thickness=0.01)
+        reg_no_perm.pop("k0", None)
+        reg_no_perm.pop("Rf", None)
+        reg_no_perm.pop("m_pore", None)
+        reg_no_perm.pop("Lv", None)
+        reg_no_perm[jkd_k] = jkd_v
+        with pytest.raises(ConfigError, match="requires permeability"):
+            normalize_poroelastic_region(reg_no_perm, "no_perm", y_bot=0.0, h=0.01, dim=2)
+
+    # 5. Deferred #1 + implicit validation + VTK finiteness guard + 3D implicit no-CUDA probe
+    cfg_3i: dict[str, Any] = {
+        "solver": {"type": "implicit", "dt": 2e-7, "duration": 4e-7, "device": "cuda"},
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.01,
+            "absorb_length": 0.0,
+            "sensing_width": 0.01,
+            "absorb_width": 0.0,
+        },
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": _qf20_region("p3", thickness=0.01, static_tortuosity=True),
+        },
+        "mesh": {"nx": 2, "nz": 2, "ny_per_region": [1], "degree": 1},
+        "excitation": {"f_center": 100e3},
+        "sensors": {
+            "observable": "displacement",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_z": 0.005,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m_3i = build_problem(cfg_3i)
+    coords_3d = _extract_poro_solid_coords(m_3i)
+    assert coords_3d is not None and coords_3d.shape == (m_3i.n_solid_nodes, 3)
+    B_rbm = build_rigid_body_near_nullspace(
+        coords_3d, dim=3, n_dofs=m_3i.n_solid_dofs, free_s_idx=m_3i.free_s_idx
+    )
+    assert B_rbm is not None and B_rbm.shape == (m_3i.n_solid_dofs, 6)
+    assert np.allclose(B_rbm.T @ B_rbm, np.eye(6), atol=1e-12)
+
+    # 3D poroelastic solve_implicit & _resolve_device must NEVER call select_device
+    def _forbid_select_device(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("select_device should not be called for poroelastic implicit")
+
+    monkeypatch.setattr(_solvers_mod, "select_device", _forbid_select_device)
+    assert _solvers_mod._resolve_device(m_3i.cfg, "implicit", quiet=True, has_poro=True) is None
+    res_3i = solve_implicit(m_3i, device="cuda", quiet=True)
+    assert res_3i.runtime["device"] == "cpu"
+
+    # steps_per_period=0 / dt=0 rejected; NaN state blocked before VTK write
+    m_3i.cfg["dt"] = None
+    m_3i.cfg["steps_per_period"] = 0
+    with pytest.raises(ValueError, match="steps_per_period"):
+        solve_implicit(m_3i, quiet=True)
+    m_3i.cfg["dt"] = 0.0
+    with pytest.raises(ValueError, match="dt"):
+        solve_implicit(m_3i, quiet=True)
+
+    m_nan_imp = build_problem(
+        {**cfg_3i, "solver": {"type": "implicit", "dt": 2e-7, "duration": 4e-7}}
+    )
+    assert m_nan_imp.F_u_vec is not None
+    m_nan_imp.F_u_vec[:] = float("inf")
+    vtk_calls: list[int] = []
+
+    class _SpyVTK:
+        def write_step(self, step: int, *_a: Any, **_k: Any) -> None:
+            vtk_calls.append(step)
+
+    with np.errstate(invalid="ignore", over="ignore"), pytest.raises(NonFiniteStateError):
+        solve_implicit(m_nan_imp, quiet=True, vtk_writer=_SpyVTK())
+    assert vtk_calls == [0]  # t=0 finite snapshot ok; step 1 non-finite blocked before VTK write
+
+    # 6. Unstructured pore_flux / pore_pressure solid-only guard, pore_boundaries norm, unknown source_kind,
+    #    and solve_explicit unstructured 3D hex cfg['engine']='matrix_free' guard
+    nodes_sp = np.array(
+        [[0.0, 0.0], [0.01, 0.0], [0.0, 0.01], [0.01, 0.01], [0.0, 0.02], [0.01, 0.02]],
+        dtype=np.float64,
+    )
+    cells_sp = np.array([[0, 1, 3, 2], [2, 3, 5, 4]], dtype=np.int64)
+    facets_sp = np.array([[0, 1], [4, 5]], dtype=np.int64)
+    pg_sp = {"poro": (2, 1), "steel": (2, 2), "poro_bot": (1, 10), "solid_top": (1, 11)}
+    mesh_sp = UnstructuredMesh(
+        dim=2,
+        cell_type="quad4",
+        degree=1,
+        nodes=nodes_sp,
+        cells=cells_sp,
+        cell_tags=np.array([1, 2], dtype=np.int32),
+        facets=facets_sp,
+        facet_tags=np.array([10, 11], dtype=np.int32),
+        physical_groups=pg_sp,
+        quality=MeshQualityReport(
+            "quad4", 1, 6, 2, 2, 0.01, 0.014, 2.5e-5, (0.0, 0.01, 0.0, 0.02), pg_sp, 2
+        ),
+        facet_type="line2",
+    )
+    orig_b = _meshing_mod.build_mesh_from_spec
+    try:
+        _meshing_mod.build_mesh_from_spec = lambda *_a, **_k: mesh_sp  # type: ignore[assignment]
+        base_u: dict[str, Any] = {
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 5e-7},
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    _qf20_region("poro", thickness=None, static_tortuosity=True),
+                    {"name": "steel", "rho": 7850.0, "E": 200e9, "nu": 0.3},
+                ],
+            },
+            "mesh": {"source": "msh", "file": "syn.msh", "element_type": "quad", "degree": 1},
+            "excitation": {
+                "source_kind": "pore_flux",
+                "source_physical_group": "solid_top",
+                "source_center": [0.005, 0.02],
+                "excitation_width": 0.01,
+                "f_center": 100e3,
+                "source_amplitude": 1.0,
+            },
+            "sensors": {"observable": "pressure", "points": [[0.005, 0.005]]},
+            "postprocess": {"run_postprocess": False},
+        }
+        for bad_sk in ("pore_flux", "pore_pressure"):
+            r_sk = parse_and_resolve_config(
+                custom_cfg={**base_u, "excitation": {**base_u["excitation"], "source_kind": bad_sk}}
+            )
+            with pytest.raises(MeshError, match="no adjacent fluid/poroelastic cells"):
+                _build_unstructured_poro_model(r_sk, structure_from_config(r_sk))
+
+        # Case/whitespace-insensitive unstructured pore_boundaries + unknown kind rejection + solid_coords
+        r_pb_ok = parse_and_resolve_config(
+            custom_cfg={
+                **base_u,
+                "excitation": {**base_u["excitation"], "source_physical_group": "poro_bot"},
+            }
+        )
+        r_pb_ok["pore_boundaries"] = {"poro_bot": " OPEN "}
+        m_pb = _build_unstructured_poro_model(r_pb_ok, structure_from_config(r_pb_ok))
+        assert np.any(m_pb.free_p_mask == 0.0)
+        uc = _extract_poro_solid_coords(m_pb)
+        assert uc is not None and uc.shape == (m_pb.n_solid_nodes, 2)
+
+        r_pb_bad = {**r_pb_ok, "pore_boundaries": {"poro_bot": "bogus"}}
+        with pytest.raises(ConfigError, match="Unknown unstructured pore boundary"):
+            _build_unstructured_poro_model(r_pb_bad, structure_from_config(r_pb_bad))
+
+        r_unk = {**r_pb_ok, "source_kind": "bogus_kind"}
+        with pytest.raises(ConfigError, match="Unsupported poroelastic source_kind"):
+            _build_unstructured_poro_model(r_unk, structure_from_config(r_unk))
+
+        # solve_explicit rejects cfg['engine']='matrix_free' on unstructured poro without engine= kwarg
+        m_pb.cfg["engine"] = "matrix_free"
+        with pytest.raises(ValueError, match="unstructured poroelastic"):
+            solve_explicit(m_pb, quiet=True)
+    finally:
+        _meshing_mod.build_mesh_from_spec = orig_b  # type: ignore[assignment]
+
+    # Structured unknown source_kind guard
+    r_st_bad = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 5e-7},
+            "geometry": {"dimension": 2, "sensing_length": 0.01, "absorb_length": 0.0},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": _qf20_region("p1", thickness=0.01, static_tortuosity=True),
+            },
+            "mesh": {"nx": 2, "ny_per_region": [1], "degree": 1},
+            "excitation": {"f_center": 100e3},
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.004,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    r_st_bad["source_kind"] = "bogus_kind"
+    with pytest.raises((ValueError, ConfigError), match="source_kind"):
+        _build_structured_poro_model(r_st_bad, structure_from_config(r_st_bad))
+
+    # 7. _materials/constitutive: explicit None fields, 2D aniso overflow, parametric default geometry
+    r_fl_none = _normalize_region(
+        {
+            "name": "w",
+            "thickness": 0.01,
+            "material_model": "fluid",
+            "rho": 1000.0,
+            "c": None,
+            "K": 2.25e9,
+            "fluid_shear_reg": None,
+        },
+        "w",
+        "Layer",
+        False,
+        None,
+        0.0,
+        dim=2,
+    )
+    assert r_fl_none["c_fluid"] == pytest.approx(1500.0)
+    r_lay_none = _normalize_region(
+        {
+            "name": "al",
+            "thickness": 0.01,
+            "rho": 2700.0,
+            "E": 70e9,
+            "nu": 0.33,
+            "absorb_depth": None,
+            "ply_angle_deg": None,
+        },
+        "al",
+        "Layer",
+        False,
+        None,
+        0.0,
+        dim=2,
+    )
+    assert r_lay_none["c_T"] > 0.0
+    with pytest.raises(ConfigError, match="overflowed/underflowed"):
+        _normalize_region(
+            {
+                "name": "bad_ani",
+                "thickness": 0.01,
+                "material_model": "anisotropic",
+                "rho": 1e-300,
+                "C": [1e200, 0.0, 0.0, 1e200, 0.0, 1e200],
+            },
+            "bad_ani",
+            "Layer",
+            False,
+            None,
+            0.0,
+            dim=2,
+        )
+    s_par = normalize_structure(
+        mode="custom_mesh",
+        regions_input=[{"name": "plate", "rho": 2700.0, "E": 70e9, "nu": 0.33}],
+        parametric_input={"thickness": 0.005},
+        dim=2,
+    )
+    assert s_par["y_max"] == pytest.approx(0.005)
+
+    # 8. Layout & materials: 2D poro GLL element bounds, poro JKD preflight RAM (Deferred #2),
+    #    and 3D iterative implicit preflight banner
+    cfg_p2 = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+            "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.0},
+            "structure": {"mode": "1_layer", "single_layer": _qf20_region("p", thickness=0.01)},
+            "mesh": {"nx": 4, "ny_per_region": [2], "degree": 2},
+            "excitation": {"f_center": 100e3},
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.004,
+                "sensor_pitch": 0.004,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    s_p2 = structure_from_config(cfg_p2)
+    l_p2 = compute_mesh_layout(cfg_p2, s_p2)
+    bk_auto, bc_auto = element_operator_bounds(cfg_p2, s_p2, l_p2)
+    bk_gll, bc_gll = element_operator_bounds({**cfg_p2, "quadrature": "gll"}, s_p2, l_p2)
+    assert bk_auto == pytest.approx(bk_gll, rel=1e-14)
+    assert bc_auto == pytest.approx(bc_gll, rel=1e-14)
+
+    cfg_p2_nojkd = parse_and_resolve_config(
+        custom_cfg={
+            "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+            "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.0},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": _qf20_region("p", thickness=0.01, jkd_poles=0),
+            },
+            "mesh": {"nx": 4, "ny_per_region": [2], "degree": 2},
+            "excitation": {"f_center": 100e3},
+            "sensors": {
+                "observable": "displacement",
+                "n_sensors": 2,
+                "sensor_offset": 0.004,
+                "sensor_pitch": 0.004,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    est_jkd6 = preflight_estimate(cfg_p2, rank=1, dry_run=True)
+    est_jkd0 = preflight_estimate(cfg_p2_nojkd, rank=1, dry_run=True)
+    assert est_jkd6["total_mem_est_mb"] > est_jkd0["total_mem_est_mb"]
+
+    # 3D iterative implicit banner reflects MINRES instead of SuperLU
+    capsys.readouterr()
+    cfg_3i_pf = parse_and_resolve_config(
+        custom_cfg={
+            **cfg_3i,
+            "solver": {
+                "type": "implicit",
+                "dt": 2e-7,
+                "duration": 4e-7,
+                "implicit_solver": "minres",
+            },
+        }
+    )
+    preflight_estimate(cfg_3i_pf, rank=0, dry_run=True)
+    banner_out = capsys.readouterr().out
+    assert "MINRES" in banner_out and "SuperLU" not in banner_out
+
+    # 9. Duplicate-name poro stack: explicit positional key overrides ambiguous name-pair key (#116)
+    from wavesimfem._poro.physics import resolve_pore_interface_spec
+
+    for raw_pi in ({"bone/foam": "sealed", 1: "open"}, {"bone/foam": "sealed", "1": "open"}):
+        assert resolve_pore_interface_spec(
+            raw_pi,
+            "bone",
+            "foam",
+            idx=0,
+            is_poro_a=True,
+            is_poro_b=True,
+            is_fluid_a=False,
+            is_fluid_b=False,
+        ) == ("sealed", 0.0)
+        assert resolve_pore_interface_spec(
+            raw_pi,
+            "foam",
+            "bone",
+            idx=1,
+            is_poro_a=True,
+            is_poro_b=True,
+            is_fluid_a=False,
+            is_fluid_b=False,
+        ) == ("open", 0.0)
+    cfg_dup_pi: dict[str, Any] = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu", "duration": 1e-6},
+        "geometry": {"dimension": 2, "sensing_length": 0.01, "absorb_length": 0.0},
+        "structure": {
+            "mode": "N_layers",
+            "layers": [
+                _qf20_region("bone", thickness=0.004, phi=0.35, static_tortuosity=True),
+                _qf20_region("foam", thickness=0.004, phi=0.45, static_tortuosity=True),
+                _qf20_region("bone", thickness=0.004, phi=0.55, static_tortuosity=True),
+            ],
+        },
+        "pore_interfaces": {"bone/foam": "sealed", 1: "open"},
+        "mesh": {"nx": 2, "ny_per_region": [1, 1, 1], "degree": 1},
+        "excitation": {"f_center": 100e3},
+        "sensors": {
+            "observable": "pressure",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_y": 0.002,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m_dup_mix = build_problem(cfg_dup_pi)
+    m_dup_all_sealed = build_problem({**cfg_dup_pi, "pore_interfaces": {"bone/foam": "sealed"}})
+    # 1 split interface (idx=0 sealed, idx=1 open) vs 2 split interfaces -> 1 fewer pressure row (Nx=3)
+    assert m_dup_mix.Ny_f == 5
+    assert m_dup_all_sealed.Ny_f == 6
+    assert m_dup_mix.n_fluid_dofs == m_dup_all_sealed.n_fluid_dofs - m_dup_mix.Nx
+
+
+@pytest.mark.ci
+def test_poro_anisotropic_directional_radiation_admittance() -> None:
+    """Directional poro radiation admittance Y(n)=sqrt((n^T m^{-1} n)/M) reduces reflection & preserves AD."""
+    import math
+
+    import wavesimfem.meshing as _meshing_mod
+    from wavesimfem._poro.model import _build_unstructured_poro_model, _poro_rad_admittance
+    from wavesimfem.materials import structure_from_config
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+
+    # 1. Isotropic pores reduce bit-identically to 1 / sqrt(m_biot * M)
+    reg_iso = normalize_poroelastic_region(
+        _qf20_region("iso_rad", thickness=0.01, static_tortuosity=True),
+        "iso_rad",
+        y_bot=0.0,
+        h=0.01,
+        dim=2,
+    )
+    exact_iso = 1.0 / math.sqrt(float(reg_iso["m_biot"]) * float(reg_iso["M"]))
+    assert _poro_rad_admittance(reg_iso, np.array([1.0, 0.0])) == exact_iso
+    assert _poro_rad_admittance(reg_iso, np.array([0.0, 1.0])) == exact_iso
+
+    # 2. Normal-incidence reflection test on anisotropic pores (alpha=[1, 4], top face n=+e_y):
+    #    m_y = 4*m_x => old scalar 1/sqrt(m_biot*M) gives ~33% reflection, directional gives <2%
+    aniso_reg: dict[str, Any] = {
+        "name": "aniso",
+        "thickness": 0.02,
+        "material_model": "poroelastic",
+        "phi": 0.4,
+        "alpha": [1.0, 4.0],
+        "eta": 0.0,
+        "static_tortuosity": True,
+        "rho_s": 25000.0,
+        "rho_f": 1000.0,
+        "Kf": 2.25e9,
+        "Kb": 500e9,
+        "Ns": 200e9,
+    }
+
+    def _run_slab(
+        thickness: float, ny: int, *, use_old_scalar: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        cfg = {
+            "solver": {"type": "explicit", "CFL": 0.4, "device": "cpu", "duration": 5.5e-5},
+            "geometry": {"dimension": 2, "sensing_length": 0.01, "absorb_length": 0.0},
+            "structure": {"mode": "1_layer", "single_layer": {**aniso_reg, "thickness": thickness}},
+            "pore_boundaries": {
+                "left": "sealed",
+                "right": "sealed",
+                "top": "radiation",
+                "bottom": "sealed",
+            },
+            "mesh": {"nx": 2, "ny_per_region": [ny], "degree": 2},
+            "excitation": {
+                "source_kind": "pore_flux",
+                "source_boundary": "bottom",
+                "source_x": 0.005,
+                "excitation_width": 10.0,
+                "f_center": 150e3,
+                "source_amplitude": 1.0,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "n_sensors": 2,
+                "sensor_offset": 0.001,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.014,
+                "sample_rate": 4e6,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+        m = build_problem(cfg)
+        if use_old_scalar:
+            rn = m.summary["all_regions"][0]
+            old_y = 1.0 / math.sqrt(float(rn["m_biot"]) * float(rn["M"]))
+            new_y = _poro_rad_admittance(rn, np.array([0.0, 1.0]))
+            assert m.mf_data is not None
+            m.mf_data.D_p_diag_grid *= old_y / new_y
+        res = solve_explicit(m, quiet=True)
+        return res.times, res.histories["sensor_data_pressure"][:, 0]
+
+    t_ref, p_ref = _run_slab(0.08, 120)
+    t_new, p_new = _run_slab(0.02, 30, use_old_scalar=False)
+    t_old, p_old = _run_slab(0.02, 30, use_old_scalar=True)
+    p_ref_n = np.interp(t_new, t_ref, p_ref)
+    p_ref_o = np.interp(t_old, t_ref, p_ref)
+    inc_peak = float(np.max(np.abs(p_ref_n)))
+    refl_new = float(np.max(np.abs(p_new - p_ref_n))) / inc_peak
+    refl_old = float(np.max(np.abs(p_old - p_ref_o))) / inc_peak
+    assert refl_old > 0.25
+    assert refl_new < 0.02
+    assert refl_old > 15.0 * refl_new
+
+    # 3. 3D rotated anisotropic pores: distinct x/y/z face admittances on structured grid
+    cfg_3d_rad: dict[str, Any] = {
+        "solver": {"type": "explicit", "CFL": 0.4, "device": "cpu", "duration": 1e-6},
+        "geometry": {
+            "dimension": 3,
+            "sensing_length": 0.01,
+            "absorb_length": 0.0,
+            "sensing_width": 0.01,
+            "absorb_width": 0.0,
+        },
+        "structure": {
+            "mode": "1_layer",
+            "single_layer": {
+                **_qf20_region("p3r", thickness=0.01, static_tortuosity=True),
+                "alpha": [1.0, 4.0, 2.0],
+                "orientation_deg": [15.0, 35.0, 20.0],
+            },
+        },
+        "pore_boundaries": {
+            "top": "radiation",
+            "bottom": "sealed",
+            "left": "radiation",
+            "right": "sealed",
+            "back": "radiation",
+            "front": "sealed",
+        },
+        "mesh": {"nx": 2, "nz": 2, "ny_per_region": [2], "degree": 1},
+        "excitation": {"f_center": 100e3},
+        "sensors": {
+            "observable": "pressure",
+            "n_sensors": 2,
+            "sensor_offset": 0.002,
+            "sensor_pitch": 0.004,
+            "sensor_y": 0.005,
+            "sensor_z": 0.005,
+        },
+        "postprocess": {"run_postprocess": False},
+    }
+    m3r = build_problem(cfg_3d_rad)
+    assert m3r.mf_data is not None
+    reg3 = m3r.summary["all_regions"][0]
+    D3 = m3r.mf_data.D_p_diag_grid
+    # Interior face centers (away from edges/corners): area weight = 0.005 * 0.005 = 2.5e-5
+    a_face = 0.005 * 0.005
+    assert D3[2, 1, 1] == pytest.approx(
+        a_face * _poro_rad_admittance(reg3, np.array([0.0, 1.0, 0.0])), rel=1e-12
+    )
+    assert D3[1, 1, 0] == pytest.approx(
+        a_face * _poro_rad_admittance(reg3, np.array([1.0, 0.0, 0.0])), rel=1e-12
+    )
+    assert D3[1, 0, 1] == pytest.approx(
+        a_face * _poro_rad_admittance(reg3, np.array([0.0, 0.0, 1.0])), rel=1e-12
+    )
+
+    # 4. Unstructured oblique/axis facets + coupled fluid-poro AD parity & AD-vs-FD gradients
+    nodes_ob = np.array([[0.0, 0.0], [0.01, 0.0], [0.0, 0.01]], dtype=np.float64)
+    cells_ob = np.array([[0, 1, 2]], dtype=np.int64)
+    facets_ob = np.array(
+        [[1, 2], [0, 1]], dtype=np.int64
+    )  # hyp normal=(1,1)/sqrt(2), bot normal=(0,-1)
+    pg_ob = {"poro": (2, 1), "hyp": (1, 10), "bot": (1, 11)}
+    mesh_ob = UnstructuredMesh(
+        dim=2,
+        cell_type="tri3",
+        degree=1,
+        nodes=nodes_ob,
+        cells=cells_ob,
+        cell_tags=np.array([1], dtype=np.int32),
+        facets=facets_ob,
+        facet_tags=np.array([10, 11], dtype=np.int32),
+        physical_groups=pg_ob,
+        quality=MeshQualityReport(
+            "tri3", 1, 3, 1, 2, 0.01, 0.01414, 5e-5, (0.0, 0.01, 0.0, 0.01), pg_ob, 2
+        ),
+        facet_type="line2",
+    )
+    orig_b = _meshing_mod.build_mesh_from_spec
+    try:
+        _meshing_mod.build_mesh_from_spec = lambda *_a, **_k: mesh_ob  # type: ignore[assignment]
+        cfg_ob: dict[str, Any] = {
+            "solver": {"type": "explicit", "CFL": 0.4, "device": "cpu", "duration": 1e-6},
+            "structure": {
+                "mode": "custom_mesh",
+                "regions": [
+                    {
+                        **_qf20_region("poro", thickness=None, static_tortuosity=True),
+                        "alpha": [1.0, 4.0],
+                        "pore_angle_deg": 20.0,
+                    }
+                ],
+            },
+            "mesh": {"source": "msh", "file": "syn.msh", "element_type": "triangle", "degree": 1},
+            "pore_boundaries": {"hyp": "radiation"},
+            "excitation": {
+                "source_kind": "pore_flux",
+                "source_physical_group": "bot",
+                "source_center": [0.005, 0.0],
+                "excitation_width": 0.01,
+                "f_center": 100e3,
+                "source_amplitude": 1.0,
+            },
+            "sensors": {"observable": "pressure", "points": [[0.003, 0.003]]},
+            "postprocess": {"run_postprocess": False},
+        }
+        r_ob = parse_and_resolve_config(custom_cfg=cfg_ob)
+        m_ob = _build_unstructured_poro_model(r_ob, structure_from_config(r_ob))
+        ops_ob = m_ob.ensure_sparse_operators()
+        reg_ob = m_ob.summary["all_regions"][0]
+        n_hyp = np.array([1.0, 1.0]) / math.sqrt(2.0)
+        y_hyp = _poro_rad_admittance(reg_ob, n_hyp)
+        hyp_len = math.hypot(0.01, 0.01)
+        lid_map = {int(gn): lid for lid, gn in enumerate(m_ob.fluid_node_ids)}
+        assert ops_ob.D_p_diag[lid_map[1]] == pytest.approx(0.5 * hyp_len * y_hyp, rel=1e-12)
+        assert ops_ob.D_p_diag[lid_map[2]] == pytest.approx(0.5 * hyp_len * y_hyp, rel=1e-12)
+        assert ops_ob.D_p_diag[lid_map[0]] == 0.0
+
+        if HAS_TORCH:
+            import torch
+
+            s_uob = DifferentiableWaveSolver(m_ob, device="cpu", n_steps=10, sample_every=2)
+            tdt = s_uob._poro.t_dtype
+            _assert_fd_grad(
+                lambda x: 0.5 * torch.sum(s_uob.forward(tortuosity_scale=x) ** 2),
+                torch.tensor([1.15], dtype=tdt),
+                eps=1e-5,
+            )
+    finally:
+        _meshing_mod.build_mesh_from_spec = orig_b  # type: ignore[assignment]
+
+    if HAS_TORCH:
+        import torch
+
+        # Structured coupled anisotropic-pore + acoustic-fluid radiation BC: non-identity AD vs
+        # rebuilt solve_explicit parity AND AD-vs-FD gradients on tortuosity & fluid bulk modulus
+        cfg_ad: dict[str, Any] = {
+            "solver": {"type": "explicit", "CFL": 0.4, "device": "cpu", "duration": 2e-6},
+            "geometry": {"dimension": 2, "sensing_length": 0.016, "absorb_length": 0.0},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        **_qf20_region("p_aniso", thickness=0.008, static_tortuosity=True),
+                        "alpha": [1.2, 3.6],
+                        "pore_angle_deg": 25.0,
+                    },
+                    {
+                        "name": "w_top",
+                        "material_model": "fluid",
+                        "thickness": 0.006,
+                        "rho": 1000.0,
+                        "c": 1500.0,
+                    },
+                ],
+            },
+            "pore_boundaries": {"bottom": "radiation", "left": "radiation", "right": "radiation"},
+            "acoustic_boundaries": {"top": "radiation", "left": "radiation", "right": "radiation"},
+            "mesh": {"nx": 4, "ny_per_region": [2, 2], "degree": 1},
+            "excitation": {
+                "source_kind": "pore_volume",
+                "source_region": "p_aniso",
+                "source_amplitude": 1e3,
+                "source_x": 0.008,
+                "source_y": 0.004,
+                "excitation_width": 0.006,
+                "f_center": 150e3,
+            },
+            "sensors": {
+                "observable": "pressure",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.003,
+                "sensor_y": 0.009,
+            },
+            "postprocess": {"run_postprocess": False},
+        }
+        s_ad = DifferentiableWaveSolver(
+            build_problem(cfg_ad),
+            device="cpu",
+            n_steps=12,
+            sample_every=2,
+            max_fluid_bulk_scale=2.0,
+        )
+        tdt = s_ad._poro.t_dtype
+        with torch.no_grad():
+            y_ad = (
+                s_ad.forward(
+                    tortuosity_scale=torch.tensor([1.3, 1.0], dtype=tdt),
+                    fluid_bulk_scale=torch.tensor([1.25, 1.2], dtype=tdt),
+                )
+                .cpu()
+                .numpy()
+            )
+        cfg_ref = {
+            **cfg_ad,
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        **_qf20_region(
+                            "p_aniso",
+                            thickness=0.008,
+                            static_tortuosity=True,
+                            Kf=2.22e9 * 1.25,
+                        ),
+                        "alpha": [1.2 * 1.3, 3.6 * 1.3],
+                        "pore_angle_deg": 25.0,
+                    },
+                    {
+                        "name": "w_top",
+                        "material_model": "fluid",
+                        "thickness": 0.006,
+                        "rho": 1000.0,
+                        "c": 1500.0 * math.sqrt(1.2),
+                    },
+                ],
+            },
+            "solver": {
+                "type": "explicit",
+                "CFL": 0.4,
+                "dt": s_ad.dt,
+                "duration": s_ad.n_steps * s_ad.dt,
+                "device": "cpu",
+            },
+            "sensors": {
+                **cfg_ad["sensors"],
+                "sample_rate": 1.0 / (s_ad.sample_every * s_ad.dt),
+            },
+        }
+        y_ref = solve_explicit(build_problem(cfg_ref), quiet=True).histories["sensor_data_pressure"]
+        assert float(np.linalg.norm(y_ad - y_ref) / np.linalg.norm(y_ref)) < 1e-13
+        _assert_fd_grad(
+            lambda x: 0.5 * torch.sum(s_ad.forward(tortuosity_scale=x) ** 2),
+            torch.tensor([1.2, 1.0], dtype=tdt),
+            eps=1e-5,
+        )

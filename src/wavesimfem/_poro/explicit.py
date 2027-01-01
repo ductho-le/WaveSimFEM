@@ -33,17 +33,120 @@ from wavesimfem.device import CPU_DEVICE, DeviceInfo, select_device
 from wavesimfem.errors import NonFiniteStateError, StabilityBoundError
 from wavesimfem.gpu.graphs import check_arrays_finite_gpu, history_ring_rows
 from wavesimfem.materials import sampled_time_grid
+from wavesimfem.matrix_free.model import _normalize_precision
 from wavesimfem.reporting import log
 from wavesimfem.sources import compile_source
 from wavesimfem.storage import HistoryStore, all_finite_history
 from wavesimfem.units import fmt_time
 
 
+def _checked_cast_xp(arr: Any, xp: Any, dtype: Any, label: str) -> Any:
+    """Cast ``arr`` to ``dtype`` on ``xp``, raising ``ValueError`` on FP32 overflow."""
+    if dtype == xp.float64:
+        return xp.asarray(arr, dtype=dtype)
+    if isinstance(arr, np.ndarray) or not hasattr(arr, "get"):
+        src_np = np.asarray(arr)
+        src_fin = bool(np.all(np.isfinite(src_np))) if src_np.size > 0 else True
+        with np.errstate(over="ignore", invalid="ignore"):
+            dst_np = src_np.astype(np.float32, copy=False)
+        if src_fin and not bool(np.all(np.isfinite(dst_np))):
+            raise ValueError(
+                f"Poroelastic FP32 overflow converting '{label}' to float32; use precision='double'"
+            )
+        return xp.asarray(dst_np, dtype=dtype)
+    src_fin = bool(xp.all(xp.isfinite(arr))) if arr.size > 0 else True
+    dst = arr.astype(dtype, copy=False)
+    if src_fin and not bool(xp.all(xp.isfinite(dst))):
+        raise ValueError(
+            f"Poroelastic FP32 overflow converting '{label}' to float32; use precision='double'"
+        )
+    return dst
+
+
+def _check_fp32_pos_mass(arr_f64: Any, arr_f32: Any, free_mask: Any, xp: Any, label: str) -> None:
+    """Reject FP32 underflow to <= 0 or non-finite values on active free DOFs."""
+    if arr_f32.dtype != xp.float32 or arr_f32.size == 0:
+        return
+    a64 = xp.asarray(arr_f64, dtype=xp.float64).ravel()
+    a32 = arr_f32.ravel()
+    fm = xp.asarray(free_mask, dtype=xp.float64).ravel()
+    if a64.size != fm.size and fm.size % a64.size == 0:
+        dim_r = fm.size // a64.size
+        fm = xp.max(fm.reshape(a64.size, dim_r), axis=1)
+    active = fm > 0.0
+    if bool(xp.any(active & xp.isfinite(a64) & (~xp.isfinite(a32)))):
+        raise ValueError(f"Poroelastic FP32 overflow in active '{label}'; use precision='double'")
+    if bool(xp.any(active & (a64 > 0.0) & (a32 <= 0.0))):
+        raise ValueError(f"Poroelastic FP32 underflow in active '{label}'; use precision='double'")
+
+
+def _check_fp32_active_positive(
+    arr: Any, active_mask: Any | None, xp: Any, dtype: Any, label: str
+) -> None:
+    """Reject FP32 overflow/underflow to non-finite or <= 0 values on active DOFs."""
+    if dtype != xp.float32 or arr.size == 0:
+        return
+    bad = ~xp.isfinite(arr) | (arr <= 0.0)
+    if active_mask is not None:
+        bad = (active_mask > 0.0) & bad
+    if bool(xp.any(bad)):
+        raise ValueError(
+            f"Poroelastic FP32 overflow/underflow in '{label}'; use precision='double'"
+        )
+
+
+def _jkd_cn_coeffs(
+    w_tab64: Any, th_tab64: Any, idx: Any, half_dt: float, xp: Any, dtype: Any
+) -> tuple[Any, Any, Any]:
+    """Cancellation-free float64 JKD Crank-Nicolson ``(w*c_k, a_k, b_k)`` cast to ``dtype``."""
+    w64 = w_tab64[idx]
+    th64 = th_tab64[idx]
+    ht = float(half_dt) * th64
+    c_k = 1.0 / (1.0 + ht)
+    w_ck = _checked_cast_xp(w64 * c_k, xp, dtype, "jkd_w_ck")
+    a_k = ((1.0 - ht) * c_k).astype(dtype, copy=False)
+    b_k = (ht * c_k).astype(dtype, copy=False)
+    return w_ck, a_k, b_k
+
+
+def _resolve_poro_requested_dt(cfg: Any, dt_limit: float, label: str) -> float:
+    """Validate explicit ``dt`` / ``CFL`` and verify against ``dt_limit``."""
+    raw_dt = cfg.get("dt")
+    if raw_dt is not None:
+        if isinstance(raw_dt, (bool, np.bool_)):
+            raise ValueError(f"{label} dt must be a positive finite number, got {raw_dt!r}")
+        requested_dt = float(raw_dt)
+        if not math.isfinite(requested_dt) or requested_dt <= 0.0:
+            raise ValueError(f"{label} dt must be positive and finite, got {raw_dt!r}")
+    else:
+        raw_cfl = cfg.get("CFL")
+        if raw_cfl is None:
+            cfl = 0.8
+        else:
+            if isinstance(raw_cfl, (bool, np.bool_)):
+                raise ValueError(f"{label} CFL must be a positive finite number, got {raw_cfl!r}")
+            cfl = float(raw_cfl)
+            if not math.isfinite(cfl) or cfl <= 0.0:
+                raise ValueError(f"{label} CFL must be positive and finite, got {raw_cfl!r}")
+        requested_dt = cfl * dt_limit
+    if requested_dt > dt_limit * (1.0 + 1e-12):
+        raise StabilityBoundError(
+            f"Requested dt={requested_dt:g} exceeds {label} stability limit {dt_limit:g}"
+        )
+    return requested_dt
+
+
 # ---------------------------------------------------------------------------
 # Source Waveform Table Builder
 # ---------------------------------------------------------------------------
 def _build_source_tables(
-    model: PoroWaveModel, dt: float, n_steps: int
+    model: PoroWaveModel,
+    dt: float,
+    n_steps: int,
+    *,
+    force_s_u: bool = False,
+    force_s_p: bool = False,
+    force_s_pdir: bool = False,
 ) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
     """Precompute ``(s_u[n], s_p[n+1/2], s_pdir[n])`` source time series."""
     cfg = model.cfg
@@ -58,12 +161,12 @@ def _build_source_tables(
     s_p: np.ndarray | None = None
     s_pdir: np.ndarray | None = None
 
-    if model.F_u_vec is not None and np.any(model.F_u_vec != 0.0):
+    if force_s_u or (model.F_u_vec is not None and np.any(model.F_u_vec != 0.0)):
         amp = float(cfg.get("traction_max", 1.0e6))
         fn = compile_source(src_type, f_center, amp, n_cycles)
         s_u = np.array([fn(float(tv)) for tv in t_int], dtype=np.float64)
 
-    if model.F_p_vec is not None and np.any(model.F_p_vec != 0.0):
+    if force_s_p or (model.F_p_vec is not None and np.any(model.F_p_vec != 0.0)):
         amp = float(cfg.get("source_amplitude", 1.0))
         fn = compile_source(src_type, f_center, amp, n_cycles)
         if model.p_source_integrate:
@@ -78,7 +181,7 @@ def _build_source_tables(
         else:
             s_p = np.array([fn(float(tv)) for tv in t_mid], dtype=np.float64)
 
-    if model.pres_dir_idx is not None and len(model.pres_dir_idx) > 0:
+    if force_s_pdir or (model.pres_dir_idx is not None and len(model.pres_dir_idx) > 0):
         amp = float(cfg.get("source_amplitude", 1.0))
         fn = compile_source(src_type, f_center, amp, n_cycles)
         s_pdir = np.array([fn(float(tv)) for tv in t_int], dtype=np.float64)
@@ -97,8 +200,18 @@ def _invert_spd_batch(A: Any, free_2d: Any, xp: Any) -> Any:
     eye = xp.eye(dim, dtype=xp.float64)
     # Rescale each block by its max free diagonal before projecting constrained DOFs to 1.0
     # so det(M) stays O(1) without underflow/overflow on sub-mm grids or FP32 inputs.
+    has_any_free = xp.any(F > 0.0, axis=-1)
+    if bool(xp.any(has_any_free & (~xp.all(xp.isfinite(A64), axis=(-2, -1))))):
+        raise ValueError(
+            "Poroelastic effective mass matrix is non-finite on active DOFs; use precision='double'"
+        )
     diag_A = xp.stack([A64[:, i, i] for i in range(dim)], axis=-1)
     s_raw = xp.max(diag_A * F, axis=-1)
+    if bool(xp.any(has_any_free & ((~xp.isfinite(s_raw)) | (s_raw <= 0.0)))):
+        raise ValueError(
+            "Poroelastic effective mass matrix is non-positive on active DOFs; "
+            "use precision='double'"
+        )
     has_free = s_raw > 0.0
     s = xp.where(has_free, s_raw, 1.0)
     inv_s = xp.where(has_free, 1.0 / s, 0.0)
@@ -109,6 +222,11 @@ def _invert_spd_batch(A: Any, free_2d: Any, xp: Any) -> Any:
         a00, a01 = M[:, 0, 0], M[:, 0, 1]
         a10, a11 = M[:, 1, 0], M[:, 1, 1]
         det = a00 * a11 - a01 * a10
+        if bool(xp.any(has_any_free & ((~xp.isfinite(det)) | (det <= 0.0)))):
+            raise ValueError(
+                "Poroelastic effective mass matrix is singular or non-positive-definite on active "
+                "DOFs; use precision='double'"
+            )
         inv_d = xp.where(det > 0.0, 1.0 / xp.where(det > 0.0, det, 1.0), 0.0)
         inv[:, 0, 0] = a11 * inv_d
         inv[:, 0, 1] = -a01 * inv_d
@@ -128,13 +246,18 @@ def _invert_spd_batch(A: Any, free_2d: Any, xp: Any) -> Any:
         c21 = -(a00 * a12 - a02 * a10)
         c22 = a00 * a11 - a01 * a10
         det = a00 * c00 + a01 * c01 + a02 * c02
+        if bool(xp.any(has_any_free & ((~xp.isfinite(det)) | (det <= 0.0)))):
+            raise ValueError(
+                "Poroelastic effective mass matrix is singular or non-positive-definite on active "
+                "DOFs; use precision='double'"
+            )
         inv_d = xp.where(det > 0.0, 1.0 / xp.where(det > 0.0, det, 1.0), 0.0)
         inv[:, 0, 0], inv[:, 0, 1], inv[:, 0, 2] = c00 * inv_d, c10 * inv_d, c20 * inv_d
         inv[:, 1, 0], inv[:, 1, 1], inv[:, 1, 2] = c01 * inv_d, c11 * inv_d, c21 * inv_d
         inv[:, 2, 0], inv[:, 2, 1], inv[:, 2, 2] = c02 * inv_d, c12 * inv_d, c22 * inv_d
     # Undo block scale and zero constrained rows/cols so output dv strictly respects Dirichlet BCs
     res = (inv * inv_s[:, None, None]) * (F[:, :, None] * F[:, None, :])
-    return res.astype(out_dtype, copy=False)
+    return _checked_cast_xp(res, xp, out_dtype, "inv_M_hat_mat")
 
 
 def _build_imp_2x2_coeffs(
@@ -166,6 +289,14 @@ def _build_imp_2x2_coeffs(
     da0 = mp_a64 + half_dt * dp_a64
     db0 = mp_b64 + half_dt * dp_b64
     h = half_dt * wk64
+    if not (
+        bool(xp.all(xp.isfinite(da0)))
+        and bool(xp.all(xp.isfinite(db0)))
+        and bool(xp.all(xp.isfinite(h)))
+    ):
+        raise ValueError(
+            "Poroelastic non-finite imperfect membrane coefficients; use precision='double'"
+        )
     aaa = da0 + h
     abb = db0 + h
     s = xp.maximum(xp.maximum(aaa, abb), 1e-300)
@@ -180,12 +311,12 @@ def _build_imp_2x2_coeffs(
     #   fa*fb == 0 -> (da0+h)*(db0+h)
     t_det = t_da0 * t_db0 + t_h * (t_da0 + t_db0) + (1.0 - fafb) * (t_h * t_h)
     inv_sd = xp.where(t_det > 0.0, 1.0 / (xp.where(t_det > 0.0, t_det, 1.0) * s), 0.0)
-    caa = (t_abb * inv_sd * fa64).astype(dtype, copy=False)
-    cbb = (t_aaa * inv_sd * fb64).astype(dtype, copy=False)
-    cab = (t_h * inv_sd * fafb).astype(dtype, copy=False)
-    h_dt = h.astype(dtype, copy=False)
-    c_pa0 = (mp_a64 - half_dt * dp_a64).astype(dtype, copy=False)
-    c_pb0 = (mp_b64 - half_dt * dp_b64).astype(dtype, copy=False)
+    caa = _checked_cast_xp(t_abb * inv_sd * fa64, xp, dtype, "imp_caa")
+    cbb = _checked_cast_xp(t_aaa * inv_sd * fb64, xp, dtype, "imp_cbb")
+    cab = _checked_cast_xp(t_h * inv_sd * fafb, xp, dtype, "imp_cab")
+    h_dt = _checked_cast_xp(h, xp, dtype, "imp_h_dt")
+    c_pa0 = _checked_cast_xp(mp_a64 - half_dt * dp_a64, xp, dtype, "imp_c_pa0")
+    c_pb0 = _checked_cast_xp(mp_b64 - half_dt * dp_b64, xp, dtype, "imp_c_pb0")
     return caa, cab, cbb, h_dt, c_pa0, c_pb0
 
 
@@ -290,8 +421,8 @@ class _ImperfectMembranePlan:
                 la_h = half_dt * wk_arr * (1.0 - fb_arr) * pdir_unit_h[ib_arr]
                 lb_h = half_dt * wk_arr * (1.0 - fa_arr) * pdir_unit_h[ia_arr]
                 if np.any(la_h != 0.0) or np.any(lb_h != 0.0):
-                    lift_a = xp.asarray(la_h, dtype=dtype)
-                    lift_b = xp.asarray(lb_h, dtype=dtype)
+                    lift_a = _checked_cast_xp(la_h, xp, dtype, "imp_lift_a")
+                    lift_b = _checked_cast_xp(lb_h, xp, dtype, "imp_lift_b")
             self.pair_batch = (
                 xp.asarray(ia_arr, dtype=xp.int64),
                 xp.asarray(ib_arr, dtype=xp.int64),
@@ -345,10 +476,10 @@ class _ImperfectMembranePlan:
             self.comp_batches.append(
                 (
                     xp.asarray(nodes_m, dtype=xp.int64),
-                    xp.asarray(h_L_m, dtype=dtype),
-                    xp.asarray(inv_A_m, dtype=dtype),
-                    xp.asarray(c_p0_m, dtype=dtype),
-                    xp.asarray(lift_m_h, dtype=dtype) if has_lift else None,
+                    _checked_cast_xp(h_L_m, xp, dtype, "imp_h_L"),
+                    _checked_cast_xp(inv_A_m, xp, dtype, "imp_inv_A"),
+                    _checked_cast_xp(c_p0_m, xp, dtype, "imp_c_p0"),
+                    _checked_cast_xp(lift_m_h, xp, dtype, "imp_lift") if has_lift else None,
                 )
             )
 
@@ -655,19 +786,22 @@ class _ThermalPoroState:
             return
         half_dt = 0.5 * float(dt_f)
         n_p = int(M_p_th_by_grp.shape[1])
-        D_tot = xp.zeros(n_p, dtype=dtype)
+        D_tot64 = xp.zeros(n_p, dtype=xp.float64)
         for g_idx, grp in enumerate(thermal_groups):
-            m_g = xp.asarray(M_p_th_by_grp[g_idx], dtype=dtype)
-            w_g = xp.asarray(grp.weights, dtype=dtype)
-            th_g = xp.asarray(grp.poles, dtype=dtype)
-            c_k = 1.0 / (1.0 + half_dt * th_g)
-            a_k = 2.0 * c_k - 1.0
-            b_k = 1.0 - c_k
-            wt_c = w_g * th_g * c_k  # (L_g,)
-            D_tot = D_tot + m_g * xp.sum(wt_c)
+            m_g64 = xp.asarray(M_p_th_by_grp[g_idx], dtype=xp.float64)
+            m_g = _checked_cast_xp(m_g64, xp, dtype, "M_p_th_by_grp")
+            w_g64 = xp.asarray(grp.weights, dtype=xp.float64)
+            th_g64 = xp.asarray(grp.poles, dtype=xp.float64)
+            ht = half_dt * th_g64
+            c_k = 1.0 / (1.0 + ht)
+            a_k = ((1.0 - ht) * c_k).astype(dtype, copy=False)
+            b_k = (ht * c_k).astype(dtype, copy=False)
+            wt_c64 = w_g64 * th_g64 * c_k
+            wt_c = _checked_cast_xp(wt_c64, xp, dtype, "thermal_wt_c")
+            D_tot64 = D_tot64 + m_g64 * xp.sum(wt_c64)
             xi_g = xp.zeros((len(grp.poles), n_p), dtype=dtype)
             self._groups.append((m_g, wt_c, a_k, b_k, xi_g))
-        self.D_th_diag = D_tot
+        self.D_th_diag = _checked_cast_xp(D_tot64, xp, dtype, "D_th_diag")
 
     def memory_rhs(self) -> Any:
         xp = self.xp
@@ -718,110 +852,63 @@ class _StructuredMFBackend:
         self.inv_hx = 1.0 / self.hx
         self.inv_hz = 1.0 / self.hz if self.dim == 3 else 0.0
 
-        # Precompute cell->node index maps along x and z (supports periodic wrap)
+        # Solid vertical cell row counts & material tensors
         p1 = self.p1
-        ax_i = np.arange(p1, dtype=np.int64)
-        ix_map = np.arange(mf.nx, dtype=np.int64)[:, None] * self.deg + ax_i[None, :]
-        if mf.periodic_x:
-            ix_map %= mf.Nx
-        self._ix_map = xp.asarray(ix_map, dtype=xp.int64)  # (nx, p1)
-
-        if self.dim == 3:
-            iz_map = np.arange(mf.nz, dtype=np.int64)[:, None] * self.deg + ax_i[None, :]
-            if mf.periodic_z:
-                iz_map %= mf.Nz
-            self._iz_map = xp.asarray(iz_map, dtype=xp.int64)  # (nz, p1)
-        else:
-            self._iz_map = None
-
-        # Solid vertical cell row node maps & material tensors
         self.n_s_rows = len(mf.s_row_node_base)
         self.n_p_rows = len(mf.p_row_node_base)
-        self._sy_map = (
-            xp.asarray(mf.s_row_node_base[:, None].astype(np.int64) + ax_i[None, :], dtype=xp.int64)
-            if self.n_s_rows > 0
-            else None
-        )
-        self._sp_map = (
-            xp.asarray(
-                np.where(
-                    mf.s_row_p_node_base[:, None] >= 0,
-                    mf.s_row_p_node_base[:, None].astype(np.int64) + ax_i[None, :],
-                    0,
-                ),
-                dtype=xp.int64,
-            )
-            if self.n_s_rows > 0
-            else None
-        )
-        self._s_has_p = (
-            xp.asarray(mf.s_row_p_node_base >= 0, dtype=bool) if self.n_s_rows > 0 else None
-        )
-        self._s_hy = xp.asarray(mf.s_row_hy, dtype=dtype)
+        self._s_hy = _checked_cast_xp(mf.s_row_hy, xp, dtype, "s_row_hy")
         self._s_inv_hy: Any = (
-            xp.asarray(1.0 / mf.s_row_hy, dtype=dtype)
+            _checked_cast_xp(1.0 / mf.s_row_hy, xp, dtype, "s_inv_hy")
             if self.n_s_rows > 0
             else xp.empty(0, dtype=dtype)
         )
-        self._s_C = xp.asarray(mf.s_row_C, dtype=dtype)
+        self._s_C = _checked_cast_xp(mf.s_row_C, xp, dtype, "s_row_C")
         s_iso, s_lam_h, s_mu_h = _detect_isotropic_voigt(mf.s_row_C, self.dim)
         self._s_is_iso = s_iso
-        self._s_lam = xp.asarray(s_lam_h, dtype=dtype) if s_iso else None
-        self._s_mu = xp.asarray(s_mu_h, dtype=dtype) if s_iso else None
-        self._s_2mu = xp.asarray(2.0 * s_mu_h, dtype=dtype) if s_iso else None
-        self._s_Cv = xp.asarray(mf.s_row_Cv, dtype=dtype) if mf.s_row_Cv is not None else None
+        self._s_lam = _checked_cast_xp(s_lam_h, xp, dtype, "s_lam") if s_iso else None
+        self._s_mu = _checked_cast_xp(s_mu_h, xp, dtype, "s_mu") if s_iso else None
+        self._s_2mu = _checked_cast_xp(2.0 * s_mu_h, xp, dtype, "s_2mu") if s_iso else None
+        self._s_Cv = (
+            _checked_cast_xp(mf.s_row_Cv, xp, dtype, "s_row_Cv")
+            if mf.s_row_Cv is not None
+            else None
+        )
         if mf.s_row_Cv is not None:
             cv_iso, cv_lam_h, cv_mu_h = _detect_isotropic_voigt(mf.s_row_Cv, self.dim)
             self._s_Cv_is_iso = cv_iso
-            self._s_Cv_lam = xp.asarray(cv_lam_h, dtype=dtype) if cv_iso else None
-            self._s_Cv_mu = xp.asarray(cv_mu_h, dtype=dtype) if cv_iso else None
-            self._s_Cv_2mu = xp.asarray(2.0 * cv_mu_h, dtype=dtype) if cv_iso else None
+            self._s_Cv_lam = _checked_cast_xp(cv_lam_h, xp, dtype, "s_Cv_lam") if cv_iso else None
+            self._s_Cv_mu = _checked_cast_xp(cv_mu_h, xp, dtype, "s_Cv_mu") if cv_iso else None
+            self._s_Cv_2mu = (
+                _checked_cast_xp(2.0 * cv_mu_h, xp, dtype, "s_Cv_2mu") if cv_iso else None
+            )
         else:
             self._s_Cv_is_iso = False
             self._s_Cv_lam = self._s_Cv_mu = self._s_Cv_2mu = None
-        self._s_alpha_B = xp.asarray(mf.s_row_alpha_B, dtype=dtype)
+        self._s_alpha_B = _checked_cast_xp(mf.s_row_alpha_B, xp, dtype, "s_row_alpha_B")
         self._s_alpha_B_voigt = (
-            xp.asarray(mf.s_row_alpha_B_voigt, dtype=dtype)
+            _checked_cast_xp(mf.s_row_alpha_B_voigt, xp, dtype, "s_row_alpha_B_voigt")
             if mf.s_row_alpha_B_voigt is not None
             else None
         )
-        self._s_rho = xp.asarray(mf.s_row_rho, dtype=dtype)
-        self._s_gy = xp.asarray(mf.s_row_gy, dtype=dtype)
+        self._s_rho = _checked_cast_xp(mf.s_row_rho, xp, dtype, "s_row_rho")
+        self._s_gy = _checked_cast_xp(mf.s_row_gy, xp, dtype, "s_row_gy")
 
-        self._py_map = (
-            xp.asarray(mf.p_row_node_base[:, None].astype(np.int64) + ax_i[None, :], dtype=xp.int64)
-            if self.n_p_rows > 0
-            else None
-        )
-        self._ps_map = (
-            xp.asarray(
-                np.where(
-                    mf.p_row_s_node_base[:, None] >= 0,
-                    mf.p_row_s_node_base[:, None].astype(np.int64) + ax_i[None, :],
-                    0,
-                ),
-                dtype=xp.int64,
-            )
-            if self.n_p_rows > 0
-            else None
-        )
-        self._p_is_poro = xp.asarray(mf.p_row_is_poro, dtype=bool) if self.n_p_rows > 0 else None
-        self._p_hy = xp.asarray(mf.p_row_hy, dtype=dtype)
+        self._p_hy = _checked_cast_xp(mf.p_row_hy, xp, dtype, "p_row_hy")
         self._p_inv_hy: Any = (
-            xp.asarray(1.0 / mf.p_row_hy, dtype=dtype)
+            _checked_cast_xp(1.0 / mf.p_row_hy, xp, dtype, "p_inv_hy")
             if self.n_p_rows > 0
             else xp.empty(0, dtype=dtype)
         )
-        self._p_rho_f = xp.asarray(mf.p_row_rho_f, dtype=dtype)
-        self._p_m = xp.asarray(mf.p_row_m, dtype=dtype)
-        self._p_b = xp.asarray(mf.p_row_b, dtype=dtype)
-        self._p_alpha_B = xp.asarray(mf.p_row_alpha_B, dtype=dtype)
+        self._p_rho_f = _checked_cast_xp(mf.p_row_rho_f, xp, dtype, "p_row_rho_f")
+        self._p_m = _checked_cast_xp(mf.p_row_m, xp, dtype, "p_row_m")
+        self._p_b = _checked_cast_xp(mf.p_row_b, xp, dtype, "p_row_b")
+        self._p_alpha_B = _checked_cast_xp(mf.p_row_alpha_B, xp, dtype, "p_row_alpha_B")
         self._p_alpha_B_voigt = (
-            xp.asarray(mf.p_row_alpha_B_voigt, dtype=dtype)
+            _checked_cast_xp(mf.p_row_alpha_B_voigt, xp, dtype, "p_row_alpha_B_voigt")
             if mf.p_row_alpha_B_voigt is not None
             else None
         )
-        self._p_gy = xp.asarray(mf.p_row_gy, dtype=dtype)
+        self._p_gy = _checked_cast_xp(mf.p_row_gy, xp, dtype, "p_row_gy")
         self.has_aniso_pores = bool(
             model.has_anisotropic_pores
             and mf.p_row_m_vec is not None
@@ -829,26 +916,43 @@ class _StructuredMFBackend:
             and mf.p_row_jkd_idx_vec is not None
             and mf.p_row_pore_R is not None
         )
-        self._p_m_vec = xp.asarray(mf.p_row_m_vec, dtype=dtype) if self.has_aniso_pores else None
-        self._p_b_vec = xp.asarray(mf.p_row_b_vec, dtype=dtype) if self.has_aniso_pores else None
+        self._p_m_vec = (
+            _checked_cast_xp(mf.p_row_m_vec, xp, dtype, "p_row_m_vec")
+            if self.has_aniso_pores
+            else None
+        )
+        self._p_b_vec = (
+            _checked_cast_xp(mf.p_row_b_vec, xp, dtype, "p_row_b_vec")
+            if self.has_aniso_pores
+            else None
+        )
         self._p_jkd_idx_vec = (
             xp.asarray(mf.p_row_jkd_idx_vec, dtype=xp.int32) if self.has_aniso_pores else None
         )
-        self._p_pore_R = xp.asarray(mf.p_row_pore_R, dtype=dtype) if self.has_aniso_pores else None
+        self._p_pore_R = (
+            _checked_cast_xp(mf.p_row_pore_R, xp, dtype, "p_row_pore_R")
+            if self.has_aniso_pores
+            else None
+        )
         self.M_p_th_by_grp = (
-            xp.asarray(mf.M_p_th_by_grp, dtype=dtype) if mf.M_p_th_by_grp is not None else None
+            _checked_cast_xp(mf.M_p_th_by_grp, xp, dtype, "M_p_th_by_grp")
+            if mf.M_p_th_by_grp is not None
+            else None
         )
 
-        self._gx_cell = xp.asarray(mf.gx_cell, dtype=dtype)
-        self._gz_cell = xp.asarray(mf.gz_cell, dtype=dtype) if mf.gz_cell is not None else None
+        self._gx_cell = _checked_cast_xp(mf.gx_cell, xp, dtype, "gx_cell")
+        self._gz_cell = (
+            _checked_cast_xp(mf.gz_cell, xp, dtype, "gz_cell") if mf.gz_cell is not None else None
+        )
         self.alpha_sp = float(mf.alpha_sp)
         self.beta_sp = float(mf.beta_sp)
 
         # Grids and masks
         self.free_s = xp.asarray(mf.free_s_grid, dtype=dtype)
         self.free_p = xp.asarray(mf.free_p_grid, dtype=dtype)
-        self.M_p_lump = xp.asarray(mf.M_p_lump_grid, dtype=dtype)
-        self.D_p_diag = xp.asarray(mf.D_p_diag_grid, dtype=dtype)
+        self.M_p_lump = _checked_cast_xp(mf.M_p_lump_grid, xp, dtype, "M_p_lump")
+        self.D_p_diag = _checked_cast_xp(mf.D_p_diag_grid, xp, dtype, "D_p_diag")
+        _check_fp32_pos_mass(mf.M_p_lump_grid, self.M_p_lump, mf.free_p_grid, xp, "M_p_lump")
 
         # Horizontal plane boundary area weights for C_if and imperfect membranes
         wx_1d = np.zeros(mf.Nx, dtype=np.float64)
@@ -865,7 +969,7 @@ class _StructuredMFBackend:
             w_area = wz_1d[:, None] * wx_1d[None, :]
         else:
             w_area = wx_1d
-        self._w_area = xp.asarray(w_area, dtype=dtype)
+        self._w_area = _checked_cast_xp(w_area, xp, dtype, "w_area")
 
         # Precompute 2D/3D cell GLL weight tensors & sponge fields
         self.q_shape: tuple[int, ...]
@@ -924,6 +1028,33 @@ class _StructuredMFBackend:
 
         # Precompute bulk solid lumped mass & mass sponge on solid grid
         self.M_u_rho = self._scatter_s_scalar(self._s_vol * self._expand_s_y(self._s_rho))
+        if dtype == xp.float32 and self.M_u_rho.size > 0 and self.n_s_rows > 0:
+            s_hy64 = xp.asarray(mf.s_row_hy, dtype=xp.float64)
+            gw64 = xp.asarray(mf.gll_weights, dtype=xp.float64)
+            if self.dim == 2:
+                s_vol64 = xp.broadcast_to(
+                    s_hy64[:, None, None, None]
+                    * self.hx
+                    * gw64[None, None, :, None]
+                    * gw64[None, None, None, :],
+                    (self.n_s_rows, mf.nx, p1, p1),
+                )
+            else:
+                s_vol64 = xp.broadcast_to(
+                    s_hy64[:, None, None, None, None, None]
+                    * (self.hz * self.hx)
+                    * gw64[None, None, None, :, None, None]
+                    * gw64[None, None, None, None, :, None]
+                    * gw64[None, None, None, None, None, :],
+                    (self.n_s_rows, mf.nz, mf.nx, p1, p1, p1),
+                )
+            m_u_rho64 = xp.zeros(self.model.n_solid_nodes, dtype=xp.float64)
+            self._scatter_add(
+                m_u_rho64,
+                self._s_flat_idx,
+                (s_vol64 * self._expand_s_y(xp.asarray(mf.s_row_rho, dtype=xp.float64))).ravel(),
+            )
+            _check_fp32_pos_mass(m_u_rho64, self.M_u_rho, mf.free_s_grid, xp, "M_u_rho")
         self.M_u_sp = (
             self._scatter_s_scalar(
                 self.alpha_sp * self._s_gsp * self._s_vol * self._expand_s_y(self._s_rho)
@@ -931,6 +1062,12 @@ class _StructuredMFBackend:
             if self.alpha_sp > 0.0
             else xp.zeros_like(self.M_u_rho)
         )
+        if (
+            dtype == xp.float32
+            and self.M_u_sp.size > 0
+            and not bool(xp.all(xp.isfinite(self.M_u_sp)))
+        ):
+            raise ValueError("Poroelastic FP32 overflow in 'M_u_sp'; use precision='double'")
 
         # Precompute JKD padded pole tables (G+1, L_max) for fully vectorized updates on CPU & GPU
         self.max_poles = max((len(g.poles) for g in model.jkd_groups), default=0)
@@ -941,8 +1078,8 @@ class _StructuredMFBackend:
             L = len(grp.poles)
             w_tab[gi, :L] = grp.weights
             th_tab[gi, :L] = grp.poles
-        self._jkd_w_tab = xp.asarray(w_tab, dtype=dtype)
-        self._jkd_th_tab = xp.asarray(th_tab, dtype=dtype)
+        self._jkd_w_tab64 = xp.asarray(w_tab, dtype=xp.float64)
+        self._jkd_th_tab64 = xp.asarray(th_tab, dtype=xp.float64)
         self._p_jkd_idx = xp.asarray(mf.p_row_jkd_idx, dtype=xp.int32)  # (n_p_rows, p1)
 
     def _expand_s_y(self, arr_ry: Any) -> Any:
@@ -1000,13 +1137,11 @@ class _StructuredMFBackend:
                 )
                 sp_flat = sp_y[:, None, :, None] * mf.Nx + ix_m[None, :, None, :]
                 self._sp_flat_idx = xp.asarray(sp_flat.ravel(), dtype=xp.int64)
-                self._s_poro_mask = xp.asarray(mf.s_row_p_node_base >= 0, dtype=bool)
             else:
                 self._p_flat_idx = xp.empty(0, dtype=xp.int64)
                 self._ps_flat_idx = xp.empty(0, dtype=xp.int64)
                 self._p_poro_mask_flat = xp.empty(0, dtype=bool)
                 self._sp_flat_idx = xp.empty(0, dtype=xp.int64)
-                self._s_poro_mask = xp.empty(0, dtype=bool)
         else:
             iz_m = np.arange(mf.nz, dtype=np.int64)[:, None] * self.deg + ax[None, :]
             if mf.periodic_z:
@@ -1051,13 +1186,11 @@ class _StructuredMFBackend:
                     sp_y[:, None, None, :, None, None] * mf.Nz + iz_m[None, :, None, None, :, None]
                 ) * mf.Nx + ix_m[None, None, :, None, None, :]
                 self._sp_flat_idx = xp.asarray(sp_flat.ravel(), dtype=xp.int64)
-                self._s_poro_mask = xp.asarray(mf.s_row_p_node_base >= 0, dtype=bool)
             else:
                 self._p_flat_idx = xp.empty(0, dtype=xp.int64)
                 self._ps_flat_idx = xp.empty(0, dtype=xp.int64)
                 self._p_poro_mask_flat = xp.empty(0, dtype=bool)
                 self._sp_flat_idx = xp.empty(0, dtype=xp.int64)
-                self._s_poro_mask = xp.empty(0, dtype=bool)
 
         # Compact indices for poro-only entries of pressure cells (used for solid inertial scatter)
         self._all_p_poro = bool(
@@ -1393,6 +1526,11 @@ class _StructuredMFBackend:
 
     def compute_stability_bounds(self) -> tuple[float, float]:
         """Compute exact ``(omega_max, gamma_D)`` via float64 S_up-symmetric power iteration."""
+        # Always compute spectral bounds from un-truncated float64 mf arrays (prevents FP32 loss)
+        if self.dtype != self.xp.float64:
+            return _StructuredMFBackend(
+                self.model, self.xp, is_gpu=self.is_gpu, dtype=self.xp.float64
+            ).compute_stability_bounds()
         xp = self.xp
         f64 = xp.float64
         n_s = self.model.n_solid_nodes
@@ -1521,29 +1659,30 @@ class _StructuredMFBackend:
             self._s_Cv is not None or (self.beta_sp > 0.0 and self.model.has_stiffness_sponge)
         ):
             v_vec = xp.asarray(rng.standard_normal((n_s, self.dim)), dtype=f64) * free_s_2d
-            vn = math.sqrt(max(float(xp.sum(M_hat[:, None] * v_vec * v_vec)), 1e-300))
-            v_vec = v_vec / vn
-            prev_gd = 0.0
-            for it_d in range(60):
-                dv = self._solid_internal_and_biot(
-                    v_vec, v_vec, None, include_k=False, include_d=True, include_p=False
-                )
-                lv = dv * inv_M_hat
-                rq_d = float(xp.sum(M_hat[:, None] * v_vec * lv))
-                gamma_D = max(gamma_D, rq_d)
-                vn = math.sqrt(max(float(xp.sum(M_hat[:, None] * lv * lv)), 1e-300))
-                if (
-                    it_d >= 10
-                    and prev_gd > 0.0
-                    and rq_d > 0.0
-                    and abs(rq_d - prev_gd) / rq_d < 1e-4
-                ):
-                    break
-                prev_gd = rq_d
-                if vn <= 1e-300:
-                    break
-                v_vec = lv / vn
-            gamma_D *= 1.03
+            vn = math.sqrt(max(float(xp.sum(M_hat[:, None] * v_vec * v_vec)), 0.0))
+            if vn > 1e-300:
+                v_vec = v_vec / vn
+                prev_gd = 0.0
+                for it_d in range(60):
+                    dv = self._solid_internal_and_biot(
+                        v_vec, v_vec, None, include_k=False, include_d=True, include_p=False
+                    )
+                    lv = dv * inv_M_hat
+                    rq_d = float(xp.sum(M_hat[:, None] * v_vec * lv))
+                    gamma_D = max(gamma_D, rq_d)
+                    vn = math.sqrt(max(float(xp.sum(M_hat[:, None] * lv * lv)), 0.0))
+                    if (
+                        it_d >= 10
+                        and prev_gd > 0.0
+                        and rq_d > 0.0
+                        and abs(rq_d - prev_gd) / rq_d < 1e-4
+                    ):
+                        break
+                    prev_gd = rq_d
+                    if vn <= 1e-300:
+                        break
+                    v_vec = lv / vn
+                gamma_D *= 1.03
         return omega_max, gamma_D
 
     def run_loop(
@@ -1580,13 +1719,16 @@ class _StructuredMFBackend:
             m_loc_cell = self._expand_p_y(self._p_m_vec)  # (*c_sh_p, dim)
             b_loc_cell = self._expand_p_y(self._p_b_vec)  # (*c_sh_p, dim)
             if self.max_poles > 0:
-                w_p = self._jkd_w_tab[self._p_jkd_idx_vec]  # (n_p_rows, p1, dim, L)
-                th_p = self._jkd_th_tab[self._p_jkd_idx_vec]  # (n_p_rows, p1, dim, L)
-                c_k = 1.0 / (1.0 + half_dt * th_p)
-                b_ac = self._p_b_vec[:, :, :, None] * w_p * c_k
+                w_ck, zeta_a, zeta_b = _jkd_cn_coeffs(
+                    self._jkd_w_tab64,
+                    self._jkd_th_tab64,
+                    self._p_jkd_idx_vec,
+                    half_dt,
+                    xp,
+                    self.dtype,
+                )
+                b_ac = self._p_b_vec[:, :, :, None] * w_ck
                 b_eff_loc = self._expand_p_y(self._p_b_vec + xp.sum(b_ac, axis=-1))
-                zeta_a = 2.0 * c_k - 1.0
-                zeta_b = 1.0 - c_k
                 b_ac_exp = self._expand_p_y(b_ac)
                 zeta_a_exp = self._expand_p_y(zeta_a)
                 zeta_b_exp = self._expand_p_y(zeta_b)
@@ -1597,7 +1739,9 @@ class _StructuredMFBackend:
                 b_ac_exp = zeta_a_exp = zeta_b_exp = None
 
             d_q_loc = b_eff_loc + (self.alpha_sp * self._p_gsp[..., None]) * m_loc_cell
-            inv_m_eff_loc = 1.0 / (m_loc_cell + half_dt * d_q_loc)  # (*c_sh_p, dim)
+            m_eff_loc = m_loc_cell + half_dt * d_q_loc
+            _check_fp32_active_positive(m_eff_loc, None, xp, self.dtype, "m_eff")
+            inv_m_eff_loc = 1.0 / m_eff_loc  # (*c_sh_p, dim)
             dt_inv_meff_loc = dt_f * inv_m_eff_loc
             rf_inv_meff_loc = rf_cell[..., None] * inv_m_eff_loc
             R_exp = (
@@ -1643,14 +1787,17 @@ class _StructuredMFBackend:
             m_cell = self._expand_p_y(self._p_m)
             b_cell = self._expand_p_y(self._p_b)
             if self.max_poles > 0:
-                w_p = self._jkd_w_tab[self._p_jkd_idx]  # (n_p_rows, p1, L)
-                th_p = self._jkd_th_tab[self._p_jkd_idx]  # (n_p_rows, p1, L)
-                c_k = 1.0 / (1.0 + half_dt * th_p)  # (n_p_rows, p1, L)
-                b_ac = self._p_b[:, :, None] * w_p * c_k  # (n_p_rows, p1, L)
+                w_ck, zeta_a, zeta_b = _jkd_cn_coeffs(
+                    self._jkd_w_tab64,
+                    self._jkd_th_tab64,
+                    self._p_jkd_idx,
+                    half_dt,
+                    xp,
+                    self.dtype,
+                )
+                b_ac = self._p_b[:, :, None] * w_ck  # (n_p_rows, p1, L)
                 b_eff_ry = self._p_b + xp.sum(b_ac, axis=-1)  # (n_p_rows, p1)
                 b_eff_cell = self._expand_p_y(b_eff_ry)
-                zeta_a = 2.0 * c_k - 1.0
-                zeta_b = 1.0 - c_k
                 if self.dim == 2:
                     b_ac_exp = b_ac[:, None, :, None, None, :]
                     zeta_a_exp = zeta_a[:, None, :, None, None, :]
@@ -1667,6 +1814,7 @@ class _StructuredMFBackend:
 
             d_q = b_eff_cell + (self.alpha_sp * self._p_gsp) * m_cell  # total Darcy + sponge drag
             m_eff = m_cell + half_dt * d_q
+            _check_fp32_active_positive(m_eff, None, xp, self.dtype, "m_eff")
             inv_m_eff = 1.0 / m_eff
             dt_inv_meff = dt_f * inv_m_eff
             rf_inv_meff = rf_cell * inv_m_eff
@@ -1676,6 +1824,13 @@ class _StructuredMFBackend:
                 sub_eff_all = (self._p_vol * (rf_cell * rf_cell) * inv_m_eff).ravel()
                 sub_eff = sub_eff_all if self._all_p_poro else sub_eff_all[self._poro_pt_idx]
                 self._scatter_add(M_hat_eff, self._poro_s_target, -sub_eff)
+            _check_fp32_active_positive(
+                M_hat_eff,
+                xp.any(free_s_2d > 0.0, axis=1) if n_s > 0 else None,
+                xp,
+                self.dtype,
+                "M_hat_eff",
+            )
             inv_M_hat_eff = xp.where(M_hat_eff > 0.0, 1.0 / M_hat_eff, 0.0)[:, None] * free_s_2d
             d_q_loc = dt_inv_meff_loc = R_exp = inv_M_hat_mat = R_poro = rf_invm_loc_poro = None
 
@@ -1692,6 +1847,7 @@ class _StructuredMFBackend:
             else self.D_p_diag.ravel()
         )
         p_den = mp_1d + half_dt * dp_1d
+        _check_fp32_active_positive(p_den, free_p_1d, xp, self.dtype, "p_den")
         p_decay = xp.where(p_den > 0.0, (mp_1d - half_dt * dp_1d) / p_den, 0.0) * free_p_1d
         p_scale = xp.where(p_den > 0.0, dt_f / p_den, 0.0) * free_p_1d
 
@@ -1713,7 +1869,7 @@ class _StructuredMFBackend:
             for pa_r, pb_r, ks in self.mf.imp_interfaces:
                 ia = xp.arange(n_plane, dtype=xp.int64) + pa_r * n_plane
                 ib = xp.arange(n_plane, dtype=xp.int64) + pb_r * n_plane
-                wk = ks * wa
+                wk = float(ks) * wa.astype(xp.float64)
                 fa = free_p_1d[ia]
                 fb = free_p_1d[ib]
                 caa, cab, cbb, h_dt, c_pa0, c_pb0 = _build_imp_2x2_coeffs(
@@ -1729,18 +1885,18 @@ class _StructuredMFBackend:
                         half_dt * wk.astype(xp.float64) * (1.0 - fa.astype(xp.float64))
                     ) * pdir_unit_d[ia]
                     if bool(xp.any(la != 0.0)) or bool(xp.any(lb != 0.0)):
-                        lift_a = la.astype(self.dtype, copy=False)
-                        lift_b = lb.astype(self.dtype, copy=False)
+                        lift_a = _checked_cast_xp(la, xp, self.dtype, "imp_lift_a")
+                        lift_b = _checked_cast_xp(lb, xp, self.dtype, "imp_lift_b")
                 imp_pairs.append((ia, ib, caa, cab, cbb, h_dt, c_pa0, c_pb0, lift_a, lift_b))
 
         # Upload forcing vectors & Dirichlet pressure drive
         F_u = (
-            xp.asarray(self.model.F_u_vec.reshape(n_s, self.dim), dtype=self.dtype)
+            _checked_cast_xp(self.model.F_u_vec.reshape(n_s, self.dim), xp, self.dtype, "F_u")
             if self.model.F_u_vec is not None
             else None
         )
         F_p = (
-            xp.asarray(self.model.F_p_vec, dtype=self.dtype)
+            _checked_cast_xp(self.model.F_p_vec, xp, self.dtype, "F_p")
             if self.model.F_p_vec is not None
             else None
         )
@@ -1750,7 +1906,7 @@ class _StructuredMFBackend:
             else None
         )
         pdir_vals = (
-            xp.asarray(self.model.pres_dir_vals, dtype=self.dtype)
+            _checked_cast_xp(self.model.pres_dir_vals, xp, self.dtype, "pres_dir_vals")
             if pdir_idx is not None and self.model.pres_dir_vals is not None
             else None
         )
@@ -2036,6 +2192,10 @@ class _StructuredMFBackend:
         u_h = self._to_host(u)
         v_h = self._to_host(v)
         p_h = self._to_host(p)
+        if not (np.all(np.isfinite(u_h)) and np.all(np.isfinite(v_h)) and np.all(np.isfinite(p_h))):
+            raise NonFiniteStateError(
+                f"Non-finite poroelastic explicit state before VTK export at step {step}"
+            )
         if self.dim == 2:
             u_g = u_h.reshape(mf.Ny_s, mf.Nx, 2) if mf.Ny_s > 0 else None
             v_g = v_h.reshape(mf.Ny_s, mf.Nx, 2) if mf.Ny_s > 0 else None
@@ -2088,33 +2248,37 @@ class _SparsePoroBackend:
         self.dtype = dtype
         self.dim = model.dim
 
-        def _csr(mat: Any) -> Any:
+        def _csr(mat: Any, label: str) -> Any:
+            if dtype == xp.float32 and mat.nnz > 0:
+                _ = _checked_cast_xp(mat.data, np, np.float32, label)
             if is_gpu:
                 import cupyx.scipy.sparse as csp
 
                 return csp.csr_matrix(mat.astype(dtype))
             return mat.astype(dtype, copy=False)
 
-        self.K_u = _csr(ops.K_u)
-        self.D_u_visc = _csr(ops.D_u_visc)
+        self.K_u = _csr(ops.K_u, "K_u")
+        self.D_u_visc = _csr(ops.D_u_visc, "D_u_visc")
         self.has_visc = ops.D_u_visc.nnz > 0
-        self.B_tot = _csr(ops.B_tot)
-        self.B_tot_T = _csr(ops.B_tot.T.tocsr())
-        self.G_p = tuple(_csr(g) for g in ops.G_p)
-        self.G_p_T = tuple(_csr(g.T.tocsr()) for g in ops.G_p)
+        self.B_tot = _csr(ops.B_tot, "B_tot")
+        self.B_tot_T = _csr(ops.B_tot.T.tocsr(), "B_tot_T")
+        self.G_p = tuple(_csr(g, "G_p") for g in ops.G_p)
+        self.G_p_T = tuple(_csr(g.T.tocsr(), "G_p_T") for g in ops.G_p)
 
-        self.M_u_lump = xp.asarray(ops.M_u_lump, dtype=dtype)
-        self.M_u_sp = xp.asarray(ops.M_u_sp_diag, dtype=dtype)
-        self.M_p_lump = xp.asarray(ops.M_p_lump, dtype=dtype)
-        self.D_p_diag = xp.asarray(ops.D_p_diag, dtype=dtype)
+        self.M_u_lump = _checked_cast_xp(ops.M_u_lump, xp, dtype, "M_u_lump")
+        self.M_u_sp = _checked_cast_xp(ops.M_u_sp_diag, xp, dtype, "M_u_sp_diag")
+        self.M_p_lump = _checked_cast_xp(ops.M_p_lump, xp, dtype, "M_p_lump")
+        self.D_p_diag = _checked_cast_xp(ops.D_p_diag, xp, dtype, "D_p_diag")
         self.free_s = xp.asarray(model.free_s_mask, dtype=dtype)
         self.free_p = xp.asarray(model.free_p_mask, dtype=dtype)
+        _check_fp32_pos_mass(ops.M_u_lump, self.M_u_lump, model.free_s_mask, xp, "M_u_lump")
+        _check_fp32_pos_mass(ops.M_p_lump, self.M_p_lump, model.free_p_mask, xp, "M_p_lump")
 
-        self.q_vol = xp.asarray(ops.q_vol, dtype=dtype)
-        self.q_rho_f = xp.asarray(ops.q_rho_f, dtype=dtype)
-        self.q_m = xp.asarray(ops.q_m, dtype=dtype)
-        self.q_b = xp.asarray(ops.q_b, dtype=dtype)
-        self.q_alpha_sp = xp.asarray(ops.q_alpha_sp, dtype=dtype)
+        self.q_vol = _checked_cast_xp(ops.q_vol, xp, dtype, "q_vol")
+        self.q_rho_f = _checked_cast_xp(ops.q_rho_f, xp, dtype, "q_rho_f")
+        self.q_m = _checked_cast_xp(ops.q_m, xp, dtype, "q_m")
+        self.q_b = _checked_cast_xp(ops.q_b, xp, dtype, "q_b")
+        self.q_alpha_sp = _checked_cast_xp(ops.q_alpha_sp, xp, dtype, "q_alpha_sp")
         self.q_jkd_idx = xp.asarray(ops.q_jkd_idx, dtype=xp.int32)
         self.n_q_pts = len(ops.q_vol)
         self.has_aniso_pores = bool(
@@ -2124,14 +2288,22 @@ class _SparsePoroBackend:
             and ops.q_jkd_idx_vec is not None
             and ops.q_pore_R is not None
         )
-        self.q_m_vec = xp.asarray(ops.q_m_vec, dtype=dtype) if self.has_aniso_pores else None
-        self.q_b_vec = xp.asarray(ops.q_b_vec, dtype=dtype) if self.has_aniso_pores else None
+        self.q_m_vec = (
+            _checked_cast_xp(ops.q_m_vec, xp, dtype, "q_m_vec") if self.has_aniso_pores else None
+        )
+        self.q_b_vec = (
+            _checked_cast_xp(ops.q_b_vec, xp, dtype, "q_b_vec") if self.has_aniso_pores else None
+        )
         self.q_jkd_idx_vec = (
             xp.asarray(ops.q_jkd_idx_vec, dtype=xp.int32) if self.has_aniso_pores else None
         )
-        self.q_pore_R = xp.asarray(ops.q_pore_R, dtype=dtype) if self.has_aniso_pores else None
+        self.q_pore_R = (
+            _checked_cast_xp(ops.q_pore_R, xp, dtype, "q_pore_R") if self.has_aniso_pores else None
+        )
         self.M_p_th_by_grp = (
-            xp.asarray(ops.M_p_th_by_grp, dtype=dtype) if ops.M_p_th_by_grp is not None else None
+            _checked_cast_xp(ops.M_p_th_by_grp, xp, dtype, "M_p_th_by_grp")
+            if ops.M_p_th_by_grp is not None
+            else None
         )
 
         poro_mask = ops.q_s_node >= 0
@@ -2149,12 +2321,8 @@ class _SparsePoroBackend:
             L = len(grp.poles)
             w_tab[gi, :L] = grp.weights
             th_tab[gi, :L] = grp.poles
-        self._jkd_w_tab = xp.asarray(w_tab, dtype=dtype)
-        self._jkd_th_tab = xp.asarray(th_tab, dtype=dtype)
-
-        self.imp_idx_a = xp.asarray(ops.imp_idx_a, dtype=xp.int64)
-        self.imp_idx_b = xp.asarray(ops.imp_idx_b, dtype=xp.int64)
-        self.imp_w_kappa = xp.asarray(ops.imp_w_kappa, dtype=dtype)
+        self._jkd_w_tab64 = xp.asarray(w_tab, dtype=xp.float64)
+        self._jkd_th_tab64 = xp.asarray(th_tab, dtype=xp.float64)
 
     def _scatter_add(self, out: Any, idx: Any, vals: Any) -> None:
         self.xp.add.at(out, idx, vals)
@@ -2249,26 +2417,27 @@ class _SparsePoroBackend:
         gamma_D = 0.0
         if N_u > 0 and self.has_visc:
             vv = xp.asarray(rng.standard_normal(N_u), dtype=xp.float64) * self.free_s
-            vn = math.sqrt(max(float(xp.sum(M_hat * vv * vv)), 1e-300))
-            vv = vv / vn
-            prev_gd = 0.0
-            for it_d in range(60):
-                lv = (self.D_u_visc @ vv) * inv_M_hat
-                rq_d = float(xp.sum(M_hat * vv * lv))
-                gamma_D = max(gamma_D, rq_d)
-                vn = math.sqrt(max(float(xp.sum(M_hat * lv * lv)), 1e-300))
-                if (
-                    it_d >= 10
-                    and prev_gd > 0.0
-                    and rq_d > 0.0
-                    and abs(rq_d - prev_gd) / rq_d < 1e-4
-                ):
-                    break
-                prev_gd = rq_d
-                if vn <= 1e-300:
-                    break
-                vv = lv / vn
-            gamma_D *= 1.03
+            vn = math.sqrt(max(float(xp.sum(M_hat * vv * vv)), 0.0))
+            if vn > 1e-300:
+                vv = vv / vn
+                prev_gd = 0.0
+                for it_d in range(60):
+                    lv = (self.D_u_visc @ vv) * inv_M_hat
+                    rq_d = float(xp.sum(M_hat * vv * lv))
+                    gamma_D = max(gamma_D, rq_d)
+                    vn = math.sqrt(max(float(xp.sum(M_hat * lv * lv)), 0.0))
+                    if (
+                        it_d >= 10
+                        and prev_gd > 0.0
+                        and rq_d > 0.0
+                        and abs(rq_d - prev_gd) / rq_d < 1e-4
+                    ):
+                        break
+                    prev_gd = rq_d
+                    if vn <= 1e-300:
+                        break
+                    vv = lv / vn
+                gamma_D *= 1.03
         return omega_max, gamma_D
 
     def run_loop(
@@ -2302,20 +2471,25 @@ class _SparsePoroBackend:
             assert self.q_m_vec is not None and self.q_b_vec is not None
             assert self.q_jkd_idx_vec is not None and self.q_pore_R is not None
             if self.max_poles > 0:
-                w_p = self._jkd_w_tab[self.q_jkd_idx_vec]  # (N_q, dim, L)
-                th_p = self._jkd_th_tab[self.q_jkd_idx_vec]  # (N_q, dim, L)
-                c_k = 1.0 / (1.0 + half_dt * th_p)
-                b_ac = self.q_b_vec[:, :, None] * w_p * c_k
+                w_ck, zeta_a, zeta_b = _jkd_cn_coeffs(
+                    self._jkd_w_tab64,
+                    self._jkd_th_tab64,
+                    self.q_jkd_idx_vec,
+                    half_dt,
+                    xp,
+                    self.dtype,
+                )
+                b_ac = self.q_b_vec[:, :, None] * w_ck
                 b_eff_loc = self.q_b_vec + xp.sum(b_ac, axis=-1)
-                zeta_a = 2.0 * c_k - 1.0
-                zeta_b = 1.0 - c_k
                 zeta = xp.zeros((self.n_q_pts, dim, self.max_poles), dtype=self.dtype)
             else:
                 b_eff_loc = self.q_b_vec
                 zeta = None
                 b_ac = zeta_a = zeta_b = None
             d_q_loc = b_eff_loc + self.q_alpha_sp[:, None] * self.q_m_vec
-            inv_m_eff_loc = 1.0 / (self.q_m_vec + half_dt * d_q_loc)  # (N_q, dim)
+            m_eff_loc = self.q_m_vec + half_dt * d_q_loc
+            _check_fp32_active_positive(m_eff_loc, None, xp, self.dtype, "m_eff")
+            inv_m_eff_loc = 1.0 / m_eff_loc  # (N_q, dim)
             dt_inv_meff_loc = dt_f * inv_m_eff_loc
 
             n_s_nodes = self.model.n_solid_nodes
@@ -2354,13 +2528,16 @@ class _SparsePoroBackend:
             d_q = inv_m_eff = dt_inv_meff = inv_M_hat_eff = None
         else:
             if self.max_poles > 0 and self.n_q_pts > 0:
-                w_p = self._jkd_w_tab[self.q_jkd_idx]  # (N_q, L)
-                th_p = self._jkd_th_tab[self.q_jkd_idx]  # (N_q, L)
-                c_k = 1.0 / (1.0 + half_dt * th_p)
-                b_ac = self.q_b[:, None] * w_p * c_k  # (N_q, L)
+                w_ck, zeta_a, zeta_b = _jkd_cn_coeffs(
+                    self._jkd_w_tab64,
+                    self._jkd_th_tab64,
+                    self.q_jkd_idx,
+                    half_dt,
+                    xp,
+                    self.dtype,
+                )
+                b_ac = self.q_b[:, None] * w_ck  # (N_q, L)
                 b_eff = self.q_b + xp.sum(b_ac, axis=-1)
-                zeta_a = 2.0 * c_k - 1.0
-                zeta_b = 1.0 - c_k
                 zeta = xp.zeros((self.n_q_pts, dim, self.max_poles), dtype=self.dtype)
             else:
                 b_eff = self.q_b
@@ -2369,6 +2546,7 @@ class _SparsePoroBackend:
 
             d_q = b_eff + self.q_alpha_sp * self.q_m
             m_eff = self.q_m + half_dt * d_q
+            _check_fp32_active_positive(m_eff, None, xp, self.dtype, "m_eff")
             inv_m_eff = 1.0 / m_eff if self.n_q_pts > 0 else xp.empty(0, dtype=self.dtype)
             dt_inv_meff = dt_f * inv_m_eff
 
@@ -2377,6 +2555,7 @@ class _SparsePoroBackend:
                 sub = (self.q_vol * (self.q_rho_f * self.q_rho_f) * inv_m_eff)[self._poro_pt_idx]
                 for d in range(dim):
                     self._scatter_add(M_hat_eff, self._poro_s_node * dim + d, -sub)
+            _check_fp32_active_positive(M_hat_eff, self.free_s, xp, self.dtype, "M_hat_eff")
             inv_M_hat_eff = xp.where(M_hat_eff > 0.0, 1.0 / M_hat_eff, 0.0) * self.free_s
             d_q_loc = dt_inv_meff_loc = inv_M_hat_mat = R_poro_u = rf_invm_loc_u = None
 
@@ -2390,6 +2569,7 @@ class _SparsePoroBackend:
         )
 
         p_den = self.M_p_lump + half_dt * dp_eff
+        _check_fp32_active_positive(p_den, self.free_p, xp, self.dtype, "p_den")
         p_decay = (
             xp.where(p_den > 0.0, (self.M_p_lump - half_dt * dp_eff) / p_den, 0.0) * self.free_p
         )
@@ -2423,12 +2603,12 @@ class _SparsePoroBackend:
             imp_plan = None
 
         F_u = (
-            xp.asarray(self.model.F_u_vec, dtype=self.dtype)
+            _checked_cast_xp(self.model.F_u_vec, xp, self.dtype, "F_u")
             if self.model.F_u_vec is not None
             else None
         )
         F_p = (
-            xp.asarray(self.model.F_p_vec, dtype=self.dtype)
+            _checked_cast_xp(self.model.F_p_vec, xp, self.dtype, "F_p")
             if self.model.F_p_vec is not None
             else None
         )
@@ -2438,7 +2618,7 @@ class _SparsePoroBackend:
             else None
         )
         pdir_vals = (
-            xp.asarray(self.model.pres_dir_vals, dtype=self.dtype)
+            _checked_cast_xp(self.model.pres_dir_vals, xp, self.dtype, "pres_dir_vals")
             if pdir_idx is not None and self.model.pres_dir_vals is not None
             else None
         )
@@ -2693,6 +2873,10 @@ class _SparsePoroBackend:
         u_h = self._to_host(u)
         v_h = self._to_host(v)
         p_h = self._to_host(p)
+        if not (np.all(np.isfinite(u_h)) and np.all(np.isfinite(v_h)) and np.all(np.isfinite(p_h))):
+            raise NonFiniteStateError(
+                f"Non-finite poroelastic explicit state before VTK export at step {step}"
+            )
         dim = self.dim
         if self.model.is_unstructured:
             u_n = u_h.reshape(-1, dim) if len(u_h) > 0 else None
@@ -2763,7 +2947,7 @@ def solve_poro_explicit(
             CPU_DEVICE if req == "cpu" else select_device(str(req), log_func=None if quiet else log)
         )
 
-    prec = str(cfg.get("precision", "double")).strip().lower()
+    prec = _normalize_precision(str(cfg.get("precision", "double")))
     is_gpu = bool(dev.is_gpu)
     if is_gpu:
         import cupy as cp
@@ -2776,7 +2960,12 @@ def solve_poro_explicit(
         dtype = np.float32 if prec == "single" else np.float64
         dev_id = -1
 
-    req_engine = str(engine or cfg.get("engine", "auto")).strip().lower().replace("-", "_")
+    raw_engine = cfg.get("engine", "auto") if engine is None else engine
+    req_engine = str(raw_engine).strip().lower().replace("-", "_")
+    if req_engine not in ("auto", "matrix_free", "csr"):
+        raise ValueError(
+            f"Unknown poroelastic explicit engine {raw_engine!r}; choose 'auto', 'matrix_free', or 'csr'"
+        )
     use_mf = (not model.is_unstructured) and (req_engine != "csr")
 
     t_setup = pytime.perf_counter()
@@ -2798,12 +2987,7 @@ def solve_poro_explicit(
         #   omega^2 * dt^2 + 2 * gamma_D * dt <= 4  =>  dt <= 4 / (sqrt(gamma_D^2 + 4*omega^2) + gamma_D)
         dt_limit = 4.0 / (math.sqrt(gamma_D * gamma_D + 4.0 * omega_max * omega_max) + gamma_D)
 
-        cfl = float(cfg.get("CFL") or 0.8)
-        requested_dt = float(cfg["dt"]) if cfg.get("dt") is not None else cfl * dt_limit
-        if requested_dt > dt_limit * (1.0 + 1e-12):
-            raise StabilityBoundError(
-                f"Requested dt={requested_dt:g} exceeds poroelastic explicit stability limit {dt_limit:g}"
-            )
+        requested_dt = _resolve_poro_requested_dt(cfg, dt_limit, "poroelastic explicit")
         layout_any: Any = model.layout
         dt_val, n_steps, stride = sampled_time_grid(cfg, layout_any, requested_dt)
         s_u, s_p, s_pdir = _build_source_tables(model, dt_val, n_steps)
@@ -2866,10 +3050,12 @@ def solve_poro_explicit(
         "dt_limit": dt_limit,
         "omega_max": omega_max,
         "damping_bound": gamma_D,
+        "steps": n_steps,
         "n_steps": n_steps,
         "sample_stride": stride,
         "jkd_pole_groups": len(model.jkd_groups),
         "poroelastic": True,
+        "fallbacks": [],
     }
     return package_solve_result(
         model,

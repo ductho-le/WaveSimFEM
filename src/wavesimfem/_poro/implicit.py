@@ -82,16 +82,21 @@ def _build_implicit_source_tables(
             cum = 0.0
             for n in range(n_steps):
                 t0_n = n * dt
-                sub_dt = theta_f * dt
-                s_p[n] = cum + 0.5 * sub_dt * (
-                    float(fn(t0_n + (0.5 - g_off) * sub_dt))
-                    + float(fn(t0_n + (0.5 + g_off) * sub_dt))
-                )
-                cum += (
+                inc = (
                     0.5
                     * dt
                     * (float(fn(t0_n + (0.5 - g_off) * dt)) + float(fn(t0_n + (0.5 + g_off) * dt)))
                 )
+                if alpha_f == 0.0:
+                    cum += inc
+                    s_p[n] = cum
+                else:
+                    sub_dt = theta_f * dt
+                    s_p[n] = cum + 0.5 * sub_dt * (
+                        float(fn(t0_n + (0.5 - g_off) * sub_dt))
+                        + float(fn(t0_n + (0.5 + g_off) * sub_dt))
+                    )
+                    cum += inc
             s_p0 = 0.0
         else:
             s_p0 = float(fn(0.0))
@@ -166,6 +171,35 @@ def _record_implicit_sample(
                 histories[d][idx, :] = q_s[:, d]
 
 
+def _extract_poro_solid_coords(model: PoroWaveModel) -> np.ndarray | None:
+    """Return physical ``(n_solid_nodes, dim)`` coordinates for elasticity AMG near-nullspace."""
+    dim = model.dim
+    if model.n_solid_nodes <= 0:
+        return None
+    if model.is_unstructured:
+        if model.mesh is not None and len(model.solid_node_ids) > 0:
+            return np.asarray(model.mesh.nodes[model.solid_node_ids, :dim], dtype=np.float64)
+        return None
+    x_c = model.x_coords
+    y_s = model.y_solid
+    if x_c is None or y_s is None or len(x_c) == 0 or len(y_s) == 0:
+        return None
+    if dim == 3:
+        z_c = model.z_coords
+        if z_c is None or len(z_c) == 0:
+            return None
+        yy, zz, xx = np.meshgrid(y_s, z_c, x_c, indexing="ij")
+        return np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
+    if dim == 2:
+        yy, xx = np.meshgrid(y_s, x_c, indexing="ij")
+        return np.column_stack([xx.ravel(), yy.ravel()])
+    return None
+
+
+def _poro_state_finite(u: np.ndarray, v: np.ndarray, p: np.ndarray, q: np.ndarray) -> bool:
+    return all(bool(np.isfinite(arr).all()) for arr in (u, v, p, q))
+
+
 def _write_implicit_vtk(
     model: PoroWaveModel,
     vtk_writer: Any,
@@ -175,6 +209,12 @@ def _write_implicit_vtk(
     v: np.ndarray,
     p: np.ndarray,
 ) -> None:
+    if not (
+        bool(np.isfinite(u).all()) and bool(np.isfinite(v).all()) and bool(np.isfinite(p).all())
+    ):
+        raise NonFiniteStateError(
+            f"Non-finite poroelastic implicit state before VTK snapshot at step {step}"
+        )
     dim = model.dim
     if model.is_unstructured:
         u_n = u.reshape(-1, dim) if len(u) > 0 else None
@@ -251,11 +291,25 @@ def solve_poro_implicit(
         gamma = 0.5 - alpha_m + alpha_f
         beta = 0.25 * (1.0 - alpha_m + alpha_f) ** 2
     else:
+        raw_beta = cfg.get("beta_val", 0.25)
+        raw_gamma = cfg.get("gamma_val", 0.5)
+        if (
+            isinstance(raw_beta, (bool, np.bool_))
+            or isinstance(raw_gamma, (bool, np.bool_))
+            or not np.isfinite(float(raw_beta))
+            or not np.isfinite(float(raw_gamma))
+            or float(raw_gamma) < 0.5
+            or float(raw_beta) < 0.25 * (float(raw_gamma) + 0.5) ** 2 - 1e-12
+        ):
+            raise ValueError(
+                "Implicit Newmark requires finite gamma >= 0.5 and beta >= 0.25 * (gamma + 0.5)^2 "
+                f"(got beta={raw_beta!r}, gamma={raw_gamma!r})"
+            )
         rho_inf = None
         alpha_m = 0.0
         alpha_f = 0.0
-        beta = float(cfg.get("beta_val", 0.25))
-        gamma = float(cfg.get("gamma_val", 0.5))
+        beta = float(raw_beta)
+        gamma = float(raw_gamma)
 
     theta_m = 1.0 - alpha_m
     theta_f = 1.0 - alpha_f
@@ -266,6 +320,16 @@ def solve_poro_implicit(
     imp_precond = str(raw_imp_precond).strip().lower().replace("-", "_")
     if imp_precond == "ilu":
         imp_precond = "spilu"
+    allowed_solvers = ("auto", "direct", "pcg", "minres", "gmres", "iterative")
+    allowed_preconds = ("auto", "block_jacobi", "schur", "spilu", "amg")
+    if imp_solver not in allowed_solvers:
+        raise ValueError(
+            f"implicit_solver must be one of {allowed_solvers}, got {raw_imp_solver!r}"
+        )
+    if imp_precond not in allowed_preconds:
+        raise ValueError(
+            f"implicit_precond must be one of {allowed_preconds}, got {raw_imp_precond!r}"
+        )
     raw_imp_tol = cfg.get("implicit_tol", 1e-10)
     if (
         isinstance(raw_imp_tol, (bool, np.bool_))
@@ -275,12 +339,28 @@ def solve_poro_implicit(
         raise ValueError(f"implicit_tol must be finite and positive, got {raw_imp_tol!r}")
     imp_tol = float(raw_imp_tol)
 
-    steps_per_period = float(cfg.get("steps_per_period") or DEFAULT_STEPS_PER_PERIOD)
-    requested_dt = (
-        float(cfg["dt"])
-        if cfg.get("dt") is not None
-        else implicit_time_step(model.layout.mesh_frequency, steps_per_period)
-    )
+    raw_dt = cfg.get("dt")
+    if raw_dt is not None:
+        if (
+            isinstance(raw_dt, (bool, np.bool_))
+            or not np.isfinite(float(raw_dt))
+            or float(raw_dt) <= 0.0
+        ):
+            raise ValueError(f"Implicit time step dt must be finite and positive, got {raw_dt!r}")
+        requested_dt = float(raw_dt)
+    else:
+        raw_spp = cfg.get("steps_per_period")
+        if raw_spp is None:
+            steps_per_period = float(DEFAULT_STEPS_PER_PERIOD)
+        else:
+            if (
+                isinstance(raw_spp, (bool, np.bool_))
+                or not np.isfinite(float(raw_spp))
+                or float(raw_spp) <= 0.0
+            ):
+                raise ValueError(f"steps_per_period must be finite and positive, got {raw_spp!r}")
+            steps_per_period = float(raw_spp)
+        requested_dt = implicit_time_step(model.layout.mesh_frequency, steps_per_period)
     layout_any: Any = model.layout
     dt_val, n_steps, stride = sampled_time_grid(cfg, layout_any, requested_dt)
 
@@ -473,6 +553,7 @@ def solve_poro_implicit(
         or imp_precond != "auto"
         or (dim == 3 and imp_solver != "direct")
     )
+    solid_coords = _extract_poro_solid_coords(model) if (use_adaptive and ns_f > 0) else None
     adaptive_solver: AdaptiveImplicitLinearSolver | None = None
     solve_fn: Callable[[np.ndarray], np.ndarray]
     inv_a1 = 1.0 / a1
@@ -495,6 +576,7 @@ def solve_poro_implicit(
                 solver_mode=imp_solver,
                 precond_mode=imp_precond,
                 tol=imp_tol,
+                solid_coords=solid_coords,
                 scale_s=d_s,
             )
             solve_fn = adaptive_solver.solve
@@ -517,13 +599,14 @@ def solve_poro_implicit(
                 solver_mode=imp_solver,
                 precond_mode=imp_precond,
                 tol=imp_tol,
+                solid_coords=solid_coords,
                 scale_s=d_s,
             )
             solve_fn = adaptive_solver.solve
             solver_desc = adaptive_solver.description
         else:
             solve_fn, solver_desc = _factor_or_iterative(As_eq.tocsc(), label_prefix="poroelastic")
-    else:
+    elif np_f > 0:
         d_p = 1.0 / np.sqrt(np.maximum(np.abs(K_pp.diagonal()), 1e-30))
         Dp = sp.diags(d_p, format="csr")
         Ap_eq = (Dp @ K_pp @ Dp).tocsr()
@@ -543,6 +626,14 @@ def solve_poro_implicit(
             solver_desc = adaptive_solver.description
         else:
             solve_fn, solver_desc = _factor_or_iterative(Ap_eq.tocsc(), label_prefix="poroelastic")
+    else:
+        scale_vec = np.empty(0, dtype=np.float64)
+
+        def _trivial_solve(_rhs: np.ndarray) -> np.ndarray:
+            return np.empty(0, dtype=np.float64)
+
+        solve_fn = _trivial_solve
+        solver_desc = "trivial (0 free DOFs)"
 
     s_u, s_p, s_pdir, s_u0, s_p0 = _build_implicit_source_tables(
         model, dt_val, n_steps, alpha_f=alpha_f
@@ -713,6 +804,7 @@ def solve_poro_implicit(
         c_v_a = (1.0 - gamma) * dt_val
         w_rf_poro = (ops.q_vol * ops.q_rho_f)[poro_pts] if len(poro_pts) > 0 else None
 
+        report_every = max(1, n_steps // 20)
         t0 = pytime.perf_counter()
         sample_idx = 1
         for step in range(n_steps):
@@ -844,11 +936,14 @@ def solve_poro_implicit(
                 u_new = np.zeros(N_u, dtype=np.float64)
                 u_new[free_s] = sol
                 p_star = np.zeros(N_p, dtype=np.float64)
-            else:
+            elif np_f > 0:
                 sol = scale_vec * solve_fn(scale_vec * Rp)
                 u_new = np.zeros(N_u, dtype=np.float64)
                 p_star = np.zeros(N_p, dtype=np.float64)
                 p_star[free_p] = sol
+            else:
+                u_new = np.zeros(N_u, dtype=np.float64)
+                p_star = np.zeros(N_p, dtype=np.float64)
 
             if (
                 has_pdir
@@ -952,20 +1047,38 @@ def solve_poro_implicit(
                         dzeta = inv_gdt * (zeta_new - zeta_pred)
                         zeta = zeta_new
 
-            if next_step % stride == 0:
-                _record_implicit_sample(model, sample_idx, u, v, p, q, histories)
-                sample_idx += 1
-            if (
+            need_vtk = (
                 active_vtk is not None
                 and snap_every > 0
                 and (next_step % snap_every == 0 or next_step == n_steps)
-            ):
+            )
+            if (
+                next_step % report_every == 0 or next_step == n_steps or need_vtk
+            ) and not _poro_state_finite(u, v, p, q):
+                raise NonFiniteStateError(
+                    f"Non-finite poroelastic implicit state at step {next_step}/{n_steps}"
+                )
+            if next_step % stride == 0:
+                _record_implicit_sample(model, sample_idx, u, v, p, q, histories)
+                sample_idx += 1
+            if need_vtk:
                 _write_implicit_vtk(model, active_vtk, next_step, next_step * dt_val, u, v, p)
 
         loop_seconds = pytime.perf_counter() - t0
     if not all(all_finite_history(h) for h in histories):
         raise NonFiniteStateError("Poroelastic implicit solver produced non-finite sensor history")
     final_solver_desc = adaptive_solver.description if adaptive_solver is not None else solver_desc
+    fallbacks: list[str] = []
+    if str(cfg.get("precision", "double")) != "double":
+        fallbacks.append(
+            "precision='single' is ignored by poroelastic implicit solver; running float64"
+        )
+    if str(cfg.get("device", "auto")) not in ("auto", "cpu"):
+        fallbacks.append(
+            f"device={cfg.get('device')!r} is ignored by poroelastic implicit solver; running SciPy CPU"
+        )
+    if adaptive_solver is not None:
+        fallbacks.extend(adaptive_solver.fallbacks)
     times = np.arange(n_samples, dtype=np.float64) * (stride * dt_val)
     runtime = {
         "solver": "implicit",
@@ -982,10 +1095,12 @@ def solve_poro_implicit(
         "rho_inf": rho_inf,
         "alpha_m": alpha_m,
         "alpha_f": alpha_f,
+        "steps": n_steps,
         "n_steps": n_steps,
         "sample_stride": stride,
         "jkd_pole_groups": len(model.jkd_groups),
         "poroelastic": True,
+        "fallbacks": fallbacks,
     }
     return package_solve_result(
         model,

@@ -41,7 +41,7 @@ def a0_wavenumber(frequency: float, thickness: float, c_L: float, c_T: float) ->
     if (
         any(isinstance(v, (bool, np.bool_)) for v in (frequency, thickness, c_L, c_T))
         or not all(np.isfinite(v) and v > 0 for v in (frequency, thickness, c_L, c_T))
-        or 3.0 * float(c_L) ** 2 <= 4.0 * float(c_T) ** 2
+        or 3.0 * (float(c_L) / float(c_T)) ** 2 <= 4.0
     ):
         raise ValueError(
             "A0 requires positive finite frequency/thickness and c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5)"
@@ -337,8 +337,11 @@ def compute_mesh_layout(cfg: Mapping[str, Any], summary: Mapping[str, Any]) -> M
             isinstance(raw_nz, (bool, np.bool_))
             or not isinstance(raw_nz, (int, np.integer))
             or int(raw_nz) < 1
+            or int(raw_nz) > _MAX_MESH_COUNT
         ):
-            raise ValueError(f"mesh.nz must be a positive integer, got {raw_nz!r}")
+            raise ValueError(
+                f"mesh.nz must be a positive integer in [1, {_MAX_MESH_COUNT}], got {raw_nz!r}"
+            )
         nz = int(raw_nz)
         pw = 2.0 * float(cfg["absorb_width"]) + float(cfg["sensing_width"])
         hz_val = pw / nz
@@ -552,7 +555,11 @@ def _element_operator_bounds_3d(
 ) -> tuple[float, float]:
     """Memory-lean exact 3D element Gershgorin bounds ``(B_K, B_C)`` for Q1-Q5 hexes."""
     degree = int(cfg.get("degree", 2))
-    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=3)
+    quadrature = (
+        "gll"
+        if summary.get("has_poroelastic", False)
+        else resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=3)
+    )
     alpha = float(cfg.get("absorb_alpha") or 0.0)
     beta = float(cfg.get("absorb_beta") or 0.0)
     hx = layout.h_x
@@ -635,7 +642,7 @@ def _element_operator_bounds_3d(
         bound_k = max(bound_k, float(np.max(k_rows / mass_rows)))
         indicator = has_x + has_z + float(bool(region.get("is_halfspace")))
         damping_rows = indicator * (alpha * abs_mass_rows + beta * abs_k_rows)
-        if region["material_model"] == "viscoelastic":
+        if region.get("Cv_mat") is not None:
             damping_rows = damping_rows + _row_sums_chunked(
                 strain, np.asarray(region["Cv_mat"], dtype=np.float64), weights, abs_integrand=False
             )
@@ -665,7 +672,11 @@ def element_operator_bounds(
     if layout.dim == 3:
         return _element_operator_bounds_3d(cfg, summary, layout)
     degree = int(cfg.get("degree", 2))
-    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"))
+    quadrature = (
+        "gll"
+        if summary.get("has_poroelastic", False)
+        else resolve_quadrature(degree, cfg.get("quadrature", "auto"))
+    )
     alpha = float(cfg.get("absorb_alpha") or 0.0)
     beta = float(cfg.get("absorb_beta") or 0.0)
     hx = layout.plate_length / layout.nx
@@ -696,7 +707,7 @@ def element_operator_bounds(
         has_lateral = float(float(cfg.get("absorb_length") or 0.0) > 0.0)
         indicator = has_lateral + float(bool(region.get("is_halfspace")))
         damping_rows = indicator * (alpha * abs_mass_rows + beta * abs_k_rows)
-        if region["material_model"] == "viscoelastic":  # exact: Cv is not indicator-weighted
+        if region.get("Cv_mat") is not None:  # exact: Cv is not indicator-weighted
             damping_rows = damping_rows + _tensor_row_sums(
                 weights, strain, np.asarray(region["Cv_mat"]), absolute_integrand=False
             )
@@ -812,15 +823,40 @@ def restricted_field_dof_counts(
     row_counts = {"displacement": 0, "pressure": 0}
     prev_solid = False
     prev_pres = False
-    for region, ny in zip(summary["all_regions"], layout.ny_per_region, strict=True):
+    prev_region: Mapping[str, Any] | None = None
+    raw_pi = cfg.get("pore_interfaces") if cfg is not None else None
+    has_poro_any = bool(summary.get("has_poroelastic", False)) or any(
+        bool(r.get("is_poroelastic", False)) for r in summary["all_regions"]
+    )
+    if has_poro_any and raw_pi is not None:
+        from wavesimfem._poro.physics import resolve_pore_interface_spec
+    else:
+        resolve_pore_interface_spec = None  # type: ignore[assignment]
+    for idx, (region, ny) in enumerate(
+        zip(summary["all_regions"], layout.ny_per_region, strict=True)
+    ):
         has_s = not region.get("is_acoustic", False)
         has_p = bool(region.get("is_acoustic", False) or region.get("is_poroelastic", False))
         if has_s:
             row_counts["displacement"] += degree * ny + int(not prev_solid)
         if has_p:
-            row_counts["pressure"] += degree * ny + int(not prev_pres)
+            share_p = prev_pres
+            if prev_pres and prev_region is not None and resolve_pore_interface_spec is not None:
+                mode_if, _ = resolve_pore_interface_spec(
+                    raw_pi,
+                    str(prev_region["name"]),
+                    str(region["name"]),
+                    idx - 1,
+                    is_poro_a=bool(prev_region.get("is_poroelastic", False)),
+                    is_poro_b=bool(region.get("is_poroelastic", False)),
+                    is_fluid_a=bool(prev_region.get("is_acoustic", False)),
+                    is_fluid_b=bool(region.get("is_acoustic", False)),
+                )
+                share_p = mode_if == "open"
+            row_counts["pressure"] += degree * ny + int(not share_p)
         prev_solid = has_s
         prev_pres = has_p
+        prev_region = region
     if layout.dim == 3:
         has_solid = row_counts["displacement"] > 0
         has_acoustic = bool(summary.get("has_acoustic", False)) or any(

@@ -130,6 +130,12 @@ class JCAThermalPoleFit:
     max_rel_error: float
 
 
+def _vec_is_anisotropic(arr: np.ndarray) -> bool:
+    """Return True if principal-axis vector ``arr`` varies beyond 1e-12 relative tolerance."""
+    max_abs = float(np.max(np.abs(arr))) if arr.size > 0 else 0.0
+    return bool(max_abs > 0.0 and float(np.ptp(arr)) > 1e-12 * max_abs)
+
+
 def _opt_axis_vec(
     item: Mapping[str, Any],
     key: str,
@@ -158,8 +164,7 @@ def _opt_axis_vec(
             raise ConfigError(
                 f"Poroelastic region '{name}' field '{key}' entries must be >= {min_val:g}, got {arr.tolist()}"
             )
-        is_aniso = bool(np.ptp(arr) > 1e-12 * max(float(np.max(np.abs(arr))), 1.0))
-        return arr, is_aniso
+        return arr, _vec_is_anisotropic(arr)
     val = _req_float(item, key, name, positive=positive, nonneg=nonneg)
     if min_val is not None and val < min_val:
         raise ConfigError(
@@ -176,7 +181,9 @@ def _rotation_matrix_2d(angle_deg: float) -> np.ndarray:
 
 def _is_isotropic_voigt(mat: np.ndarray, dim: int) -> bool:
     """Return True if a 2D (3x3) or 3D (6x6) Voigt matrix is isotropic within 1e-11."""
-    scale = max(float(np.max(np.abs(mat))), 1.0)
+    scale = float(np.max(np.abs(mat))) if mat.size > 0 else 0.0
+    if scale == 0.0:
+        return True
     tol = 1e-11 * scale
     if dim == 2:
         lam = float(mat[0, 1])
@@ -431,8 +438,8 @@ def compute_biot_bulk_speeds(
         if n_dir.size != dim:
             raise ValueError(f"direction must have length {dim}, got {n_dir.size}")
         nrm_d = float(np.linalg.norm(n_dir))
-        if nrm_d <= 0.0:
-            raise ValueError("direction must be non-zero")
+        if not np.all(np.isfinite(n_dir)) or nrm_d <= 0.0:
+            raise ValueError("direction must be finite and non-zero")
         n_dir = n_dir / nrm_d
 
     # Build directional strain projection matrix L(n): (nv, dim) such that eps(ik n u) = i k L(n) u
@@ -618,10 +625,18 @@ def fit_jkd_poles(
     ``n_poles`` active poles. Every weight is strictly positive, guaranteeing
     exact thermodynamic passivity in the time domain.
     """
-    if omega_v <= 0.0 or not math.isfinite(omega_v):
+    if isinstance(omega_v, (bool, np.bool_)) or not math.isfinite(omega_v) or omega_v <= 0.0:
         raise ValueError(f"omega_v must be positive and finite, got {omega_v!r}")
-    if f_min <= 0.0 or f_max <= f_min:
-        raise ValueError(f"jkd_f_band must satisfy 0 < f_min < f_max, got ({f_min}, {f_max})")
+    if (
+        isinstance(f_min, (bool, np.bool_))
+        or isinstance(f_max, (bool, np.bool_))
+        or not (math.isfinite(f_min) and math.isfinite(f_max))
+        or f_min <= 0.0
+        or f_max <= f_min
+    ):
+        raise ValueError(
+            f"jkd_f_band must satisfy 0 < f_min < f_max (finite), got ({f_min}, {f_max})"
+        )
     n_p = int(n_poles)
     if n_p < 1:
         return JKDPoleFit(
@@ -706,10 +721,20 @@ def fit_jca_thermal_poles(
     and poles ``theta_k > 0`` (including a DC isothermal anchor ``H_th(0) = 1`` so the
     low-frequency isothermal limit stays exact and thermodynamically passive).
     """
-    if omega_t <= 0.0 or not math.isfinite(omega_t):
+    if isinstance(omega_t, (bool, np.bool_)) or not math.isfinite(omega_t) or omega_t <= 0.0:
         raise ValueError(f"omega_t must be positive and finite, got {omega_t!r}")
-    if f_min <= 0.0 or f_max <= f_min:
-        raise ValueError(f"jkd_f_band must satisfy 0 < f_min < f_max, got ({f_min}, {f_max})")
+    if (
+        isinstance(f_min, (bool, np.bool_))
+        or isinstance(f_max, (bool, np.bool_))
+        or not (math.isfinite(f_min) and math.isfinite(f_max))
+        or f_min <= 0.0
+        or f_max <= f_min
+    ):
+        raise ValueError(
+            f"jkd_f_band must satisfy 0 < f_min < f_max (finite), got ({f_min}, {f_max})"
+        )
+    if isinstance(gamma, (bool, np.bool_)) or not math.isfinite(gamma) or float(gamma) <= 1.0:
+        raise ValueError(f"gamma must be finite and > 1, got {gamma!r}")
     n_p = int(n_poles)
     if n_p < 1:
         return JCAThermalPoleFit(
@@ -777,6 +802,58 @@ def fit_jca_thermal_poles(
         omega_t=float(omega_t),
         max_rel_error=float(err_out),
     )
+
+
+def _parse_jkd_poles(raw_poles: Any, field: str, name: str) -> int | None:
+    if raw_poles is None:
+        return None
+    if isinstance(raw_poles, (bool, np.bool_)) or not isinstance(raw_poles, (int, np.integer)):
+        raise ValueError(f"Poroelastic region '{name}': {field} must be an integer >= 0")
+    val = int(raw_poles)
+    if val < 0 or val > 16:
+        raise ValueError(f"Poroelastic region '{name}': {field} must be in [0, 16]")
+    return val
+
+
+def _parse_jkd_f_band(raw_band: Any, name: str) -> tuple[float, float] | None:
+    if raw_band is None:
+        return None
+    if not isinstance(raw_band, (list, tuple)) or len(raw_band) != 2:
+        raise ValueError(
+            f"Poroelastic region '{name}': jkd_f_band must be a 2-element list [f_min, f_max]"
+        )
+    fb0 = _req_float({"f0": raw_band[0]}, "f0", name, positive=True)
+    fb1 = _req_float({"f1": raw_band[1]}, "f1", name, positive=True)
+    if fb1 <= fb0:
+        raise ValueError(
+            f"Poroelastic region '{name}': jkd_f_band must satisfy f_min < f_max, got {raw_band!r}"
+        )
+    return (fb0, fb1)
+
+
+def _parse_orientation_deg_3d(raw_ori: Any, name: str) -> tuple[list[float], np.ndarray]:
+    if isinstance(raw_ori, (str, bytes, Mapping)):
+        raise ValueError(
+            f"Poroelastic region '{name}': orientation_deg must be a 3-element list [phi1, Phi, phi2]"
+        )
+    try:
+        ori_vals = list(raw_ori)
+    except TypeError as exc:
+        raise ValueError(
+            f"Poroelastic region '{name}': orientation_deg must be a 3-element list [phi1, Phi, phi2]"
+        ) from exc
+    if len(ori_vals) != 3 or any(isinstance(v, (bool, np.bool_)) for v in ori_vals):
+        raise ValueError(
+            f"Poroelastic region '{name}': orientation_deg must have 3 finite angles [phi1, Phi, phi2]"
+        )
+    try:
+        ori_floats = [float(v) for v in ori_vals]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ConfigError(
+            f"Poroelastic region '{name}': orientation_deg must have 3 finite angles [phi1, Phi, phi2]"
+        ) from exc
+    rot = bunge_zxz_rotation_matrix(*ori_floats)
+    return ori_floats, rot
 
 
 def _normalize_single_poro_dict(
@@ -881,11 +958,17 @@ def _normalize_single_poro_dict(
             f"Poroelastic region '{name}': specifying permeability 'k0' requires positive fluid "
             "viscosity 'eta' (omit 'k0' for inviscid eta=0)"
         )
-    if (Lv_vec is not None or m_pore_vec is not None) and not static_tort and eta <= 0.0:
-        raise ConfigError(
-            f"Poroelastic region '{name}': JKD viscous length/shape ('Lv'/'m_pore') requires "
-            "positive fluid viscosity 'eta' (or set static_tortuosity=True)"
-        )
+    if (Lv_vec is not None or m_pore_vec is not None) and not static_tort:
+        if eta <= 0.0:
+            raise ConfigError(
+                f"Poroelastic region '{name}': JKD viscous length/shape ('Lv'/'m_pore') requires "
+                "positive fluid viscosity 'eta' (or set static_tortuosity=True)"
+            )
+        if k0_vec is None and Rf_vec_opt is None:
+            raise ConfigError(
+                f"Poroelastic region '{name}': JKD viscous length/shape ('Lv'/'m_pore') requires "
+                "permeability 'k0' or flow resistivity 'Rf' (or set static_tortuosity=True)"
+            )
     if is_gas_jca and not static_tort and Lt_g is not None and eta <= 0.0:
         raise ConfigError(
             f"Poroelastic region '{name}': gas-saturated JCA thermal relaxation ('Lt') requires "
@@ -930,46 +1013,9 @@ def _normalize_single_poro_dict(
             "(or set static_tortuosity=True / eta=0)"
         )
 
-    raw_poles = item.get("jkd_poles")
-    if raw_poles is not None:
-        if isinstance(raw_poles, (bool, np.bool_)) or not isinstance(raw_poles, (int, np.integer)):
-            raise ValueError(f"Poroelastic region '{name}': jkd_poles must be an integer >= 0")
-        jkd_poles = int(raw_poles)
-        if jkd_poles < 0 or jkd_poles > 16:
-            raise ValueError(f"Poroelastic region '{name}': jkd_poles must be in [0, 16]")
-    else:
-        jkd_poles = None  # auto (6 if inv_omega_v > 0 else 0)
-
-    raw_tpoles = item.get("jkd_thermal_poles")
-    jkd_thermal_poles: int | None
-    if raw_tpoles is not None:
-        if isinstance(raw_tpoles, (bool, np.bool_)) or not isinstance(
-            raw_tpoles, (int, np.integer)
-        ):
-            raise ValueError(
-                f"Poroelastic region '{name}': jkd_thermal_poles must be an integer >= 0"
-            )
-        tpoles_i = int(raw_tpoles)
-        if tpoles_i < 0 or tpoles_i > 16:
-            raise ValueError(f"Poroelastic region '{name}': jkd_thermal_poles must be in [0, 16]")
-        jkd_thermal_poles = tpoles_i
-    else:
-        jkd_thermal_poles = None
-
-    raw_band = item.get("jkd_f_band")
-    jkd_f_band: tuple[float, float] | None = None
-    if raw_band is not None:
-        if not isinstance(raw_band, (list, tuple)) or len(raw_band) != 2:
-            raise ValueError(
-                f"Poroelastic region '{name}': jkd_f_band must be a 2-element list [f_min, f_max]"
-            )
-        fb0 = _req_float({"f0": raw_band[0]}, "f0", name, positive=True)
-        fb1 = _req_float({"f1": raw_band[1]}, "f1", name, positive=True)
-        if fb1 <= fb0:
-            raise ValueError(
-                f"Poroelastic region '{name}': jkd_f_band must satisfy f_min < f_max, got {raw_band!r}"
-            )
-        jkd_f_band = (fb0, fb1)
+    jkd_poles = _parse_jkd_poles(item.get("jkd_poles"), "jkd_poles", name)
+    jkd_thermal_poles = _parse_jkd_poles(item.get("jkd_thermal_poles"), "jkd_thermal_poles", name)
+    jkd_f_band = _parse_jkd_f_band(item.get("jkd_f_band"), name)
 
     # Drained frame elasticity: (Kb, Ns) OR (E, nu) OR C
     has_kb_ns = item.get("Kb") is not None or item.get("Ns") is not None
@@ -1000,6 +1046,10 @@ def _normalize_single_poro_dict(
                 [[lam_b + 2.0 * Ns, lam_b, 0.0], [lam_b, lam_b + 2.0 * Ns, 0.0], [0.0, 0.0, Ns]],
                 dtype=np.float64,
             )
+        if not np.isfinite(C_mat).all():
+            raise ConfigError(
+                f"Poroelastic region '{name}': drained elastic moduli overflowed for Kb={Kb:g}, Ns={Ns:g}"
+            )
         P_dr_max = lam_b + 2.0 * Ns
         mu_dr_min = Ns
         out.update(
@@ -1029,6 +1079,10 @@ def _normalize_single_poro_dict(
                 [[lam_b + 2.0 * Ns, lam_b, 0.0], [lam_b, lam_b + 2.0 * Ns, 0.0], [0.0, 0.0, Ns]],
                 dtype=np.float64,
             )
+        if not np.isfinite(C_mat).all():
+            raise ConfigError(
+                f"Poroelastic region '{name}': drained elastic moduli overflowed for E={E_dr:g}, nu={nu_dr:g}"
+            )
         P_dr_max = lam_b + 2.0 * Ns
         mu_dr_min = Ns
         out.update(
@@ -1057,13 +1111,7 @@ def _normalize_single_poro_dict(
                 rot = rotation_matrix_y(_req_float(item, "ply_angle_deg", name))
                 out["ply_angle_deg"] = float(item["ply_angle_deg"])
             elif has_ori:
-                raw_ori = item["orientation_deg"]
-                if isinstance(raw_ori, (str, bytes, Mapping)) or len(list(raw_ori)) != 3:
-                    raise ValueError(
-                        f"Poroelastic region '{name}': orientation_deg must have 3 angles [phi1, Phi, phi2]"
-                    )
-                ori_floats = [float(v) for v in raw_ori]
-                rot = bunge_zxz_rotation_matrix(*ori_floats)
+                ori_floats, rot = _parse_orientation_deg_3d(item["orientation_deg"], name)
                 out["orientation_deg"] = ori_floats
             C_local = C_mat
             if rot is not None:
@@ -1144,6 +1192,39 @@ def _normalize_single_poro_dict(
             "use 'pore_angle_deg' for 2D pore rotation or supply a pre-rotated 2D tensor C"
         )
 
+    # Pore & 3D isotropic-frame orientation matrix (resolved before Cv so Cv rotates consistently)
+    pore_R = np.eye(dim, dtype=np.float64)
+    has_pore_ang = item.get("pore_angle_deg") is not None
+    if dim == 3:
+        if "orientation_R" in out:
+            if has_pore_ang:
+                raise ValueError(
+                    f"Poroelastic region '{name}': specify either 'ply_angle_deg'/'orientation_deg' "
+                    "or 'pore_angle_deg', not both"
+                )
+            pore_R = np.asarray(out["orientation_R"], dtype=np.float64)
+        else:
+            has_ply_iso = item.get("ply_angle_deg") is not None
+            has_ori_iso = item.get("orientation_deg") is not None
+            if sum((has_ply_iso, has_ori_iso, has_pore_ang)) > 1:
+                raise ValueError(
+                    f"Poroelastic region '{name}': specify at most one orientation angle field"
+                )
+            if has_ply_iso:
+                pore_R = rotation_matrix_y(_req_float(item, "ply_angle_deg", name))
+                out["ply_angle_deg"] = float(item["ply_angle_deg"])
+                out["orientation_R"] = pore_R
+            elif has_ori_iso:
+                ori_floats, pore_R = _parse_orientation_deg_3d(item["orientation_deg"], name)
+                out["orientation_deg"] = ori_floats
+                out["orientation_R"] = pore_R
+            elif has_pore_ang:
+                pore_R = rotation_matrix_y(_req_float(item, "pore_angle_deg", name))
+                out["pore_angle_deg"] = float(item["pore_angle_deg"])
+    elif has_pore_ang:
+        pore_R = _rotation_matrix_2d(_req_float(item, "pore_angle_deg", name))
+        out["pore_angle_deg"] = float(item["pore_angle_deg"])
+
     # Optional Kelvin-Voigt viscoelastic frame damping Cv
     if item.get("Cv") is not None:
         if dim == 3:
@@ -1201,49 +1282,6 @@ def _normalize_single_poro_dict(
         out["C_mat"], K_grain, alpha_B, dim, aniso_bw
     )
 
-    # Pore orientation matrix (inherits 3D ply_angle_deg/orientation_deg; 2D uses pore_angle_deg)
-    pore_R = np.eye(dim, dtype=np.float64)
-    has_pore_ang = item.get("pore_angle_deg") is not None
-    if dim == 3:
-        if "orientation_R" in out:
-            if has_pore_ang:
-                raise ValueError(
-                    f"Poroelastic region '{name}': specify either 'ply_angle_deg'/'orientation_deg' "
-                    "or 'pore_angle_deg', not both"
-                )
-            pore_R = np.asarray(out["orientation_R"], dtype=np.float64)
-        else:
-            has_ply_iso = item.get("ply_angle_deg") is not None
-            has_ori_iso = item.get("orientation_deg") is not None
-            if sum((has_ply_iso, has_ori_iso, has_pore_ang)) > 1:
-                raise ValueError(
-                    f"Poroelastic region '{name}': specify at most one orientation angle field"
-                )
-            if has_ply_iso:
-                pore_R = rotation_matrix_y(_req_float(item, "ply_angle_deg", name))
-                out["ply_angle_deg"] = float(item["ply_angle_deg"])
-                out["orientation_R"] = pore_R
-            elif has_ori_iso:
-                raw_ori = item["orientation_deg"]
-                if (
-                    isinstance(raw_ori, (str, bytes, Mapping))
-                    or not isinstance(raw_ori, (list, tuple, np.ndarray))
-                    or len(raw_ori) != 3
-                ):
-                    raise ValueError(
-                        f"Poroelastic region '{name}': orientation_deg must have 3 angles [phi1, Phi, phi2]"
-                    )
-                ori_floats = [float(v) for v in raw_ori]
-                pore_R = bunge_zxz_rotation_matrix(*ori_floats)
-                out["orientation_deg"] = ori_floats
-                out["orientation_R"] = pore_R
-            elif has_pore_ang:
-                pore_R = rotation_matrix_y(_req_float(item, "pore_angle_deg", name))
-                out["pore_angle_deg"] = float(item["pore_angle_deg"])
-    elif has_pore_ang:
-        pore_R = _rotation_matrix_2d(_req_float(item, "pore_angle_deg", name))
-        out["pore_angle_deg"] = float(item["pore_angle_deg"])
-
     rho_bulk = (1.0 - phi) * rho_s + phi * rho_f
     m_biot_vec = alpha_vec * rho_f / phi
     m_biot = float(np.min(m_biot_vec))
@@ -1293,10 +1331,21 @@ def _normalize_single_poro_dict(
         or Rf_aniso
         or Lv_aniso
         or mp_aniso
-        or np.ptp(alpha_vec) > 1e-12
-        or np.ptp(Rf_vec) > 1e-12
-        or np.ptp(inv_wv_vec) > 1e-12
+        or _vec_is_anisotropic(alpha_vec)
+        or _vec_is_anisotropic(Rf_vec)
+        or _vec_is_anisotropic(inv_wv_vec)
     )
+    if dim == 3 and has_aniso_pores:
+        for vec_p in (alpha_vec, Rf_vec, inv_wv_vec):
+            scale_p = float(np.max(np.abs(vec_p)))
+            if scale_p <= 0.0:
+                continue
+            T_p = pore_R @ np.diag(vec_p) @ pore_R.T
+            tol_p = 1e-11 * scale_p
+            if abs(float(T_p[0, 1])) > tol_p or abs(float(T_p[0, 2])) > tol_p:
+                out["x_mirror_symmetric"] = False
+            if abs(float(T_p[0, 2])) > tol_p or abs(float(T_p[1, 2])) > tol_p:
+                out["z_mirror_symmetric"] = False
 
     P_dr_lo = P_dr_max if out.get("frame_isotropic", True) else P_dr_min
     c_fast, c_slow_fast, _ = _biot_inviscid_bulk_speeds(
@@ -1330,6 +1379,12 @@ def _normalize_single_poro_dict(
         rho_s=rho_s,
         rho_f=rho_f,
     )
+    if not all(
+        math.isfinite(v) and v > 0.0 for v in (c_fast, c_slow, c_slow_fast, c_shear, M, m_biot)
+    ):
+        raise ConfigError(
+            f"Poroelastic region '{name}': derived Biot moduli or bulk wave speeds overflowed/underflowed"
+        )
 
     out.update(
         phi=phi,
@@ -1472,7 +1527,8 @@ def eval_graded_poro_at_s(region: Mapping[str, Any], s: float) -> dict[str, Any]
 
     if Kg_j is not None:
         alpha_B_j = 1.0 - Kb_j / Kg_j
-        M_j = Kg_j / (1.0 - phi_j - Kb_j / Kg_j + phi_j * Kg_j / Kf_j)
+        denom_j = 1.0 - phi_j - Kb_j / Kg_j + phi_j * Kg_j / Kf_j
+        M_j = Kg_j / denom_j if (denom_j > 0.0 and math.isfinite(denom_j)) else float("nan")
     else:
         alpha_B_j = 1.0
         M_j = Kf_j / phi_j
@@ -1512,6 +1568,10 @@ def eval_graded_poro_at_s(region: Mapping[str, Any], s: float) -> dict[str, Any]
         "m_biot": float(m_biot_j),
         "rho_hat": float(rho_hat_j),
         "Rf": float(Rf_j),
+        "eta": float(eta_j),
+        "k0": k0_j,
+        "Lv": Lv_j,
+        "m_pore": m_pore_j,
         "inv_omega_v": float(inv_wv_j),
         "c_th": 0.0,
         "inv_omega_t": 0.0,
@@ -1725,8 +1785,8 @@ def normalize_poroelastic_region(
                 f"Poroelastic region '{name}': graded material on an unstructured mesh requires "
                 "explicit 'coord_bot' and 'coord_top' with coord_top > coord_bot"
             )
-        c_bot = float(g_raw["coord_bot"]) if has_cbot else float(y_bot)
-        c_top = float(g_raw["coord_top"]) if has_ctop else float(y_bot + h)
+        c_bot = _req_float(g_raw, "coord_bot", f"{name}.graded") if has_cbot else float(y_bot)
+        c_top = _req_float(g_raw, "coord_top", f"{name}.graded") if has_ctop else float(y_bot + h)
         if not (math.isfinite(c_bot) and math.isfinite(c_top)) or c_top <= c_bot:
             raise ConfigError(
                 f"Poroelastic region '{name}': graded coord_top ({c_top}) must exceed coord_bot ({c_bot})"
@@ -1734,6 +1794,27 @@ def normalize_poroelastic_region(
 
         top_norm = _normalize_single_poro_dict(g_raw["top"], f"{name}.graded.top", dim)
         bot_norm = _normalize_single_poro_dict(g_raw["bottom"], f"{name}.graded.bottom", dim)
+        if (top_norm["K_grain"] is None) != (bot_norm["K_grain"] is None):
+            raise ConfigError(
+                f"Poroelastic region '{name}': graded.top and graded.bottom must either both "
+                "specify 'K_grain' or both omit it"
+            )
+        if (top_norm["Lv"] is None) != (bot_norm["Lv"] is None) or (top_norm["m_pore"] is None) != (
+            bot_norm["m_pore"] is None
+        ):
+            raise ConfigError(
+                f"Poroelastic region '{name}': graded.top and graded.bottom must use the same "
+                "JKD parameterization (both 'Lv', both 'm_pore', or neither)"
+            )
+        if (
+            top_norm["m_pore"] is not None
+            and bot_norm["m_pore"] is not None
+            and top_norm["johnson_convention"] != bot_norm["johnson_convention"]
+        ):
+            raise ConfigError(
+                f"Poroelastic region '{name}': graded.top and graded.bottom must use the same "
+                "johnson_convention"
+            )
         for end_lbl, end_d in (("top", top_norm), ("bottom", bot_norm)):
             if end_d.get("has_anisotropic_pores", False):
                 raise ConfigError(
@@ -1757,16 +1838,23 @@ def normalize_poroelastic_region(
                 )
 
         poles_override = (
-            g_raw.get("jkd_poles") if g_raw.get("jkd_poles") is not None else item.get("jkd_poles")
+            _parse_jkd_poles(g_raw.get("jkd_poles"), "graded.jkd_poles", name)
+            if g_raw.get("jkd_poles") is not None
+            else _parse_jkd_poles(item.get("jkd_poles"), "jkd_poles", name)
         )
         jkd_poles = (
-            int(poles_override)
+            poles_override
             if poles_override is not None
             else max(int(top_norm["jkd_poles"]), int(bot_norm["jkd_poles"]))
         )
-        jkd_f_band = (
-            tuple(float(v) for v in g_raw["jkd_f_band"])
+        band_override = (
+            _parse_jkd_f_band(g_raw.get("jkd_f_band"), f"{name}.graded")
             if g_raw.get("jkd_f_band") is not None
+            else _parse_jkd_f_band(item.get("jkd_f_band"), name)
+        )
+        jkd_f_band = (
+            band_override
+            if band_override is not None
             else (top_norm["jkd_f_band"] or bot_norm["jkd_f_band"])
         )
 
@@ -1792,6 +1880,19 @@ def normalize_poroelastic_region(
         c_t_max = max(top_norm["c_T"], bot_norm["c_T"])
         for s_sample in np.linspace(0.0, 1.0, 9):
             ev_s = eval_graded_poro_at_s(tmp_reg, float(s_sample))
+            if ev_s["K_grain"] is not None and (
+                ev_s["Kb"] >= ev_s["K_grain"] or ev_s["alpha_B"] < ev_s["phi"] - 1e-12
+            ):
+                raise ConfigError(
+                    f"Poroelastic region '{name}': graded profile violates Biot-Gassmann "
+                    f"Voigt bound at s={float(s_sample):g} (Kb={ev_s['Kb']:g}, "
+                    f"K_grain={ev_s['K_grain']:g}, phi={ev_s['phi']:g})"
+                )
+            if not math.isfinite(ev_s["M"]) or ev_s["M"] <= 0.0:
+                raise ConfigError(
+                    f"Poroelastic region '{name}': graded profile produces non-positive Biot "
+                    f"modulus M={ev_s['M']:g} at s={float(s_sample):g}"
+                )
             C_s = np.asarray(ev_s["C_mat"], dtype=np.float64)
             if top_norm["frame_isotropic"] and bot_norm["frame_isotropic"]:
                 p_dr_s = float(ev_s["Kb"] + (4.0 / 3.0) * ev_s["Ns"])
@@ -1833,11 +1934,102 @@ def normalize_poroelastic_region(
             c_t_min = min(c_t_min, ct_s)
             c_t_max = max(c_t_max, ct_s)
         mid = eval_graded_poro_at_s(tmp_reg, 0.5)
+        frame_iso = bool(top_norm["frame_isotropic"] and bot_norm["frame_isotropic"])
+        static_tort = bool(top_norm["static_tortuosity"] and bot_norm["static_tortuosity"])
+        eye_v = (
+            np.array([1.0, 1.0, 0.0], dtype=np.float64)
+            if dim == 2
+            else np.array([1.0, 1.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64)
+        )
         out = dict(top_norm)
+        for k_stale in (
+            "C",
+            "Cv",
+            "C_local_mat",
+            "Cv_local_mat",
+            "_mandel_max_mod",
+            "_mandel_min_mod",
+        ):
+            out.pop(k_stale, None)
+        if frame_iso:
+            lam_mid = float(mid["Kb"] - (2.0 / 3.0) * mid["Ns"])
+            mu_mid = float(mid["Ns"])
+            out.update(
+                lmbda=lam_mid,
+                mu=mu_mid,
+                E=float(9.0 * mid["Kb"] * mu_mid / (3.0 * mid["Kb"] + mu_mid)),
+                nu=float((3.0 * mid["Kb"] - 2.0 * mu_mid) / (2.0 * (3.0 * mid["Kb"] + mu_mid))),
+            )
+        else:
+            for k_iso in ("E", "nu", "lmbda", "mu"):
+                out.pop(k_iso, None)
+            C_mid = np.asarray(mid["C_mat"], dtype=np.float64)
+            out["C"] = (
+                matrix_to_voigt21(C_mid).tolist()
+                if dim == 3
+                else [
+                    float(C_mid[0, 0]),
+                    float(C_mid[0, 1]),
+                    float(C_mid[0, 2]),
+                    float(C_mid[1, 1]),
+                    float(C_mid[1, 2]),
+                    float(C_mid[2, 2]),
+                ]
+            )
+        if mid["Cv_mat"] is not None:
+            Cv_mid = np.asarray(mid["Cv_mat"], dtype=np.float64)
+            out["Cv"] = (
+                matrix_to_voigt21(Cv_mid).tolist()
+                if dim == 3
+                else [
+                    float(Cv_mid[0, 0]),
+                    float(Cv_mid[0, 1]),
+                    float(Cv_mid[0, 2]),
+                    float(Cv_mid[1, 1]),
+                    float(Cv_mid[1, 2]),
+                    float(Cv_mid[2, 2]),
+                ]
+            )
         out.update(
+            phi=float(mid["phi"]),
+            alpha=float(mid["alpha"]),
+            alpha_vec=np.full(dim, float(mid["alpha"]), dtype=np.float64),
+            rho_s=float(mid["rho_s"]),
+            rho_f=float(mid["rho_f"]),
             rho=float(mid["rho"]),
+            Kf=float(mid["Kf"]),
+            K_grain=mid["K_grain"],
+            Kb=float(mid["Kb"]),
+            Ns=float(mid["Ns"]),
+            alpha_B=float(mid["alpha_B"]),
+            alpha_B_voigt=float(mid["alpha_B"]) * eye_v,
+            M=float(mid["M"]),
+            m_biot=float(mid["m_biot"]),
+            m_biot_vec=np.full(dim, float(mid["m_biot"]), dtype=np.float64),
+            rho_hat=float(mid["rho_hat"]),
+            eta=float(mid["eta"]),
+            k0=mid["k0"],
+            k0_vec=(
+                np.full(dim, float(mid["k0"]), dtype=np.float64) if mid["k0"] is not None else None
+            ),
+            Lv=mid["Lv"],
+            Lv_vec=(
+                np.full(dim, float(mid["Lv"]), dtype=np.float64) if mid["Lv"] is not None else None
+            ),
+            m_pore=mid["m_pore"],
+            m_pore_vec=(
+                np.full(dim, float(mid["m_pore"]), dtype=np.float64)
+                if mid["m_pore"] is not None
+                else None
+            ),
+            Rf=float(mid["Rf"]),
+            Rf_vec=np.full(dim, float(mid["Rf"]), dtype=np.float64),
+            inv_omega_v=float(mid["inv_omega_v"]),
+            inv_omega_v_vec=np.full(dim, float(mid["inv_omega_v"]), dtype=np.float64),
             C_mat=mid["C_mat"],
             Cv_mat=mid["Cv_mat"],
+            frame_isotropic=frame_iso,
+            static_tortuosity=static_tort,
             has_frame_visco=bool(top_norm["has_frame_visco"] or bot_norm["has_frame_visco"]),
             is_graded=True,
             graded_spec=tmp_reg["graded_spec"],
@@ -1890,6 +2082,9 @@ def resolve_pore_interface_spec(
         is_poro_b and not is_poro_a and not is_fluid_a
     ):
         return "sealed", 0.0
+    # Pure acoustic fluid <-> acoustic fluid has no porous membrane (always pressure-continuous)
+    if is_fluid_a and is_fluid_b and not is_poro_a and not is_poro_b:
+        return "open", 0.0
 
     default_mode = "open"
     if raw_spec is None:
@@ -1902,16 +2097,19 @@ def resolve_pore_interface_spec(
         if "mode" in raw_spec and set(raw_spec) <= {"mode", "kappa_s"}:
             entry = raw_spec
         else:
-            candidates = [
-                f"{name_a}/{name_b}",
-                f"{name_b}/{name_a}",
-                f"{name_a}:{name_b}",
-                f"{name_b}:{name_a}",
-                f"{name_a}-{name_b}",
-                f"{name_b}-{name_a}",
-            ]
+            candidates: list[Any] = []
             if idx is not None:
-                candidates.extend([str(idx), idx])  # type: ignore[list-item]
+                candidates.extend([idx, str(idx)])
+            candidates.extend(
+                [
+                    f"{name_a}/{name_b}",
+                    f"{name_b}/{name_a}",
+                    f"{name_a}:{name_b}",
+                    f"{name_b}:{name_a}",
+                    f"{name_a}-{name_b}",
+                    f"{name_b}-{name_a}",
+                ]
+            )
             for key in candidates:
                 if key in raw_spec:
                     entry = raw_spec[key]
@@ -2019,7 +2217,7 @@ def validate_poro_config(cfg: dict[str, Any], summary: Mapping[str, Any]) -> Non
         if integ_str in ("rkl2_split", "central_diff"):
             raise ConfigError(
                 f"Poroelastic solver uses the symplectic leapfrog-CN integrator and does not "
-                f"support solver.integrator={raw_integ!r}; use 'auto', 'rk4', or 'poro_leapfrog_cn'"
+                f"support solver.integrator={raw_integ!r}; omit solver.integrator or use the default ('rk4')"
             )
     raw_sub = cfg.get("subcycling")
     if raw_sub is not None:

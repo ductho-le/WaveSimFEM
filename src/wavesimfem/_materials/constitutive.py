@@ -202,7 +202,7 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
         if isinstance(c_L, (bool, np.bool_)) or not np.isfinite(float(c_L)) or float(c_L) <= 0.0:
             raise ValueError(f"c_L must be finite and positive, got {c_L!r}")
         c_l_val = float(c_L)
-        if 3.0 * c_l_val**2 <= 4.0 * c_t_val**2:
+        if 3.0 * (c_l_val / c_t_val) ** 2 <= 4.0:
             raise ValueError(
                 f"Isotropic Rayleigh speed requires c_L > (2/sqrt(3)) * c_T (-1 < nu < 0.5), "
                 f"got c_L={c_L!r}, c_T={c_T!r}"
@@ -227,15 +227,15 @@ def compute_rayleigh_speed(c_T: float, c_L: float | None = None, nu: float | Non
 
 def _infer_model(item: Mapping[str, Any]) -> str:
     """Infer the constitutive model when ``material_model`` is omitted."""
-    if "phi" in item or "graded" in item:
+    if item.get("phi") is not None or item.get("graded") is not None:
         return "poroelastic"
-    if "Cv" in item:
+    if item.get("Cv") is not None:
         return "viscoelastic"
-    if "C" in item:
+    if item.get("C") is not None:
         return "anisotropic"
-    if any(k in item for k in (*_FLUID_SPEED_KEYS, *_FLUID_BULK_KEYS)):
+    if any(item.get(k) is not None for k in (*_FLUID_SPEED_KEYS, *_FLUID_BULK_KEYS)):
         return "fluid"
-    if "E" in item and "nu" in item:
+    if item.get("E") is not None and item.get("nu") is not None:
         return "isotropic"
     raise ValueError("cannot infer 'material_model'; please specify it explicitly")
 
@@ -269,9 +269,11 @@ def _normalize_region(
         raise ValueError(
             f"Region '{name}' has unknown field(s) {sorted(unknown)}.{_suggest(key, REGION_KEYS)}"
         )
-    if "absorb_depth" in item and not is_halfspace:
+    if item.get("absorb_depth") is not None and not is_halfspace:
         raise ValueError(f"Region '{name}': 'absorb_depth' is only valid for halfspaces")
-    if dim_int == 2 and ("ply_angle_deg" in item or "orientation_deg" in item):
+    if dim_int == 2 and (
+        item.get("ply_angle_deg") is not None or item.get("orientation_deg") is not None
+    ):
         raise ValueError(
             f"Region '{name}': 'ply_angle_deg' and 'orientation_deg' require geometry.dimension=3"
         )
@@ -301,7 +303,8 @@ def _normalize_region(
             f"Region '{name}' has unknown material_model '{raw_model}'. "
             f"Must be one of {', '.join(MATERIAL_MODELS)}."
         )
-    ignored = sorted((set(item) & _CONSTITUTIVE_FIELDS) - _MODEL_FIELDS[model])
+    non_null_keys = {k for k, v in item.items() if v is not None}
+    ignored = sorted((non_null_keys & _CONSTITUTIVE_FIELDS) - _MODEL_FIELDS[model])
     if ignored:
         raise ValueError(
             f"Region '{name}': field(s) {ignored} are not used by material_model '{model}'"
@@ -353,9 +356,9 @@ def _normalize_region(
     if model == "poroelastic":
         entry.update(poro_fields)
     elif model == "fluid":
-        speed_keys = [k for k in _FLUID_SPEED_KEYS if k in item]
-        bulk_keys = [k for k in _FLUID_BULK_KEYS if k in item]
-        elastic_keys = [k for k in ("E", "nu") if k in item]
+        speed_keys = [k for k in _FLUID_SPEED_KEYS if item.get(k) is not None]
+        bulk_keys = [k for k in _FLUID_BULK_KEYS if item.get(k) is not None]
+        elastic_keys = [k for k in ("E", "nu") if item.get(k) is not None]
         if len(speed_keys) > 1 or len(bulk_keys) > 1:
             raise ValueError(f"Fluid '{name}': duplicate aliases {speed_keys + bulk_keys}")
         if sum(bool(keys) for keys in (speed_keys, bulk_keys, elastic_keys)) != 1:
@@ -364,8 +367,8 @@ def _normalize_region(
             )
         if elastic_keys and len(elastic_keys) != 2:
             raise ValueError(f"Fluid '{name}': E and nu must be supplied together")
-        speed_key = next((k for k in _FLUID_SPEED_KEYS if item.get(k) is not None), None)
-        bulk_key = next((k for k in _FLUID_BULK_KEYS if item.get(k) is not None), None)
+        speed_key = speed_keys[0] if speed_keys else None
+        bulk_key = bulk_keys[0] if bulk_keys else None
         if speed_key is not None:
             c_sound = _region_float(item, speed_key, name)
             if c_sound <= 0:
@@ -376,7 +379,7 @@ def _normalize_region(
             if K_val <= 0:
                 raise ConfigError(f"Fluid '{name}' bulk modulus must be positive, got {K_val}")
             c_sound = float(np.sqrt(K_val / rho))
-        elif "E" in item and "nu" in item:
+        elif len(elastic_keys) == 2:
             E = _region_float(item, "E", name)
             nu = _region_float(item, "nu", name)
             if E <= 0 or not -1 < nu < 0.5:
@@ -404,7 +407,7 @@ def _normalize_region(
             raise ValueError(
                 f"Fluid '{name}' fluid_formulation must be 'acoustic' or 'regularized_elastic'"
             )
-        if formulation == "acoustic" and "fluid_shear_reg" in item:
+        if formulation == "acoustic" and item.get("fluid_shear_reg") is not None:
             raise ValueError(
                 f"Fluid '{name}': fluid_shear_reg is unused by acoustic pressure physics; "
                 "remove it or explicitly set fluid_formulation: regularized_elastic"
@@ -580,11 +583,18 @@ def _normalize_region(
             raise ValueError(
                 f"Region '{name}' C must be positive definite (min_eig={eig[0]:.3e}, max_eig={eig[-1]:.3e})"
             )
-        c_T = float(np.sqrt(eig[0] / (2 * rho)))
+        with np.errstate(over="ignore"):
+            c_T = float(np.sqrt(eig[0] / (2.0 * rho)))
+            c_L = float(np.sqrt(eig[-1] / rho))
+        if not (np.isfinite(c_L) and c_L > 0.0 and np.isfinite(c_T) and c_T > 0.0):
+            raise ConfigError(
+                f"Region '{name}': anisotropic wave speeds overflowed/underflowed "
+                f"(rho={rho:g}, c_L={c_L:g}, c_T={c_T:g})"
+            )
         entry.update(
             C=C,
             C_mat=C_mat,
-            c_L=float(np.sqrt(eig[-1] / rho)),
+            c_L=c_L,
             c_T=c_T,
             c_physical_min=c_T,
         )
@@ -667,7 +677,12 @@ def normalize_structure(
         # Characteristic vertical extent before external mesh loading
         y_min_est, y_max_est = 0.0, 1.0
         if isinstance(parametric_input, Mapping):
-            geom = str(parametric_input.get("geometry", "")).strip().lower()
+            raw_geom = parametric_input.get("geometry")
+            geom = (
+                ("plate_with_defect_3d" if dim_int == 3 else "plate_with_defect")
+                if raw_geom is None
+                else str(raw_geom).strip().lower()
+            )
             if (
                 geom in ("cylinder_in_fluid", "sphere_in_fluid")
                 and "radius_outer" in parametric_input

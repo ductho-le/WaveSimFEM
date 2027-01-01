@@ -10,6 +10,7 @@ Supports:
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any
 
 from wavesimfem._materials.constitutive import (
@@ -166,6 +167,59 @@ from wavesimfem.storage import HISTORY_CHUNK_BYTES
 from wavesimfem.units import fmt_frequency, fmt_length, fmt_time
 
 
+def _resolve_layered_explicit_engine(
+    cfg: Mapping[str, Any],
+    *,
+    has_poro: bool,
+    is_gpu: bool,
+    dim: int | None = None,
+    degree: int | None = None,
+    quadrature: str | None = None,
+    integrator: str | None = None,
+    step_bound: str | None = None,
+) -> str:
+    """Resolve the layered explicit execution engine (``'matrix_free'`` or ``'csr'``).
+
+    Single source of truth shared by :func:`preflight_estimate` (``--dry-run``)
+    and :func:`wavesimfem.solvers._resolve_explicit_engine` (live execution).
+    """
+    requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
+    if requested in ("csr", "matrix_free"):
+        return requested
+    if requested != "auto":
+        raise ValueError(
+            f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
+        )
+    d = int(cfg.get("dimension", 2)) if dim is None else int(dim)
+    deg = int(cfg.get("degree", 2)) if degree is None else int(degree)
+    quad = (
+        resolve_quadrature(deg, cfg.get("quadrature", "auto"), dim=d)
+        if quadrature is None
+        else quadrature
+    )
+    integ = (
+        str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        if integrator is None
+        else integrator
+    )
+    sb = (
+        normalize_step_bound(cfg.get("step_bound", "gershgorin"))
+        if step_bound is None
+        else step_bound
+    )
+    if deg in (1, 2, 3, 4, 5) and (
+        has_poro
+        or is_gpu
+        or d == 3
+        or deg >= 3
+        or quad == "gll"
+        or sb == "certified"
+        or integ in ("central_diff", "rkl2_split")
+    ):
+        return "matrix_free"
+    return "csr"
+
+
 def preflight_estimate(
     cfg: dict[str, Any],
     rank: int = 0,
@@ -206,7 +260,9 @@ def preflight_estimate(
     layout = compute_mesh_layout(cfg, summary)
     degree = int(cfg.get("degree", 2))
     dim = layout.dim
-    quadrature = resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=dim)
+    has_poro = bool(summary.get("has_poroelastic", False))
+    resolved_quad = resolve_quadrature(degree, cfg.get("quadrature", "auto"), dim=dim)
+    quadrature = "gll" if has_poro else resolved_quad
     field_dofs = restricted_field_dof_counts(summary, layout, degree, cfg=cfg)
     ndofs_est = sum(field_dofs.values())
 
@@ -215,7 +271,6 @@ def preflight_estimate(
     requested_engine = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
     requested_device = str(cfg.get("device", "auto")).lower().strip()
     precision = str(cfg.get("precision", "double")).lower().strip()
-    has_poro = bool(summary.get("has_poroelastic", False))
     mf_eligible = degree in (1, 2, 3, 4, 5)
     if stype == "implicit":
         engine_est = "scipy"
@@ -231,27 +286,24 @@ def preflight_estimate(
         )
         step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
         effective_precision = precision if precision in ("single", "double") else "double"
-        if requested_engine in ("csr", "matrix_free"):
-            engine_est = requested_engine
-        elif mf_eligible and (
-            has_poro
-            or dim == 3
-            or degree >= 3
-            or quadrature == "gll"
-            or requested_device.startswith("cuda")
-            or step_bound == "certified"
-            or integrator in ("central_diff", "rkl2_split")
-        ):
-            engine_est = "matrix_free"
-        else:
-            engine_est = "csr"
+        engine_est = _resolve_layered_explicit_engine(
+            cfg,
+            has_poro=has_poro,
+            is_gpu=requested_device.startswith("cuda"),
+            dim=dim,
+            degree=degree,
+            quadrature=quadrature,
+            integrator=integrator,
+            step_bound=step_bound,
+        )
 
     duration_basis, warnings = duration_sizing_notes(cfg, summary)
     dt_caveat_warnings: list[str] = []
     element_dt_limit = None
     dt_status = "not_applicable"
     if stype == "implicit":
-        steps_per_period = float(cfg.get("steps_per_period") or DEFAULT_STEPS_PER_PERIOD)
+        raw_spp = cfg.get("steps_per_period")
+        steps_per_period = float(DEFAULT_STEPS_PER_PERIOD) if raw_spp is None else float(raw_spp)
         if requested_dt is not None:
             dt_est, dt_note = requested_dt, "user-requested maximum"
         else:
@@ -331,8 +383,27 @@ def preflight_estimate(
             else "displacement"
         )
     n_components = 1 if observable == "pressure" else dim
+    bytes_per_scalar = 4 if effective_precision == "single" else 8
+    poro_local_mb = 0.0
+    if has_poro and stype != "implicit":
+        p1 = degree + 1
+        nz_eff = layout.nz if (dim == 3 and layout.nz is not None) else 1
+        n_p_elems = sum(
+            layout.nx * nz_eff * ny
+            for r, ny in zip(summary["all_regions"], layout.ny_per_region, strict=True)
+            if r.get("is_poroelastic", False) or r.get("is_acoustic", False)
+        )
+        max_jkd = max(
+            (
+                int(r.get("jkd_poles", 0))
+                for r in summary["all_regions"]
+                if r.get("is_poroelastic", False)
+            ),
+            default=0,
+        )
+        # Element-local Darcy velocity q + work buffer (2) and JKD memory poles (max_jkd)
+        poro_local_mb = n_p_elems * (p1**dim) * dim * (2 + max_jkd) * bytes_per_scalar / 1024**2
     if engine_est == "matrix_free":
-        bytes_per_scalar = 4 if effective_precision == "single" else 8
         vec_mem_mb = ndofs_est * bytes_per_scalar / 1024**2
         mat_mem_mb = 0.0
         if integrator == "central_diff":
@@ -341,7 +412,7 @@ def preflight_estimate(
             n_state_vecs = 10.0 if observable == "particle_velocity" else 9.0
         else:
             n_state_vecs = 11.0 if observable == "particle_velocity" else 10.0
-        total_mem_est_mb = vec_mem_mb * n_state_vecs
+        total_mem_est_mb = vec_mem_mb * n_state_vecs + poro_local_mb
         solver_overhead_mb = 0.5 * vec_mem_mb
     else:
         vec_mem_mb = ndofs_est * 8 / 1024**2
@@ -352,7 +423,7 @@ def preflight_estimate(
             if (summary["has_acoustic"] or has_poro)
             else (1 if stype == "implicit" else 2)
         )
-        total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1)
+        total_mem_est_mb = vec_mem_mb * 10 + mat_mem_mb * (n_mats + 1) + poro_local_mb
         if dim == 3 and stype == "implicit" and ndofs_est > 50_000:
             # Iterative PCG/MINRES avoids SuperLU 3D fill-in blowup
             solver_overhead_mb = 1.5 * mat_mem_mb
@@ -451,10 +522,23 @@ def preflight_estimate(
         )
         source_type = str(cfg.get("source_type") or "ricker")
         if stype == "implicit":
-            if cfg.get("rho_inf") is not None:
-                engine_desc = f"scipy (Generalized-α ρ∞={float(cfg['rho_inf']):g}, SuperLU, double)"
+            imp_solver_req = (
+                str(cfg.get("implicit_solver", "auto")).strip().lower().replace("-", "_")
+            )
+            if imp_solver_req in ("pcg", "minres", "gmres", "iterative"):
+                lin_tag = imp_solver_req.upper() if imp_solver_req != "iterative" else "iterative"
+            elif dim == 3 and imp_solver_req != "direct" and ndofs_est > 50_000:
+                lin_tag = "iterative"
+            elif dim == 3 and imp_solver_req != "direct":
+                lin_tag = "adaptive"
             else:
-                engine_desc = "scipy (Newmark-β SuperLU, double)"
+                lin_tag = "SuperLU"
+            if cfg.get("rho_inf") is not None:
+                engine_desc = (
+                    f"scipy (Generalized-α ρ∞={float(cfg['rho_inf']):g}, {lin_tag}, double)"
+                )
+            else:
+                engine_desc = f"scipy (Newmark-β {lin_tag}, double)"
         elif engine_est == "matrix_free":
             engine_desc = (
                 f"matrix_free ({integrator}, {step_bound}, {effective_precision}; "

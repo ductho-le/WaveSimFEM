@@ -41,8 +41,8 @@ from wavesimfem.implicit import solve_implicit as _solve_implicit_native
 from wavesimfem.materials import (
     AUTO_SAMPLES_PER_MESH_PERIOD,
     MIN_POSTPROCESS_SAMPLES,
+    _resolve_layered_explicit_engine,
     preflight_estimate,
-    resolve_quadrature,
     sampled_time_grid,
     structure_from_config,
 )
@@ -137,12 +137,12 @@ def build_problem(cfg: Mapping[str, Any], summary: Mapping[str, Any] | None = No
 
         return build_poro_model(cfg_dict, resolved_summary)
     if int(cfg_dict.get("dimension", 2)) == 3:
-        return build_matrix_free_model_3d(cfg_dict, summary)
-    return build_matrix_free_model(cfg_dict, summary)
+        return build_matrix_free_model_3d(cfg_dict, resolved_summary)
+    return build_matrix_free_model(cfg_dict, resolved_summary)
 
 
 def _resolve_device(
-    cfg: Mapping[str, Any], stype: str, *, quiet: bool = False
+    cfg: Mapping[str, Any], stype: str, *, quiet: bool = False, has_poro: bool = False
 ) -> DeviceInfo | None:
     """Validate and resolve the target compute device for ``solver_type``."""
     requested = str(cfg.get("device", "auto"))
@@ -150,7 +150,7 @@ def _resolve_device(
     if stype == "implicit":
         if precision != "double" and not quiet:
             warn("precision 'single' is ignored by the implicit solver (float64).")
-        if int(cfg.get("dimension", 2)) == 3:
+        if int(cfg.get("dimension", 2)) == 3 and not has_poro:
             if requested == "cpu":
                 return CPU_DEVICE
             return select_device(requested, log_func=None if quiet else log)
@@ -162,10 +162,20 @@ def _resolve_device(
     return select_device(requested, log_func=None if quiet else log)
 
 
-def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceInfo | None) -> str:
+def _resolve_explicit_engine(
+    cfg: Mapping[str, Any],
+    stype: str,
+    device: DeviceInfo | None,
+    *,
+    has_poro: bool | None = None,
+) -> str:
     """Resolve the execution engine (``'matrix_free'``, ``'csr'``, or ``'scipy'`` for implicit)."""
     is_unstructured = str(cfg.get("mesh_source", "layered")).strip().lower() != "layered"
     requested = str(cfg.get("engine", "auto")).lower().strip().replace("-", "_")
+    if requested not in ("auto", "matrix_free", "csr"):
+        raise ValueError(
+            f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
+        )
     step_bound = normalize_step_bound(cfg.get("step_bound", "gershgorin"))
     integrator = str(cfg.get("integrator", "rk4")).lower().strip().replace("-", "_")
     subcycling = normalize_subcycling(cfg.get("subcycling", "off"))
@@ -201,6 +211,18 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
                 "integrator='central_diff' is currently supported on layered matrix_free runs; "
                 "use integrator='rk4' or 'rkl2_split' for unstructured meshes."
             )
+        if has_poro is None and (is_3d_hex or requested == "matrix_free"):
+            try:
+                has_poro = bool(structure_from_config(cfg).get("has_poroelastic", False))
+            except (KeyError, TypeError, ValueError, ConfigError):
+                has_poro = False
+        if has_poro:
+            if requested == "matrix_free":
+                raise ValueError(
+                    "engine='matrix_free' is not supported for unstructured poroelastic meshes; "
+                    "use engine='auto' or 'csr'."
+                )
+            return "csr"
         if is_3d_hex and (requested == "matrix_free" or (requested == "auto" and deg >= 3)):
             if subcycling != "off":
                 raise ValueError(
@@ -225,26 +247,16 @@ def _resolve_explicit_engine(cfg: Mapping[str, Any], stype: str, device: DeviceI
         return "csr"
     if requested == "matrix_free":
         return "matrix_free"
-    if requested != "auto":
-        raise ValueError(
-            f"Unknown engine {requested!r}; choose from ('auto', 'matrix_free', 'csr')"
-        )
-    # requested == "auto": matrix-free in 3D, on CUDA GPUs, Q3-Q5 / collocated GLL, certified bounds,
-    # central_diff, or rkl2_split; compiled-C++ pure-SciPy CSR on CPU for default 2D Q1/Q2 RK4 + Gershgorin.
-    dim = int(cfg.get("dimension", 2))
-    deg = int(cfg.get("degree", 2))
-    quad = resolve_quadrature(deg, cfg.get("quadrature", "auto"), dim=dim)
-    if dim == 3:
-        return "matrix_free"
-    if device is not None and (
-        device.is_gpu
-        or deg >= 3
-        or quad == "gll"
-        or step_bound == "certified"
-        or integrator in ("central_diff", "rkl2_split")
-    ):
-        return "matrix_free"
-    return "csr"
+    # requested == "auto": delegate to the shared layered engine resolver (same path as --dry-run).
+    if has_poro is None:
+        has_poro = bool(structure_from_config(cfg).get("has_poroelastic", False))
+    return _resolve_layered_explicit_engine(
+        cfg,
+        has_poro=has_poro,
+        is_gpu=bool(device is not None and device.is_gpu),
+        integrator=integrator,
+        step_bound=step_bound,
+    )
 
 
 def solve_implicit(
@@ -258,9 +270,12 @@ def solve_implicit(
 ) -> SolveResult | AcousticSolveResult:
     """Solve a structured or unstructured 2D/3D wave model via implicit Newmark/Generalized-alpha."""
     cfg = problem.cfg
+    is_poro = bool(getattr(problem, "is_poroelastic", False))
     dim = int(getattr(problem, "dim", cfg.get("dimension", 2)))
     resolved_dev: DeviceInfo | None
-    if isinstance(device, DeviceInfo):
+    if is_poro:
+        resolved_dev = None
+    elif isinstance(device, DeviceInfo):
         resolved_dev = device
     elif device is not None:
         resolved_dev = (
@@ -286,7 +301,7 @@ def solve_implicit(
                 else StructuredVTKWriter
             )
             active_vtk = stack.enter_context(writer_cls(out_dir, problem))
-        if getattr(problem, "is_poroelastic", False):
+        if is_poro:
             from wavesimfem._poro.implicit import solve_poro_implicit
 
             return solve_poro_implicit(
@@ -412,7 +427,7 @@ def solve_explicit_csr(
         )
     else:
         dt_limit = float(bounds["dt_limit"])
-    requested_dt = float(cfg["dt"] or float(cfg["CFL"]) * dt_limit)
+    requested_dt = float(cfg["dt"]) if cfg.get("dt") is not None else float(cfg["CFL"]) * dt_limit
     if requested_dt > dt_limit * (1.0 + 1e-12):
         integ_label = "RKL2-split" if integrator == "rkl2_split" else "RK4"
         raise StabilityBoundError(
@@ -459,7 +474,11 @@ def solve_explicit_csr(
                 "RKL2-split dt limit   " if integrator == "rkl2_split" else "RK4 stability limit   "
             )
             log(f"  {lim_label}= {fmt_time(dt_limit)}")
-            step_control = f"user dt={fmt_time(cfg['dt'])}" if cfg["dt"] else f"CFL={cfg['CFL']}"
+            step_control = (
+                f"user dt={fmt_time(cfg['dt'])}"
+                if cfg.get("dt") is not None
+                else f"CFL={cfg['CFL']}"
+            )
             log(f"  Δt ({step_control}) = {fmt_time(dt_val)}")
         if (
             integrator != "rkl2_split"
@@ -742,12 +761,23 @@ def solve_explicit(
     """Solve a :class:`StructuredWaveModel` explicitly (matrix-free or pure-SciPy/CuPy CSR)."""
     if getattr(problem, "is_poroelastic", False):
         _validate_poro_explicit_options(problem.cfg)
+        raw_eng = problem.cfg.get("engine", "auto") if engine is None else engine
+        norm_eng = str(raw_eng).lower().strip().replace("-", "_")
+        if norm_eng not in ("auto", "matrix_free", "csr"):
+            raise ValueError(
+                f"Unknown engine {raw_eng!r}; choose from ('auto', 'matrix_free', 'csr')"
+            )
+        if getattr(problem, "is_unstructured", False) and norm_eng == "matrix_free":
+            raise ValueError(
+                "engine='matrix_free' is not supported for unstructured poroelastic meshes; "
+                "use engine='auto' or 'csr'."
+            )
         from wavesimfem._poro.explicit import solve_poro_explicit
 
         return solve_poro_explicit(
             problem,  # type: ignore[arg-type]
             device=device,
-            engine=engine,
+            engine=norm_eng,
             history_store=history_store,
             quiet=quiet,
             vtk_writer=vtk_writer,
@@ -763,7 +793,7 @@ def solve_explicit(
             quiet=quiet,
         )
     )
-    resolved_engine = _resolve_explicit_engine(cfg_eff, "explicit", dev)
+    resolved_engine = _resolve_explicit_engine(cfg_eff, "explicit", dev, has_poro=False)
     is_unstruct = bool(getattr(problem, "is_unstructured", False))
     is_uhex_mf = is_unstruct and hasattr(problem, "s_color_cells")
     if is_uhex_mf:
@@ -837,13 +867,26 @@ def run_simulation(
             raise ValueError("MPI execution (--mpi) supports structured 3D layered meshes only")
         if stype != "explicit":
             raise ValueError("MPI execution (--mpi) supports explicit time integration only")
-        req_engine = str(resolved.get("engine", "auto")).lower().strip()
+        req_engine = str(resolved.get("engine", "auto")).lower().strip().replace("-", "_")
         if req_engine not in ("auto", "matrix_free"):
             raise ValueError(
                 f"MPI execution (--mpi) supports engine='matrix_free' (or 'auto') only, "
                 f"got {req_engine!r}"
             )
-        if resolved.get("integrator", "rk4") not in ("rk4", "rkl2_split"):
+        req_integ = str(resolved.get("integrator", "rk4")).lower().strip().replace("-", "_")
+        if summary.get("has_poroelastic", False):
+            _validate_poro_explicit_options(resolved)
+            if req_integ not in ("auto", "rk4", "poro_leapfrog_cn"):
+                raise ConfigError(
+                    f"Poroelastic MPI execution (--mpi) does not support integrator={resolved.get('integrator')!r}; "
+                    "omit solver.integrator or use the default ('rk4')"
+                )
+            if bool(resolved.get("write_vtk", False) or resolved.get("write_vtx", False)):
+                raise ConfigError(
+                    "3D MPI VTK export (write_vtk / ParallelStructuredVTKWriter) is not supported "
+                    "for poroelastic models; disable write_vtk under --mpi or run single-rank."
+                )
+        elif req_integ not in ("rk4", "rkl2_split"):
             raise ValueError(
                 f"MPI execution (--mpi) supports integrator='rk4' or 'rkl2_split', "
                 f"got {resolved.get('integrator')!r}"
@@ -852,13 +895,6 @@ def run_simulation(
             raise ValueError(
                 "MPI execution (--mpi) does not support solver.subcycling; set subcycling='off'"
             )
-        if summary.get("has_poroelastic", False):
-            _validate_poro_explicit_options(resolved)
-            if bool(resolved.get("write_vtk", False) or resolved.get("write_vtx", False)):
-                raise ConfigError(
-                    "3D MPI VTK export (write_vtk / ParallelStructuredVTKWriter) is not supported "
-                    "for poroelastic models; disable write_vtk under --mpi or run single-rank."
-                )
         from wavesimfem.matrix_free.mpi_3d import _wrap_comm, solve_matrix_free_mpi_3d
 
         wcomm = _wrap_comm(None, cuda_aware=resolved.get("cuda_aware_mpi", "auto"))
@@ -913,11 +949,12 @@ def run_simulation(
             raise RuntimeError(f"Rank 0 failed during archive publishing: {err_msg}")
         return sensor_file, out_dir
 
-    if stype == "explicit" and summary.get("has_poroelastic", False):
+    has_poro = bool(summary.get("has_poroelastic", False))
+    if stype == "explicit" and has_poro:
         _validate_poro_explicit_options(resolved)
 
-    device = _resolve_device(resolved, stype)
-    engine = _resolve_explicit_engine(resolved, stype, device)
+    device = _resolve_device(resolved, stype, has_poro=has_poro)
+    engine = _resolve_explicit_engine(resolved, stype, device, has_poro=has_poro)
 
     wall_t0 = pytime.perf_counter()
     dev_label = "cpu" if device is None else device.device
