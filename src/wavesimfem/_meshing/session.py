@@ -7,6 +7,7 @@ import ctypes
 import math
 import os
 import sys
+import tempfile
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from typing import Any
 import numpy as np
 
 from wavesimfem.errors import MeshError, _MissingDependencyError
+from wavesimfem.storage import _output_mode
 
 # Gmsh element type codes supported in 2D and 3D
 _GMSH_2D_TYPES: dict[int, tuple[str, int, int]] = {
@@ -231,6 +233,24 @@ def _gmsh_session(*, model_name: str = "wavesimfem") -> Iterator[Any]:
         yield gmsh
 
 
+def _as_mesh_float(value: Any, name: str, *, positive: bool = False) -> float:
+    if isinstance(value, (bool, np.bool_)):
+        raise MeshError(
+            f"{name} must be finite and positive" if positive else f"{name} must be finite"
+        )
+    try:
+        fval = float(value)
+    except (TypeError, ValueError):
+        raise MeshError(
+            f"{name} must be finite and positive" if positive else f"{name} must be finite"
+        ) from None
+    if not math.isfinite(fval) or (positive and fval <= 0.0):
+        raise MeshError(
+            f"{name} must be finite and positive" if positive else f"{name} must be finite"
+        )
+    return fval
+
+
 def _validate_mesh_parameters(
     element_type: str, degree: int, *, dim: int = 2, **sizes: float
 ) -> None:
@@ -241,8 +261,7 @@ def _validate_mesh_parameters(
     if isinstance(degree, (bool, np.bool_)) or degree not in valid_degrees:
         raise MeshError(f"degree must be in {valid_degrees} for {dim}D {element_type}")
     for name, value in sizes.items():
-        if not math.isfinite(value) or value <= 0.0:
-            raise MeshError(f"{name} must be finite and positive")
+        _as_mesh_float(value, name, positive=True)
 
 
 def _configure_gmsh_meshing(
@@ -278,6 +297,13 @@ def _generate_and_optimize_2d_mesh(gmsh: Any, *, degree: int) -> None:
     Leaves ``Mesh.HighOrderFixBoundaryNodes`` at Gmsh's default (``0``) so curved
     boundary nodes slide strictly along their exact CAD curves while regularizing
     element Jacobians.
+
+    Notes
+    -----
+    Gmsh's ``HighOrder`` (``OptHom``) optimizer is not bit-for-bit deterministic
+    across runs when patches are optimized (even with single-threaded Gmsh
+    options). Save the generated ``.msh`` once and reload with :func:`load_msh`
+    when bit-exact Q2 mesh reproducibility is required.
     """
     gmsh.model.mesh.generate(2)
     if degree > 1:
@@ -313,7 +339,22 @@ def _configure_gmsh_meshing_3d(
 
 
 def _write_mesh(gmsh: Any, path: str | os.PathLike[str] | None) -> None:
-    if path is not None:
-        target = Path(path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        gmsh.write(str(target))
+    if path is None:
+        return
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Preserve the target suffix so Gmsh picks the matching mesh format (e.g. .msh).
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.stem}.",
+        suffix=target.suffix or ".msh",
+        dir=target.parent,
+    )
+    try:
+        os.close(fd)
+        gmsh.write(tmp_name)
+        if hasattr(os, "fchmod"):
+            os.chmod(tmp_name, _output_mode(target))
+        os.replace(tmp_name, target)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp_name)

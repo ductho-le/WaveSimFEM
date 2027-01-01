@@ -94,6 +94,7 @@ class _UnionCSRBuilder:
                 self.vals_list.append(np.empty(0, dtype=np.float64))
                 continue
             mc = m.tocsr()
+            mc.sum_duplicates()
             mc.sort_indices()
             r_m = np.repeat(np.arange(n_rows, dtype=np.int64), np.diff(mc.indptr))
             k_m = r_m * np.int64(n_cols) + mc.indices.astype(np.int64)

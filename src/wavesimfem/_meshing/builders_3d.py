@@ -30,6 +30,7 @@ from wavesimfem._meshing.extract import (
 )
 from wavesimfem._meshing.session import (
     UnstructuredMesh,
+    _as_mesh_float,
     _configure_gmsh_meshing_3d,
     _gmsh_session,
     _validate_mesh_parameters,
@@ -37,6 +38,11 @@ from wavesimfem._meshing.session import (
 )
 from wavesimfem.errors import MeshError
 from wavesimfem.geometry_spec import CrackSpec, IrregularGeometrySpec
+
+
+def _opt_float(mapping: Mapping[str, Any], key: str, default: float) -> float:
+    val = mapping.get(key)
+    return float(default if val is None else val)
 
 
 def build_sphere_in_fluid_mesh(
@@ -347,47 +353,74 @@ def build_plate_with_defect_3d_mesh(
         focus_r = 0.0
 
         if defect:
+            if "type" not in defect or defect["type"] is None:
+                raise MeshError("3D plate defect requires 'type'")
             dkind = str(defect["type"]).strip().lower()
             if dkind in ("hole", "cylindrical_hole"):
-                x_c = float(defect["x_center"])
-                z_c = float(defect.get("z_center", 0.5 * W))
-                rad = float(defect["radius"])
+                for req_key in ("x_center", "radius"):
+                    if req_key not in defect:
+                        raise MeshError(f"3D {dkind} defect requires '{req_key}'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                raw_zc = defect.get("z_center")
+                z_c = 0.5 * W if raw_zc is None else _as_mesh_float(raw_zc, "defect.z_center")
+                rad = _as_mesh_float(defect["radius"], "defect.radius", positive=True)
                 cutter = occ.addCylinder(x_c, -0.1 * H, z_c, 0.0, 1.2 * H, 0.0, rad)
                 out, _ = occ.cut(plate_vols, [(3, cutter)])
                 plate_vols = [(d, t) for d, t in out if d == 3]
                 focus_pt = (x_c, 0.5 * H, z_c)
                 focus_r = max(rad * 2.5, H)
             elif dkind in ("spherical_cavity", "void"):
-                x_c = float(defect["x_center"])
-                y_c = float(defect.get("y_center", 0.5 * H))
-                z_c = float(defect.get("z_center", 0.5 * W))
-                rad = float(defect["radius"])
+                for req_key in ("x_center", "radius"):
+                    if req_key not in defect:
+                        raise MeshError(f"3D {dkind} defect requires '{req_key}'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                raw_yc = defect.get("y_center")
+                y_c = 0.5 * H if raw_yc is None else _as_mesh_float(raw_yc, "defect.y_center")
+                raw_zc = defect.get("z_center")
+                z_c = 0.5 * W if raw_zc is None else _as_mesh_float(raw_zc, "defect.z_center")
+                rad = _as_mesh_float(defect["radius"], "defect.radius", positive=True)
                 cutter = occ.addSphere(x_c, y_c, z_c, rad)
                 out, _ = occ.cut(plate_vols, [(3, cutter)])
                 plate_vols = [(d, t) for d, t in out if d == 3]
                 focus_pt = (x_c, y_c, z_c)
                 focus_r = rad * 2.5
             elif dkind == "notch":
-                x_c = float(defect["x_center"])
-                w_x = float(defect["width"])
-                depth = float(defect["depth"])
-                side = str(defect.get("side", "top")).strip().lower()
+                for req_key in ("x_center", "width", "depth"):
+                    if req_key not in defect:
+                        raise MeshError(f"3D notch defect requires '{req_key}'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                w_x = _as_mesh_float(defect["width"], "defect.width", positive=True)
+                depth = _as_mesh_float(defect["depth"], "defect.depth", positive=True)
+                raw_side = defect.get("side")
+                side = str("top" if raw_side is None else raw_side).strip().lower()
                 if side not in ("top", "bottom"):
                     raise MeshError("3D notch side must be 'top' or 'bottom'")
-                z_c = float(defect.get("z_center", 0.5 * W))
-                w_z = float(defect.get("z_width", W))
+                raw_zc = defect.get("z_center")
+                z_c = 0.5 * W if raw_zc is None else _as_mesh_float(raw_zc, "defect.z_center")
+                raw_wz = defect.get("z_width")
+                w_z = (
+                    W if raw_wz is None else _as_mesh_float(raw_wz, "defect.z_width", positive=True)
+                )
                 y0 = H - depth if side == "top" else 0.0
                 z0 = max(0.0, z_c - 0.5 * w_z)
-                cutter = occ.addBox(x_c - 0.5 * w_x, y0, z0, w_x, depth, min(W - z0, w_z))
+                z1 = min(W, z_c + 0.5 * w_z)
+                if z1 <= z0:
+                    raise MeshError("3D notch does not intersect the plate along z")
+                cutter = occ.addBox(x_c - 0.5 * w_x, y0, z0, w_x, depth, z1 - z0)
                 out, _ = occ.cut(plate_vols, [(3, cutter)])
                 plate_vols = [(d, t) for d, t in out if d == 3]
                 focus_pt = (x_c, H - 0.5 * depth if side == "top" else 0.5 * depth, z_c)
                 focus_r = max(w_x, depth) * 2.5
             elif dkind == "inclusion":
-                x_c = float(defect["x_center"])
-                y_c = float(defect.get("y_center", 0.5 * H))
-                z_c = float(defect.get("z_center", 0.5 * W))
-                rad = float(defect["radius"])
+                for req_key in ("x_center", "radius"):
+                    if req_key not in defect:
+                        raise MeshError(f"3D inclusion defect requires '{req_key}'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                raw_yc = defect.get("y_center")
+                y_c = 0.5 * H if raw_yc is None else _as_mesh_float(raw_yc, "defect.y_center")
+                raw_zc = defect.get("z_center")
+                z_c = 0.5 * W if raw_zc is None else _as_mesh_float(raw_zc, "defect.z_center")
+                rad = _as_mesh_float(defect["radius"], "defect.radius", positive=True)
                 inc = occ.addSphere(x_c, y_c, z_c, rad)
                 out, out_map = occ.fragment(plate_vols, [(3, inc)])
                 inc_set = {t for d, t in out_map[1] if d == 3}
@@ -772,20 +805,26 @@ def build_mesh_from_spec(
 
     # mesh_source == "parametric_defect"
     p = spec.parametric
-    geom = str(p.get("geometry", "")).strip().lower()
+    default_geom = "plate_with_defect_3d" if spec.dim == 3 else "plate_with_defect"
+    raw_geom = p.get("geometry")
+    geom = str(default_geom if raw_geom is None else raw_geom).strip().lower()
     if spec.dim == 3:
         if geom == "sphere_in_fluid":
             solid_names = [r.name for r in spec.regions if not r.material.get("is_acoustic")]
             fluid_names = [r.name for r in spec.regions if r.material.get("is_acoustic")]
-            h_sph = float(p.get("h_sphere", spec.defect_mesh_size or spec.mesh_size or 1e-3))
-            h_fl = float(p.get("h_fluid", p.get("h_mesh", spec.mesh_size or h_sph)))
-            h_out = float(p["h_outer"]) if "h_outer" in p else None
+            h_sph = _opt_float(p, "h_sphere", spec.defect_mesh_size or spec.mesh_size or 1e-3)
+            h_fl_raw = p.get("h_fluid") if p.get("h_fluid") is not None else p.get("h_mesh")
+            h_fl = float(h_fl_raw if h_fl_raw is not None else (spec.mesh_size or h_sph))
+            h_out = float(p["h_outer"]) if p.get("h_outer") is not None else None
             r_in_sp = (
                 spec.sponge.radial_r_in
                 if spec.sponge.kind in ("radial", "spherical") and spec.sponge.radial_r_in > 0.0
                 else p.get("radius_inner_sponge")
             )
-            cx, cy, cz = (float(v) for v in p.get("center", (0.0, 0.0, 0.0)))
+            center3_raw = p.get("center")
+            cx, cy, cz = (
+                float(v) for v in ((0.0, 0.0, 0.0) if center3_raw is None else center3_raw)
+            )
             return build_sphere_in_fluid_mesh(
                 radius_sphere=float(p["radius_sphere"]),
                 radius_outer=float(p["radius_outer"]),
@@ -806,8 +845,10 @@ def build_mesh_from_spec(
                 length=float(p["length"]),
                 thickness=float(p["thickness"]),
                 width=float(p["width"]),
-                h_mesh=float(p.get("h_mesh", spec.mesh_size or 1e-3)),
-                h_defect=float(p["h_defect"]) if "h_defect" in p else spec.defect_mesh_size,
+                h_mesh=_opt_float(p, "h_mesh", spec.mesh_size or 1e-3),
+                h_defect=(
+                    float(p["h_defect"]) if p.get("h_defect") is not None else spec.defect_mesh_size
+                ),
                 defect=p.get("defect"),
                 cracks=spec.cracks,
                 element_type=spec.element_type,
@@ -821,13 +862,13 @@ def build_mesh_from_spec(
             fluid_names = [r.name for r in spec.regions if r.material.get("is_acoustic")]
             single_name = spec.regions[0].name if len(spec.regions) == 1 else None
             return build_irregular_cavity_3d_mesh(
-                width=float(p.get("width", 1.0)),
-                height=float(p.get("height", 1.0)),
-                depth=float(p.get("depth", 1.0)),
-                interface_amplitude=float(
-                    p.get("interface_amplitude", 0.0 if single_name else 0.08)
+                width=_opt_float(p, "width", 1.0),
+                height=_opt_float(p, "height", 1.0),
+                depth=_opt_float(p, "depth", 1.0),
+                interface_amplitude=_opt_float(
+                    p, "interface_amplitude", 0.0 if single_name else 0.08
                 ),
-                h_mesh=float(p.get("h_mesh", spec.mesh_size or 0.25)),
+                h_mesh=_opt_float(p, "h_mesh", spec.mesh_size or 0.25),
                 element_type=spec.element_type,
                 degree=spec.degree,
                 solid_name=solid_names[0] if solid_names else "solid",
@@ -843,15 +884,17 @@ def build_mesh_from_spec(
     if geom == "cylinder_in_fluid":
         solid_names = [r.name for r in spec.regions if not r.material.get("is_acoustic")]
         fluid_names = [r.name for r in spec.regions if r.material.get("is_acoustic")]
-        h_cyl = float(p.get("h_cylinder", spec.defect_mesh_size or spec.mesh_size or 1e-3))
-        h_fl = float(p.get("h_fluid", p.get("h_mesh", spec.mesh_size or h_cyl)))
-        h_out = float(p["h_outer"]) if "h_outer" in p else None
+        h_cyl = _opt_float(p, "h_cylinder", spec.defect_mesh_size or spec.mesh_size or 1e-3)
+        h_fl_raw = p.get("h_fluid") if p.get("h_fluid") is not None else p.get("h_mesh")
+        h_fl = float(h_fl_raw if h_fl_raw is not None else (spec.mesh_size or h_cyl))
+        h_out = float(p["h_outer"]) if p.get("h_outer") is not None else None
         r_in_sp = (
             spec.sponge.radial_r_in
             if spec.sponge.kind == "radial" and spec.sponge.radial_r_in > 0.0
             else p.get("radius_inner_sponge")
         )
-        cx2, cy2 = (float(v) for v in p.get("center", (0.0, 0.0)))
+        center2_raw = p.get("center")
+        cx2, cy2 = (float(v) for v in ((0.0, 0.0) if center2_raw is None else center2_raw))
         return build_cylinder_in_fluid_mesh(
             radius_cylinder=float(p["radius_cylinder"]),
             radius_outer=float(p["radius_outer"]),
@@ -871,8 +914,10 @@ def build_mesh_from_spec(
         return build_plate_with_defect_mesh(
             length=float(p["length"]),
             thickness=float(p["thickness"]),
-            h_mesh=float(p.get("h_mesh", spec.mesh_size or 1e-3)),
-            h_defect=float(p["h_defect"]) if "h_defect" in p else spec.defect_mesh_size,
+            h_mesh=_opt_float(p, "h_mesh", spec.mesh_size or 1e-3),
+            h_defect=(
+                float(p["h_defect"]) if p.get("h_defect") is not None else spec.defect_mesh_size
+            ),
             defect=p.get("defect"),
             cracks=spec.cracks,
             element_type=spec.element_type,
@@ -885,10 +930,10 @@ def build_mesh_from_spec(
         solid_names = [r.name for r in spec.regions if not r.material.get("is_acoustic")]
         fluid_names = [r.name for r in spec.regions if r.material.get("is_acoustic")]
         return build_irregular_cavity_mesh(
-            width=float(p.get("width", 1.0)),
-            height=float(p.get("height", 1.0)),
-            interface_amplitude=float(p.get("interface_amplitude", 0.08)),
-            h_mesh=float(p.get("h_mesh", spec.mesh_size or 0.12)),
+            width=_opt_float(p, "width", 1.0),
+            height=_opt_float(p, "height", 1.0),
+            interface_amplitude=_opt_float(p, "interface_amplitude", 0.08),
+            h_mesh=_opt_float(p, "h_mesh", spec.mesh_size or 0.12),
             element_type=spec.element_type,
             degree=spec.degree,
             solid_name=solid_names[0] if solid_names else "solid",

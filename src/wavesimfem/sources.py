@@ -23,6 +23,8 @@ from numpy.typing import ArrayLike
 SOURCE_TYPES = ("ricker", "tone_burst")
 #: Default cycle count of the Hann tone burst.
 DEFAULT_N_CYCLES = 5
+#: Dimensionless Ricker argument cutoff where ``exp(-x**2)`` underflows to ``0.0`` in FP64.
+_RICKER_CUTOFF = 28.0
 
 
 def _scalar_or_array(value: np.ndarray) -> np.ndarray | float:
@@ -64,10 +66,11 @@ def ricker(t: ArrayLike, f0: float, t0: float) -> np.ndarray | float:
     if not np.isfinite(t0_val):
         raise ValueError(f"t0 must be finite, got {t0!r}")
     t_arr = np.asarray(t, dtype=float)
-    is_inf = np.isinf(t_arr)
-    t_safe = np.where(is_inf, t0_val, t_arr)
+    cutoff = _RICKER_CUTOFF / (math.pi * f0_val)
+    outside = (t_arr < t0_val - cutoff) | (t_arr > t0_val + cutoff)
+    t_safe = np.where(outside, t0_val, t_arr)
     a = (np.pi * f0_val * (t_safe - t0_val)) ** 2
-    return _scalar_or_array(np.where(is_inf, 0.0, (1.0 - 2.0 * a) * np.exp(-a)))
+    return _scalar_or_array(np.where(outside, 0.0, (1.0 - 2.0 * a) * np.exp(-a)))
 
 
 def ricker_delay(f0: float) -> float:
@@ -161,11 +164,14 @@ def compile_source(
 
     t0 = 1.5 / f0_val
     pi_f0 = math.pi * f0_val
+    cutoff = _RICKER_CUTOFF / pi_f0
+    t_lo = t0 - cutoff
+    t_hi = t0 + cutoff
 
     def _eval_ricker(t: float) -> float:
         if math.isnan(t):
             return math.nan
-        if math.isinf(t):
+        if t < t_lo or t > t_hi:
             return 0.0
         x = pi_f0 * (t - t0)
         a = x * x
@@ -206,11 +212,12 @@ def acoustic_waveform(t: float, cfg: Mapping[str, Any]) -> tuple[float, float, f
         ddg = dde * s + 2.0 * de * w * c - env * w * w * s
         return g, dg, ddg
 
-    if t_val < 0.0 or math.isinf(t_val):
-        return 0.0, 0.0, 0.0
     a = math.pi * f
+    t0 = 1.5 / f
+    if t_val < 0.0 or t_val > t0 + _RICKER_CUTOFF / a:
+        return 0.0, 0.0, 0.0
     a2 = a * a
-    x = a * (t_val - 1.5 / f)
+    x = a * (t_val - t0)
     x2 = x * x
     e = math.exp(-x2)
     g = (1.0 - 2.0 * x2) * e
@@ -263,11 +270,13 @@ def acoustic_waveform_vec(
         )
         return g, dg, ddg
 
-    nonneg = (t_arr >= 0.0) & np.isfinite(t_arr)
-    ts = np.where(nonneg, t_arr, 0.0)
     a = math.pi * f
     a2 = a * a
-    x = a * (ts - 1.5 / f)
+    t0 = 1.5 / f
+    t_hi = t0 + _RICKER_CUTOFF / a
+    active = (t_arr >= 0.0) & (t_arr <= t_hi)
+    ts = np.where(active, t_arr, 0.0)
+    x = a * (ts - t0)
     x2 = x * x
     e = np.exp(-x2)
     g = (1.0 - 2.0 * x2) * e
@@ -275,7 +284,7 @@ def acoustic_waveform_vec(
     ddg = a2 * (-8.0 * x2 * x2 + 24.0 * x2 - 6.0) * e
 
     ramp = 0.25 / f
-    in_ramp = nonneg & (ts < ramp)
+    in_ramp = active & (ts < ramp)
     if np.any(in_ramp):
         z = np.where(in_ramp, ts / ramp, 0.0)
         z2 = z * z
@@ -289,9 +298,9 @@ def acoustic_waveform_vec(
         dg = np.where(in_ramp, dg_r, dg)
         ddg = np.where(in_ramp, ddg_r, ddg)
 
-    g = np.where(is_nan, np.nan, np.where(nonneg, g, 0.0))
-    dg = np.where(is_nan, np.nan, np.where(nonneg, dg, 0.0))
-    ddg = np.where(is_nan, np.nan, np.where(nonneg, ddg, 0.0))
+    g = np.where(is_nan, np.nan, np.where(active, g, 0.0))
+    dg = np.where(is_nan, np.nan, np.where(active, dg, 0.0))
+    ddg = np.where(is_nan, np.nan, np.where(active, ddg, 0.0))
     return g, dg, ddg
 
 

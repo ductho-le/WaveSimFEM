@@ -50,19 +50,21 @@ __all__ = ["DifferentiableWaveSolver", "StabilityBoundError"]
 
 
 class DifferentiableWaveSolver:
-    """Checkpointed zero-copy ``torch.autograd`` discrete-adjoint explicit RK4 solver.
+    """Checkpointed zero-copy ``torch.autograd`` discrete-adjoint explicit solver.
 
-    Works in physical coordinates ``z = [u; v; p; w]`` so sensor matrices and
-    spatial load vectors have zero material-parameter dependence. Uses
+    Works in physical coordinates so sensor matrices and spatial load vectors
+    have zero material-parameter dependence (``z = [u; v; p; w]`` for elastic /
+    viscoelastic / coupled acoustic models via explicit RK4, or ``[u; w; v; q]``
+    for poroelastic models via damped leapfrog). Uses
     :math:`O(\\sqrt{N_{\\mathrm{steps}}})` checkpointing on CPU or CUDA (with
     zero-copy DLPack tensors on CUDA sharing PyTorch's active CUDA stream).
 
     Notes
     -----
-    v1.3.0 executes single-rate explicit RK4 stages through direct CuPy/cuSPARSE
-    kernel calls (without CUDA Graph capture). Very long step counts on small
-    meshes are therefore bounded by Python launch overhead rather than CUDA
-    Graph throughput.
+    The CSR backend executes single-rate explicit RK4 stages through direct
+    CuPy/cuSPARSE kernel calls without CUDA Graph capture, whereas the
+    structured matrix-free backend runs fused CUDA kernels. Very long step
+    counts on small CSR meshes are therefore bounded by Python launch overhead.
     """
 
     def __init__(
@@ -91,7 +93,9 @@ class DifferentiableWaveSolver:
                 f"out_of_box_mode must be 'raise', 'nan', or 'inf', got {out_of_box_mode!r}"
             )
         if checkpoint_every is not None and (
-            isinstance(checkpoint_every, (bool, np.bool_)) or int(checkpoint_every) < 1
+            isinstance(checkpoint_every, (bool, np.bool_))
+            or not isinstance(checkpoint_every, (int, np.integer))
+            or int(checkpoint_every) < 1
         ):
             raise ValueError(
                 f"checkpoint_every must be a positive integer, got {checkpoint_every!r}"
@@ -108,8 +112,23 @@ class DifferentiableWaveSolver:
             ("max_fluid_bulk_scale", max_fluid_bulk_scale),
             ("min_fluid_density_scale", min_fluid_density_scale),
         ):
-            if isinstance(val, bool) or not np.isfinite(val) or val <= 0.0:
+            if isinstance(val, (bool, np.bool_)) or not np.isfinite(val) or val <= 0.0:
                 raise ValueError(f"{name} must be finite and positive, got {val!r}")
+        if dt is not None and (
+            isinstance(dt, (bool, np.bool_)) or not math.isfinite(float(dt)) or float(dt) <= 0.0
+        ):
+            raise ValueError(f"dt must be finite and positive, got {dt!r}")
+        if cfl is not None and (
+            isinstance(cfl, (bool, np.bool_)) or not math.isfinite(float(cfl)) or float(cfl) <= 0.0
+        ):
+            raise ValueError(f"cfl must be finite and positive, got {cfl!r}")
+        for arg_name, arg_val in (("n_steps", n_steps), ("sample_every", sample_every)):
+            if arg_val is not None and (
+                isinstance(arg_val, (bool, np.bool_))
+                or not isinstance(arg_val, (int, np.integer))
+                or int(arg_val) < 1
+            ):
+                raise ValueError(f"{arg_name} must be a positive integer, got {arg_val!r}")
 
         self.model = model
         self.cfg = model.cfg
@@ -420,13 +439,23 @@ class DifferentiableWaveSolver:
             else coupled_bounds_from_sparse(box_ops)
         )
         dt_limit_box = float(self.box_bounds["dt_limit"])
-        cfl_use = float(self.cfg["CFL"] if cfl is None else cfl)
         if dt is not None and n_steps is not None:
             self.dt = float(dt)
             self.n_steps = int(n_steps)
             self.sample_every = int(1 if sample_every is None else sample_every)
         else:
-            req_dt = float(dt if dt is not None else cfl_use * dt_limit_box)
+            if dt is not None:
+                req_dt = float(dt)
+            else:
+                raw_cfl = self.cfg.get("CFL") if cfl is None else cfl
+                if (
+                    raw_cfl is None
+                    or isinstance(raw_cfl, (bool, np.bool_))
+                    or not math.isfinite(float(raw_cfl))
+                    or float(raw_cfl) <= 0.0
+                ):
+                    raise ValueError(f"cfl must be finite and positive, got {raw_cfl!r}")
+                req_dt = float(raw_cfl) * dt_limit_box
             if req_dt > dt_limit_box * (1.0 + 1e-12):
                 raise StabilityBoundError(
                     f"Requested dt={req_dt:g} exceeds box Proposition 1 stability limit {dt_limit_box:g}"
@@ -497,7 +526,7 @@ class DifferentiableWaveSolver:
                 shape=(dim * n_s, self.np_),
             ).tocsr()
             if ops.sens_pres_grad_x is not None and ops.sens_pres_grad_y is not None:
-                sp_g = np.empty(dim * n_s, dtype=np.float64)
+                sp_g = np.zeros(dim * n_s, dtype=np.float64)
                 sp_g[0::dim] = ops.sens_pres_grad_x
                 sp_g[1::dim] = ops.sens_pres_grad_y
                 if dim == 3 and ops.sens_pres_grad_z is not None:
@@ -560,6 +589,10 @@ class DifferentiableWaveSolver:
                         "D_rad": bk.csr(fr.D_rad) if fr.D_rad.nnz > 0 else None,
                     }
                 )
+            if self.is_cuda:
+                import cupy as cp
+
+                cp.cuda.get_current_stream().synchronize()
 
     def _coeffs_from_params(
         self,

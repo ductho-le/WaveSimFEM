@@ -316,3 +316,76 @@ def test_darcy_velocity_characterisation_units_and_q_symbol(tmp_path):
     saved = json.loads((tmp_path / "darcy_out" / "characterisation" / "metrics.json").read_text())
     assert saved["amplitude_units"] == "m/s"
     assert saved["summary"]["velocity"]["signed_m_per_s"] == pytest.approx(200, rel=0.02)
+
+
+def test_subnormal_envelope_tails_stay_finite_and_json_compliant(tmp_path):
+    """Subnormal pre-arrival tails must not overflow FWHM interpolation to +/-inf."""
+    from wavesimfem.characterisation import _peak_measurements
+
+    t = np.linspace(0.0, 2.0e-6, 100)
+    env = np.zeros_like(t)
+    env[49] = 6.92e-316
+    env[50] = 7.69e-316
+    env[51] = 1.45e-315
+    env[52] = 7.69e-316
+    env[53] = 6.92e-316
+    _, amp, arrival, fwhm = _peak_measurements(t, env)
+    assert amp > 0.0 and arrival is not None and np.isfinite(arrival)
+    assert fwhm is not None and np.isfinite(fwhm) and fwhm > 0.0
+
+    # End-to-end archive characterisation with a subnormal receiver must serialize strictly.
+    t2, x2, ux2, uy2 = packet()
+    uy_sub = uy2.copy()
+    uy_sub[:, -1] = uy2[:, -1] * 1.0e-315
+    ux_sub = ux2.copy()
+    ux_sub[:, -1] = ux2[:, -1] * 1.0e-315
+    archive = tmp_path / "subnormal.npz"
+    np.savez(archive, times=t2, sensor_x=x2, sensor_data_x=ux_sub, sensor_data_y=uy_sub)
+    report = write_characterisation(archive, tmp_path / "sub_out", formats=("png",))
+    last_fwhm = report["receivers"][-1]["envelope_fwhm_s"]
+    assert last_fwhm is None or (np.isfinite(last_fwhm) and last_fwhm >= 0.0)
+    saved = json.loads((tmp_path / "sub_out" / "characterisation" / "metrics.json").read_text())
+    assert len(saved["receivers"]) == len(x2)
+
+
+def test_subnormal_spreading_attenuation_fit_and_plot_stay_finite(tmp_path):
+    """Spreading-compensated attenuation fit and plot must stay finite for subnormal packets."""
+    import warnings
+
+    t, x, ux, uy = packet()
+    x_near = x * 1.0e-4  # r_dist in [1e-5, 9e-5] m so amp_sub * r_dist underflows to 0.0
+    spread = 1.0e-5 / x_near[None, :]
+    ux_sp, uy_sp = ux * spread, uy * spread
+    ux_sub, uy_sub = ux_sp * 1.0e-319, uy_sp * 1.0e-319
+    assert float(np.max(np.abs(uy_sub)) * x_near[0]) == 0.0
+    ref, _ = measure_packets(
+        t, x_near, ux_sp, uy_sp, {"spreading_model": "3d_body"}, source_position=0.0
+    )
+    archive = tmp_path / "sub_spread.npz"
+    np.savez(
+        archive,
+        times=t,
+        sensor_x=x_near,
+        sensor_data_x=ux_sub,
+        sensor_data_y=uy_sub,
+        source_x=0.0,
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        report = write_characterisation(
+            archive,
+            tmp_path / "sub_spread_out",
+            options={"spreading_model": "3d_body"},
+            formats=("png",),
+        )
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    att_ref = ref["summary"]["apparent_attenuation"]
+    att_sub = report["summary"]["apparent_attenuation"]
+    assert att_ref is not None and att_sub is not None
+    assert att_sub["np_per_m"] == pytest.approx(att_ref["np_per_m"], rel=1e-2)
+    saved = json.loads(
+        (tmp_path / "sub_spread_out" / "characterisation" / "metrics.json").read_text()
+    )
+    assert saved["summary"]["apparent_attenuation"]["np_per_m"] == pytest.approx(
+        att_ref["np_per_m"], rel=1e-2
+    )

@@ -182,6 +182,8 @@ def _scalar(data: Mapping[str, Any], key: str, default: Any = None) -> Any:
 def _number(data: Mapping[str, Any], key: str, *, positive: bool = False) -> float | None:
     """Extract a finite float scalar from an archive mapping, or ``None``."""
     value = _scalar(data, key)
+    if isinstance(value, (bool, np.bool_)):
+        return None
     try:
         result = float(value)
     except (TypeError, ValueError, OverflowError):
@@ -346,10 +348,15 @@ def read_archive(
             raise FileNotFoundError(f"Archive file {path} not found.")
         source_path = path.resolve()
         try:
-            with np.load(path, allow_pickle=False) as archive:
-                if not hasattr(archive, "files"):
+            loaded = np.load(path, allow_pickle=False)
+            try:
+                if not hasattr(loaded, "files"):
                     raise ValueError(f"Archive {path} is not a valid .npz mapping")
-                raw: dict[str, Any] = {k: archive[k] for k in archive.files}
+                raw: dict[str, Any] = {k: loaded[k] for k in loaded.files}
+            finally:
+                close = getattr(loaded, "close", None)
+                if callable(close):
+                    close()
         except (OSError, ValueError, zipfile.BadZipFile, EOFError) as exc:
             raise ValueError(f"Corrupt or unreadable archive {path}: {exc}") from exc
     elif isinstance(source, Mapping):
@@ -440,15 +447,18 @@ def read_archive(
 
     # 4. Optional archived YAML provenance config
     config: dict[str, Any] | None = None
-    raw_yaml = _scalar(raw, "simulation_config_yaml", None)
-    if raw_yaml is not None and raw_yaml != "":
-        try:
-            parsed = yaml.safe_load(raw_yaml)
-        except (yaml.YAMLError, TypeError) as exc:
-            raise ValueError("Invalid archived simulation_config_yaml") from exc
-        if not isinstance(parsed, Mapping):
-            raise ValueError("Archived simulation_config_yaml must contain a mapping")
-        config = dict(parsed)
+    if "simulation_config_yaml" in raw and raw["simulation_config_yaml"] is not None:
+        raw_yaml = _scalar(raw, "simulation_config_yaml", None)
+        if not isinstance(raw_yaml, str):
+            raise ValueError("Invalid archived simulation_config_yaml")
+        if raw_yaml != "":
+            try:
+                parsed = yaml.safe_load(raw_yaml)
+            except (yaml.YAMLError, TypeError) as exc:
+                raise ValueError("Invalid archived simulation_config_yaml") from exc
+            if not isinstance(parsed, Mapping):
+                raise ValueError("Archived simulation_config_yaml must contain a mapping")
+            config = dict(parsed)
 
     pressure = y_arr if observable == "pressure" else None
     y_component = None if observable == "pressure" else y_arr

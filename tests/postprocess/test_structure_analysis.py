@@ -300,3 +300,47 @@ def test_custom_mesh_fluid_is_not_misclassified_as_layered_waveguide(regions):
     assert profile["family"] == "custom_mesh"
     assert profile["title"] == "Unstructured 2D domain"
     assert not profile["lamb_applicable"]
+
+
+@pytest.mark.parametrize(
+    "filename,family",
+    [
+        ("11_plate_3d_aluminum_lamb_sh.yaml", "free_isotropic_plate"),
+        ("12_plate_3d_cfrp_anisotropic.yaml", "layered_plate"),
+        ("13_immersed_plate_3d_water.yaml", "fluid_loaded_plate"),
+        ("14_sphere_3d_faran_scattering.yaml", "custom_mesh"),
+        ("15_plate_3d_penny_crack.yaml", "custom_mesh"),
+    ],
+)
+@pytest.mark.parametrize("flat", [False, True])
+def test_shipped_3d_configs_preserve_dimension_from_yaml_provenance(filename, family, flat):
+    config = yaml.safe_load((CONFIGS / filename).read_text(encoding="utf-8"))
+    profile = _profile(flatten_config(config) if flat else config)
+    assert profile["dimension"] == 3
+    assert profile["family"] == family
+    if filename.startswith("11_"):
+        assert profile["lamb_applicable"]
+        assert any("SH0" in wave for wave in profile["wave_families"])
+    if filename.startswith("12_"):
+        assert "axial_qSH_m_s" in profile["regions"][0]
+
+
+def test_reference_dispersion_3d_zero_frequency_and_nonfinite_christoffel():
+    from wavesimfem.structure_analysis import axial_christoffel_speeds
+
+    config = yaml.safe_load((CONFIGS / "11_plate_3d_aluminum_lamb_sh.yaml").read_text())
+    profile = _profile(config)
+    curves = reference_dispersion(profile, [0.0])
+    assert all(c["frequency_hz"] == [] for c in curves)
+    assert axial_christoffel_speeds(float("nan"), 0.0, 1e9, 1000.0) is None
+    assert axial_christoffel_speeds(float("inf"), 0.0, 1e9, 1000.0) is None
+    legacy_3d = structure_profile(
+        dict(
+            structure_mode="1_layer",
+            material_model="isotropic",
+            c_L=6000.0,
+            c_T=3000.0,
+            sensor_data_z=np.zeros((4, 3)),
+        )
+    )
+    assert legacy_3d["dimension"] == 3

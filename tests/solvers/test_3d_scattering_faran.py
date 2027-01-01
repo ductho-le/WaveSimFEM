@@ -222,6 +222,22 @@ def test_p1_41_p2_17_near_surface_convergence_and_bessel_correction() -> None:
     d_cplx = _spherical_bessel_correction(5, np.array([5.0 + 800.0j]))[0]
     assert np.isfinite(d_cplx) and abs(d_cplx - (-794.0 + 5.0j)) < 0.1
 
+    # Exponentially scaled Hankel log-derivatives stay accurate at large |Im(x)|
+    # and fall back cleanly to -n / -(n+1) at tiny |x| without warnings.
+    from wavesimfem.scattering import _safe_hankel1_logderiv, _safe_spherical_h1_logderiv
+
+    z_large_im = np.array([10.0 + 500.0j, 10.0 - 500.0j], dtype=np.complex128)
+    z_tiny = np.array([1e-100 + 0.0j], dtype=np.complex128)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        g2d = _safe_hankel1_logderiv(3, z_large_im)
+        g3d = _safe_spherical_h1_logderiv(3, z_large_im)
+        g2d_tiny = _safe_hankel1_logderiv(3, z_tiny)
+        g3d_tiny = _safe_spherical_h1_logderiv(3, z_tiny)
+    np.testing.assert_allclose(g2d, [-500.508729 + 9.999826j, 499.508764 + 9.999824j], atol=1e-4)
+    np.testing.assert_allclose(g3d, [-501.011971 + 9.999761j, 499.012019 + 9.999759j], atol=1e-4)
+    assert g2d_tiny[0] == -3.0 + 0.0j
+    assert g3d_tiny[0] == -4.0 + 0.0j
+
     # [P1-41] Near-surface source (R_s = 1.15 a) & surface receivers (r_rec = a)
     a = 5.0e-3
     times = np.linspace(0.0, 25.0e-6, 251)
@@ -248,6 +264,107 @@ def test_p1_41_p2_17_near_surface_convergence_and_bessel_correction() -> None:
         assert np.isfinite(scat_def).all() and np.isfinite(scat_ref).all()
         rel = float(np.linalg.norm(scat_def - scat_ref) / np.linalg.norm(scat_ref))
         assert rel < 1e-6, f"Near-surface default truncation err ({rigid=}): {rel:.3e}"
+
+
+def test_faran_3d_sphere_errstate_exact_bessel_zeros_and_empty_coords(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """3D sphere modals are warning-free under strict errstate and pole-free at exact j_n zeros."""
+    import wavesimfem.scattering as scat_mod
+
+    a = 0.005
+    ka = np.r_[0.0, np.geomspace(1e-18, 200.0, 91)]
+    omega = ka * (_C_F / a)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        r_rig = rigid_sphere_modal_coefficients(omega / _C_F, radius=a, n_max=60)
+        r_el = faran_sphere_modal_coefficients(
+            omega,
+            radius=a,
+            rho_s=_RHO_S,
+            c_L=_C_L,
+            c_T=_C_T,
+            rho_f=_RHO_F,
+            c_f=_C_F,
+            n_max=60,
+        )
+        r_cplx = faran_sphere_modal_coefficients(
+            omega + 1.0e3j,
+            radius=a,
+            rho_s=_RHO_S,
+            c_L=_C_L,
+            c_T=_C_T,
+            rho_f=_RHO_F,
+            c_f=_C_F,
+            n_max=40,
+        )
+    assert np.isfinite(r_rig).all() and np.isfinite(r_el).all() and np.isfinite(r_cplx).all()
+    np.testing.assert_allclose(np.abs(1.0 + 2.0 * r_rig), 1.0, rtol=1e-13, atol=1e-13)
+    np.testing.assert_allclose(np.abs(1.0 + 2.0 * r_el), 1.0, rtol=1e-13, atol=1e-13)
+
+    # Exact float64 complex zeros of j_2 and j_13: pole preserved & R_n smooth across root
+    for n_mode, z_zero in ((2, 5.7634591968945497), (13, 18.351261495947274)):
+        assert np.isinf(_spherical_bessel_correction(n_mode, np.array([z_zero + 0j]))[0])
+        w0 = z_zero * _C_T / a
+        w_probe = np.array([w0 * (1.0 - 1e-7), w0, w0 * (1.0 + 1e-7)])
+        with np.errstate(invalid="raise", divide="raise", over="raise"):
+            r_probe = faran_sphere_modal_coefficients(
+                w_probe,
+                radius=a,
+                rho_s=_RHO_S,
+                c_L=_C_L,
+                c_T=_C_T,
+                rho_f=_RHO_F,
+                c_f=_C_F,
+                n_max=n_mode + 1,
+            )
+        r_mid = 0.5 * (r_probe[n_mode, 0] + r_probe[n_mode, 2])
+        assert abs(r_probe[n_mode, 1] - r_mid) / abs(r_mid) < 1e-9
+        assert np.isclose(abs(1.0 + 2.0 * r_probe[n_mode, 1]), 1.0, atol=1e-13)
+
+    # Large-z exact zero (where fixed-depth CF would diverge) stays continuous via pole-free pair
+    z_hi = 38.883630955476926  # 10th zero of j_5
+    w_hi = z_hi * _C_T / a
+    w_hi_probe = np.array([w_hi * (1.0 - 1e-7), w_hi, w_hi * (1.0 + 1e-7)])
+    real_jve = scat_mod.jve
+
+    def _exact_zero_jve(v: float, z: np.ndarray) -> np.ndarray:
+        out = real_jve(v, z)
+        if v == 5.5:
+            out = np.where(np.isclose(z, z_hi, rtol=1e-14, atol=0.0), 0.0 + 0.0j, out)
+        return out
+
+    monkeypatch.setattr(scat_mod, "jve", _exact_zero_jve)
+    r_hi = faran_sphere_modal_coefficients(
+        w_hi_probe,
+        radius=a,
+        rho_s=_RHO_S,
+        c_L=_C_L,
+        c_T=_C_T,
+        rho_f=_RHO_F,
+        c_f=_C_F,
+        n_max=6,
+    )
+    r_hi_mid = 0.5 * (r_hi[5, 0] + r_hi[5, 2])
+    assert abs(r_hi[5, 1] - r_hi_mid) / abs(r_hi_mid) < 1e-8
+    assert np.isclose(abs(1.0 + 2.0 * r_hi[5, 1]), 1.0, atol=1e-13)
+
+    # Empty sensor_coords raises a clear validation error
+    with pytest.raises(ValueError, match="sensor_coords"):
+        faran_transient_sphere_monopole_pressure(
+            np.linspace(0.0, 10.0e-6, 32),
+            np.empty((0, 3), dtype=np.float64),
+            source_center=(-0.015, 0.0, 0.0),
+            excitation_width=2.0e-3,
+            source_amplitude=1.0,
+            source_type="ricker",
+            f_center=100.0e3,
+            radius=a,
+            rho_s=_RHO_S,
+            c_L=_C_L,
+            c_T=_C_T,
+            rho_f=_RHO_F,
+            c_f=_C_F,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -379,3 +496,34 @@ def test_v25_3d_faran_elastic_sphere_transient_zero_free_params(
         f"3D Faran elastic sphere ({elem_type}/{lumping}) unscaled L2 error "
         f"{100 * rel_l2:.3f}% >= 1.5%"
     )
+
+
+def test_sphere_modal_coefficients_complex_frequency_scaled() -> None:
+    from scipy.special import hankel1, jv
+
+    a = 0.005
+    x_vals = np.array([10.0 - 1000.0j, 10.0 - 400.0j, 10.0 + 50.0j, 10.0 + 340.0j], dtype=complex)
+    kw = dict(radius=a, rho_s=_RHO_S, c_L=_C_L, c_T=_C_T, rho_f=_RHO_F, c_f=_C_F, n_max=5)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        r_rig = rigid_sphere_modal_coefficients(x_vals / a, radius=a, n_max=5)
+        r_el = faran_sphere_modal_coefficients(x_vals * (_C_F / a), **kw)
+    assert np.isfinite(r_rig).all() and np.isfinite(r_el).all()
+    np.testing.assert_allclose(r_rig[:, :2], -0.5 + 0.0j, atol=1e-12)
+    np.testing.assert_allclose(r_el[:, :2], -0.5 + 0.0j, atol=1e-12)
+    # Exact check of spherical rigid R_n = -(n j_n - x j_{n+1}) / (n h_n^(1) - x h_{n+1}^(1)).
+    for idx in (2, 3):
+        z = x_vals[idx]
+        exact = np.array(
+            [
+                -(n * jv(n + 0.5, z) - z * jv(n + 1.5, z))
+                / (n * hankel1(n + 0.5, z) - z * hankel1(n + 1.5, z))
+                for n in range(6)
+            ]
+        )
+        np.testing.assert_allclose(r_rig[:, idx], exact, rtol=1e-12)
+    x_ovf = np.array([10.0 + 400.0j], dtype=complex)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        with pytest.raises(OverflowError, match="overflows float64"):
+            rigid_sphere_modal_coefficients(x_ovf / a, radius=a, n_max=2)
+        with pytest.raises(OverflowError, match="overflows float64"):
+            faran_sphere_modal_coefficients(x_ovf * (_C_F / a), **{**kw, "n_max": 2})

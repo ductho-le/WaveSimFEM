@@ -220,3 +220,24 @@ def test_source_evaluators_consistent_on_nonfinite_times(source_type):
     assert np.isnan(g) and np.isnan(dg) and np.isnan(ddg)
     gv, dgv, ddgv = sources.acoustic_waveform_vec(np.array([nan_val]), cfg)
     assert np.isnan(gv[0]) and np.isnan(dgv[0]) and np.isnan(ddgv[0])
+
+
+def test_ricker_large_finite_times_return_zero_without_warnings():
+    """Large finite times well beyond the Ricker pulse underflow cleanly to 0.0, never NaN."""
+    import warnings
+
+    cfg = {"f_center": F0, "source_type": "ricker"}
+    compiled = sources.compile_source("ricker", F0, amplitude=2.0)
+    extreme = np.array([-1e200, 1e200, 1e308], dtype=np.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        np.testing.assert_array_equal(sources.ricker(extreme, F0, 0.0), np.zeros(3))
+        for tv in (-1e200, 1e200, 1e308):
+            assert sources.ricker(tv, F0, 0.0) == 0.0
+            assert compiled(tv) == 0.0
+            assert sources.acoustic_waveform(tv, cfg) == (0.0, 0.0, 0.0)
+        gv, dgv, ddgv = sources.acoustic_waveform_vec(extreme, cfg)
+        np.testing.assert_array_equal(gv, np.zeros(3))
+        np.testing.assert_array_equal(dgv, np.zeros(3))
+        np.testing.assert_array_equal(ddgv, np.zeros(3))

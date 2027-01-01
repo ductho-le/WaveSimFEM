@@ -170,9 +170,22 @@ def resolve_structured_boundaries(
     raw_sb = cfg.get("solid_boundaries") or {}
     raw_ab = cfg.get("acoustic_boundaries") or {}
     raw_pb = cfg.get("pore_boundaries") or {}
-    solid_boundaries = MappingProxyType({s: str(raw_sb.get(s, "free")) for s in sides})
-    fluid_boundaries = MappingProxyType({s: str(raw_ab.get(s, "rigid")) for s in sides})
-    pore_boundaries = {s: str(raw_pb.get(s, "sealed")).strip().lower() for s in sides}
+    solid_boundaries = MappingProxyType(
+        {
+            s: str(raw_sb.get(s) if raw_sb.get(s) is not None else "free").strip().lower()
+            for s in sides
+        }
+    )
+    fluid_boundaries = MappingProxyType(
+        {
+            s: str(raw_ab.get(s) if raw_ab.get(s) is not None else "rigid").strip().lower()
+            for s in sides
+        }
+    )
+    pore_boundaries = {
+        s: str(raw_pb.get(s) if raw_pb.get(s) is not None else "sealed").strip().lower()
+        for s in sides
+    }
 
     regions_raw = summary["all_regions"]
     has_solid = any(reg.get("fluid_formulation") != "acoustic" for reg in regions_raw)
@@ -366,7 +379,11 @@ def resolve_structured_source(
             y_bot, y_top = _reg_y_bounds(rs)
             load_y = 0.5 * (y_bot + y_top)
         else:
-            if not target_regions or not _reg_is_fluid(target_regions[0]):
+            if (
+                source_region_name is None
+                or len(target_regions) != 1
+                or not _reg_is_fluid(target_regions[0])
+            ):
                 raise ValueError("acoustic_volume requires source_region naming an acoustic fluid")
             rs = target_regions[0]
             y_bot, y_top = _reg_y_bounds(rs)
@@ -664,10 +681,18 @@ def resolve_structured_sensors(
         coords = np.column_stack([sensor_x, sensor_y_arr]) if n_sensors > 0 else np.empty((0, 2))
 
         sel_idx = next(
-            i
-            for i, rs in enumerate(regions)
-            if _reg_dict(rs) is selected_reg or _reg_name(rs) == str(selected_reg["name"])
+            (i for i, rs in enumerate(regions) if _reg_dict(rs) is selected_reg),
+            None,
         )
+        if sel_idx is None:
+            sel_yb, sel_yt = float(selected_reg["y_bot"]), float(selected_reg["y_top"])
+            sel_idx = next(
+                i
+                for i, rs in enumerate(regions)
+                if _reg_name(rs) == str(selected_reg["name"])
+                and math.isclose(_reg_y_bounds(rs)[0], sel_yb, rel_tol=0.0, abs_tol=tol)
+                and math.isclose(_reg_y_bounds(rs)[1], sel_yt, rel_tol=0.0, abs_tol=tol)
+            )
         sel_rs = regions[sel_idx]
         y_bot, _ = _reg_y_bounds(sel_rs)
         ny_r, hy_r = _reg_ny_hy(sel_rs, sel_idx, layout)
@@ -1126,6 +1151,11 @@ def resolve_unstructured_sensors(
             on_fluid = bool(binding.cell_tag_to_region[rtag].get("is_acoustic", False))
         obs = "pressure" if on_fluid else "displacement"
 
+    if obs not in ("displacement", "velocity", "pressure", "particle_velocity"):
+        raise ValueError(
+            f"Unsupported unstructured sensor_observable {obs!r}; "
+            "choose 'auto', 'displacement', 'velocity', 'pressure', or 'particle_velocity'"
+        )
     on_fluid = obs in ("pressure", "particle_velocity")
     if on_fluid and len(binding.fluid_cells) == 0:
         raise ValueError(f"sensor_observable='{obs}' requires at least one acoustic fluid region")

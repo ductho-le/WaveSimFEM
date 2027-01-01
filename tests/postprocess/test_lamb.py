@@ -31,6 +31,7 @@ def test_s0_satisfies_independent_complex_tangent_equation():
         assert abs(lhs - rhs) / max(abs(lhs), abs(rhs)) < 1e-6
 
 
+@pytest.mark.ci
 def test_modal_reconstruction_and_selectivity():
     t = np.arange(512) * 1e-7
     x = np.arange(401) * 0.0005
@@ -100,6 +101,7 @@ def _report_archive(tmp_path, *, scale=1, zero=False, unresolved=False):
     return archive, t, x
 
 
+@pytest.mark.ci
 def test_report_contains_sampling_and_reconstruction_evidence(tmp_path, monkeypatch):
     monkeypatch.setattr("wavesimfem._plotting.save_figure", lambda *args: [])
     archive, t, x = _report_archive(tmp_path)
@@ -263,6 +265,7 @@ def test_lamb_report_handles_low_max_frequency_and_omitted_archive_metadata(tmp_
         assert (signals["curves"][:, 1:3] > 0).all()
 
 
+@pytest.mark.ci
 def test_s0_wavenumber_lame_crossing_zero_poisson_and_high_frequency():
     """S0 remains accurate through the nu=0 Lame crossing and at high frequency without overflow."""
     import warnings
@@ -391,3 +394,53 @@ def test_lamb_rejects_custom_mesh_and_handles_sparse_packet_colorbar(tmp_path, m
     # Separation panel colorbars must be strictly symmetric and finite (robust_limit)
     sep_clims = clims[-4:]
     assert all(lo < 0.0 < hi and np.isclose(-lo, hi) for lo, hi in sep_clims)
+
+
+@pytest.mark.ci
+def test_separate_fundamentals_rejects_bool_width_and_band():
+    t = np.arange(64) * 1e-7
+    x = np.arange(16) * 1e-3
+    u = np.zeros((64, 16))
+    with pytest.raises(ValueError, match="Mask half-width"):
+        separate_fundamentals(t, x, u, 0.003, 6200.0, 3120.0, [1e5, 3e5], width_bins=True)
+    with pytest.raises(ValueError, match="Lamb band"):
+        separate_fundamentals(t, x, u, 0.003, 6200.0, 3120.0, [True, 3e5])
+
+
+def test_lamb_report_scale_invariance_at_extreme_amplitudes(tmp_path, monkeypatch):
+    """Diagnostics and FK plots stay finite, warning-free, and scale-invariant at 1e+/-200."""
+    import json
+    import warnings
+
+    monkeypatch.setattr("wavesimfem._plotting.save_figure", lambda *a, **kw: [])
+    base_dir = tmp_path / "base"
+    base_dir.mkdir()
+    base_archive, _, _ = _report_archive(base_dir)
+    base_report = write_lamb_report(
+        base_archive, output_dir=tmp_path / "base_out", formats=("png",)
+    )
+
+    with np.load(base_archive) as orig:
+        base_payload = {k: orig[k] for k in orig.files}
+
+    for tag, scale in (("tiny", 1.0e-200), ("huge", 1.0e200)):
+        scaled = dict(base_payload)
+        scaled["sensor_data_x"] = base_payload["sensor_data_x"] * scale
+        scaled["sensor_data_y"] = base_payload["sensor_data_y"] * scale
+        arch = tmp_path / f"{tag}.npz"
+        np.savez(arch, **scaled)
+        out_dir = tmp_path / f"{tag}_out"
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            rep = write_lamb_report(arch, output_dir=out_dir, formats=("png",))
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert rep["status"] == base_report["status"] == "resolved"
+        for comp in ("x", "y"):
+            for mode in ("A0", "S0", "residual"):
+                assert rep["components"][comp]["rms_relative_to_input"][mode] == pytest.approx(
+                    base_report["components"][comp]["rms_relative_to_input"][mode], rel=1e-6
+                )
+        saved = json.loads(
+            (out_dir / "lamb_modes" / "diagnostics.json").read_text(encoding="utf-8")
+        )
+        assert saved["status"] == "resolved"

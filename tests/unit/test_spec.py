@@ -704,3 +704,170 @@ def test_3d_source_direction_extreme_magnitudes_use_hypot(mag: float) -> None:
     bspec = resolve_structured_boundaries(cfg, summary, layout)
     sspec = resolve_structured_source(cfg, summary, bspec, summary["all_regions"], tol)
     assert sspec.direction == pytest.approx((1.0, 0.0, 0.0), abs=1e-15)
+
+
+def test_2d_sensors_duplicate_layer_names_and_boundary_normalization() -> None:
+    """2D sensor resolution distinguishes duplicate-named layers by vertical bounds, not first name."""
+    cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"dimension": 2, "sensing_length": 0.02, "absorb_length": 0.005},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "Steel",
+                        "thickness": 0.001,
+                        "material_model": "isotropic",
+                        "rho": 7850.0,
+                        "E": 200e9,
+                        "nu": 0.30,
+                    },
+                    {
+                        "name": "Steel",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 7600.0,
+                        "E": 190e9,
+                        "nu": 0.30,
+                    },
+                ],
+            },
+            "mesh": {"nx": 8, "ny_per_region": [2, 4], "degree": 2},
+            "excitation": {"f_center": 500e3, "source_x": 0.008, "excitation_width": 0.002},
+            "sensors": {
+                "n_sensors": 3,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.003,
+            },
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    summary = structure_from_config(cfg)
+    layout = compute_mesh_layout(cfg, summary)
+    tol = mesh_vertical_tolerance(cfg, summary)
+    # Pass shallow-copied region dicts so object identity does not match selected_reg
+    copied_regions = [dict(r) for r in summary["all_regions"]]
+    sspec = resolve_structured_sensors(
+        cfg, summary, copied_regions, tol, dim=2, field_layout=False, load_y=0.003, layout=layout
+    )
+    np.testing.assert_array_equal(sspec.region_indices, [1, 1, 1])
+    np.testing.assert_array_equal(sspec.y_element_local, [3, 3, 3])
+    np.testing.assert_allclose(sspec.densities, [7600.0, 7600.0, 7600.0])
+
+    # Boundary resolver normalizes explicit None / mixed-case entries cleanly
+    bspec = resolve_structured_boundaries(
+        {**cfg, "solid_boundaries": {"top": None, "bottom": " Free "}}, summary, layout
+    )
+    assert bspec.solid_boundaries["top"] == "free"
+    assert bspec.solid_boundaries["bottom"] == "free"
+
+
+def test_3d_acoustic_volume_requires_source_region_and_unstructured_rejects_invalid_obs() -> None:
+    """3D acoustic_volume requires explicit source_region; unstructured sensors reject unsupported observables."""
+    from wavesimfem.geometry_spec import (
+        IrregularGeometrySpec,
+        PhysicalRegionSpec,
+        SensorLayoutSpec,
+        SpongeSpec,
+    )
+    from wavesimfem.meshing import MeshQualityReport, UnstructuredMesh
+    from wavesimfem.spec import resolve_unstructured_regions, resolve_unstructured_sensors
+
+    cfg3 = _base_3d_coupled_cfg(
+        structure={
+            "mode": "N_layers",
+            "layers": [
+                {
+                    "name": "water_bot",
+                    "thickness": 0.002,
+                    "material_model": "acoustic_fluid",
+                    "rho": 1000.0,
+                    "c_fluid": 1500.0,
+                },
+                {
+                    "name": "water_top",
+                    "thickness": 0.002,
+                    "material_model": "acoustic_fluid",
+                    "rho": 1000.0,
+                    "c_fluid": 1500.0,
+                },
+            ],
+        },
+        excitation={
+            "source_kind": "acoustic_volume",
+            "source_boundary": "auto",
+            "source_region": "water_bot",
+            "source_amplitude": 1.0,
+        },
+        sensors={"observable": "pressure", "sensor_y": 0.001, "sensor_z": 0.006},
+        postprocess={"run_postprocess": False},
+    )
+    s3 = structure_from_config(cfg3)
+    l3 = compute_mesh_layout(cfg3, s3)
+    b3 = resolve_structured_boundaries(cfg3, s3, l3)
+    tol3 = mesh_vertical_tolerance(cfg3, s3)
+    with pytest.raises(ValueError, match="acoustic_volume requires source_region"):
+        resolve_structured_source(
+            {**cfg3, "source_kind": "acoustic_volume", "source_region": None},
+            s3,
+            b3,
+            s3["all_regions"],
+            tol3,
+        )
+
+    mesh = UnstructuredMesh(
+        nodes=np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64),
+        cell_type="tri3",
+        degree=1,
+        cells=np.array([[0, 1, 2]], dtype=np.int64),
+        cell_tags=np.array([1], dtype=np.int32),
+        facets=np.zeros((0, 2), dtype=np.int64),
+        facet_tags=np.zeros((0,), dtype=np.int32),
+        physical_groups={"plate": (2, 1)},
+        quality=MeshQualityReport(
+            cell_type="tri3",
+            degree=1,
+            n_nodes=3,
+            n_cells=1,
+            n_facets=0,
+            h_min=1.0,
+            h_max=1.414,
+            min_jacobian=1.0,
+            bbox=(0.0, 1.0, 0.0, 1.0),
+            physical_groups={"plate": (2, 1)},
+            dim=2,
+        ),
+        physical_groups_by_dim={(2, "plate"): 1},
+        dim=2,
+    )
+    for bad_obs in ("darcy_velocity", "bogus_observable"):
+        spec = IrregularGeometrySpec(
+            mesh_source="parametric_defect",
+            mesh_file=None,
+            element_type="triangle",
+            degree=1,
+            lumping="row_sum",
+            cad_units="M",
+            unit_scale=1.0,
+            mesh_size=1.0,
+            defect_mesh_size=None,
+            save_mesh=False,
+            regions=(
+                PhysicalRegionSpec(name="plate", material={"name": "plate", "is_acoustic": False}),
+            ),
+            solid_boundaries=(),
+            fluid_boundaries=(),
+            cracks=(),
+            sponge=SpongeSpec(kind="none"),
+            sensors=SensorLayoutSpec(
+                coords=np.array([[0.25, 0.25]], dtype=np.float64),
+                observable=bad_obs,
+            ),
+            parametric={},
+            dim=2,
+        )
+        binding = resolve_unstructured_regions(spec, mesh)
+        with pytest.raises(ValueError, match="Unsupported unstructured sensor_observable"):
+            resolve_unstructured_sensors(spec, mesh, binding)

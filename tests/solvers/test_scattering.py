@@ -148,3 +148,48 @@ def test_polar_directivity_rejects_bool_frequency():
     traces = np.ones((16, 2))
     with pytest.raises(ValueError, match="frequency"):
         polar_directivity(t, traces, [0.0, np.pi], True)
+
+
+def test_faran_2d_transient_empty_coords_and_nonzero_t0():
+    t = np.arange(200) * 1e-7
+    coords = np.array([[0.010, 0.0], [0.0, 0.010]], dtype=np.float64)
+    kw = dict(
+        source_center=(-0.015, 0.0),
+        excitation_width=3.5e-3,
+        source_amplitude=1.0,
+        source_type="ricker",
+        f_center=200.0e3,
+        **_CYLINDER,
+    )
+    with pytest.raises(ValueError, match="sensor_coords"):
+        faran_transient_monopole_pressure(t, np.empty((0, 2)), **kw)
+    p_inc_full, p_scat_full = faran_transient_monopole_pressure(t, coords, **kw)
+    p_inc_sub, p_scat_sub = faran_transient_monopole_pressure(t[50:], coords, **kw)
+    np.testing.assert_allclose(p_inc_sub, p_inc_full[50:], rtol=1e-11, atol=1e-14)
+    np.testing.assert_allclose(p_scat_sub, p_scat_full[50:], rtol=1e-11, atol=1e-14)
+
+
+def test_cylinder_modal_coefficients_complex_frequency_scaled():
+    from scipy.special import h1vp, jvp
+
+    a = _CYLINDER["radius"]
+    cf = _CYLINDER["c_f"]
+    x_vals = np.array([10.0 - 1000.0j, 10.0 - 400.0j, 10.0 + 50.0j, 10.0 + 340.0j], dtype=complex)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        r_rig = rigid_cylinder_modal_coefficients(x_vals / a, radius=a, n_max=5)
+        r_el = faran_cylinder_modal_coefficients(x_vals * (cf / a), n_max=5, **_CYLINDER)
+    assert np.isfinite(r_rig).all() and np.isfinite(r_el).all()
+    # Lower half-plane asymptotics: J_n / H_n^(1) -> 1/2 so R_n -> -0.5 + 0j cleanly.
+    np.testing.assert_allclose(r_rig[:, :2], -0.5 + 0.0j, atol=1e-12)
+    np.testing.assert_allclose(r_el[:, :2], -0.5 + 0.0j, atol=1e-12)
+    # Upper half-plane exact check against -J_n'(x) / H_n^(1)'(x).
+    for idx in (2, 3):
+        exact = np.array([-jvp(n, x_vals[idx]) / h1vp(n, x_vals[idx]) for n in range(6)])
+        np.testing.assert_allclose(r_rig[:, idx], exact, rtol=1e-12)
+    # Truly unrepresentable UHP overflow raises OverflowError cleanly (no warning, no silent 0).
+    x_ovf = np.array([10.0 + 400.0j], dtype=complex)
+    with np.errstate(invalid="raise", divide="raise", over="raise"):
+        with pytest.raises(OverflowError, match="overflows float64"):
+            rigid_cylinder_modal_coefficients(x_ovf / a, radius=a, n_max=2)
+        with pytest.raises(OverflowError, match="overflows float64"):
+            faran_cylinder_modal_coefficients(x_ovf * (cf / a), n_max=2, **_CYLINDER)

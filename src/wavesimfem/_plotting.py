@@ -125,8 +125,12 @@ def style_line_axes(ax: Axes) -> None:
 
 def robust_limit(values: np.ndarray) -> float:
     """A shared signed colour limit, with an explicit nonzero empty-data fallback."""
-    peak = float(np.max(np.abs(values)))
-    return max(float(np.percentile(np.abs(values), 99)), 0.05 * peak) if peak else 1.0
+    arr = np.abs(np.asarray(values, dtype=float))
+    finite = arr[np.isfinite(arr)]
+    if finite.size == 0:
+        return 1.0
+    peak = float(finite.max())
+    return max(float(np.percentile(finite, 99)), 0.05 * peak) if peak > 0.0 else 1.0
 
 
 def rc_style(usetex: bool = False) -> dict[Any, Any]:
@@ -195,39 +199,43 @@ def save_figure(fig: Figure, base: str, formats: Sequence[str], dpi: int) -> lis
     for ext in formats:
         if ext not in FIGURE_FORMATS:
             raise ValueError(f"Unsupported figure format '{ext}'")
-    # Preserve the figure's rendering mode even outside its creation context.
-    text = next(iter(fig.findobj(match=Text)), None)
-    tex = resolve_usetex(text.get_usetex() if text is not None else False)
-    fig.set_size_inches(FIGURE_WIDTH_IN, fig.get_figheight(), forward=False)
-    # Tick labels can be created lazily. Set their defaults as well as all
-    # existing Text objects, including legends and colorbar offset numbers.
-    for ax in fig.axes:
-        ax.tick_params(axis="both", which="both", labelsize=FONT_SIZE_PT)
-        ax.get_xticklabels()
-        ax.get_yticklabels()
-        title = ax.get_title()
-        if tex and title and not title.startswith(r"\textbf{"):
-            ax.set_title(format_title(title, True))
-    for artist in fig.findobj(match=Text):
-        artist.set_fontsize(FONT_SIZE_PT)
-        artist.set_fontfamily("serif")
-        artist.set_usetex(tex)
-        if tex:
-            artist.set_text(latex_text(artist.get_text()))
-    paths = []
-    ps_logger = logging.getLogger("matplotlib.backends.backend_ps")
-    for ext in formats:
-        path = f"{base}.{ext}"
-        # EPS has no alpha channel; translucent legend frames/grid lines are
-        # flattened to opaque by design, so the backend's warning is suppressed.
-        previous = ps_logger.level
-        if ext == "eps":
-            ps_logger.setLevel(logging.ERROR)
-        try:
-            with matplotlib.rc_context(rc_style(tex)), atomic_output(path, binary=True) as stream:
-                fig.savefig(stream, format=ext, dpi=dpi, bbox_inches=None)
-        finally:
-            ps_logger.setLevel(previous)
-        log(f"  Saved: {path}")
-        paths.append(path)
+    with PLOT_LOCK:
+        # Preserve the figure's rendering mode even outside its creation context.
+        text = next(iter(fig.findobj(match=Text)), None)
+        tex = resolve_usetex(text.get_usetex() if text is not None else False)
+        fig.set_size_inches(FIGURE_WIDTH_IN, fig.get_figheight(), forward=False)
+        # Tick labels can be created lazily. Set their defaults as well as all
+        # existing Text objects, including legends and colorbar offset numbers.
+        for ax in fig.axes:
+            ax.tick_params(axis="both", which="both", labelsize=FONT_SIZE_PT)
+            ax.get_xticklabels()
+            ax.get_yticklabels()
+            title = ax.get_title()
+            if tex and title and not title.startswith(r"\textbf{"):
+                ax.set_title(format_title(title, True))
+        for artist in fig.findobj(match=Text):
+            artist.set_fontsize(FONT_SIZE_PT)
+            artist.set_fontfamily("serif")
+            artist.set_usetex(tex)
+            if tex:
+                artist.set_text(latex_text(artist.get_text()))
+        paths = []
+        ps_logger = logging.getLogger("matplotlib.backends.backend_ps")
+        for ext in formats:
+            path = f"{base}.{ext}"
+            # EPS has no alpha channel; translucent legend frames/grid lines are
+            # flattened to opaque by design, so the backend's warning is suppressed.
+            previous = ps_logger.level
+            if ext == "eps":
+                ps_logger.setLevel(logging.ERROR)
+            try:
+                with (
+                    matplotlib.rc_context(rc_style(tex)),
+                    atomic_output(path, binary=True) as stream,
+                ):
+                    fig.savefig(stream, format=ext, dpi=dpi, bbox_inches=None)
+            finally:
+                ps_logger.setLevel(previous)
+            log(f"  Saved: {path}")
+            paths.append(path)
     return paths

@@ -131,10 +131,20 @@ def _peak_measurements(
         before = np.flatnonzero(envelope[:peak] <= half)
         after = np.flatnonzero(envelope[peak + 1 :] <= half)
         if len(before) and len(after):
-            lo, hi = before[-1], peak + 1 + after[0]
-            start = np.interp(half, envelope[lo : lo + 2], t[lo : lo + 2])
-            stop = np.interp(half, envelope[hi - 1 : hi + 1][::-1], t[hi - 1 : hi + 1][::-1])
-            fwhm = float(stop - start)
+            lo, hi = int(before[-1]), int(peak + 1 + after[0])
+            # Interpolate via normalized [0, 1] edge fractions so subnormal envelope
+            # tails (~1e-316) cannot overflow dt / de to +/-inf inside np.interp.
+            e_lo0, e_lo1 = float(envelope[lo]), float(envelope[lo + 1])
+            de_lo = e_lo1 - e_lo0
+            frac_lo = float(np.clip((half - e_lo0) / de_lo, 0.0, 1.0)) if de_lo > 0.0 else 0.0
+            start = float(t[lo]) + frac_lo * float(t[lo + 1] - t[lo])
+            e_hi0, e_hi1 = float(envelope[hi - 1]), float(envelope[hi])
+            de_hi = e_hi0 - e_hi1
+            frac_hi = float(np.clip((e_hi0 - half) / de_hi, 0.0, 1.0)) if de_hi > 0.0 else 1.0
+            stop = float(t[hi - 1]) + frac_hi * float(t[hi] - t[hi - 1])
+            cand = float(stop - start)
+            if np.isfinite(cand) and cand >= 0.0:
+                fwhm = cand
     return peak, amplitude, arrival, fwhm
 
 
@@ -358,7 +368,7 @@ def measure_packets(
             # Distance increases in the measured propagation direction, so a
             # decaying left-going packet has positive apparent attenuation too.
             direction = np.sign(arrival_fit.slope)
-            amp_fit = amplitudes[valid].copy()
+            log_amp = np.log(amplitudes[valid])
             if sp_exp > 0.0:
                 assert resolved_source_pos is not None
                 r_dist = np.abs(positions[valid] - resolved_source_pos)
@@ -367,8 +377,7 @@ def measure_packets(
                         "All valid receivers must have nonzero distance from source_position "
                         f"for spreading_model={sp_model!r}"
                     )
-                amp_fit = amp_fit * (r_dist**sp_exp)
-            log_amp = np.log(amp_fit)
+                log_amp = log_amp + sp_exp * np.log(r_dist)
             fit = linregress(direction * positions[valid], log_amp)
             summary["apparent_attenuation"] = dict(
                 np_per_m=float(-fit.slope),

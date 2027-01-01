@@ -291,10 +291,13 @@ def _short_reference(curve: Mapping[str, Any], profile: Mapping[str, Any]) -> st
         .replace("Constituent Rayleigh", "Rayleigh")
         .replace(" (elastic)", "")
     )
-    if len(profile["regions"]) > 1 and "region" in curve:
-        index = next(
-            (i + 1 for i, r in enumerate(profile["regions"]) if r["name"] == curve["region"]), None
-        )
+    if len(profile["regions"]) > 1 and ("region_index" in curve or "region" in curve):
+        index = curve.get("region_index")
+        if index is None and "region" in curve:
+            index = next(
+                (i + 1 for i, r in enumerate(profile["regions"]) if r["name"] == curve["region"]),
+                None,
+            )
         if index:
             base += f" ({index})"
     return (
@@ -640,9 +643,17 @@ def write_structure_report(
     xs, usx, usy = x[side], ux[:, side], uy[:, side]
     usz = uz[:, side] if uz is not None else None
     component = 1
-    energy_x = float(np.sum(usx**2))
-    energy_y = float(np.sum(usy**2))
-    energy_z = float(np.sum(usz**2)) if usz is not None else 0.0
+    energy_scale = max(
+        float(np.max(np.abs(usx))),
+        float(np.max(np.abs(usy))),
+        float(np.max(np.abs(usz))) if usz is not None else 0.0,
+    )
+    if energy_scale > 0.0:
+        energy_x = float(np.sum((usx / energy_scale) ** 2))
+        energy_y = float(np.sum((usy / energy_scale) ** 2))
+        energy_z = float(np.sum((usz / energy_scale) ** 2)) if usz is not None else 0.0
+    else:
+        energy_x = energy_y = energy_z = 0.0
     if not scalar and usz is not None and energy_z > max(energy_x, energy_y):
         component = 2
     elif profile["preferred_component"] == "auto" or energy_y <= 1e-20 * energy_x:

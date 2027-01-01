@@ -1199,3 +1199,182 @@ def test_poroelastic_periodic_pore_sources_explicit_options_and_zero_absorb_regr
     assert res_p2["absorb_length"] == 0.0
     with pytest.raises(ValueError, match="absorb_length"):
         parse_and_resolve_config(custom_cfg=_base(geometry__absorb_length=0.0))
+
+
+def test_parametric_cracks_default_geometry_zero_length_and_unstructured_case_normalization() -> (
+    None
+):
+    """Default parametric geometry allows cracks, zero-length cracks fail, and unstructured profile/orientation normalize."""
+    base_param = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu"},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [
+                {
+                    "name": "plate",
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                }
+            ],
+            "parametric": {"length": 0.02, "thickness": 0.004, "h_mesh": 0.002},
+            "cracks": [{"name": "slit", "endpoints": [[0.008, 0.002], [0.012, 0.002]]}],
+        },
+        "mesh": {"source": "parametric_defect", "element_type": "triangle", "degree": 1},
+        "excitation": {
+            "f_center": 250e3,
+            "spatial_profile": " Gaussian ",
+            "source_orientation": " Normal ",
+        },
+        "sensors": {"points": [[0.01, 0.002]]},
+    }
+    res = parse_and_resolve_config(custom_cfg=base_param)
+    assert res["spatial_profile"] == "gaussian"
+    assert res["source_orientation"] == "normal"
+
+    zero_crack = {
+        **base_param,
+        "structure": {
+            **base_param["structure"],
+            "cracks": [{"name": "bad", "endpoints": [[0.01, 0.002], [0.01, 0.002]]}],
+        },
+    }
+    with pytest.raises(ValueError, match="distinct"):
+        parse_and_resolve_config(custom_cfg=zero_crack)
+
+
+@pytest.mark.ci
+def test_parametric_none_defaults_3d_crack_guards_irregular_tags_and_figure_formats() -> None:
+    """YAML null defaults in parametric/defect, 3D crack open_tips/conflict, bool degree/tag, padded figure_formats."""
+    from wavesimfem.errors import ConfigError
+    from wavesimfem.geometry_spec import parse_irregular_spec
+
+    base_2d = {
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu"},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [
+                {
+                    "name": "plate",
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                }
+            ],
+            "parametric": {
+                "geometry": None,
+                "length": 0.02,
+                "thickness": 0.006,
+                "h_mesh": None,
+                "h_defect": None,
+                "defect": {
+                    "type": "hole",
+                    "x_center": 0.01,
+                    "y_center": None,
+                    "radius": None,
+                    "rx": 0.001,
+                    "ry": None,
+                },
+            },
+        },
+        "mesh": {
+            "source": "parametric_defect",
+            "element_type": "triangle",
+            "degree": 1,
+            "mesh_size": 0.002,
+        },
+        "excitation": {"f_center": 250e3},
+        "sensors": {"points": [[0.01, 0.002]]},
+        "output": {"figure_formats": [" PNG ", " .pdf "]},
+    }
+    res = parse_and_resolve_config(custom_cfg=base_2d)
+    assert res["figure_formats"] == ["png", "pdf"]
+    assert (
+        res["parametric"]["geometry"] is None
+        or res["parametric"]["geometry"] == "plate_with_defect"
+    )
+
+    # 3D crack open_tips='start' and dual center+polygon rejected at validation time
+    base_3d_crack = {
+        "geometry": {"dimension": 3},
+        "solver": {"type": "explicit", "CFL": 0.5, "device": "cpu"},
+        "structure": {
+            "mode": "custom_mesh",
+            "regions": [
+                {
+                    "name": "plate",
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                }
+            ],
+            "parametric": {
+                "geometry": None,
+                "length": 0.02,
+                "thickness": 0.006,
+                "width": 0.02,
+                "h_mesh": 0.003,
+            },
+            "cracks": [
+                {
+                    "name": "c3d",
+                    "center": [0.01, 0.003, 0.01],
+                    "radius": 0.002,
+                    "open_tips": "start",
+                }
+            ],
+        },
+        "mesh": {"source": "parametric_defect", "element_type": "tet", "degree": 1},
+        "excitation": {"f_center": 250e3},
+        "sensors": {"points": [[0.01, 0.003, 0.01]]},
+    }
+    with pytest.raises(ValueError, match="for 3D cracks"):
+        parse_and_resolve_config(custom_cfg=base_3d_crack)
+
+    dual_crack = {
+        **base_3d_crack,
+        "structure": {
+            **base_3d_crack["structure"],
+            "cracks": [
+                {
+                    "name": "c_dual",
+                    "center": [0.01, 0.003, 0.01],
+                    "radius": 0.002,
+                    "polygon": [[0.008, 0.003, 0.008], [0.012, 0.003, 0.008], [0.01, 0.003, 0.012]],
+                }
+            ],
+        },
+    }
+    with pytest.raises(ConfigError, match="cannot specify both"):
+        parse_and_resolve_config(custom_cfg=dual_crack)
+
+    # parse_irregular_spec rejects bool degree and invalid physical_tag
+    reg_ok = [{"name": "plate", "is_acoustic": False}]
+    with pytest.raises(ValueError, match="degree must be an integer"):
+        parse_irregular_spec(
+            {
+                "dimension": 2,
+                "mesh_source": "parametric_defect",
+                "element_type": "triangle",
+                "degree": True,
+                "parametric": {"length": 0.02, "thickness": 0.004},
+                "sensor_points": [[0.01, 0.002]],
+            },
+            reg_ok,
+        )
+    for bad_tag in (True, 0, -5, 2**32):
+        with pytest.raises(ConfigError, match="physical_tag"):
+            parse_irregular_spec(
+                {
+                    "dimension": 2,
+                    "mesh_source": "parametric_defect",
+                    "element_type": "triangle",
+                    "degree": 1,
+                    "parametric": {"length": 0.02, "thickness": 0.004},
+                    "sensor_points": [[0.01, 0.002]],
+                },
+                [{"name": "plate", "is_acoustic": False, "physical_tag": bad_tag}],
+            )

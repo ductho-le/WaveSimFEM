@@ -18,6 +18,7 @@ from wavesimfem._meshing.extract import (
 )
 from wavesimfem._meshing.session import (
     UnstructuredMesh,
+    _as_mesh_float,
     _configure_gmsh_meshing,
     _generate_and_optimize_2d_mesh,
     _gmsh_session,
@@ -234,12 +235,18 @@ def build_plate_with_defect_mesh(
         defect_focus_r: float = 0.0
 
         if defect:
+            if "type" not in defect or defect["type"] is None:
+                raise MeshError("Plate defect requires 'type'")
             dkind = str(defect["type"]).strip().lower()
             if dkind == "notch":
-                x_c = float(defect["x_center"])
-                w = float(defect["width"])
-                depth = float(defect["depth"])
-                side = str(defect.get("side", "top")).strip().lower()
+                for req_key in ("x_center", "width", "depth"):
+                    if req_key not in defect:
+                        raise MeshError(f"Notch defect requires '{req_key}'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                w = _as_mesh_float(defect["width"], "defect.width", positive=True)
+                depth = _as_mesh_float(defect["depth"], "defect.depth", positive=True)
+                raw_side = defect.get("side")
+                side = str("top" if raw_side is None else raw_side).strip().lower()
                 if side not in ("top", "bottom"):
                     raise MeshError("Notch side must be top or bottom")
                 y0 = H - depth if side == "top" else 0.0
@@ -249,10 +256,19 @@ def build_plate_with_defect_mesh(
                 defect_focus_pt = (x_c, H - 0.5 * depth if side == "top" else 0.5 * depth)
                 defect_focus_r = max(w, depth) * 2.0
             elif dkind == "hole":
-                x_c = float(defect["x_center"])
-                y_c = float(defect.get("y_center", 0.5 * H))
-                rx = float(defect.get("radius", defect.get("rx")))
-                ry = float(defect.get("ry", rx))
+                if "x_center" not in defect:
+                    raise MeshError("Hole defect requires 'x_center'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                raw_yc = defect.get("y_center")
+                y_c = 0.5 * H if raw_yc is None else _as_mesh_float(raw_yc, "defect.y_center")
+                raw_rx = (
+                    defect.get("radius") if defect.get("radius") is not None else defect.get("rx")
+                )
+                if raw_rx is None:
+                    raise MeshError("Hole defect requires 'radius' or 'rx'")
+                rx = _as_mesh_float(raw_rx, "defect.radius", positive=True)
+                raw_ry = defect.get("ry")
+                ry = rx if raw_ry is None else _as_mesh_float(raw_ry, "defect.ry", positive=True)
                 if ry > rx:
                     cutter = occ.addDisk(x_c, y_c, 0.0, ry, rx)
                     occ.rotate([(2, cutter)], x_c, y_c, 0.0, 0.0, 0.0, 1.0, 0.5 * math.pi)
@@ -263,10 +279,19 @@ def build_plate_with_defect_mesh(
                 defect_focus_pt = (x_c, y_c)
                 defect_focus_r = max(rx, ry) * 2.5
             elif dkind == "inclusion":
-                x_c = float(defect["x_center"])
-                y_c = float(defect.get("y_center", 0.5 * H))
-                rx = float(defect.get("radius", defect.get("rx")))
-                ry = float(defect.get("ry", rx))
+                if "x_center" not in defect:
+                    raise MeshError("Inclusion defect requires 'x_center'")
+                x_c = _as_mesh_float(defect["x_center"], "defect.x_center")
+                raw_yc = defect.get("y_center")
+                y_c = 0.5 * H if raw_yc is None else _as_mesh_float(raw_yc, "defect.y_center")
+                raw_rx = (
+                    defect.get("radius") if defect.get("radius") is not None else defect.get("rx")
+                )
+                if raw_rx is None:
+                    raise MeshError("Inclusion defect requires 'radius' or 'rx'")
+                rx = _as_mesh_float(raw_rx, "defect.radius", positive=True)
+                raw_ry = defect.get("ry")
+                ry = rx if raw_ry is None else _as_mesh_float(raw_ry, "defect.ry", positive=True)
                 if ry > rx:
                     inc = occ.addDisk(x_c, y_c, 0.0, ry, rx)
                     occ.rotate([(2, inc)], x_c, y_c, 0.0, 0.0, 0.0, 1.0, 0.5 * math.pi)

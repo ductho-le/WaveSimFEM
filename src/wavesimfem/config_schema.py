@@ -435,8 +435,8 @@ def _render_template(*, variant: str) -> str:
     is_ref = variant == "reference"
     lines: list[str] = [
         "# ==============================================================================",
-        "# WaveSimFEM: A GPU-accelerated finite element framework for coupled",
-        "# acoustic-elastic wave propagation and scattering",
+        "# WaveSimFEM: A differentiable, GPU-accelerated finite and spectral element",
+        "# framework for coupled acoustic, viscoelastic, and poroelastic wave modeling",
         "# Generated from src/wavesimfem/config_schema.py via tools/gen_config_docs.py.",
         "# ==============================================================================",
     ]
@@ -975,7 +975,7 @@ def _validate_output_options(cfg: dict[str, Any]) -> None:
         formats = [s.strip() for s in formats.split(",") if s.strip()]
     if not isinstance(formats, (list, tuple)) or not formats:
         raise ValueError(f"'figure_formats' must be a non-empty list from {FIGURE_FORMATS}")
-    formats = [str(f).lower().lstrip(".") for f in formats]
+    formats = [str(f).strip().lower().lstrip(".") for f in formats]
     bad = [f for f in formats if f not in FIGURE_FORMATS]
     if bad:
         raise ValueError(f"Unsupported figure format(s) {bad}; choose from {FIGURE_FORMATS}")

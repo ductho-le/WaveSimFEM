@@ -245,8 +245,92 @@ def test_write_vtx_alias_triggers_vtk_output_with_warning(tmp_path):
 def test_vtk_zlib_base64_empty_array_roundtrip():
     from wavesimfem.vtk_export import _decode_zlib_base64, _encode_zlib_base64
 
-    empty = np.empty(0, dtype="<f4")
-    encoded = _encode_zlib_base64(empty)
-    decoded = _decode_zlib_base64(encoded, 0, np.dtype("<f4"))
-    assert decoded.dtype == np.dtype("<f4")
-    assert decoded.size == 0
+    for shape in ((0,), (0, 3), (2, 0, 3)):
+        empty = np.zeros(shape, dtype="<f4")
+        encoded = _encode_zlib_base64(empty)
+        decoded = _decode_zlib_base64(encoded, 0, np.dtype("<f4"))
+        assert decoded.dtype == np.dtype("<f4")
+        assert decoded.size == 0
+
+
+def test_vtk_multiblock_big_endian_roundtrip_and_invalid_compression(tmp_path):
+    from wavesimfem.vtk_export import _VTK_TO_NUMPY, _AppendedBuffer, _decode_zlib_base64
+
+    buf = _AppendedBuffer(compression_level=1)
+    # 2.4 MiB big-endian float64 spans 3 compression blocks (> 1 MiB block size).
+    big = np.linspace(-3.5, 7.25, 300_000, dtype=">f8")
+    vtype, off = buf.add(big)
+    decoded = _decode_zlib_base64(buf.joined()[1:], off, _VTK_TO_NUMPY[vtype])
+    assert decoded.dtype == np.dtype("<f8")
+    np.testing.assert_array_equal(decoded, big.astype("<f8"))
+
+    cfg = parse_and_resolve_config(custom_cfg=_trilayer_cfg(tmp_path, degree=1))
+    model = build_matrix_free_model(cfg)
+    for bad_level in (-2, 10, True):
+        with pytest.raises(ValueError, match="compression_level"):
+            StructuredVTKWriter(tmp_path / "bad_lvl", model, compression_level=bad_level)  # type: ignore[arg-type]
+
+
+def test_vtk_writers_reject_float32_overflow_without_warning_or_partial_files(tmp_path):
+    import warnings
+    from types import SimpleNamespace
+
+    from wavesimfem.errors import NonFiniteStateError
+    from wavesimfem.vtk_export import UnstructuredVTKWriter, read_vtu_file
+
+    cfg = parse_and_resolve_config(custom_cfg=_trilayer_cfg(tmp_path, degree=1))
+    model = build_matrix_free_model(cfg)
+    u_big = np.full((model.Ny_s, model.Nx), 1.0e40, dtype=np.float64)
+    u_zero = np.zeros_like(u_big)
+    p_zero = np.zeros((model.Ny_f, model.Nx), dtype=np.float64)
+
+    # float32 structured writer rejects float64 values > float32 max cleanly (no warning, no .vtr).
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", RuntimeWarning)
+        with (
+            pytest.raises(NonFiniteStateError, match="overflows target dtype float32"),
+            StructuredVTKWriter(tmp_path / "struct_f32", model, dtype="float32") as writer,
+        ):
+            writer.write_step(0, 0.0, u1=u_big, u2=u_zero, p=p_zero)
+    assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+    assert not (tmp_path / "struct_f32" / "vtk_snapshots" / "solid_step0000000_slab0.vtr").exists()
+
+    # float64 structured writer preserves 1e40 bit-exact.
+    with StructuredVTKWriter(tmp_path / "struct_f64", model, dtype="float64") as writer:
+        writer.write_step(0, 0.0, u1=u_big, u2=u_zero, p=p_zero)
+    vtr = read_vtr_file(tmp_path / "struct_f64" / "vtk_snapshots" / "solid_step0000000_slab0.vtr")
+    assert float(np.max(vtr["point_data"]["displacement"][:, 0])) == pytest.approx(1.0e40)
+
+    # Unstructured writer enforces the same float32 range guard and preserves 1e40 in float64.
+    mesh = SimpleNamespace(
+        dim=2,
+        cell_type="tri3",
+        nodes=np.array([[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]], dtype=np.float64),
+        cells=np.array([[0, 1, 2]], dtype=np.int64),
+        cell_tags=np.array([1], dtype=np.int32),
+    )
+    umodel = SimpleNamespace(
+        mesh=mesh,
+        solid_cells=np.array([0], dtype=np.int64),
+        fluid_cells=np.array([], dtype=np.int64),
+        solid_node_ids=np.array([0, 1, 2], dtype=np.int64),
+        fluid_node_ids=np.array([], dtype=np.int64),
+        global_to_solid=np.array([0, 1, 2], dtype=np.int64),
+        global_to_fluid=np.array([], dtype=np.int64),
+    )
+    us_big = np.array([1.0e40, 0.0, 0.0], dtype=np.float64)
+    us_zero = np.zeros(3, dtype=np.float64)
+    with warnings.catch_warnings(record=True) as caught2:
+        warnings.simplefilter("always", RuntimeWarning)
+        with (
+            pytest.raises(NonFiniteStateError, match="overflows target dtype float32"),
+            UnstructuredVTKWriter(tmp_path / "unstruct_f32", umodel, dtype="float32") as uwriter,
+        ):
+            uwriter.write_step(0, 0.0, u1=us_big, u2=us_zero)
+    assert not [w for w in caught2 if issubclass(w.category, RuntimeWarning)]
+    assert not (tmp_path / "unstruct_f32" / "vtk_snapshots" / "solid_step0000000.vtu").exists()
+
+    with UnstructuredVTKWriter(tmp_path / "unstruct_f64", umodel, dtype="float64") as uwriter:
+        uwriter.write_step(0, 0.0, u1=us_big, u2=us_zero)
+    vtu = read_vtu_file(tmp_path / "unstruct_f64" / "vtk_snapshots" / "solid_step0000000.vtu")
+    assert float(vtu["point_data"]["displacement"][0, 0]) == pytest.approx(1.0e40)

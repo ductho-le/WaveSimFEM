@@ -110,3 +110,36 @@ def test_literal_tex_characters_preserve_math():
     text = analysis._latex_text(r"50% gain_a & b #1, $c_f$ and $\alpha$")
     assert text == r"50\% gain\_a \& b \#1, $c_f$ and $\alpha$"
     assert analysis._latex_text(text) == text
+
+
+def test_save_figure_direct_concurrent_calls_restore_global_state(tmp_path):
+    import logging
+    from concurrent.futures import ThreadPoolExecutor
+
+    from wavesimfem._plotting import make_figure, save_figure
+
+    ps_logger = logging.getLogger("matplotlib.backends.backend_ps")
+    level_before = ps_logger.level
+    rc_before = dict(matplotlib.rcParams)
+
+    def _export(idx: int) -> list[str]:
+        fig = make_figure(80)
+        ax = fig.subplots()
+        ax.plot([0, 1], [idx, idx + 1])
+        return save_figure(fig, str(tmp_path / f"fig_{idx}"), ("png", "eps"), 72)
+
+    with ThreadPoolExecutor(3) as pool:
+        results = list(pool.map(_export, range(3)))
+    assert all(len(paths) == 2 for paths in results)
+    assert ps_logger.level == level_before
+    assert dict(matplotlib.rcParams) == rc_before
+
+
+def test_robust_limit_handles_empty_zero_and_nonfinite_inputs():
+    from wavesimfem._plotting import robust_limit
+
+    assert robust_limit(np.array([], dtype=float)) == 1.0
+    assert robust_limit(np.zeros((4, 4), dtype=float)) == 1.0
+    assert robust_limit(np.array([np.nan, np.inf, -np.inf])) == 1.0
+    assert robust_limit(np.array([0.0, np.nan, -2.5, np.inf])) == pytest.approx(2.475)
+    assert robust_limit(np.array([np.nan, -2.5, np.inf])) == pytest.approx(2.5)

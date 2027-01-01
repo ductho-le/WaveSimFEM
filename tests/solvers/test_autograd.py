@@ -861,3 +861,142 @@ def test_csr_adjoint_stability_bound_error_and_nonfinite_guards() -> None:
             stiffness_scale=torch.tensor([1.0, 1.0], dtype=torch.float64),
             source_waveform=huge_wf,
         )
+
+
+def test_autograd_dt_cfl_validation_and_union_csr_duplicates() -> None:
+    """Reject non-positive/NaN/bool dt, cfl, step counts; tolerate missing cfg CFL when dt given; sum duplicate CSR entries."""
+    import copy
+
+    import scipy.sparse as sp
+
+    from wavesimfem._autograd.helpers import _UnionCSRBuilder
+
+    model = _coupled_multilayer_model(observable="pressure", nx=6, ny_water=4, degree=1)
+    for bad_kw in (
+        {"dt": -1e-9, "n_steps": 4},
+        {"dt": 0.0, "n_steps": 4},
+        {"dt": float("nan"), "n_steps": 4},
+        {"dt": True, "n_steps": 4},
+        {"cfl": -0.5, "n_steps": 4},
+        {"cfl": 0.0, "n_steps": 4},
+        {"cfl": float("nan"), "n_steps": 4},
+        {"cfl": True, "n_steps": 4},
+        {"dt": 1e-9, "n_steps": True},
+        {"dt": 1e-9, "n_steps": 4, "sample_every": False},
+        {"dt": 1e-9, "n_steps": 4, "checkpoint_every": 1.5},
+    ):
+        with pytest.raises(ValueError):
+            DifferentiableWaveSolver(model, device="cpu", **bad_kw)
+
+    # Explicit dt + n_steps works even if model.cfg["CFL"] is None
+    model_no_cfl = copy.copy(model)
+    model_no_cfl.cfg = {**model.cfg, "CFL": None}
+    s_ok = DifferentiableWaveSolver(model_no_cfl, device="cpu", dt=1e-9, n_steps=2)
+    assert s_ok.dt == pytest.approx(1e-9)
+
+    # _UnionCSRBuilder must sum uncanonical duplicate entries in a basis CSR matrix
+    dup = sp.csr_matrix(
+        (
+            np.array([2.0, 3.0, 5.0], dtype=np.float64),
+            np.array([0, 0, 1], dtype=np.int32),
+            np.array([0, 3, 3], dtype=np.int32),
+        ),
+        shape=(2, 2),
+    )
+    builder = _UnionCSRBuilder((2, 2), [dup])
+    combined = builder.combine_host([1.0]).toarray()
+    assert combined[0, 0] == pytest.approx(5.0)
+    assert combined[0, 1] == pytest.approx(5.0)
+
+
+def test_autograd_poro_arg_validation_and_zero_z_pres_grad() -> None:
+    """Poroelastic delegate enforces dt/cfl/n_steps/sample_every; 3D pvel z-slot is zero-filled."""
+    import scipy.sparse as sp
+
+    # 1. Real tiny 2D poroelastic model rejects bad dt/cfl/n_steps/sample_every before delegating
+    poro_cfg = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.012, "absorb_length": 0.004},
+            "structure": {
+                "mode": "1_layer",
+                "single_layer": {
+                    "name": "poro",
+                    "thickness": 0.004,
+                    "material_model": "poroelastic",
+                    "phi": 0.35,
+                    "alpha": 1.5,
+                    "k0": 1e-10,
+                    "rho_s": 2500.0,
+                    "rho_f": 1000.0,
+                    "eta": 1e-3,
+                    "Kf": 2.2e9,
+                    "K_grain": 36.0e9,
+                    "Kb": 8.0e9,
+                    "Ns": 5.0e9,
+                },
+            },
+            "mesh": {"nx": 6, "ny_per_region": [2], "degree": 1},
+            "excitation": {"f_center": 200e3, "source_x": 0.006, "excitation_width": 0.003},
+            "sensors": {
+                "observable": "pressure",
+                "n_sensors": 2,
+                "sensor_offset": 0.002,
+                "sensor_pitch": 0.002,
+                "sensor_y": 0.002,
+            },
+            "solver": {"type": "explicit", "CFL": 0.5, "duration": 1e-6},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    poro_model = build_problem(poro_cfg)
+    assert getattr(poro_model, "is_poroelastic", False) is True
+    for bad_kw in (
+        {"dt": -1e-9, "n_steps": 4},
+        {"dt": float("nan"), "n_steps": 4},
+        {"cfl": float("nan"), "n_steps": 4},
+        {"cfl": True, "n_steps": 4},
+        {"n_steps": 2.5},
+        {"sample_every": True},
+    ):
+        with pytest.raises(ValueError):
+            DifferentiableWaveSolver(poro_model, device="cpu", **bad_kw)
+
+    # 2. 3D particle_velocity with sens_pres_grad_z=None must zero-fill z slots (not np.empty garbage)
+    from types import SimpleNamespace
+
+    dummy = object.__new__(DifferentiableWaveSolver)
+    dummy.observable = "particle_velocity"
+    dummy.n_sensors = 3
+    dummy.dim = 3
+    dummy.np_ = 4
+    dummy.n_samples = 2
+    zmat = sp.csr_matrix((3, 4), dtype=np.float64)
+    dummy.ops = SimpleNamespace(
+        S_pvel_x=zmat,
+        S_pvel_y=zmat,
+        S_pvel_z=zmat,
+        sens_pres_grad_x=np.array([1.0, 2.0, 3.0]),
+        sens_pres_grad_y=np.array([4.0, 5.0, 6.0]),
+        sens_pres_grad_z=None,
+    )
+    dummy._build_sensor_host()
+    assert dummy._s_pres_h is not None
+    np.testing.assert_array_equal(dummy._s_pres_h[2::3], np.zeros(3, dtype=np.float64))
+    np.testing.assert_array_equal(dummy._s_pres_h[0::3], [1.0, 2.0, 3.0])
+    np.testing.assert_array_equal(dummy._s_pres_h[1::3], [4.0, 5.0, 6.0])
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not HAS_CUDA, reason="CuPy/PyTorch CUDA GPU unavailable")
+def test_autograd_cuda_non_default_stream_after_upload() -> None:
+    """Non-default CUDA stream immediately after H2D upload produces finite forward and gradients."""
+    m_gpu = _coupled_multilayer_model(observable="pressure", nx=6, ny_water=4, degree=1)
+    s_gpu = DifferentiableWaveSolver(m_gpu, device="cuda", n_steps=4, sample_every=2)
+    st = torch.tensor([1.0, 1.0], dtype=torch.float64, device="cuda", requires_grad=True)
+    alt_stream = torch.cuda.Stream()
+    with torch.cuda.stream(alt_stream):
+        y_alt = s_gpu(stiffness_scale=st)
+        y_alt.sum().backward()
+    alt_stream.synchronize()
+    assert bool(torch.isfinite(y_alt).all())
+    assert st.grad is not None and bool(torch.isfinite(st.grad).all())

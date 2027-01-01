@@ -768,6 +768,10 @@ def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
                 polygon3 = tuple(
                     _as_point3(pt, f"crack '{name}' polygon[{j}]") for j, pt in enumerate(poly_raw)
                 )
+            if center3 is not None and polygon3 is not None:
+                raise ConfigError(
+                    f"3D crack '{name}' cannot specify both 'center'+'radius' and 'polygon'"
+                )
             if pg is None and center3 is None and polygon3 is None:
                 raise ConfigError(
                     f"3D crack '{name}' must specify 'physical_group', 'center'+'radius', or 'polygon'"
@@ -778,14 +782,19 @@ def _parse_cracks(raw_cracks: Any, *, dim: int = 2) -> tuple[CrackSpec, ...]:
                     raise ConfigError(f"Crack '{name}' endpoints must be [[x0, y0], [x1, y1]]")
                 p0 = _as_point2(ep_raw[0], f"crack '{name}' start")
                 p1 = _as_point2(ep_raw[1], f"crack '{name}' end")
+                if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) == 0.0:
+                    raise ConfigError(f"Crack '{name}' endpoints must be distinct")
                 endpoints = (p0, p1)
             if pg is None and endpoints is None:
                 raise ConfigError(f"Crack '{name}' must specify 'physical_group' or 'endpoints'")
         open_tips = str(item.get("open_tips", "auto")).strip().lower()
-        if open_tips not in ("auto", "both", "start", "end", "none"):
-            raise ValueError(
-                f"Crack '{name}' open_tips must be auto|both|start|end|none, got {open_tips!r}"
-            )
+        valid_open_tips = (
+            ("auto", "both", "none") if dim == 3 else ("auto", "both", "start", "end", "none")
+        )
+        if open_tips not in valid_open_tips:
+            opts = "|".join(valid_open_tips)
+            suffix = " for 3D cracks" if dim == 3 else ""
+            raise ValueError(f"Crack '{name}' open_tips must be {opts}{suffix}, got {open_tips!r}")
         fluid_bc = str(item.get("fluid_bc", "rigid")).strip().lower()
         if fluid_bc not in ("rigid", "pressure_release"):
             raise ValueError(f"Crack '{name}' fluid_bc must be rigid|pressure_release")
@@ -832,10 +841,10 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
                 "structure.parametric.radius_inner_sponge",
                 positive=True,
             )
-        if "center" in parametric:
+        if parametric.get("center") is not None:
             _check_coord(parametric["center"], "structure.parametric.center")
         for key in ("h_cylinder", "h_sphere", "h_fluid", "h_mesh", "h_outer"):
-            if key in parametric:
+            if parametric.get(key) is not None:
                 _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
         return
 
@@ -844,7 +853,7 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
         for key in req:
             _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
         for key in ("h_mesh", "h_defect"):
-            if key in parametric:
+            if parametric.get(key) is not None:
                 _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
         defect = parametric.get("defect")
         if defect is None:
@@ -865,19 +874,22 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
                 _as_finite_float(
                     defect["depth"], "structure.parametric.defect.depth", positive=True
                 )
-                side = defect.get("side", "top")
+                raw_side = defect.get("side")
+                side = "top" if raw_side is None else raw_side
                 if not isinstance(side, str) or side.strip().lower() not in ("top", "bottom"):
                     raise ConfigError("structure.parametric.defect.side must be 'top' or 'bottom'")
             elif dkind in ("hole", "inclusion"):
                 _require_keys(defect, "structure.parametric.defect", "x_center")
                 _as_finite_float(defect["x_center"], "structure.parametric.defect.x_center")
-                if "y_center" in defect:
+                if defect.get("y_center") is not None:
                     _as_finite_float(defect["y_center"], "structure.parametric.defect.y_center")
-                raw_rx = defect.get("radius", defect.get("rx"))
+                raw_rx = (
+                    defect.get("radius") if defect.get("radius") is not None else defect.get("rx")
+                )
                 if raw_rx is None:
                     raise ConfigError("structure.parametric.defect requires 'radius' or 'rx'")
                 _as_finite_float(raw_rx, "structure.parametric.defect.radius", positive=True)
-                if "ry" in defect:
+                if defect.get("ry") is not None:
                     _as_finite_float(defect["ry"], "structure.parametric.defect.ry", positive=True)
             else:
                 raise ConfigError(
@@ -890,7 +902,7 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
                 _as_finite_float(
                     defect["radius"], "structure.parametric.defect.radius", positive=True
                 )
-                if "z_center" in defect:
+                if defect.get("z_center") is not None:
                     _as_finite_float(defect["z_center"], "structure.parametric.defect.z_center")
             elif dkind in ("spherical_cavity", "void", "inclusion"):
                 _require_keys(defect, "structure.parametric.defect", "x_center", "radius")
@@ -899,7 +911,7 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
                     defect["radius"], "structure.parametric.defect.radius", positive=True
                 )
                 for ck in ("y_center", "z_center"):
-                    if ck in defect:
+                    if defect.get(ck) is not None:
                         _as_finite_float(defect[ck], f"structure.parametric.defect.{ck}")
             elif dkind == "notch":
                 _require_keys(defect, "structure.parametric.defect", "x_center", "width", "depth")
@@ -910,12 +922,13 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
                 _as_finite_float(
                     defect["depth"], "structure.parametric.defect.depth", positive=True
                 )
-                side = defect.get("side", "top")
+                raw_side = defect.get("side")
+                side = "top" if raw_side is None else raw_side
                 if not isinstance(side, str) or side.strip().lower() not in ("top", "bottom"):
                     raise ConfigError("structure.parametric.defect.side must be 'top' or 'bottom'")
-                if "z_center" in defect:
+                if defect.get("z_center") is not None:
                     _as_finite_float(defect["z_center"], "structure.parametric.defect.z_center")
-                if "z_width" in defect:
+                if defect.get("z_width") is not None:
                     _as_finite_float(
                         defect["z_width"], "structure.parametric.defect.z_width", positive=True
                     )
@@ -929,13 +942,13 @@ def _validate_parametric_fields(parametric: Mapping[str, Any], geom_name: str, *
     if geom_name in ("irregular_cavity", "irregular_cavity_3d"):
         h_val = (
             _as_finite_float(parametric["height"], "structure.parametric.height", positive=True)
-            if "height" in parametric
+            if parametric.get("height") is not None
             else 1.0
         )
         for key in ("width", "depth", "h_mesh") if dim == 3 else ("width", "h_mesh"):
-            if key in parametric:
+            if parametric.get(key) is not None:
                 _as_finite_float(parametric[key], f"structure.parametric.{key}", positive=True)
-        if "interface_amplitude" in parametric:
+        if parametric.get("interface_amplitude") is not None:
             amp = _as_finite_float(
                 parametric["interface_amplitude"], "structure.parametric.interface_amplitude"
             )
@@ -975,7 +988,10 @@ def parse_irregular_spec(
                 f"mesh.element_type must be one of {ELEMENT_TYPES}, got {element_type!r}"
             )
 
-    degree = int(cfg.get("degree", 2))
+    raw_degree = cfg.get("degree", 2)
+    if isinstance(raw_degree, (bool, np.bool_)) or not isinstance(raw_degree, (int, np.integer)):
+        raise ValueError(f"Unstructured mesh degree must be an integer, got {raw_degree!r}")
+    degree = int(raw_degree)
     allowed_unstruct_deg = (1, 2, 3, 4) if (dim == 3 and element_type == "hex") else (1, 2)
     if degree not in allowed_unstruct_deg:
         raise ValueError(
@@ -1046,7 +1062,7 @@ def parse_irregular_spec(
                 for t in tags
             ):
                 raise ConfigError(f"mesh.{key}[{name!r}] requires positive integer entity tags")
-            result[str(name)] = tuple(tags)
+            result[str(name)] = tuple(int(t) for t in tags)
         if result and mesh_source != "cad":
             raise ValueError(f"mesh.{key} applies only to mesh.source='cad'")
         return result
@@ -1068,11 +1084,25 @@ def parse_irregular_spec(
     region_specs: list[PhysicalRegionSpec] = []
     for reg in regions_normalized:
         raw_tag = reg.get("physical_tag")
+        if raw_tag is not None:
+            if (
+                isinstance(raw_tag, (bool, np.bool_))
+                or not isinstance(raw_tag, (int, np.integer))
+                or int(raw_tag) < 1
+                or int(raw_tag) > _MAX_TAG_INT
+            ):
+                raise ConfigError(
+                    f"structure.regions[{reg['name']!r}].physical_tag must be a positive integer "
+                    f"<= {_MAX_TAG_INT}, got {raw_tag!r}"
+                )
+            tag_val: int | None = int(raw_tag)
+        else:
+            tag_val = None
         region_specs.append(
             PhysicalRegionSpec(
                 name=str(reg["name"]),
                 material=dict(reg),
-                physical_tag=int(raw_tag) if raw_tag is not None else None,
+                physical_tag=tag_val,
             )
         )
 
@@ -1126,7 +1156,9 @@ def parse_irregular_spec(
         if mesh_source == "msh" and crack.physical_group is None:
             raise ConfigError(f"MSH crack '{crack.name}' requires an embedded physical_group")
         if mesh_source == "parametric_defect":
-            geom = str(parametric.get("geometry", "")).strip().lower()
+            default_geom = "plate_with_defect_3d" if dim == 3 else "plate_with_defect"
+            raw_geom = parametric.get("geometry")
+            geom = str(default_geom if raw_geom is None else raw_geom).strip().lower()
             if dim == 3:
                 if geom != "plate_with_defect_3d":
                     raise ConfigError(
@@ -1148,8 +1180,11 @@ def parse_irregular_spec(
     sponge = _parse_sponge_spec(cfg, dim=dim)
     sensors = generate_sensor_coordinates(cfg)
     if mesh_source == "parametric_defect":
+        raw_geom = parametric.get("geometry")
         if dim == 3:
-            geom_name = str(parametric.get("geometry", "plate_with_defect_3d")).strip().lower()
+            geom_name = (
+                str("plate_with_defect_3d" if raw_geom is None else raw_geom).strip().lower()
+            )
             if geom_name not in PARAMETRIC_GEOMETRIES_3D:
                 raise ConfigError(
                     f"3D structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES_3D}, "
@@ -1160,7 +1195,7 @@ def parse_irregular_spec(
             elif geom_name == "plate_with_defect_3d":
                 _require_keys(parametric, "structure.parametric", "length", "thickness", "width")
         else:
-            geom_name = str(parametric.get("geometry", "plate_with_defect")).strip().lower()
+            geom_name = str("plate_with_defect" if raw_geom is None else raw_geom).strip().lower()
             if geom_name not in PARAMETRIC_GEOMETRIES:
                 raise ConfigError(
                     f"structure.parametric.geometry must be one of {PARAMETRIC_GEOMETRIES}, "

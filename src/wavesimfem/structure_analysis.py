@@ -64,7 +64,7 @@ def axial_christoffel_speeds(
     c11: float, c16: float, c66: float, rho: float
 ) -> tuple[float, float] | None:
     """Return axial ``(c_qP, c_qSV)`` Christoffel speeds along x, or ``None`` if invalid."""
-    if not (np.isfinite(rho) and rho > 0.0):
+    if not all(np.isfinite(v) for v in (c11, c16, c66, rho)) or rho <= 0.0:
         return None
     vals, vecs = np.linalg.eigh([[float(c11), float(c16)], [float(c16), float(c66)]])
     if not np.all(vals > 0.0):
@@ -103,6 +103,12 @@ def _configuration(data: Mapping[str, Any]) -> dict[str, Any] | None:
             flat[key] = flat[alias]
     if "solid_boundaries" in cfg and "solid_boundaries" not in flat:
         flat["solid_boundaries"] = cfg["solid_boundaries"]
+    if "dimension" not in flat:
+        raw_dim = cfg.get("dimension")
+        if raw_dim is None and isinstance(cfg.get("geometry"), Mapping):
+            raw_dim = cfg["geometry"].get("dimension")
+        if raw_dim is not None:
+            flat["dimension"] = raw_dim
     return flat
 
 
@@ -378,7 +384,22 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
     free-plate mode labels or anisotropic sizing bounds as measured wave speeds.
     """
     cfg = _configuration(data)
-    dim = int(_scalar(data, "dimension", 2))
+    raw_dim = _scalar(data, "dimension", None)
+    if raw_dim is not None:
+        dim = int(raw_dim)
+    elif cfg is not None and cfg.get("dimension") is not None:
+        dim = int(cfg["dimension"])
+    else:
+        coords_raw = data.get("sensor_coords")
+        has_3d_coords = (
+            coords_raw is not None
+            and np.asarray(coords_raw).ndim == 2
+            and np.asarray(coords_raw).shape[1] == 3
+        )
+        has_3d_comp = any(
+            key in data for key in ("sensor_data_z", "sensor_data_vz", "sensor_data_qz", "sensor_z")
+        )
+        dim = 3 if (has_3d_coords or has_3d_comp) else 2
     thickness: float | None
     if cfg is not None:
         cfg.setdefault("dimension", dim)
@@ -492,7 +513,14 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
         )
     references = []
 
-    def reference(region: dict[str, Any], key: str, label: str, kind: str, applies: str) -> None:
+    def reference(
+        region: dict[str, Any],
+        region_index: int,
+        key: str,
+        label: str,
+        kind: str,
+        applies: str,
+    ) -> None:
         speed = region.get(key)
         if speed is not None and np.isfinite(speed) and speed > 0:
             references.append(
@@ -501,16 +529,18 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
                     "kind": kind,
                     "speed_m_s": float(speed),
                     "region": region["name"],
+                    "region_index": region_index,
                     "applicability": applies,
                 }
             )
 
-    for region in regions:
+    for region_index, region in enumerate(regions, 1):
         suffix = f" · {region['name']}" if len(regions) > 1 else ""
         if region["is_fluid"]:
             radiation = region["is_halfspace"] and family == "fluid_loaded_plate"
             reference(
                 region,
+                region_index,
                 "c_fluid_m_s",
                 "Acoustic c_f" + suffix,
                 "acoustic_radiation" if radiation else "acoustic",
@@ -522,6 +552,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             for key, label in (("c_L_m_s", "Bulk P"), ("c_T_m_s", "Bulk SV")):
                 reference(
                     region,
+                    region_index,
                     key,
                     label + suffix,
                     "bulk",
@@ -530,6 +561,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             if family == "solid_halfspace":
                 reference(
                     region,
+                    region_index,
                     "c_R_m_s",
                     "Rayleigh",
                     "rayleigh",
@@ -538,6 +570,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             elif family == "layered_halfspace":
                 reference(
                     region,
+                    region_index,
                     "c_R_m_s",
                     "Constituent Rayleigh" + suffix,
                     "constituent_rayleigh",
@@ -551,6 +584,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             ):
                 reference(
                     region,
+                    region_index,
                     key,
                     label + suffix,
                     "bulk",
@@ -572,6 +606,7 @@ def structure_profile(data: Mapping[str, Any]) -> dict[str, Any]:
             for key, label in q_pairs:
                 reference(
                     region,
+                    region_index,
                     key,
                     label + suffix,
                     "quasi_bulk",
@@ -687,7 +722,7 @@ def reference_dispersion(profile: Mapping[str, Any], frequencies_hz: Any) -> lis
                     "applicability": "Free homogeneous isotropic elastic plate; fundamental branch only.",
                 }
             )
-        if int(profile.get("dimension", 2)) == 3:
+        if int(profile.get("dimension", 2)) == 3 and len(f) > 0:
             result.extend(
                 sh_dispersion_curves(f, plate["thickness_m"], plate["c_T_m_s"], max_mode=2)
             )

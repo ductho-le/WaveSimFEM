@@ -23,6 +23,7 @@ import os
 import re
 import sys
 import threading
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -35,6 +36,7 @@ logger = logging.getLogger(__name__)
 _CUDA_DLL_DIRS: tuple[str, ...] | None = None
 _CUDA_DLL_DIR_HANDLES: list[Any] = []
 _CUDA_DLL_LOCK = threading.Lock()
+_CUPY_PROBE_LOCK = threading.Lock()
 
 
 def _get_win32_path() -> str:
@@ -181,23 +183,45 @@ def normalize_device_request(requested: object) -> str:
 def is_cupy_available() -> bool:
     """Return True if CuPy is installed and sees at least one CUDA device."""
     ensure_cuda_dll_directories()
-    try:
-        import cupy as cp
+    # Upstream CuPy's cp.cuda.is_available() writes global ``_available = False``
+    # before querying ``getDeviceCount()``, so concurrent first-init threads can
+    # observe a spurious False. Serialize the availability probe under its own lock.
+    with _CUPY_PROBE_LOCK:
+        try:
+            # On Windows pip-wheel installs (cupy-cuda12x[ctk]), CuPy's
+            # _setup_win32_dll_directory() emits a UserWarning because splayed
+            # site-packages/nvidia/* wheels have no single CUDA_PATH root, even
+            # after ensure_cuda_dll_directories() registers every nvidia/*/bin
+            # directory. Silence only that exact warning when pip wheel dirs are
+            # active and no system CUDA_PATH is configured.
+            with contextlib.ExitStack() as warn_stack:
+                if (
+                    sys.platform == "win32"
+                    and not os.environ.get("CUDA_PATH")
+                    and bool(_CUDA_DLL_DIRS)
+                ):
+                    warn_stack.enter_context(warnings.catch_warnings())
+                    warnings.filterwarnings(
+                        "ignore",
+                        message=r"^CUDA path could not be detected\.",
+                        category=UserWarning,
+                    )
+                import cupy as cp
 
-        avail = bool(cp.cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0)
-        if avail:
-            # Preload cupyx on an empty GPU stack: CuPy's first ufunc lazily imports
-            # cupyx.optimizing -> optuna, whose module-level try_import() retains
-            # deferred ImportError tracebacks and would otherwise pin the first
-            # GPU executor/arrays on the call stack in VRAM.
-            with contextlib.suppress(ImportError):
-                import cupyx  # noqa: F401
-        return avail
-    except ImportError:
-        return False
-    except Exception as exc:  # noqa: BLE001 — CUDA driver/runtime probe may raise backend-specific errors
-        logger.debug("CuPy present but unusable: %s", exc)
-        return False
+            avail = bool(cp.cuda.is_available() and cp.cuda.runtime.getDeviceCount() > 0)
+            if avail:
+                # Preload cupyx on an empty GPU stack: CuPy's first ufunc lazily imports
+                # cupyx.optimizing -> optuna, whose module-level try_import() retains
+                # deferred ImportError tracebacks and would otherwise pin the first
+                # GPU executor/arrays on the call stack in VRAM.
+                with contextlib.suppress(ImportError):
+                    import cupyx  # noqa: F401
+            return avail
+        except ImportError:
+            return False
+        except Exception as exc:  # noqa: BLE001 — CUDA driver/runtime probe may raise backend-specific errors
+            logger.debug("CuPy present but unusable: %s", exc)
+            return False
 
 
 def detect_available_devices() -> list[DeviceInfo]:

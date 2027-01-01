@@ -211,6 +211,17 @@ def test_read_archive_rejects_missing_corrupt_and_invalid_archives(tmp_path: Pat
     with pytest.raises(ValueError, match="simulation_config_yaml"):
         read_archive({**base, "simulation_config_yaml": "- not_a_mapping\n"})
 
+    # Non-string or multi-element simulation_config_yaml raises ValueError (never AttributeError)
+    for bad_yaml in (np.array(42), np.array(["a: 1\n", "b: 2\n"])):
+        with pytest.raises(ValueError, match="simulation_config_yaml"):
+            read_archive({**base, "simulation_config_yaml": bad_yaml})
+
+    # Plain .npy file (not .npz archive) raises ValueError (never TypeError)
+    npy_path = tmp_path / "plain_array.npy"
+    np.save(npy_path, np.arange(5))
+    with pytest.raises(ValueError, match=r"not a valid \.npz|Corrupt"):
+        read_archive(npy_path)
+
     # Invalid source type
     with pytest.raises(TypeError, match="read_archive expects"):
         read_archive(12345)  # type: ignore[arg-type]
@@ -254,3 +265,21 @@ def test_read_archive_rejects_dimension_coords_z_and_units_mismatch() -> None:
                 "sensor_units": "m",
             }
         )
+
+
+@pytest.mark.ci
+def test_archive_number_rejects_booleans() -> None:
+    """``ArchiveRecord.number`` rejects Python/NumPy booleans rather than coercing to 0/1."""
+    base = _minimal_v1_2d_dict()
+    rec = read_archive(
+        {
+            **base,
+            "flag_py": True,
+            "flag_np": np.bool_(True),
+            "flag_false": False,
+        }
+    )
+    assert rec.number("flag_py") is None
+    assert rec.number("flag_np") is None
+    assert rec.number("flag_false") is None
+    assert rec.number("f_center", positive=True) == pytest.approx(float(base["f_center"]))

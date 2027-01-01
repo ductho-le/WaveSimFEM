@@ -192,13 +192,16 @@ def render_characterisation(
     use_comp = bool(
         attenuation and sp_exp > 0.0 and src_pos is not None and np.isfinite(float(src_pos))
     )
+    amp_ref = float(amplitude.max()) or 1.0
+    norm_amp = amplitude / amp_ref
     if use_comp:
         assert src_pos is not None
         r_dist = np.abs(x - float(src_pos))
-        plot_amp = np.where(r_dist > 0.0, amplitude * (r_dist**sp_exp), 0.0)
+        plot_amp = np.where(r_dist > 0.0, norm_amp * (r_dist**sp_exp), 0.0)
     else:
-        plot_amp = amplitude
+        plot_amp = norm_amp
     reference = float(plot_amp.max()) or 1.0
+    log_reference = float(np.log(amp_ref) + np.log(reference))
     nonzero = plot_amp > 0
     amplitude_db = 20 * np.log10(np.maximum(plot_amp / reference, 1e-15))
     axes[1].plot(
@@ -224,7 +227,7 @@ def render_characterisation(
         )
         axes[1].plot(
             xd,
-            20 / np.log(10) * (log_prediction - np.log(reference)),
+            20 / np.log(10) * (log_prediction - log_reference),
             color=TRACE_COLORS[1],
             label=rf"$\alpha={attenuation['db_per_m']:.3g}$ dB/m",
         )

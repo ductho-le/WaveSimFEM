@@ -667,3 +667,298 @@ def test_poroelastic_bscan_biot_speeds_and_darcy_symbol_and_readme_units(tmp_pat
 
     readme = (tmp_path / "full_analysis_README.md").read_text(encoding="utf-8")
     assert "units m/s." in readme
+
+
+def test_quick_overview_invalid_observable_bandpass_guard_and_negative_times(tmp_path, monkeypatch):
+    t = np.arange(16) * 1e-6
+    x = np.array([0.01, 0.02])
+    sig = np.zeros((16, 2))
+    with pytest.raises(ValueError, match="Unknown physical observable"):
+        analysis.plot_quick_overview(
+            t, x, sig, 1e5, 0.0, str(tmp_path / "bad_obs.png"), observable="pressure_z"
+        )
+    out, band = analysis.bandpass_filter(sig, fs=0.0, f_center=1e5)
+    assert band is None and out is sig
+    out2, band2 = analysis.bandpass_filter(sig, fs=1e6, f_center=-1e5)
+    assert band2 is None and out2 is sig
+
+    # Negative timestamps ending at 0.0 pick ms (from max(|t|)), not s (from t[-1] == 0).
+    t_neg = np.linspace(-1e-3, 0.0, 64)
+    x_neg = np.arange(8) * 0.001
+    wave = np.sin(2 * np.pi * 5000.0 * t_neg[:, None] - 20.0 * x_neg[None, :])
+    arch = tmp_path / "neg_t.npz"
+    np.savez(
+        arch,
+        times=t_neg,
+        sensor_x=x_neg,
+        sensor_data_x=wave,
+        sensor_data_y=wave,
+        f_center=5000.0,
+        c_L=1000.0,
+        c_T=500.0,
+    )
+    captured = _capture_axes(monkeypatch)
+    analysis.plot_full_analysis(str(arch), str(tmp_path / "neg_out"), formats=["png"], usetex=False)
+    assert "Time [ms]" in captured["xlabels"]
+
+
+def test_publishing_quick_overview_guards_and_sh0_roundoff_fallback():
+    from types import SimpleNamespace
+
+    from wavesimfem._publishing import (
+        _can_emit_quick_overview,
+        _prefer_z_quick_field,
+        archive_fields,
+    )
+
+    m_ok = SimpleNamespace(is_unstructured=False, sensor_x=np.linspace(0.0, 1e-5, 6))
+    assert _can_emit_quick_overview(m_ok, np.array([0.0, 1e-7]))
+    assert not _can_emit_quick_overview(m_ok, np.array([0.0]))
+    # Micron-scale non-uniform line (1% jitter) would fail validate_uniform_axis(atol=0).
+    m_jitter = SimpleNamespace(
+        is_unstructured=False, sensor_x=np.array([0.0, 1.0e-6, 2.02e-6, 3.0e-6])
+    )
+    assert not _can_emit_quick_overview(m_jitter, np.array([0.0, 1e-7]))
+    # Non-uniform or non-finite time axes must also be rejected before plot_quick_overview.
+    assert not _can_emit_quick_overview(m_ok, np.array([0.0, 1e-7, 3e-7, 4e-7]))
+    assert not _can_emit_quick_overview(m_ok, np.array([0.0, np.nan, 2e-7]))
+
+    # 3D SH0 with 1e-24 roundoff noise in y still switches quick overview to z.
+    z_sig = np.ones((8, 4)) * 1e-9
+    y_noise = np.ones((8, 4)) * 1e-24
+    y_real = np.ones((8, 4)) * 1e-10
+    assert _prefer_z_quick_field(y_noise, z_sig)
+    assert not _prefer_z_quick_field(y_real, z_sig)
+
+    # fluid_formulation=None on a solid region must serialize as "", not "None".
+    region = {
+        "name": "al",
+        "thickness": 0.002,
+        "rho": 2700.0,
+        "material_model": "isotropic",
+        "E": 70e9,
+        "nu": 0.33,
+        "role": "Plate",
+        "is_fluid": False,
+        "fluid_formulation": None,
+    }
+    dummy_model = SimpleNamespace(
+        dim=2,
+        is_unstructured=False,
+        sensor_x=np.array([0.01, 0.02]),
+        sensor_y=0.002,
+        load_y=0.002,
+        layout=SimpleNamespace(plate_length=0.05),
+        cfg={
+            "dimension": 2,
+            "f_center": 2e5,
+            "source_x": 0.0,
+            "sensor_offset": 0.01,
+            "sensor_pitch": 0.01,
+            "source_type": "ricker",
+            "disp_f_min": 0.0,
+            "disp_f_max": 4e5,
+            "disp_k_min": 0.0,
+            "disp_k_max": 2000.0,
+        },
+        summary={
+            "structure_mode": "1_layer",
+            "plate_layers": [region],
+            "all_regions": [region],
+            "H_plate": 0.002,
+            "rho_plate_top": 2700.0,
+            "c_L_plate_top": 6200.0,
+            "c_T_plate_top": 3120.0,
+            "has_fluid": False,
+            "has_bottom_halfspace": False,
+            "has_top_halfspace": False,
+            "y_min": 0.0,
+            "y_max": 0.002,
+        },
+    )
+    fields = archive_fields(dummy_model)
+    assert fields["fluid_formulations"].tolist() == [""]
+
+
+def test_plot_full_analysis_scale_invariance_at_extreme_amplitudes(tmp_path, monkeypatch):
+    """plot_full_analysis stays warning-free and picks dominant component at 1e+/-200."""
+    import warnings
+
+    t = np.arange(128) * 1e-7
+    x = np.arange(16) * 1e-3
+    sig = np.sin(2 * np.pi * 5e5 * t[:, None] - 1000.0 * x[None, :])
+    zeros = np.zeros_like(sig)
+
+    for tag, scale in (("tiny", 1.0e-200), ("huge", 1.0e200)):
+        arch = tmp_path / f"sh0_{tag}.npz"
+        np.savez(
+            arch,
+            times=t,
+            sensor_x=x,
+            sensor_data_x=zeros,
+            sensor_data_y=zeros,
+            sensor_data_z=sig * scale,
+            f_center=5e5,
+            c_L=6000.0,
+            c_T=3000.0,
+        )
+        titles, _ = _capture_titles(monkeypatch)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            analysis.plot_full_analysis(
+                str(arch), str(tmp_path / f"out_{tag}"), formats=["png"], usetex=False
+            )
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert any("u_3" in title for title in titles)
+
+
+def test_publish_simulation_result_preserves_sensor_region_for_replay(tmp_path):
+    """publish_simulation_result must keep cfg['sensor_region']=None so saved YAML replays cleanly."""
+    import time
+
+    from wavesimfem._publishing import MatrixFreeAcousticResult, publish_simulation_result
+    from wavesimfem.config import load_config, parse_and_resolve_config
+    from wavesimfem.matrix_free import build_matrix_free_model
+    from wavesimfem.matrix_free.model_3d import build_matrix_free_model_3d
+
+    # Case 1: 2D duplicate region names [steel, core, steel] with velocity observable (field_layout=True).
+    cfg_2d = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {"sensing_length": 0.012, "absorb_length": 0.002},
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "steel",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 7850.0,
+                        "E": 200e9,
+                        "nu": 0.3,
+                    },
+                    {
+                        "name": "core",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70e9,
+                        "nu": 0.33,
+                    },
+                    {
+                        "name": "steel",
+                        "thickness": 0.002,
+                        "material_model": "isotropic",
+                        "rho": 5000.0,
+                        "E": 100e9,
+                        "nu": 0.25,
+                    },
+                ],
+            },
+            "mesh": {"degree": 1, "nx": 8, "ny_per_region": [1, 1, 1]},
+            "excitation": {"f_center": 200e3},
+            "sensors": {"observable": "velocity", "n_sensors": 3, "sensor_offset": 0.002},
+            "solver": {"type": "explicit", "CFL": 0.7, "device": "cpu", "duration": 1e-6},
+            "output": {"output_dir": str(tmp_path / "dup2d"), "quick_plot": False},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model_2d = build_matrix_free_model(cfg_2d)
+    assert model_2d.field_layout and cfg_2d["sensor_region"] is None
+    res_2d = MatrixFreeAcousticResult(
+        times=np.array([0.0, 1e-7]),
+        histories={
+            "sensor_data_vx": np.zeros((2, len(model_2d.sensor_x))),
+            "sensor_data_vy": np.zeros((2, len(model_2d.sensor_x))),
+        },
+        dt=1e-7,
+        n_steps=1,
+        setup_seconds=0.01,
+        loop_seconds=0.01,
+        runtime={"sample_stride": 1, "engine": "matrix_free", "device": "cpu"},
+        fluid_energy=np.zeros((2, 2)),
+    )
+    npz_2d, _ = publish_simulation_result(
+        cfg_2d, model_2d, res_2d, str(tmp_path / "dup2d"), time.perf_counter(), "test2d"
+    )
+    saved_2d = load_config(str(tmp_path / "dup2d" / "simulation_config.yaml"))
+    assert saved_2d["sensor_region"] is None
+    replayed_2d = parse_and_resolve_config(custom_cfg=saved_2d)
+    assert replayed_2d["sensor_region"] is None
+    with np.load(npz_2d) as data:
+        assert str(data["sensor_region"]) == "steel"
+
+    # Case 2: 3D unique region names with multi-region sensor_points and sensor_region=None.
+    cfg_3d = parse_and_resolve_config(
+        custom_cfg={
+            "geometry": {
+                "dimension": 3,
+                "sensing_length": 0.016,
+                "absorb_length": 0.002,
+                "sensing_width": 0.016,
+                "absorb_width": 0.0,
+            },
+            "structure": {
+                "mode": "N_layers",
+                "layers": [
+                    {
+                        "name": "steel_bot",
+                        "thickness": 0.004,
+                        "material_model": "isotropic",
+                        "rho": 7850.0,
+                        "E": 200e9,
+                        "nu": 0.3,
+                    },
+                    {
+                        "name": "core",
+                        "thickness": 0.004,
+                        "material_model": "isotropic",
+                        "rho": 2700.0,
+                        "E": 70e9,
+                        "nu": 0.33,
+                    },
+                    {
+                        "name": "steel_top",
+                        "thickness": 0.004,
+                        "material_model": "isotropic",
+                        "rho": 7850.0,
+                        "E": 200e9,
+                        "nu": 0.3,
+                    },
+                ],
+            },
+            "mesh": {"degree": 1, "nx": 6, "nz": 2, "ny_per_region": [1, 1, 1]},
+            "excitation": {"f_center": 200e3},
+            "sensors": {
+                "observable": "velocity",
+                "points": [[0.006, 0.002, 0.008], [0.006, 0.010, 0.008]],
+            },
+            "solver": {"type": "explicit", "CFL": 0.7, "device": "cpu", "duration": 1e-6},
+            "output": {"output_dir": str(tmp_path / "pts3d"), "quick_plot": False},
+            "postprocess": {"run_postprocess": False},
+        }
+    )
+    model_3d = build_matrix_free_model_3d(cfg_3d)
+    assert model_3d.field_layout and cfg_3d["sensor_region"] is None
+    res_3d = MatrixFreeAcousticResult(
+        times=np.array([0.0, 1e-7]),
+        histories={
+            "sensor_data_vx": np.zeros((2, 2)),
+            "sensor_data_vy": np.zeros((2, 2)),
+            "sensor_data_vz": np.zeros((2, 2)),
+        },
+        dt=1e-7,
+        n_steps=1,
+        setup_seconds=0.01,
+        loop_seconds=0.01,
+        runtime={"sample_stride": 1, "engine": "matrix_free", "device": "cpu"},
+        fluid_energy=np.zeros((2, 2)),
+    )
+    npz_3d, _ = publish_simulation_result(
+        cfg_3d, model_3d, res_3d, str(tmp_path / "pts3d"), time.perf_counter(), "test3d"
+    )
+    saved_3d = load_config(str(tmp_path / "pts3d" / "simulation_config.yaml"))
+    assert saved_3d["sensor_region"] is None
+    replayed_3d = parse_and_resolve_config(custom_cfg=saved_3d)
+    assert replayed_3d["sensor_region"] is None
+    with np.load(npz_3d) as data:
+        assert str(data["sensor_region"]) == model_3d.sensor_region["name"]

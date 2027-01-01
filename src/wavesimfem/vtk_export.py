@@ -1,9 +1,10 @@
-"""Pure-NumPy binary zlib-compressed ParaView VTK RectilinearGrid (.vtr / .pvd) exporter.
+"""Pure-NumPy binary zlib-compressed ParaView VTK (``.vtr`` / ``.vtu`` / ``.pvd``) exporter.
 
-Writes strictly valid VTK XML RectilinearGrid (``.vtr``) files using standard
-``vtkZLibDataCompressor`` + ``AppendedData encoding="base64"`` framing and
-master ParaView collection (``.pvd``) indexes with zero external I/O or
-VTK library dependencies.
+Writes strictly valid VTK XML RectilinearGrid (``.vtr``) and UnstructuredGrid
+(``.vtu``, 2D/3D linear, quadratic, and curved high-order Lagrange cells) files
+using standard ``vtkZLibDataCompressor`` + ``AppendedData encoding="base64"``
+framing and master ParaView collection (``.pvd``) indexes with zero external I/O
+or VTK library dependencies.
 
 Multi-slab layered stacks (e.g. a solid plate immersed between disjoint bottom
 and top acoustic fluid half-spaces) write one ``.vtr`` piece per contiguous
@@ -105,11 +106,12 @@ _GMSH_TO_VTK_PERM: dict[str, tuple[int, ...]] = {
 
 def _encode_zlib_base64(array: np.ndarray, *, level: int = 1) -> str:
     """Encode a little-endian numeric array in VTK ``vtkZLibDataCompressor`` base64 framing."""
-    raw = np.ascontiguousarray(array).tobytes()
-    total = len(raw)
-    if total == 0:
+    arr = np.ascontiguousarray(array)
+    if arr.size == 0:
         header = struct.pack("<3I", 0, 0, 0)
         return base64.b64encode(header).decode("ascii")
+    raw = arr.ravel().view(np.uint8).data
+    total = len(raw)
 
     block_size = min(total, _VTK_BLOCK_BYTES)
     num_blocks = math.ceil(total / block_size)
@@ -325,17 +327,30 @@ def _write_pvd_file(path: Path, entries: list[tuple[float, int, str]]) -> None:
         stream.write("\n".join(lines))
 
 
-def _assert_finite_vtk_fields(step: int, **fields: np.ndarray | None) -> None:
-    """Validate finiteness in O(1) extra memory before writing any VTK snapshot."""
+def _assert_finite_vtk_fields(
+    step: int,
+    *,
+    field_dtype: np.dtype[Any] | None = None,
+    **fields: np.ndarray | None,
+) -> None:
+    """Validate finiteness and target-dtype range in O(1) extra memory before writing VTK."""
+    limit = float(np.finfo(field_dtype).max) if field_dtype is not None else math.inf
     for name, arr in fields.items():
         if arr is None:
             continue
         np_arr = np.asarray(arr)
         if np_arr.size == 0:
             continue
-        if not (math.isfinite(float(np_arr.min())) and math.isfinite(float(np_arr.max()))):
+        lo = float(np_arr.min())
+        hi = float(np_arr.max())
+        if not (math.isfinite(lo) and math.isfinite(hi)):
             raise NonFiniteStateError(
                 f"Non-finite VTK field '{name}' at step {step}; aborting snapshot write"
+            )
+        if abs(lo) > limit or abs(hi) > limit:
+            raise NonFiniteStateError(
+                f"VTK field '{name}' at step {step} overflows target dtype "
+                f"{field_dtype}; aborting snapshot write"
             )
 
 
@@ -354,6 +369,14 @@ class _VTKCollectionWriter:
         self.snap_dir = self.output_dir / "vtk_snapshots"
         self.model = model
         self.field_dtype = _resolve_vtk_dtype(dtype)
+        if (
+            isinstance(compression_level, (bool, np.bool_))
+            or not isinstance(compression_level, (int, np.integer))
+            or not (-1 <= int(compression_level) <= 9)
+        ):
+            raise ValueError(
+                f"VTK compression_level must be an integer in [-1, 9], got {compression_level!r}"
+            )
         self.compression_level = int(compression_level)
         self._solid_entries: list[tuple[float, int, str]] = []
         self._fluid_entries: list[tuple[float, int, str]] = []
@@ -620,7 +643,9 @@ class StructuredVTKWriter(_VTKCollectionWriter):
         p: np.ndarray | None = None,
     ) -> None:
         """Write one time snapshot for every active solid and fluid slab."""
-        _assert_finite_vtk_fields(step, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p)
+        _assert_finite_vtk_fields(
+            step, field_dtype=self.field_dtype, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p
+        )
         m = self.model
         dt = self.field_dtype
         if self.dim == 3:
@@ -704,7 +729,7 @@ class StructuredVTKWriter(_VTKCollectionWriter):
 
 
 # ---------------------------------------------------------------------------
-# UnstructuredGrid (.vtu / .pvd) Exporter for Irregular 2D Meshes
+# UnstructuredGrid (.vtu / .pvd) Exporter for Irregular 2D & 3D Meshes
 # ---------------------------------------------------------------------------
 def _write_vtu_file(
     path: Path,
@@ -882,7 +907,9 @@ class UnstructuredVTKWriter(_VTKCollectionWriter):
         p: np.ndarray | None = None,
     ) -> None:
         """Write one unstructured ``.vtu`` snapshot for active solid and/or fluid domains."""
-        _assert_finite_vtk_fields(step, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p)
+        _assert_finite_vtk_fields(
+            step, field_dtype=self.field_dtype, u1=u1, u2=u2, u3=u3, v1=v1, v2=v2, v3=v3, p=p
+        )
         dt = self.field_dtype
 
         def _take(arr: np.ndarray, keep: np.ndarray | None) -> np.ndarray:

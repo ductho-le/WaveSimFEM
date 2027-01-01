@@ -1,12 +1,14 @@
-"""Analytical 2D curved fluid-solid scattering references and scattered-field utilities.
+"""Analytical 2D cylinder and 3D sphere fluid-solid scattering references and utilities.
 
 Provides:
   - Exact Faran (1951) partial-wave scattering coefficients ``R_n(omega)`` for an
-    isotropic elastic cylinder immersed in an inviscid acoustic fluid, plus the
-    rigid-cylinder (Morse-Ingard) limit.
-  - Exact Graf addition-theorem transient synthesis for a finite-distance 2D
-    Gaussian acoustic monopole source ``q(x, t) = A * s(t) * g_sigma(x - x_s)``,
-    matching WaveSimFEM's exact SI PDE convention with zero adjustable parameters.
+    isotropic elastic cylinder (2D) or sphere (3D) immersed in an inviscid
+    acoustic fluid, plus the rigid-cylinder / rigid-sphere (Morse-Ingard) limits
+    and far-field form functions.
+  - Exact Graf / spherical addition-theorem transient synthesis for finite-distance
+    2D and 3D Gaussian acoustic monopole sources
+    ``q(x, t) = A * s(t) * g_sigma(x - x_s)``, matching WaveSimFEM's exact SI PDE
+    convention with zero adjustable parameters.
   - Baseline subtraction (``u_scat = u_total - u_baseline``) and polar scattering
     directivity extraction.
 """
@@ -106,24 +108,8 @@ def rigid_cylinder_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int
                 vals = np.where(neg_mask, np.conj(vals), vals)
             out[n, nz] = vals
         else:
-            jn = jv(n, xz)
-            jn1 = jv(n + 1, xz)
-            hn = hankel1(n, xz)
-            gamma = _safe_hankel1_logderiv(n, xz, hn)
-            ok = (
-                np.isfinite(jn)
-                & np.isfinite(jn1)
-                & np.isfinite(hn)
-                & np.isfinite(gamma)
-                & (np.abs(hn) > 1e-200)
-                & (np.abs(hn) < 1e150)
-                & (np.abs(gamma) > 1e-200)
-            )
-            vals = np.zeros_like(xz, dtype=np.complex128)
-            if np.any(ok):
-                xjp = n * jn[ok] - xz[ok] * jn1[ok]
-                vals[ok] = -(xjp / gamma[ok]) / hn[ok]
-            out[n, nz] = vals
+            gamma = _safe_hankel1_logderiv(n, xz)
+            out[n, nz] = _complex_modal_ratio(n, float(n), xz, gamma)
     return out
 
 
@@ -193,17 +179,124 @@ def _bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
     return ratio
 
 
-def _safe_hankel1_logderiv(n: int, x: np.ndarray, hn: np.ndarray) -> np.ndarray:
-    """Compute ``x * H_n^{(1)'}(x) / H_n^{(1)}(x)`` without overflow for small ``|x|``."""
-    # Exact recurrence: x H_n'(x) / H_n(x) = n - x * H_{n+1}(x) / H_n(x)
-    # For small |x| << n (n >= 1): H_n(x) ~ -i (n-1)!/pi (2/x)^n -> x H_n'/H_n -> -n.
-    hn1 = hankel1(n + 1, x)
-    good = np.isfinite(hn) & np.isfinite(hn1) & (np.abs(hn) > 1e-200) & (np.abs(hn) < 1e200)
-    out = np.empty_like(x, dtype=np.complex128)
+def _safe_hankel1_order_logderiv(
+    n: int, nu: float, x: np.ndarray, small_fallback: float
+) -> np.ndarray:
+    """Compute ``n - x * H_{nu+1}^{(1)}(x) / H_{nu}^{(1)}(x)`` via scaled ``hankel1e``."""
+    xa = np.asarray(x, dtype=np.complex128)
+    he = hankel1e(nu, xa)
+    he1 = hankel1e(nu + 1.0, xa)
+    finite = np.isfinite(he) & np.isfinite(he1)
+    safe_he = np.where(finite, he, 0.0)
+    safe_he1 = np.where(finite, he1, 0.0)
+    bounded = (
+        finite
+        & (np.abs(np.real(safe_he)) < 1e200)
+        & (np.abs(np.imag(safe_he)) < 1e200)
+        & (np.abs(np.real(safe_he1)) < 1e200)
+        & (np.abs(np.imag(safe_he1)) < 1e200)
+    )
+    abs_he = np.abs(np.where(bounded, safe_he, 0.0))
+    abs_he1 = np.abs(np.where(bounded, safe_he1, 0.0))
+    good = bounded & (abs_he > 1e-100) & (abs_he < 1e200) & (abs_he1 < 1e200)
+    out = np.empty_like(xa, dtype=np.complex128)
     if np.any(good):
-        out[good] = n - x[good] * (hn1[good] / hn[good])
+        out[good] = n - xa[good] * (he1[good] / he[good])
     if not np.all(good):
-        out[~good] = -float(n)
+        out[~good] = small_fallback
+    return out
+
+
+def _safe_hankel1_logderiv(n: int, x: np.ndarray) -> np.ndarray:
+    """Compute ``x * H_n^{(1)'}(x) / H_n^{(1)}(x)`` stably across small ``|x|`` and large ``|Im(x)|``."""
+    # Exact recurrence: x H_n'(x) / H_n(x) = n - x * H_{n+1}(x) / H_n(x).
+    # Exponentially scaled hankel1e cancels exp(i*x) identically so large |Im(x)|
+    # never underflows/overflows. For small |x| << n (n >= 1), x H_n'/H_n -> -n.
+    return _safe_hankel1_order_logderiv(n, float(n), x, float(-n))
+
+
+def _complex_modal_ratio(
+    n: int,
+    nu: float,
+    x: np.ndarray,
+    gamma: np.ndarray,
+    *,
+    stress: np.ndarray | None = None,
+    iu: np.ndarray | None = None,
+) -> np.ndarray:
+    """Evaluate complex-argument modal ``R_n`` stably via scaled ``jve`` and ``hankel1e``.
+
+    Uses ``J_nu(x) / H_nu^(1)(x) = (jve(nu, x) / hankel1e(nu, x)) * exp(Im(x) + |Im(x)| - i Re(x))``.
+    For ``Im(x) <= 0`` the real exponent vanishes identically (preventing lower-half-plane
+    overflow/underflow); for ``Im(x) > 0`` entries whose true magnitude exceeds float64 range
+    raise ``OverflowError`` cleanly without emitting warnings or returning ``inf``.
+    """
+    xa = np.asarray(x, dtype=np.complex128)
+    je = jve(nu, xa)
+    je1 = jve(nu + 1.0, xa)
+    he = hankel1e(nu, xa)
+    finite = np.isfinite(je) & np.isfinite(je1) & np.isfinite(he) & np.isfinite(gamma)
+    if stress is not None and iu is not None:
+        finite = finite & np.isfinite(stress) & np.isfinite(iu)
+    safe_he = np.where(finite, he, 0.0)
+    bounded_he = finite & (np.abs(np.real(safe_he)) < 1e150) & (np.abs(np.imag(safe_he)) < 1e150)
+    abs_he = np.abs(np.where(bounded_he, safe_he, 0.0))
+    ok = bounded_he & (abs_he > 1e-200) & (abs_he < 1e150)
+    if stress is None:
+        safe_g = np.where(ok, gamma, 0.0)
+        ok = ok & (np.abs(np.real(safe_g)) < 1e200) & (np.abs(np.imag(safe_g)) < 1e200)
+        ok = ok & (np.abs(np.where(ok, safe_g, 0.0)) > 1e-200)
+    out = np.zeros_like(xa, dtype=np.complex128)
+    if not np.any(ok):
+        return out
+    x_ok = xa[ok]
+    je_ok = je[ok]
+    xjp = n * je_ok - x_ok * je1[ok]
+    if stress is None or iu is None:
+        num = xjp
+        den = gamma[ok]
+    else:
+        s_ok = stress[ok]
+        iu_ok = iu[ok]
+        num = xjp * s_ok + je_ok * iu_ok
+        den = gamma[ok] * s_ok + iu_ok
+    good = np.isfinite(num) & np.isfinite(den)
+    safe_den = np.where(good, den, 0.0)
+    good = good & (np.abs(safe_den) > 1e-300)
+    if not np.any(good):
+        return out
+    idx_ok = np.flatnonzero(ok)[good]
+    q_scaled = -(num[good] / den[good]) / he[idx_ok]
+    q_fin = np.isfinite(q_scaled)
+    if not np.any(q_fin):
+        return out
+    idx_q = idx_ok[q_fin]
+    q_val = q_scaled[q_fin]
+    xg = xa[idx_q]
+    exp_real = np.imag(xg) + np.abs(np.imag(xg))
+    abs_q = np.abs(q_val)
+    nonzero = abs_q > 0.0
+    if np.any(nonzero) and np.any((np.log(abs_q[nonzero]) + exp_real[nonzero]) >= 709.0):
+        raise OverflowError(
+            f"Complex modal coefficient R_{n} overflows float64 (Im(k*a) too large in upper half-plane)"
+        )
+    phase = np.exp(-1j * np.real(xg))
+    large_er = exp_real > 700.0
+    res = np.zeros_like(q_val, dtype=np.complex128)
+    direct = ~large_er
+    if np.any(direct):
+        res[direct] = (q_val[direct] * phase[direct]) * np.exp(exp_real[direct])
+    if np.any(large_er):
+        q_l = q_val[large_er]
+        aq_l = abs_q[large_er]
+        nz_l = aq_l > 0.0
+        if np.any(nz_l):
+            idx_l = np.flatnonzero(large_er)[nz_l]
+            unit_l = (q_l[nz_l] / aq_l[nz_l]) * phase[idx_l]
+            res[idx_l] = unit_l * np.exp(np.log(aq_l[nz_l]) + exp_real[idx_l])
+    fin_res = np.isfinite(res)
+    if np.any(fin_res):
+        out[idx_q[fin_res]] = res[fin_res]
     return out
 
 
@@ -322,34 +415,10 @@ def faran_cylinder_modal_coefficients(
                 rn = np.where(neg_mask, np.conj(rn), rn)
             out[n, nz] = rn
         else:
-            jf = jv(n, xf)
-            jf1 = jv(n + 1, xf)
-            hf = hankel1(n, xf)
-            gamma = _safe_hankel1_logderiv(n, xf, hf)
-            ok = (
-                np.isfinite(jf)
-                & np.isfinite(jf1)
-                & np.isfinite(hf)
-                & np.isfinite(gamma)
-                & np.isfinite(stress)
-                & np.isfinite(radial)
-                & (np.abs(hf) > 1e-200)
-                & (np.abs(hf) < 1e150)
+            gamma = _safe_hankel1_logderiv(n, xf)
+            out[n, nz] = _complex_modal_ratio(
+                n, float(n), xf, gamma, stress=stress, iu=inertia * radial
             )
-            if not np.any(ok):
-                continue
-            xjp = n * jf[ok] - xf[ok] * jf1[ok]
-            iu_ok = inertia[ok] * radial[ok]
-            numerator = xjp * stress[ok] + jf[ok] * iu_ok
-            denominator = gamma[ok] * stress[ok] + iu_ok
-            good = (
-                np.isfinite(numerator) & np.isfinite(denominator) & (np.abs(denominator) > 1e-300)
-            )
-            rn = np.zeros_like(wz, dtype=np.complex128)
-            if np.any(good):
-                idx_ok = np.flatnonzero(ok)[good]
-                rn[idx_ok] = -(numerator[good] / denominator[good]) / hf[idx_ok]
-            out[n, nz] = rn
     return out
 
 
@@ -449,8 +518,15 @@ def faran_transient_monopole_pressure(
     if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
         raise ValueError("times must be a finite 1D array with at least 2 samples")
     coords = np.asarray(sensor_coords, dtype=np.float64)
-    if coords.ndim != 2 or coords.shape[1] != 2 or not np.isfinite(coords).all():
-        raise ValueError("sensor_coords must have shape (n_sensors, 2) and be finite")
+    if (
+        coords.ndim != 2
+        or coords.shape[0] < 1
+        or coords.shape[1] != 2
+        or not np.isfinite(coords).all()
+    ):
+        raise ValueError(
+            "sensor_coords must have shape (n_sensors, 2) with n_sensors >= 1 and be finite"
+        )
     for label, center in (("source_center", source_center), ("cylinder_center", cylinder_center)):
         if np.shape(center) != (2,) or not np.isfinite(center).all():
             raise ValueError(f"{label} must contain two finite coordinates")
@@ -640,72 +716,98 @@ def faran_transient_monopole_pressure(
 # ---------------------------------------------------------------------------
 # 3D Exact Cancellation-Free Faran Elastic / Rigid Sphere Scattering Oracle
 # ---------------------------------------------------------------------------
-def _spherical_jn_c(n: int, x: np.ndarray) -> np.ndarray:
-    """Complex-argument spherical Bessel function ``j_n(x) = sqrt(pi/(2x)) J_{n+1/2}(x)``."""
-    out: np.ndarray = np.sqrt(0.5 * math.pi / x) * jv(n + 0.5, x)
-    return out
+def _spherical_bessel_ratio_cf(n: int, x: np.ndarray) -> np.ndarray:
+    """Exact Gauss continued fraction for ``x * j_{n+1}(x) / j_n(x)`` when ``|x| < n``."""
+    x2 = x * x
+    cf = np.zeros_like(x, dtype=np.complex128)
+    for k in range(32, 0, -1):
+        cf = x2 / ((2.0 * (n + k) + 1.0) - cf)
+    return cf
 
 
-def _spherical_h1n_c(n: int, x: np.ndarray) -> np.ndarray:
-    """Complex-argument spherical Hankel function ``h_n^(1)(x) = sqrt(pi/(2x)) H_{n+1/2}^(1)(x)``."""
-    out: np.ndarray = np.sqrt(0.5 * math.pi / x) * hankel1(n + 0.5, x)
-    return out
+def _spherical_bessel_correction_pair(n: int, x: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Return normalized pole-free pair ``(c, b)`` with ``b / c = x * j_{n+1}(x) / j_n(x)``.
+
+    Uses exponentially scaled ``jve`` (preventing large-``|Im(x)|`` overflow),
+    normalizes by ``max(|c|, |b|)`` so exact zeros of ``j_n(x)`` remain finite
+    and accurate without dividing by ``j_n(x)``, and falls back to the exact
+    Gauss continued fraction when both ``jve(n + 1/2, x)`` and ``jve(n + 3/2, x)``
+    underflow in the high-order small-argument regime.
+    """
+    jn = jve(n + 0.5, x)
+    jn1 = jve(n + 1.5, x)
+    finite = np.isfinite(jn) & np.isfinite(jn1)
+    c = np.ones_like(x, dtype=np.complex128)
+    b = np.zeros_like(x, dtype=np.complex128)
+    mag = np.zeros(x.shape, dtype=np.float64)
+    if np.any(finite):
+        mag[finite] = np.maximum(np.abs(jn[finite]), np.abs(jn1[finite]))
+    direct = finite & (mag > 1e-200)
+    if np.any(direct):
+        xd = x[direct]
+        cd = jn[direct]
+        bd = xd * jn1[direct]
+        scale = np.maximum(np.abs(cd), np.abs(bd))
+        c[direct] = cd / scale
+        b[direct] = bd / scale
+    if not np.all(direct):
+        u_mask = ~direct
+        b[u_mask] = _spherical_bessel_ratio_cf(n, x[u_mask])
+    return c, b
 
 
 def _spherical_bessel_correction(n: int, x: np.ndarray) -> np.ndarray:
     """Return ``d_n(x) = x * j_{n+1}(x) / j_n(x)`` without small-argument cancellation.
 
-    Uses exponentially scaled ``jve`` (preventing complex-Im overflow) and the exact
-    Gauss continued fraction when ``|jve(n + 1/2, x)|`` underflows.
+    Uses exponentially scaled ``jve`` (preventing complex-Im overflow), exact
+    Gauss continued fraction when both ``jve(n + 1/2, x)`` and ``jve(n + 3/2, x)``
+    underflow, and preserves true poles (``inf``) at exact real zeros of ``j_n(x)``.
     """
     jn = jve(n + 0.5, x)
     jn1 = jve(n + 1.5, x)
-    good = np.isfinite(jn) & np.isfinite(jn1) & (np.abs(jn) > 1e-200)
+    finite = np.isfinite(jn) & np.isfinite(jn1)
+    abs_jn = np.where(finite, np.abs(jn), 0.0)
+    abs_jn1 = np.where(finite, np.abs(jn1), 0.0)
+    good = finite & (abs_jn > 1e-200)
+    pole = finite & (~good) & (abs_jn1 > 1e-200)
+    small = ~(good | pole)
     out = np.empty_like(x, dtype=np.complex128)
     if np.any(good):
         out[good] = x[good] * (jn1[good] / jn[good])
-    if not np.all(good):
-        xg = x[~good]
-        xg2 = xg * xg
-        cf = np.zeros_like(xg, dtype=np.complex128)
-        for k in range(24, 0, -1):
-            cf = xg2 / ((2.0 * (n + k) + 1.0) - cf)
-        out[~good] = cf
+    if np.any(pole):
+        out[pole] = np.inf
+    if np.any(small):
+        out[small] = _spherical_bessel_ratio_cf(n, x[small])
     return out
 
 
 def _faran_sphere_elastic_minors(
     n: int, x1: np.ndarray, x2: np.ndarray, u: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Cancellation-free elastic sphere boundary minors ``(S_n, U_n)``."""
-    d1 = _spherical_bessel_correction(n, x1)
+    """Pole-free, cancellation-free elastic sphere boundary minors ``(S_n, U_n)``."""
+    c1, b1 = _spherical_bessel_correction_pair(n, x1)
     if n == 0:
-        return 2.0 * d1 - u, -d1
-    d2 = _spherical_bessel_correction(n, x2)
+        return 2.0 * b1 - u * c1, -b1
+    c2, b2 = _spherical_bessel_correction_pair(n, x2)
+    c1_c2 = c1 * c2
     S_n = (
-        -u * (2 * n * n - n - 1)
-        + u * u
-        + d1 * ((n - 1) * (n + 1) * (n + 2) - 2.0 * u)
-        + d2 * (n * (n - 1) * (n + 2) - u)
-        - (n * n + n - 2) * d1 * d2
+        (-u * (2 * n * n - n - 1) + u * u) * c1_c2
+        + b1 * c2 * ((n - 1) * (n + 1) * (n + 2) - 2.0 * u)
+        + c1 * b2 * (n * (n - 1) * (n + 2) - u)
+        - (n * n + n - 2) * (b1 * b2)
     )
-    U_n = -n * u + n * d2 + d1 * (n + 1.0 + u - d2)
+    U_n = -n * u * c1_c2 + n * (c1 * b2) + b1 * ((n + 1.0 + u) * c2 - b2)
     return S_n, U_n
 
 
 def _safe_spherical_h1_logderiv(n: int, x: np.ndarray) -> np.ndarray:
-    """Compute ``gamma_n(x) = x * h_n^(1)'(x) / h_n^(1)(x)`` without overflow for small ``|x|``.
+    """Compute ``gamma_n(x) = x * h_n^(1)'(x) / h_n^(1)(x)`` stably across small ``|x|`` and large ``|Im(x)|``.
 
     Exact recurrence: ``x h_n'(x) / h_n(x) = n - x h_{n+1}(x) / h_n(x)``.
-    Small-``|x|`` asymptotic: ``-(n + 1)``.
+    Exponentially scaled ``hankel1e`` cancels ``exp(i * x)`` identically so large
+    ``|Im(x)|`` never underflows or overflows. Small-``|x|`` asymptotic: ``-(n + 1)``.
     """
-    hn = hankel1(n + 0.5, x)
-    hn1 = hankel1(n + 1.5, x)
-    good = np.isfinite(hn) & np.isfinite(hn1) & (np.abs(hn) > 1e-200) & (np.abs(hn) < 1e200)
-    out = np.empty_like(x, dtype=np.complex128)
-    out[good] = n - x[good] * (hn1[good] / hn[good])
-    out[~good] = -float(n + 1)
-    return out
+    return _safe_hankel1_order_logderiv(n, n + 0.5, x, float(-(n + 1)))
 
 
 def rigid_sphere_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int) -> np.ndarray:
@@ -742,43 +844,35 @@ def rigid_sphere_modal_coefficients(k_f: np.ndarray, radius: float, n_max: int) 
     for n in range(n_max + 1):
         if is_real_any:
             xr = np.abs(np.real(xz))
-            jr = np.sqrt(0.5 * math.pi / xr) * jv(n + 0.5, xr)
-            jr1 = np.sqrt(0.5 * math.pi / xr) * jv(n + 1.5, xr)
-            yr = np.sqrt(0.5 * math.pi / xr) * yv(n + 0.5, xr)
-            yr1 = np.sqrt(0.5 * math.pi / xr) * yv(n + 1.5, xr)
-            re_den = n * jr - xr * jr1
-            im_den = n * yr - xr * yr1
-            den = re_den + 1j * im_den
+            # Common sqrt(pi / (2 x)) factor cancels identically between numerator and denominator.
+            jr = jv(n + 0.5, xr)
+            jr1 = jv(n + 1.5, xr)
+            yr = yv(n + 0.5, xr)
+            yr1 = yv(n + 1.5, xr)
             ok = (
-                np.isfinite(re_den)
-                & np.isfinite(im_den)
+                np.isfinite(jr)
+                & np.isfinite(jr1)
+                & np.isfinite(yr)
+                & np.isfinite(yr1)
                 & (np.abs(yr) < 1e150)
                 & (np.abs(yr1) < 1e150)
-                & (np.abs(den) > 1e-300)
             )
             vals = np.zeros_like(xz, dtype=np.complex128)
             if np.any(ok):
-                vals[ok] = -re_den[ok] / den[ok]
+                xok = xr[ok]
+                re_den = n * jr[ok] - xok * jr1[ok]
+                im_den = n * yr[ok] - xok * yr1[ok]
+                den = re_den + 1j * im_den
+                good = np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
+                if np.any(good):
+                    idx_ok = np.flatnonzero(ok)[good]
+                    vals[idx_ok] = -re_den[good] / den[good]
             if neg_mask is not None:
                 vals = np.where(neg_mask, np.conj(vals), vals)
             out[n, nz] = vals
         else:
-            jn = _spherical_jn_c(n, xz)
-            jn1 = _spherical_jn_c(n + 1, xz)
-            hn = _spherical_h1n_c(n, xz)
             gamma = _safe_spherical_h1_logderiv(n, xz)
-            xjp = n * jn - xz * jn1
-            ok = (
-                np.isfinite(xjp)
-                & np.isfinite(hn)
-                & np.isfinite(gamma)
-                & (np.abs(hn) > 1e-200)
-                & (np.abs(gamma) > 1e-200)
-            )
-            vals = np.zeros_like(xz, dtype=np.complex128)
-            if np.any(ok):
-                vals[ok] = -(xjp[ok] / gamma[ok]) / hn[ok]
-            out[n, nz] = vals
+            out[n, nz] = _complex_modal_ratio(n, n + 0.5, xz, gamma)
     return out
 
 
@@ -847,10 +941,11 @@ def faran_sphere_modal_coefficients(
         S_n, U_n = _faran_sphere_elastic_minors(n, x1, x2, u)
         if is_real_any:
             xf_r = np.real(xf)
-            jf_r = np.sqrt(0.5 * math.pi / xf_r) * jv(n + 0.5, xf_r)
-            jf1_r = np.sqrt(0.5 * math.pi / xf_r) * jv(n + 1.5, xf_r)
-            yf_r = np.sqrt(0.5 * math.pi / xf_r) * yv(n + 0.5, xf_r)
-            yf1_r = np.sqrt(0.5 * math.pi / xf_r) * yv(n + 1.5, xf_r)
+            # Common sqrt(pi / (2 x_f)) factor cancels identically between numerator and denominator.
+            jf_r = jv(n + 0.5, xf_r)
+            jf1_r = jv(n + 1.5, xf_r)
+            yf_r = yv(n + 0.5, xf_r)
+            yf1_r = yv(n + 1.5, xf_r)
             s_r = np.real(S_n)
             iu_r = np.real(iota * U_n)
             ok = (
@@ -858,44 +953,28 @@ def faran_sphere_modal_coefficients(
                 & np.isfinite(jf1_r)
                 & np.isfinite(yf_r)
                 & np.isfinite(yf1_r)
+                & np.isfinite(s_r)
+                & np.isfinite(iu_r)
                 & (np.abs(yf_r) < 1e150)
                 & (np.abs(yf1_r) < 1e150)
             )
             if not np.any(ok):
                 continue
-            re_den = (n * jf_r - xf_r * jf1_r) * s_r + jf_r * iu_r
-            im_den = (n * yf_r - xf_r * yf1_r) * s_r + yf_r * iu_r
+            xok = xf_r[ok]
+            re_den = (n * jf_r[ok] - xok * jf1_r[ok]) * s_r[ok] + jf_r[ok] * iu_r[ok]
+            im_den = (n * yf_r[ok] - xok * yf1_r[ok]) * s_r[ok] + yf_r[ok] * iu_r[ok]
             den = re_den + 1j * im_den
-            good = ok & np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
+            good = np.isfinite(re_den) & np.isfinite(im_den) & (np.abs(den) > 1e-300)
             rn = np.zeros_like(wz, dtype=np.complex128)
-            rn[good] = -re_den[good] / den[good]
+            if np.any(good):
+                idx_ok = np.flatnonzero(ok)[good]
+                rn[idx_ok] = -re_den[good] / den[good]
             if neg_mask is not None:
                 rn = np.where(neg_mask, np.conj(rn), rn)
             out[n, nz] = rn
         else:
-            jf = _spherical_jn_c(n, xf)
-            jf1 = _spherical_jn_c(n + 1, xf)
-            hf = _spherical_h1n_c(n, xf)
-            hf1 = _spherical_h1n_c(n + 1, xf)
-            ok = (
-                np.isfinite(jf)
-                & np.isfinite(jf1)
-                & np.isfinite(hf)
-                & np.isfinite(hf1)
-                & (np.abs(hf) > 1e-200)
-                & (np.abs(hf) < 1e150)
-                & (np.abs(hf1) < 1e150)
-            )
-            if not np.any(ok):
-                continue
-            xjp = n * jf - xf * jf1
-            xhp = n * hf - xf * hf1
-            num = xjp * S_n + jf * (iota * U_n)
-            den = xhp * S_n + hf * (iota * U_n)
-            good = ok & np.isfinite(num) & np.isfinite(den) & (np.abs(den) > 1e-300)
-            rn = np.zeros_like(wz, dtype=np.complex128)
-            rn[good] = -num[good] / den[good]
-            out[n, nz] = rn
+            gamma = _safe_spherical_h1_logderiv(n, xf)
+            out[n, nz] = _complex_modal_ratio(n, n + 0.5, xf, gamma, stress=S_n, iu=iota * U_n)
     return out
 
 
@@ -998,8 +1077,15 @@ def faran_transient_sphere_monopole_pressure(
     if t.ndim != 1 or len(t) < 2 or not np.isfinite(t).all():
         raise ValueError("times must be a finite 1D array with at least 2 samples")
     coords = np.asarray(sensor_coords, dtype=np.float64)
-    if coords.ndim != 2 or coords.shape[1] != 3 or not np.isfinite(coords).all():
-        raise ValueError("sensor_coords must have shape (n_sensors, 3) and be finite")
+    if (
+        coords.ndim != 2
+        or coords.shape[0] < 1
+        or coords.shape[1] != 3
+        or not np.isfinite(coords).all()
+    ):
+        raise ValueError(
+            "sensor_coords must have shape (n_sensors, 3) with n_sensors >= 1 and be finite"
+        )
     for label, center in (("source_center", source_center), ("sphere_center", sphere_center)):
         if np.shape(center) != (3,) or not np.isfinite(center).all():
             raise ValueError(f"{label} must contain three finite coordinates")
@@ -1126,39 +1212,26 @@ def faran_transient_sphere_monopole_pressure(
             g_s = (2.0 * n + 1.0) - (xs * xs) / g_s
             g_r = (2.0 * n + 1.0) - (xr * xr) / g_r
 
+        ca, ba = _spherical_bessel_correction_pair(n, xa)
         gamma_a = n - g_a
-        jf_e = jve(n + 0.5, xa)
-        jf1_e = jve(n + 1.5, xa)
-        ok_e = np.isfinite(jf_e) & np.isfinite(jf1_e) & (np.abs(jf_e) > 1e-200)
+        w_den = xa * (ba - g_a * ca)
+        xjp_norm = n * ca - ba
         q_n = np.zeros(n_act, dtype=np.complex128)
 
         if rigid:
-            if np.any(ok_e):
-                xa_e = xa[ok_e]
-                w_den = xa_e * (xa_e * jf1_e[ok_e] - g_a[ok_e] * jf_e[ok_e])
-                num_e = n * jf_e[ok_e] - xa_e * jf1_e[ok_e]
-                q_n[ok_e] = -(1j / w_den) * (num_e / gamma_a[ok_e])
-            if not np.all(ok_e):
-                u_mask = ~ok_e
-                da_u = _spherical_bessel_correction(n, xa[u_mask])
-                w_den = xa[u_mask] * (da_u - g_a[u_mask])
-                q_n[u_mask] = -(1j / w_den) * ((n - da_u) / gamma_a[u_mask])
+            den_q = w_den * gamma_a
+            ok_q = np.isfinite(xjp_norm) & np.isfinite(den_q) & (np.abs(den_q) > 1e-300)
+            if np.any(ok_q):
+                q_n[ok_q] = -1j * (xjp_norm[ok_q] / den_q[ok_q])
         else:
             S_n, U_n = _faran_sphere_elastic_minors(n, x1, x2, u)
             iu_n = iota * U_n
-            if np.any(ok_e):
-                xa_e = xa[ok_e]
-                w_den = xa_e * (xa_e * jf1_e[ok_e] - g_a[ok_e] * jf_e[ok_e])
-                num_e = (n * jf_e[ok_e] - xa_e * jf1_e[ok_e]) * S_n[ok_e] + jf_e[ok_e] * iu_n[ok_e]
-                den_e = gamma_a[ok_e] * S_n[ok_e] + iu_n[ok_e]
-                q_n[ok_e] = -(1j / w_den) * (num_e / den_e)
-            if not np.all(ok_e):
-                u_mask = ~ok_e
-                da_u = _spherical_bessel_correction(n, xa[u_mask])
-                w_den = xa[u_mask] * (da_u - g_a[u_mask])
-                num_u = (n - da_u) * S_n[u_mask] + iu_n[u_mask]
-                den_u = gamma_a[u_mask] * S_n[u_mask] + iu_n[u_mask]
-                q_n[u_mask] = -(1j / w_den) * (num_u / den_u)
+            num_n = xjp_norm * S_n + ca * iu_n
+            den_n = gamma_a * S_n + iu_n
+            den_q = w_den * den_n
+            ok_q = np.isfinite(num_n) & np.isfinite(den_q) & (np.abs(den_q) > 1e-300)
+            if np.any(ok_q):
+                q_n[ok_q] = -1j * (num_n[ok_q] / den_q[ok_q])
 
         p_leg = eval_legendre(n, cos_gamma)
         term = ((2.0 * n + 1.0) * q_n * hratio_s)[:, None] * hratio_r * p_leg[None, :]

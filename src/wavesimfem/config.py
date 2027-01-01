@@ -805,10 +805,11 @@ def _validate_unstructured_simulation(
         raise ValueError(f"source_kind must be one of {tuple(units_map)}, got {kind!r}")
     cfg["source_kind"] = kind
     cfg["source_units"] = units_map[kind]
+    orient = str(cfg.get("source_orientation", "global")).strip().lower()
     if kind in ("traction", "body_force"):
         if cfg.get("source_amplitude") is not None:
             raise ValueError("Use traction_max for traction/body_force, not source_amplitude")
-        if cfg.get("source_orientation", "global") == "global" or kind == "body_force":
+        if orient == "global" or kind == "body_force":
             if dim == 3:
                 if cfg["source_fx"] == 0.0 and cfg["source_fy"] == 0.0 and cfg["source_fz"] == 0.0:
                     raise ValueError(
@@ -816,10 +817,12 @@ def _validate_unstructured_simulation(
                     )
             elif cfg["source_fx"] == 0.0 and cfg["source_fy"] == 0.0:
                 raise ValueError("Source direction (source_fx, source_fy) cannot be zero")
+    profile = str(cfg.get("spatial_profile", "gaussian")).strip().lower()
     valid_profiles = ("gaussian", "piston", "uniform") if dim == 3 else ("gaussian", "uniform")
-    if cfg.get("spatial_profile") not in valid_profiles:
+    if profile not in valid_profiles:
         raise ValueError(f"spatial_profile must be one of {valid_profiles}")
-    if cfg.get("spatial_profile") == "piston":
+    cfg["spatial_profile"] = profile
+    if profile == "piston":
         if kind in ("acoustic_volume", "body_force", "pore_volume"):
             raise ValueError(
                 f"spatial_profile='piston' is a 2D face profile and does not apply to "
@@ -830,7 +833,7 @@ def _validate_unstructured_simulation(
         _float(cfg, "piston_radius", positive=True)
     elif cfg.get("piston_radius") is not None:
         raise ValueError("excitation.piston_radius applies only to spatial_profile='piston'")
-    if dim == 3 and cfg.get("source_orientation") == "tangent":
+    if dim == 3 and orient == "tangent":
         raise ValueError(
             "source_orientation='tangent' is ambiguous in 3D; use 'global' with "
             "(source_fx, source_fy, source_fz), or 'normal'/'inward_normal'"
@@ -840,9 +843,10 @@ def _validate_unstructured_simulation(
         if dim == 3
         else ("global", "normal", "inward_normal", "tangent")
     )
-    if cfg.get("source_orientation") not in valid_orients:
+    if orient not in valid_orients:
         raise ValueError(f"source_orientation must be one of {valid_orients}")
-    if kind != "traction" and cfg.get("source_orientation") != "global":
+    cfg["source_orientation"] = orient
+    if kind != "traction" and orient != "global":
         raise ValueError("source_orientation applies only to boundary traction")
     if kind in (
         "acoustic_pressure",

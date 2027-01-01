@@ -1,7 +1,8 @@
 """Signal processing, 2D FFT dispersion analysis, and publication figures.
 
-All exports use a 190 mm canvas and 10-point LaTeX typography. Plotting settings
-are scoped with :func:`matplotlib.pyplot.rc_context` and never leak to the caller.
+All exports use a 190 mm canvas and 10-point serif typography (built-in
+mathtext by default, or optional external LaTeX). Plotting settings are scoped
+with :func:`matplotlib.rc_context` and never leak to the caller.
 Axis units are chosen from the data (e.g. s/ms/μs, m/mm, Hz/kHz/MHz, rad/m or
 rad/mm), so seismic and ultrasonic records are both displayed naturally.
 """
@@ -146,6 +147,8 @@ def bandpass_filter(
     Returns the filtered ``(n_t, n_x)`` array and the band, or the input and
     ``None`` if the band or record length is not admissible.
     """
+    if not (np.isfinite(fs) and fs > 0 and np.isfinite(f_center) and f_center > 0):
+        return signals, None
     f_lo = f_center / 5.0
     f_hi = min(f_center * 3.0, 0.45 * fs)
     sos = butter(4, [f_lo, f_hi], btype="bandpass", fs=fs, output="sos") if f_lo < f_hi else None
@@ -190,6 +193,8 @@ def plot_quick_overview(
     fs = 1 / (times[1] - times[0])
     filtered, band = bandpass_filter(values, fs, f_center)
     tu, xu = time_unit(np.max(np.abs(times))), length_unit(np.max(np.abs(offsets)))
+    if observable not in _AMPLITUDE_LABELS:
+        raise ValueError(f"Unknown physical observable {observable!r}")
     base_observable = observable[:-2] if observable.endswith("_z") else observable
     uu = observable_unit(np.max(np.abs(filtered)), base_observable)
     amplitude_label = _AMPLITUDE_LABELS[observable]
@@ -509,9 +514,17 @@ def plot_full_analysis(
         if sensor_data_z is not None
         else None
     )
-    energy_x = float(np.sum(raw_x**2)) if raw_x is not None else 0.0
-    energy_y = float(np.sum(raw_y**2))
-    energy_z = float(np.sum(raw_z**2)) if raw_z is not None else 0.0
+    energy_scale = max(
+        float(np.max(np.abs(raw_x))) if raw_x is not None else 0.0,
+        float(np.max(np.abs(raw_y))),
+        float(np.max(np.abs(raw_z))) if raw_z is not None else 0.0,
+    )
+    if energy_scale > 0.0:
+        energy_x = float(np.sum((raw_x / energy_scale) ** 2)) if raw_x is not None else 0.0
+        energy_y = float(np.sum((raw_y / energy_scale) ** 2))
+        energy_z = float(np.sum((raw_z / energy_scale) ** 2)) if raw_z is not None else 0.0
+    else:
+        energy_x = energy_y = energy_z = 0.0
     use_z_primary = (
         observable != "pressure" and raw_z is not None and energy_z > max(energy_x, energy_y)
     )
@@ -535,7 +548,10 @@ def plot_full_analysis(
     fft_positions = -sensor_x[::-1] if leftward else sensor_x
 
     def spectrum(values: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return dispersion_spectrum(values[:, ::-1] if leftward else values, times, fft_positions)
+        ordered = values[:, ::-1] if leftward else values
+        scale = float(np.max(np.abs(ordered)))
+        normed = ordered / scale if scale > 0.0 else ordered
+        return dispersion_spectrum(normed, times, fft_positions)
 
     freqs, wavenumbers, power_u2 = spectrum(raw_primary)
     # Keep every bin whose cell overlaps the plot range so the image fills the axes.
@@ -546,7 +562,7 @@ def plot_full_analysis(
         raise ValueError("Requested dispersion range contains no sampled FFT bins")
 
     # Display units chosen from the data scale.
-    t_u = time_unit(times[-1])
+    t_u = time_unit(float(np.max(np.abs(times))))
     f_u = frequency_unit(limits["f_max"])
     k_u = wavenumber_unit(length_unit(2.0 * np.pi / limits["k_max"]))
     u_u = observable_unit(float(np.max(np.abs(dy))), observable)

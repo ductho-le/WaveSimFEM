@@ -644,7 +644,7 @@ def _extract_from_gmsh_model_3d(
     if len(detected_3d_types) > 1:
         names = [_GMSH_3D_TYPES[t][0] for t in sorted(detected_3d_types)]
         raise MeshError(
-            f"Mixed 3D element types {names} are not supported in v1.5; "
+            f"Mixed 3D element types {names} are not supported; "
             "use pure tetrahedra (element_type: tet) or pure hexahedra (element_type: hex)."
         )
 
@@ -850,7 +850,7 @@ def _extract_from_gmsh_model(
     if len(detected_2d_types) > 1:
         names = [_GMSH_2D_TYPES[t][0] for t in sorted(detected_2d_types)]
         raise MeshError(
-            f"Mixed 2D element types {names} are not supported in v1.2; "
+            f"Mixed 2D element types {names} are not supported; "
             "recombine all cells into quads (element_type: quad) or use pure triangles."
         )
 
@@ -959,7 +959,18 @@ def _gmsh_hex27_min_jacobian(gmsh: Any) -> float:
 
 
 def _generate_and_optimize_3d_mesh(gmsh: Any, *, degree: int) -> None:
-    """Generate a 3D mesh, elevate to ``degree``, and optimize curved high-order elements."""
+    """Generate a 3D mesh, elevate to ``degree``, and optimize curved high-order elements.
+
+    Notes
+    -----
+    When ``degree == 2`` and Gmsh's ``HighOrder`` (``OptHom``) optimizer runs on
+    curved elements outside ``[HighOrderThresholdMin, HighOrderThresholdMax]``,
+    node coordinates are not bit-for-bit deterministic across fresh processes
+    even with single-threaded Gmsh options (internal patch ordering depends on
+    heap allocation order). Persist the mesh once via ``save_msh_path`` /
+    ``mesh.save_mesh: true`` and reload via :func:`load_msh` for bit-exact
+    reproducibility.
+    """
     gmsh.model.mesh.generate(3)
     if degree > 1:
         gmsh.model.mesh.setOrder(int(degree))

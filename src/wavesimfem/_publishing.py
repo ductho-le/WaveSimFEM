@@ -296,7 +296,7 @@ def archive_fields(model: Any) -> dict[str, Any]:
         "all_regions_roles": np.array([r["role"] for r in regions], dtype="U"),
         "all_regions_models": np.array([r["material_model"] for r in regions], dtype="U"),
         "fluid_formulations": np.array(
-            [r.get("fluid_formulation", "") for r in regions], dtype="U"
+            [r.get("fluid_formulation") or "" for r in regions], dtype="U"
         ),
         "has_acoustic": s.get("has_acoustic", False),
         "has_poroelastic": s.get("has_poroelastic", False),
@@ -423,6 +423,33 @@ def publish_archive(cfg: dict[str, Any], archive: dict[str, Any], out_dir: str) 
     return saved_npz
 
 
+def _is_uniform_increasing(axis: np.ndarray) -> bool:
+    arr = np.asarray(axis, dtype=float)
+    if arr.ndim != 1 or len(arr) < 2 or not np.isfinite(arr).all():
+        return False
+    diffs = np.diff(arr)
+    return bool(np.all(diffs > 0) and np.allclose(diffs, diffs[0], rtol=1e-7, atol=0.0))
+
+
+def _can_emit_quick_overview(model: Any, times: np.ndarray) -> bool:
+    """Return True when ``times`` and ``model.sensor_x`` satisfy ``plot_quick_overview``."""
+    return (
+        not getattr(model, "is_unstructured", False)
+        and _is_uniform_increasing(times)
+        and _is_uniform_increasing(model.sensor_x)
+    )
+
+
+def _prefer_z_quick_field(y_field: np.ndarray, z_field: np.ndarray | None) -> bool:
+    """Select transverse ``z`` for quick overview when ``y`` is absent or roundoff noise."""
+    if z_field is None or z_field.size == 0 or y_field.size == 0:
+        return False
+    max_z = float(np.max(np.abs(z_field)))
+    if max_z <= 0.0:
+        return False
+    return float(np.max(np.abs(y_field))) <= 1e-12 * max_z
+
+
 def _emit_quick_overview(
     times: np.ndarray,
     sensor_x: np.ndarray,
@@ -506,21 +533,12 @@ def publish_simulation_result(
         if (
             cfg["quick_plot"]
             and cfg["run_postprocess"]
-            and not getattr(model, "is_unstructured", False)
-            and len(model.sensor_x) > 1
-            and np.all(np.diff(model.sensor_x) > 0)
-            and np.allclose(
-                np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4
-            )
+            and _can_emit_quick_overview(model, result.times)
         ):
             plot_field = result.sensor_data_y
             plot_obs: str | None = None
-            if (
-                dim == 3
-                and result.sensor_data_z is not None
-                and float(np.max(np.abs(plot_field))) == 0.0
-                and float(np.max(np.abs(result.sensor_data_z))) > 0.0
-            ):
+            if dim == 3 and _prefer_z_quick_field(plot_field, result.sensor_data_z):
+                assert result.sensor_data_z is not None
                 plot_field = result.sensor_data_z
                 plot_obs = "displacement_z"
             _emit_quick_overview(
@@ -536,10 +554,9 @@ def publish_simulation_result(
         "particle_velocity": "m/s",
         "darcy_velocity": "m/s",
     }[model.observable]
-    # Preserve the original selection on irregular meshes. Writing the first
-    # material here would restrict every receiver to it on replay.
-    if not getattr(model, "is_unstructured", False):
-        cfg["sensor_region"] = model.sensor_region["name"]
+    # Preserve the user's cfg["sensor_region"] (including None) so saved configs
+    # replay cleanly on duplicate-name stacks, multi-region sensor_points, and
+    # irregular meshes; the resolved sensor_region is recorded in the archive below.
     cfg["sensor_observable"] = model.observable
     comp_labels = (
         ["pressure"]
@@ -585,39 +602,24 @@ def publish_simulation_result(
     if (
         cfg["quick_plot"]
         and cfg["run_postprocess"]
-        and not getattr(model, "is_unstructured", False)
-        and len(model.sensor_x) > 1
-        and np.all(np.diff(model.sensor_x) > 0)
-        and np.allclose(np.diff(model.sensor_x), model.sensor_x[1] - model.sensor_x[0], rtol=1e-4)
+        and _can_emit_quick_overview(model, result.times)
     ):
         plot_obs = model.observable
         if "sensor_data_pressure" in result.histories:
             plot_field = result.histories["sensor_data_pressure"]
         elif "sensor_data_y" in result.histories:
             plot_field = result.histories["sensor_data_y"]
-            if (
-                "sensor_data_z" in result.histories
-                and float(np.max(np.abs(plot_field))) == 0.0
-                and float(np.max(np.abs(result.histories["sensor_data_z"]))) > 0.0
-            ):
+            if _prefer_z_quick_field(plot_field, result.histories.get("sensor_data_z")):
                 plot_field = result.histories["sensor_data_z"]
                 plot_obs = f"{model.observable}_z"
         elif "sensor_data_vy" in result.histories:
             plot_field = result.histories["sensor_data_vy"]
-            if (
-                "sensor_data_vz" in result.histories
-                and float(np.max(np.abs(plot_field))) == 0.0
-                and float(np.max(np.abs(result.histories["sensor_data_vz"]))) > 0.0
-            ):
+            if _prefer_z_quick_field(plot_field, result.histories.get("sensor_data_vz")):
                 plot_field = result.histories["sensor_data_vz"]
                 plot_obs = f"{model.observable}_z"
         elif "sensor_data_qy" in result.histories:
             plot_field = result.histories["sensor_data_qy"]
-            if (
-                "sensor_data_qz" in result.histories
-                and float(np.max(np.abs(plot_field))) == 0.0
-                and float(np.max(np.abs(result.histories["sensor_data_qz"]))) > 0.0
-            ):
+            if _prefer_z_quick_field(plot_field, result.histories.get("sensor_data_qz")):
                 plot_field = result.histories["sensor_data_qz"]
                 plot_obs = f"{model.observable}_z"
         else:

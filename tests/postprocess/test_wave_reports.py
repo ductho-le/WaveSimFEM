@@ -502,3 +502,141 @@ def test_structure_report_3d_components_polarization_readme_and_nyquist_warning(
     readme = (tmp_path / "out" / "wave_physics" / "README.md").read_text(encoding="utf-8")
     assert "Horizontal, vertical and transverse wavefields" in readme
     assert "across all three components" in readme
+
+
+def test_structure_report_component_selection_scale_invariant(tmp_path, captured_figures):
+    """3D component selection stays warning-free and picks z at 1e+/-200."""
+    import warnings
+
+    nt, nx = 256, 16
+    t = np.arange(nt, dtype=float) * 5e-8
+    x = 0.010 + np.arange(nx, dtype=float) * 1.5e-3
+    tau = t[:, None] - (x[None, :] - 0.010) / 3120.0 - 4e-6
+    base = np.exp(-0.5 * (tau / 1.5e-6) ** 2) * np.cos(2 * np.pi * 400e3 * tau)
+    zeros = np.zeros_like(base)
+    for tag, scale in (("tiny", 1.0e-200), ("huge", 1.0e200)):
+        arch = tmp_path / f"scale_{tag}.npz"
+        np.savez(
+            arch,
+            dimension=3,
+            schema_version=2,
+            times=t,
+            sensor_x=x,
+            sensor_y=2e-3,
+            source_x=0.010,
+            f_center=400e3,
+            c_L=6198.0,
+            c_T=3120.0,
+            rho=2700.0,
+            sensor_observable="displacement",
+            sensor_units="m",
+            sensor_data_x=zeros,
+            sensor_data_y=zeros,
+            sensor_data_z=base * scale,
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)
+            rep = wave_reports.write_structure_report(
+                arch, tmp_path / f"out_{tag}", formats=("png",)
+            )
+        assert not [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert rep["summary"]["selected_component"] == "z"
+
+
+def test_short_reference_uses_region_index_for_duplicate_layer_names():
+    """Duplicate-name layers emit distinct 1-based region_index and legend labels (1) vs (3)."""
+    from wavesimfem.structure_analysis import reference_dispersion, structure_profile
+
+    iso_cfg = {
+        "structure": {
+            "mode": "N_layers",
+            "layers": [
+                {
+                    "name": "steel",
+                    "thickness": 0.002,
+                    "material_model": "isotropic",
+                    "rho": 7850.0,
+                    "E": 200e9,
+                    "nu": 0.3,
+                },
+                {
+                    "name": "core",
+                    "thickness": 0.002,
+                    "material_model": "isotropic",
+                    "rho": 2700.0,
+                    "E": 70e9,
+                    "nu": 0.33,
+                },
+                {
+                    "name": "steel",
+                    "thickness": 0.002,
+                    "material_model": "isotropic",
+                    "rho": 5000.0,
+                    "E": 100e9,
+                    "nu": 0.25,
+                },
+            ],
+        }
+    }
+    iso_prof = structure_profile({"simulation_config_yaml": yaml.safe_dump(iso_cfg)})
+    iso_curves = reference_dispersion(iso_prof, [200e3])
+    steel_p = [c for c in iso_curves if c["label"] == "Bulk P · steel"]
+    steel_sv = [c for c in iso_curves if c["label"] == "Bulk SV · steel"]
+    assert [c["region_index"] for c in steel_p] == [1, 3]
+    assert [wave_reports._short_reference(c, iso_prof) for c in steel_p] == [
+        "Bulk P (1)",
+        "Bulk P (3)",
+    ]
+    assert [wave_reports._short_reference(c, iso_prof) for c in steel_sv] == [
+        "Bulk SV (1)",
+        "Bulk SV (3)",
+    ]
+
+    # Legacy curve dict without region_index still falls back cleanly to name lookup.
+    legacy = {k: v for k, v in steel_p[0].items() if k != "region_index"}
+    assert wave_reports._short_reference(legacy, iso_prof) == "Bulk P (1)"
+
+    # Same for duplicate-name poroelastic layers [bone(phi=0.6), steel, bone(phi=0.85)].
+    def _bone(phi: float) -> dict:
+        return {
+            "name": "bone",
+            "thickness": 0.003,
+            "material_model": "poroelastic",
+            "phi": phi,
+            "alpha": 1.05,
+            "Rf": 1.0e6,
+            "Lv": 100.0e-6,
+            "eta": 1.0e-3,
+            "rho_s": 1960.0,
+            "rho_f": 1000.0,
+            "Kf": 2.28e9,
+            "Kb": 3.3e9,
+            "Ns": 2.6e9,
+        }
+
+    poro_cfg = {
+        "structure": {
+            "mode": "N_layers",
+            "layers": [
+                _bone(0.6),
+                {
+                    "name": "steel",
+                    "thickness": 0.002,
+                    "material_model": "isotropic",
+                    "rho": 7850.0,
+                    "E": 200e9,
+                    "nu": 0.3,
+                },
+                _bone(0.85),
+            ],
+        }
+    }
+    poro_prof = structure_profile({"simulation_config_yaml": yaml.safe_dump(poro_cfg)})
+    poro_curves = reference_dispersion(poro_prof, [200e3])
+    for prefix in ("Biot fast P1", "Biot shear S", "Biot slow P2"):
+        pair = [c for c in poro_curves if c["label"] == f"{prefix} · bone"]
+        assert [c["region_index"] for c in pair] == [1, 3]
+        assert [wave_reports._short_reference(c, poro_prof) for c in pair] == [
+            f"{prefix} (1)",
+            f"{prefix} (3)",
+        ]

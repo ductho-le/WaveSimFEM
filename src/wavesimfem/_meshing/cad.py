@@ -48,9 +48,20 @@ def load_msh(
     msh_path = Path(path)
     if not msh_path.is_file():
         raise FileNotFoundError(f"Gmsh mesh file not found: {msh_path}")
-    if not math.isfinite(unit_scale) or unit_scale <= 0.0:
+    if (
+        isinstance(unit_scale, (bool, np.bool_))
+        or not math.isfinite(unit_scale)
+        or unit_scale <= 0.0
+    ):
         raise MeshError("unit_scale must be finite and positive")
-    allowed_deg = (1, 2) if dim == 2 else (1, 2, 3, 4)
+    if dim is not None and (
+        isinstance(dim, (bool, np.bool_))
+        or not isinstance(dim, (int, np.integer))
+        or int(dim) not in (2, 3)
+    ):
+        raise MeshError(f"dim must be 2, 3, or None, got {dim!r}")
+    dim_opt = int(dim) if dim is not None else None
+    allowed_deg = (1, 2) if dim_opt == 2 else (1, 2, 3, 4)
     if degree is not None and (isinstance(degree, (bool, np.bool_)) or degree not in allowed_deg):
         raise MeshError(f"degree must be in {allowed_deg}")
     if save_msh_path is not None:
@@ -61,7 +72,7 @@ def load_msh(
             )
     with _gmsh_session(model_name=f"msh_{msh_path.stem}") as gmsh:
         gmsh.merge(str(msh_path))
-        detected_dim = dim
+        detected_dim = dim_opt
         if detected_dim is None:
             has_3d = (
                 any(d == 3 for d, _ in gmsh.model.getPhysicalGroups())
@@ -145,7 +156,10 @@ def _add_occ_3d_crack_surface(occ: Any, crack: CrackSpec, unit_scale: float) -> 
         r = float(crack.radius) * inv_s
         disk = occ.addDisk(0.0, 0.0, 0.0, r, r)
         n = np.asarray(crack.normal or (0.0, 1.0, 0.0), dtype=np.float64)
-        n /= float(np.linalg.norm(n))
+        n_norm = float(np.linalg.norm(n))
+        if not math.isfinite(n_norm) or n_norm <= 0.0:
+            raise MeshError(f"3D Crack '{crack.name}' normal must be a finite non-zero vector")
+        n = n / n_norm
         z_axis = np.array([0.0, 0.0, 1.0], dtype=np.float64)
         dot = float(np.clip(np.dot(z_axis, n), -1.0, 1.0))
         if abs(dot - 1.0) > 1e-12:
@@ -356,6 +370,12 @@ def build_cad_mesh(
     fpath = Path(cad_path)
     if not fpath.is_file():
         raise FileNotFoundError(f"CAD file not found: {fpath}")
+    if (
+        isinstance(dim, (bool, np.bool_))
+        or not isinstance(dim, (int, np.integer))
+        or int(dim) not in (2, 3)
+    ):
+        raise MeshError(f"dim must be 2 or 3, got {dim!r}")
     if int(dim) == 3:
         return _build_cad_mesh_3d(
             fpath,

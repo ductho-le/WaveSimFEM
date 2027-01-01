@@ -1,7 +1,17 @@
-"""Standalone Gmsh 2D mesh loader, CAD importer, and parametric scatterer/defect mesher.
+"""Standalone Gmsh 2D/3D mesh loader, CAD importer, and parametric scatterer/defect mesher.
 
 ``gmsh`` is imported lazily inside functions so users running standard layered
 simulations need no Gmsh runtime.
+
+Notes
+-----
+For curved quadratic (``degree=2``) meshes that trigger Gmsh's ``HighOrder``
+(``OptHom``) element-quality optimizer, regenerated node coordinates may vary by
+~1e-12–1e-9 m (or more on coarse curved geometries) across runs even with
+single-threaded Gmsh options, because Gmsh's internal patch optimizer depends on
+runtime allocation order. For bit-for-bit reproducible Q2 simulations, save the
+mesh once (``mesh.save_mesh: true`` / ``save_msh_path``) and reload it via
+``mesh.source: msh`` / :func:`load_msh`.
 """
 
 from __future__ import annotations

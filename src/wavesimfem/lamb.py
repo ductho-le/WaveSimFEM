@@ -318,10 +318,14 @@ def separate_fundamentals(
         )
     if u.shape != (len(t), len(x)) or not np.isfinite(u).all():
         raise ValueError("Invalid Lamb displacement history")
-    if not np.isfinite(width_bins) or width_bins < 1:
+    if isinstance(width_bins, (bool, np.bool_)) or not np.isfinite(width_bins) or width_bins < 1:
         raise ValueError("Mask half-width must be at least one wavenumber bin")
     nyquist_f = 0.5 / (t[1] - t[0])
-    if len(band) != 2 or not 0 < band[0] < band[1] < nyquist_f:
+    if (
+        len(band) != 2
+        or any(isinstance(v, (bool, np.bool_)) for v in band)
+        or not 0 < band[0] < band[1] < nyquist_f
+    ):
         raise ValueError("Lamb band must be positive, increasing, and below temporal Nyquist")
     f = np.fft.fftfreq(len(t), t[1] - t[0])
     k = 2 * np.pi * np.fft.fftfreq(len(x), x[1] - x[0])
@@ -385,23 +389,31 @@ def _frequency_intervals(frequency: np.ndarray, selected: np.ndarray) -> list[li
     return [[float(frequency[g[0]]), float(frequency[g[-1]])] for g in groups]
 
 
+def _scaled_rms(values: np.ndarray) -> float:
+    """Overflow- and underflow-free RMS of ``values``."""
+    peak = float(np.max(np.abs(values))) if values.size else 0.0
+    if peak == 0.0:
+        return 0.0
+    return peak * float(np.sqrt(np.mean((values / peak) ** 2)))
+
+
 def _component_diagnostics(
     tapered: np.ndarray, a0: np.ndarray, s0: np.ndarray, residual: np.ndarray
 ) -> dict[str, Any]:
     # RMS ratios are intentionally not called modal fractions: smooth spectral
     # masks are not orthogonal and squared displacements are not elastic energy.
     peak = float(np.max(np.abs(tapered)))
-    rms = float(np.sqrt(np.mean(tapered**2)))
+    rms = _scaled_rms(tapered)
     error = float(np.max(np.abs(tapered - (a0 + s0 + residual))))
+    comp_rms = {
+        name: _scaled_rms(values)
+        for name, values in (("A0", a0), ("S0", s0), ("residual", residual))
+    }
     return {
         "input_rms_m": rms,
-        "rms_m": {
-            name: float(np.sqrt(np.mean(values**2)))
-            for name, values in (("A0", a0), ("S0", s0), ("residual", residual))
-        },
+        "rms_m": comp_rms,
         "rms_relative_to_input": {
-            name: float(np.sqrt(np.mean(values**2)) / rms) if rms else None
-            for name, values in (("A0", a0), ("S0", s0), ("residual", residual))
+            name: float(val / rms) if rms else None for name, val in comp_rms.items()
         },
         "reconstruction_max_abs_m": error,
         "reconstruction_relative_to_input_peak": error / peak if peak else None,
@@ -690,8 +702,9 @@ def write_lamb_report(
         )
         order = np.argsort(-result["wavenumber"])
         signed_k = -result["wavenumber"][order]
-        power = np.abs(result["spectrum"][fm][:, order]) ** 2
-        db = 10 * np.log10(np.maximum(power / (power.max() or 1), 1e-6))
+        mag = np.abs(result["spectrum"][fm][:, order])
+        peak_mag = float(mag.max()) or 1.0
+        db = 20 * np.log10(np.maximum(mag / peak_mag, 1e-3))
         image = ax.pcolormesh(
             ku(signed_k),
             fu(result["frequency"][fm]),
